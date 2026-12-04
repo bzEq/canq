@@ -5,12 +5,13 @@
 //! Solaris turnstiles (FIFO/priority wait queue + direct ownership handoff
 //! + priority inheritance).
 //!
-//! v0.6.0 scope: kernel threads plus user processes/threads sharing refcounted
+//! v0.6.1 scope: kernel threads plus user processes/threads sharing refcounted
 //! Sv39 address spaces, U-mode, a minimal ecall ABI, batched concurrent
 //! per-mm TLB shootdown, a sleepable per-mm range lock, runtime page-table
 //! reclamation, a timer queue with blocking sleep, fork/wait/exit status, and
-//! implementation-level Kani/runtime verification.  Tasks are still pinned per
-//! CPU; there is no load balancing or file system yet.
+//! implementation-level Kani/runtime/Loom verification plus a seeded syscall
+//! fuzzer.  Tasks are still pinned per CPU; there is no load balancing or
+//! file system yet.
 
 #![no_std]
 #![no_main]
@@ -85,6 +86,7 @@ static SLEEP_SEQ: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_A_SEQ: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_B_SEQ: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_MANY_DONE: AtomicUsize = AtomicUsize::new(0);
+static SLEEP_PROBE_WAKES: AtomicUsize = AtomicUsize::new(0);
 
 // TLB shootdown test state.
 const SHOOT_VA: usize = 0x5000_0000;
@@ -95,6 +97,7 @@ const SHOOT2_VA: [usize; MAX_CPUS] = [
     0x5000_4000,
 ];
 const SHOOT2_ROUNDS: usize = 8;
+const SHOOT_FAULT_VA: usize = 0x5000_5000;
 static SHOOT_GO: AtomicBool = AtomicBool::new(false);
 static SHOOT_DONE: AtomicBool = AtomicBool::new(false);
 static SHOOT2_DONE: AtomicUsize = AtomicUsize::new(0);
@@ -327,6 +330,9 @@ extern "C" fn test_main(_arg: usize) {
         "[paging] concurrent shootdowns ok: {total_requests} requests in {SHOOT2_ROUNDS} rounds, max {max_active} in flight"
     );
 
+    // ---- shootdown IPI fault injection: lost and duplicate delivery ----
+    shootdown_fault_test();
+
     // ---- priority-inversion scenario (all tasks pinned to CPU 0) ----
     //
     // L (low) holds PI_MUTEX. H (high) blocks on it, donating its
@@ -374,6 +380,34 @@ extern "C" fn test_main(_arg: usize) {
     }
     assert_eq!(timer::pending(), 0, "timer queue not empty after stress");
     crate::println!("[test] timer: 8 concurrent sleepers woke, queue empty");
+
+    // ---- timer: an early tick must not pop; a duplicated tick wakes once ----
+    SLEEP_PROBE_WAKES.store(0, Ordering::Relaxed);
+    spawn_on(1, "timer-probe", timer_probe_worker, 0, PRIO_HIGH);
+    while timer::pending() == 0 {
+        yield_now();
+    }
+    assert_eq!(timer::pending(), 1, "timer probe did not arm exactly one timer");
+    cpu::disable_irqs();
+    timer::handle_expired(trap::rdtime());
+    assert_eq!(
+        timer::pending(),
+        1,
+        "early timer tick popped a future deadline"
+    );
+    timer::handle_expired(u64::MAX);
+    timer::handle_expired(u64::MAX);
+    cpu::enable_irqs();
+    while SLEEP_PROBE_WAKES.load(Ordering::Acquire) == 0 {
+        yield_now();
+    }
+    assert_eq!(
+        SLEEP_PROBE_WAKES.load(Ordering::Acquire),
+        1,
+        "duplicate timer expiry woke the task more than once"
+    );
+    assert_eq!(timer::pending(), 0, "timer queue not empty after probe");
+    crate::println!("[test] timer: early expiry ignored, duplicate expiry woke once");
 
     // ---- user mode, address spaces, syscalls, per-mm shootdown ----
     user::run_tests();
@@ -453,8 +487,37 @@ extern "C" fn pi_high(_arg: usize) {
     task_exit();
 }
 
-/// Unmap one kernel page from a non-boot hart for the concurrent-shootdown
-/// test.
+/// Inject a lost and a duplicated shootdown IPI.  Both must complete with
+/// every target acknowledging exactly once; the lost IPI must exercise the
+/// bounded retry path.
+fn shootdown_fault_test() {
+    let frame = frames::alloc_frame().expect("shoot-fault: frame");
+    let mut round = 0;
+    while round < 3 {
+        paging::map_page(SHOOT_FAULT_VA, frame.address(), PteFlags::kernel_rw())
+            .expect("shoot-fault: map");
+        paging::flush_tlb();
+        let retries_before = paging::shootdown_retries();
+        match round {
+            0 => paging::set_ipi_fault(paging::IpiFault::DropFirst),
+            1 => paging::set_ipi_fault(paging::IpiFault::DuplicateFirst),
+            _ => paging::set_ipi_fault(paging::IpiFault::None),
+        }
+        let old = paging::unmap_page(SHOOT_FAULT_VA).expect("shoot-fault: unmap");
+        assert_eq!(pte_pa(old), frame.address());
+        paging::check_idle_slots();
+        if round == 0 {
+            assert!(
+                paging::shootdown_retries() > retries_before,
+                "lost IPI did not trigger a retry"
+            );
+        }
+        round += 1;
+    }
+    frames::free_frame(frame).expect("shoot-fault: free frame");
+    crate::println!("[paging] IPI faults: lost IPI retried, duplicate ignored");
+}
+
 /// Sleep for 20 ms (arg 0) or 100 ms (arg 1), then record wake order.
 extern "C" fn sleep_worker(arg: usize) {
     let ms = if arg == 0 { 20 } else { 100 };
@@ -477,6 +540,15 @@ extern "C" fn sleep_many_worker(arg: usize) {
     task_exit();
 }
 
+/// Single sleeper used to test early and duplicated timer expiry.
+extern "C" fn timer_probe_worker(_arg: usize) {
+    timer::sleep_ms(1000);
+    SLEEP_PROBE_WAKES.fetch_add(1, Ordering::Release);
+    task_exit();
+}
+
+/// Unmap one kernel page from a non-boot hart for the concurrent-shootdown
+/// test.
 extern "C" fn shoot_worker(va: usize) {
     let bit = 1usize << cpu::this_cpu().id;
     SHOOT2_READY.fetch_or(bit, Ordering::Release);

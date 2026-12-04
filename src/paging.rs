@@ -67,6 +67,85 @@ static SLOTS: [ShootdownSlot; SHOOTDOWN_SLOTS] = [const { ShootdownSlot::new() }
 static REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static MAX_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// IPI retries issued after the first send for a shootdown request.
+static IPI_RETRIES: AtomicUsize = AtomicUsize::new(0);
+/// Test-only injection mode, consumed by the next `send_shootdown_ipi`.
+static IPI_FAULT: AtomicUsize = AtomicUsize::new(0);
+
+const IPI_FAULT_NONE: usize = 0;
+const IPI_FAULT_DROP_FIRST: usize = 1;
+const IPI_FAULT_DUPLICATE_FIRST: usize = 2;
+/// Spin budget before resending an unacknowledged shootdown IPI.  A normal
+/// remote acknowledgement is far faster; the retry only covers a lost or
+/// delayed IPI.
+const IPI_RETRY_SPINS: usize = 200_000;
+
+/// Test-only IPI delivery fault.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IpiFault {
+    None,
+    /// Drop the next IPI; the shootdown retry path must recover.
+    DropFirst,
+    /// Deliver the next IPI twice; the generation check must ignore the
+    /// duplicate acknowledgement.
+    DuplicateFirst,
+}
+
+pub fn set_ipi_fault(fault: IpiFault) {
+    let value = match fault {
+        IpiFault::None => IPI_FAULT_NONE,
+        IpiFault::DropFirst => IPI_FAULT_DROP_FIRST,
+        IpiFault::DuplicateFirst => IPI_FAULT_DUPLICATE_FIRST,
+    };
+    IPI_FAULT.store(value, Ordering::Release);
+}
+
+fn send_shootdown_ipi(mask: usize) {
+    let fault = IPI_FAULT.swap(IPI_FAULT_NONE, Ordering::AcqRel);
+    match fault {
+        IPI_FAULT_DROP_FIRST => {}
+        IPI_FAULT_DUPLICATE_FIRST => {
+            sbi::send_ipi(mask);
+            sbi::send_ipi(mask);
+        }
+        _ => sbi::send_ipi(mask),
+    }
+}
+
+/// Number of retry IPIs sent because the first request was not acknowledged
+/// within the spin budget (test/debug).
+pub fn shootdown_retries() -> usize {
+    IPI_RETRIES.load(Ordering::Acquire)
+}
+
+/// Assert that no slot is in flight and every slot's pending count is zero.
+pub fn check_idle_slots() {
+    for (i, slot) in SLOTS.iter().enumerate() {
+        assert!(
+            !slot.busy.load(Ordering::Acquire),
+            "shootdown slot {i} still busy"
+        );
+        assert_eq!(
+            slot.pending.load(Ordering::Acquire),
+            0,
+            "shootdown slot {i} has pending acks"
+        );
+        assert_eq!(
+            slot.seq.load(Ordering::Acquire) & 1,
+            0,
+            "shootdown slot {i} ended mid-write"
+        );
+        let gen = slot.gen.load(Ordering::Acquire);
+        let mut h = 0;
+        while h < MAX_CPUS {
+            assert!(
+                slot.acked[h].load(Ordering::Acquire) <= gen,
+                "shootdown slot {i} acked a future generation"
+            );
+            h += 1;
+        }
+    }
+}
 
 /// Number of shootdown requests issued (test/debug).
 pub fn shootdown_requests() -> usize {
@@ -343,7 +422,7 @@ pub(crate) fn shootdown_range(va: usize, pages: usize, asid: u16, mask: usize) {
 
     let ipi_mask = mask & !(1usize << me);
     if ipi_mask != 0 {
-        sbi::send_ipi(ipi_mask);
+        send_shootdown_ipi(ipi_mask);
     }
 
     // Local range flush and self-ack (included in `pending`).  IRQs are
@@ -353,9 +432,40 @@ pub(crate) fn shootdown_range(va: usize, pages: usize, asid: u16, mask: usize) {
     handle_shootdown_ipi();
     irq_restore(flags);
 
+    // A lost or delayed IPI must not wedge the system forever: resend after
+    // a bounded spin budget.  Duplicate IPIs are harmless because the
+    // handler compares the generation in `acked[me]` before acknowledging.
+    let mut spins = 0;
+    let mut attempts = if ipi_mask != 0 { 1 } else { 0 };
     while slot.pending.load(Ordering::Acquire) != 0 {
+        if attempts == 0 || spins >= IPI_RETRY_SPINS {
+            if ipi_mask != 0 {
+                if attempts != 0 {
+                    IPI_RETRIES.fetch_add(1, Ordering::Relaxed);
+                }
+                send_shootdown_ipi(ipi_mask);
+            }
+            attempts += 1;
+            spins = 0;
+        }
+        spins += 1;
         core::hint::spin_loop();
     }
+
+    // Every hart in the mask must have recorded this generation, and the
+    // pending counter must be zero exactly when the last ack arrived.
+    let mut h = 0;
+    while h < MAX_CPUS {
+        if (mask >> h) & 1 != 0 {
+            assert_eq!(
+                slot.acked[h].load(Ordering::Relaxed),
+                gen,
+                "shootdown hart {h} did not acknowledge generation {gen}"
+            );
+        }
+        h += 1;
+    }
+    assert_eq!(slot.pending.load(Ordering::Acquire), 0);
     slot.busy.store(false, Ordering::Release);
     note_request_end();
 }

@@ -28,6 +28,8 @@ const SYS_SLEEP: usize = 9;
 const SYS_FORK: usize = 10;
 const SYS_WAIT: usize = 11;
 
+const MODE_FUZZ: usize = 6;
+
 const PROT_READ: usize = 1;
 const PROT_WRITE: usize = 2;
 const PAGE_SIZE: usize = 4096;
@@ -534,6 +536,183 @@ fn fork_test() -> ! {
     exit(0);
 }
 
+/// Deterministic syscall fuzzer.  The seed is fixed so a failure is
+/// reproducible; the operation mix covers mapping reuse, partial unmaps,
+/// invalid arguments, sleeps, yields and fork/wait.
+fn fuzz_test() -> ! {
+    const ITERS: usize = 10_000;
+    const SLOTS: usize = 8;
+    const FORKS: usize = 4;
+    const SLEEPS: usize = 10;
+    const FORK_STEP: usize = ITERS / (FORKS + 1);
+    const SLEEP_STEP: usize = ITERS / (SLEEPS + 1);
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    write(b"[user] syscall fuzz: 10000 seeded operations\n");
+    let mut rng = Rng(0x0bad_c0de_1234_5678);
+    let mut va = [0usize; SLOTS];
+    let mut pages = [0usize; SLOTS];
+    let mut pat = [0u64; SLOTS];
+    let mut read_only = [false; SLOTS];
+    let mut iter = 0;
+    let mut forks = 0;
+    let mut sleeps = 0;
+
+    while iter < ITERS {
+        // Kernel-visible timing and process-lifecycle operations at fixed
+        // points, independent of the random opcode stream.
+        if iter != 0 && iter % SLEEP_STEP == SLEEP_STEP / 2 && sleeps < SLEEPS {
+            if sleep(rng.below(10)) != 0 {
+                exit(73);
+            }
+            sleeps += 1;
+        }
+        if iter != 0 && iter % FORK_STEP == FORK_STEP - 1 && forks < FORKS {
+            let status = 1 + rng.below(120);
+            let pid = fork();
+            if pid < 0 {
+                exit(74);
+            }
+            if pid == 0 {
+                exit(status);
+            }
+            if wait(pid) != status as isize {
+                exit(75);
+            }
+            forks += 1;
+        }
+
+        let op = rng.below(16);
+        if op < 5 {
+            // Reuse a free slot, evicting a live mapping if necessary.
+            let mut slot = SLOTS;
+            let mut s = 0;
+            while s < SLOTS {
+                if pages[s] == 0 {
+                    slot = s;
+                    break;
+                }
+                s += 1;
+            }
+            if slot == SLOTS {
+                slot = rng.below(SLOTS);
+                if munmap(va[slot], pages[slot] * PAGE_SIZE) != 0 {
+                    exit(60);
+                }
+                pages[slot] = 0;
+            }
+
+            let n = 1 + rng.below(4);
+            let ro = rng.below(4) == 0;
+            let prot = if ro { PROT_READ } else { PROT_READ | PROT_WRITE };
+            let mapped = mmap(n * PAGE_SIZE, prot);
+            if mapped <= 0 {
+                exit(61);
+            }
+            va[slot] = mapped as usize;
+            pages[slot] = n;
+            read_only[slot] = ro;
+            pat[slot] = rng.next() | 1;
+            let mut page = 0;
+            while page < n {
+                let p = (va[slot] + page * PAGE_SIZE) as *mut u64;
+                if ro {
+                    if unsafe { p.read_volatile() } != 0 {
+                        exit(62);
+                    }
+                } else {
+                    unsafe { p.write_volatile(pat[slot]) };
+                }
+                page += 1;
+            }
+        } else if op < 9 {
+            let slot = rng.below(SLOTS);
+            if pages[slot] == 0 {
+                if munmap(0, PAGE_SIZE) >= 0 {
+                    exit(63);
+                }
+            } else {
+                let n = pages[slot];
+                let choice = rng.below(3);
+                if n > 1 && choice == 0 {
+                    if munmap(va[slot], PAGE_SIZE) != 0 {
+                        exit(64);
+                    }
+                    va[slot] += PAGE_SIZE;
+                    pages[slot] -= 1;
+                } else if n > 1 && choice == 1 {
+                    if munmap(va[slot] + (n - 1) * PAGE_SIZE, PAGE_SIZE) != 0 {
+                        exit(65);
+                    }
+                    pages[slot] -= 1;
+                } else {
+                    if munmap(va[slot], n * PAGE_SIZE) != 0 {
+                        exit(66);
+                    }
+                    pages[slot] = 0;
+                }
+            }
+        } else if op < 11 {
+            let mut s = 0;
+            while s < SLOTS {
+                if pages[s] != 0 {
+                    let expect = if read_only[s] { 0 } else { pat[s] };
+                    let mut page = 0;
+                    while page < pages[s] {
+                        let p = (va[s] + page * PAGE_SIZE) as *const u64;
+                        if unsafe { p.read_volatile() } != expect {
+                            exit(67);
+                        }
+                        page += 1;
+                    }
+                }
+                s += 1;
+            }
+        } else if op == 11 {
+            if syscall3(0xdead, 0, 0, 0) >= 0 {
+                exit(68);
+            }
+            if mmap(0, PROT_READ) >= 0 {
+                exit(69);
+            }
+            if mmap(PAGE_SIZE, PROT_READ | PROT_WRITE | 4) >= 0 {
+                exit(70);
+            }
+            if munmap(0, PAGE_SIZE) >= 0 {
+                exit(71);
+            }
+        } else {
+            yield_now();
+        }
+        iter += 1;
+    }
+
+    let mut s = 0;
+    while s < SLOTS {
+        if pages[s] != 0 && munmap(va[s], pages[s] * PAGE_SIZE) != 0 {
+            exit(76);
+        }
+        s += 1;
+    }
+    write(b"[user] syscall fuzz: mappings cleaned\n");
+    exit(0)
+}
+
 #[no_mangle]
 pub extern "C" fn _start(mode: usize) -> ! {
     match mode {
@@ -543,6 +722,7 @@ pub extern "C" fn _start(mode: usize) -> ! {
         3 => mmap_test(),
         4 => thread_test(),
         5 => fork_test(),
+        MODE_FUZZ => fuzz_test(),
         _ => exit(10),
     }
 }

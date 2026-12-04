@@ -18,6 +18,10 @@ echo "== intrusive heap: no_std kernel-target build =="
 (cd intrusive_heap && cargo build --release --target riscv64gc-unknown-none-elf)
 
 echo
+echo "== Loom models: refcount, shootdown slots, timer wakeups =="
+(cd loom_models && cargo test --target x86_64-unknown-linux-gnu)
+
+echo
 echo "== TLC: safety invariants =="
 "$java" "${common[@]}" -config specs/Canq.cfg specs/Canq.tla
 

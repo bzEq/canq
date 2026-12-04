@@ -26,6 +26,7 @@ const MODE_TLB: usize = 2;
 const MODE_MMAP: usize = 3;
 const MODE_THREAD: usize = 4;
 const MODE_FORK: usize = 5;
+const MODE_FUZZ: usize = 6;
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -1002,6 +1003,31 @@ pub fn run_tests() {
     );
     mm::set_verify_fork_copy(false);
     crate::println!("[user] fork/wait test: child status 42, private address space");
+
+    // ---- deterministic syscall fuzz: 10k seeded operations ----
+    let reaped_before = mm::reaped_count();
+    let as7 = load_image(USER_ELF).expect("user: load fuzz image");
+    spawn_user_on(2, "user-fuzz", as7, MODE_FUZZ, PRIO_MED);
+    // The fuzzer performs four fork/wait rounds, so five address spaces are
+    // reaped: the parent plus four children.
+    wait_for_user(reaped_before + 5);
+    assert_eq!(
+        USER_DONE.load(Ordering::Acquire),
+        14,
+        "user: fuzz test did not finish the parent and four children"
+    );
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: fuzz test exited with a failure code"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        4,
+        "user: fuzz test faulted"
+    );
+    crate::paging::check_idle_slots();
+    crate::println!("[user] syscall fuzz: 10k operations, parent and four children reaped");
 
     let after = frames::stats();
     assert_eq!(after, baseline, "user: frame accounting drifted");

@@ -1,4 +1,4 @@
-.PHONY: build run check tlc race clean heap-test heap-build kani verify stress
+.PHONY: build run check tlc race clean heap-test heap-build kani loom verify stress
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -23,6 +23,10 @@ tlc:
 kani:
 	cd verify && cargo kani
 
+# Loom/permutation models for refcount, shootdown slots and timer wakeups.
+loom:
+	cd loom_models && cargo test --target x86_64-unknown-linux-gnu
+
 race:
 	@if $(TLC) -config specs/CanqRace.cfg specs/Canq.tla >/tmp/canq-race.log 2>&1; then \
 		echo "ERROR: race state was not reachable"; exit 1; \
@@ -35,7 +39,7 @@ race:
 check:
 	./check.sh
 
-# Engineering-confidence gate: TLC + QEMU self-test + heap + Kani + stress.
+# Engineering-confidence gate: check.sh (QEMU, heap, Loom, TLC) + Kani + stress.
 verify: check kani
 	@echo "== QEMU stress: 10 runs =="
 	@for i in $$(seq 1 10); do \
@@ -68,3 +72,4 @@ heap-build:
 clean:
 	cargo clean
 	cd intrusive_heap && cargo clean
+	cd loom_models && cargo clean
