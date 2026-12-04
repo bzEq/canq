@@ -161,6 +161,10 @@ pub struct AddressSpace {
     mmap_lock: Mutex<()>,
     pub entry: usize,
     pub stack_top: usize,
+    /// Runtime address of the ELF program headers, for `AT_PHDR`.
+    pub phdr: usize,
+    pub phnum: usize,
+    pub phentsize: usize,
     /// Sorted, non-overlapping VM regions.  Guarded by `MM_LOCK`; `Cell` lets
     /// the shared `&self` mapping path update the table without an `&mut`.
     vmas: [Cell<VmRegion>; MAX_VMAS],
@@ -285,6 +289,9 @@ impl AddressSpace {
                     mmap_lock: Mutex::new(()),
                     entry: 0,
                     stack_top: 0,
+                    phdr: 0,
+                    phnum: 0,
+                    phentsize: 0,
                     vmas: [const { Cell::new(VMA_EMPTY) }; MAX_VMAS],
                     vma_len: Cell::new(0),
                     fds: IrqSpinLock::new(init_fd_table()),
@@ -730,6 +737,9 @@ impl AddressSpace {
         unsafe {
             (*dst).entry = self.entry;
             (*dst).stack_top = self.stack_top;
+            (*dst).phdr = self.phdr;
+            (*dst).phnum = self.phnum;
+            (*dst).phentsize = self.phentsize;
         }
         self.copy_vmas_to(dst);
         unsafe {

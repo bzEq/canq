@@ -34,8 +34,8 @@ every copy allocation point, and repeated QEMU runs gate the result.  Loom
 models cover the refcount, shootdown slot, timer and turnstile handshakes;
 IPI loss/duplication is injected with a bounded retry path; and a fixed-seed
 10,000-operation syscall fuzzer exercises mmap/munmap/mprotect, fork/wait and
-sleep.  Tasks are still pinned to CPUs; there is no load balancing, demand
-paging, or file system yet.
+sleep.  Tasks are still pinned to CPUs; there is no load balancing or demand
+paging, and the file system is a read-only initramfs plus a small fd table.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -68,11 +68,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=257401 allocated=4743 reserved=4743
+[frame] self-test ok: free=257398 allocated=4746 reserved=4746
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=256866 allocated=5278 reserved=4743
+[test] frames: free=256863 allocated=5281 reserved=4746
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -89,7 +89,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 31312 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 31832 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -138,7 +138,11 @@ canq: hart 1 start -> 0
 [user] fs test: open/read/lseek/close
 [user] fs test: initramfs file read
 [user] fs: initramfs open/read/lseek/close passed
-[user] all user-mode tests passed; frames free=256865 allocated=5279 reserved=4743
+[user] musl test: exec a static musl hello
+hello from static musl
+tls ok
+[user] musl: static hello exited cleanly
+[user] all user-mode tests passed; frames free=256862 allocated=5282 reserved=4746
 ALL TESTS PASSED
 ```
 
@@ -168,7 +172,7 @@ The test (4 CPUs):
 - two timer workers sleep 20 ms and 100 ms; the shorter sleep must wake first
   and the timer queue must drain to empty;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
-- fourteen user-mode scenarios:
+- fifteen user-mode scenarios:
   1. a normal ELF that exercises `write/getpid/yield/sleep` syscalls, the
      user stack, `.data`/`.bss`, bad-pointer rejection, unknown syscalls, and
      `t0`/`tp` preservation across traps;
@@ -210,7 +214,10 @@ The test (4 CPUs):
  13. an FPU test: two user tasks alternate on CPU 1 while carrying a 64-bit
      floating-point accumulator across switches;
  14. a file test: open `/hello.txt` from the newc initramfs, read, lseek,
-     re-read, close, and verify missing paths/bad fds fail.
+     re-read, close, and verify missing paths/bad fds fail;
+ 15. a static musl hello: `execve` a checked-in riscv64 musl binary linked at
+     4 GiB, let musl parse the auxv, initialize TLS and run `main`, then
+     verify its exit status and frame accounting.
 
 Before those scenarios, kernel-side checks force a partial `mmap` rollback,
 race two overlapping `munmap`s, verify that empty L0/L1 page-table subtrees
@@ -327,9 +334,12 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   publishes the next kernel stack top and restores the user registers before
   `sret`.  `tp` and `t0` preservation across syscalls is covered by the user
   test.
-- `build.rs` also packs the user ELF and `/hello.txt` into a newc cpio
-  initramfs.  `src/fs.rs` parses that archive; `/bin/canq-user` is used by
-  exec, and the file syscalls read `/hello.txt`.
+- `build.rs` also packs the user ELF, the checked-in static musl hello and
+  `/hello.txt` into a newc cpio initramfs.  `src/fs.rs` parses that archive;
+  `/bin/canq-user` is used by exec, `/bin/hello` is the real musl smoke test,
+  and the file syscalls read `/hello.txt`.  `user/musl/build.sh` documents how
+  to rebuild the fixture; normal builds use the committed binary so no C
+  toolchain is required.
 - `src/user.rs` loads the embedded user ELF: it validates the ELF64 program
   headers, maps each PT_LOAD segment with W^X user permissions (RX/R/RW),
   copies file bytes, zeroes BSS, and maps a 256-page (1 MiB) user stack with
@@ -341,12 +351,17 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   `mprotect(addr, len, prot)`, `clone(entry, stack, arg, cpu)`, `sleep(ms)`,
   `fork()`, `wait(pid)`, `waitpid(pid, status, options)`,
   `execve(path, argv, envp)`, `openat`, `read`, `close`, `lseek`, and the
-  test-only `touched()`.  `execve`
-  copies user `argv`/`envp` into the new stack and resolves a read-only
-  image backend; TLS setup is still missing.  `write` validates every page
-  with the process
-  page table and copies with `sstatus.SUM=1`; bad pointers return `-EFAULT`,
-  unknown calls return `-ENOSYS`.
+  test-only `touched()`.  The same trap also dispatches the Linux generic
+  syscall numbers used by static musl: `openat`, `close`, `lseek`, `read`,
+  `write`, `exit`/`exit_group`, `getpid`, `mmap`, `munmap`, `mprotect`,
+  `execve`, `wait4`, `set_tid_address` and `set_robust_list`.  `execve` copies
+  user `argv`/`envp` into the new stack and resolves a read-only image
+  backend.  The initial stack also carries the standard auxiliary vector
+  (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_ENTRY`, `AT_RANDOM`,
+  `AT_EXECFN`, ...), which musl uses to locate `PT_TLS` and initialize the
+  thread pointer.  `write` validates every page with the process page table
+  and copies with `sstatus.SUM=1`; bad pointers return `-EFAULT`, unknown
+  calls return `-ENOSYS`.
 - `clone` creates a U-mode thread sharing the caller's mm: it validates that
   `entry` is user-executable and that the top of `stack` is user-writable,
   retains the address-space reference, and spawns the child on the requested
@@ -355,7 +370,7 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   (64 entries): `{start, end, flags}`.  The image, stack and anonymous
   `mmap` ranges are all registered, and the table is copied by `fork`.
   `mmap` takes the first VMA gap and maps zeroed pages as RO NX, RW NX or RX
-  (W|X and PROT_NONE are rejected), up to 1 MiB per call.  `munmap` splits
+  (W|X and PROT_NONE are rejected), up to 64 MiB per call.  `munmap` splits
   and coalesces VMAs, then for each 64-page batch unmaps the PTEs under
   `MM_LOCK`, performs one per-mm shootdown with IRQs enabled, and frees the
   frames.  `mprotect` changes PTE flags in 64-page batches with the same
@@ -377,10 +392,11 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   which point every user page, page-table frame, and root frame is freed.
   A parent waiting on a faulted child observes status 139.  Frame accounting
   returns exactly to the pre-test baseline.
-- The test runs the same embedded ELF in eleven modes: normal, deliberate
+- The test runs the same embedded ELF in fifteen modes: normal, deliberate
   kernel-memory write, per-mm TLB shootdown, runtime `mmap`/`munmap`,
-  shared-mm threads, `fork`/`wait`, seeded syscall fuzz, `mprotect`, and a
-  read-only write fault.  The TLB test makes the user load a
+  shared-mm threads, `fork`/`wait`, seeded syscall fuzz, `mprotect`, a
+  read-only write fault, `waitpid`, orphan reaping, `execve`, FPU switching,
+  initramfs file I/O, and a static musl hello.  The TLB test makes the user load a
   scratch page, unmaps it from the kernel with a non-zero ASID, waits for the
   remote ack, frees the frame, and verifies that the next user access faults
   rather than using a stale translation.  The mmap test maps eight zeroed
@@ -395,7 +411,9 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
 - Limitations: `fork` requires a single-threaded process, the fixed 64-entry
   VMA table returns ENOMEM when full (mapping rollback is tested), a fixed
   1 GiB user window, no demand paging or COW, minimal `execve`, and no
-  signals/TLS.  `munmap` is restricted to the anonymous mmap window;
+  signals.  Static musl TLS is initialized from the auxv, but dynamic
+  linking and a file-backed loader are not supported.  `munmap` is
+  restricted to the anonymous mmap window;
   `mprotect` can change any registered user VMA.  User page-table frames are
   freed on exit and empty subtrees are reclaimed at runtime when no remote
   hart is active; kernel page-table frames are not.
@@ -421,9 +439,10 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   status; a fatal user trap reports 139.
 - `clone` remains the thread primitive: it shares the address space and
   does not create a parent/child wait relationship.  `execve` replaces the
-  current image and copies argv/envp to the new stack; TLS is not set up yet.
-  There is no signal delivery, and multi-threaded processes cannot
-  `fork`/`exec` yet.
+  current image and copies argv/envp to the new stack.  The auxv lets a
+  static musl runtime initialize `tp`/TLS itself; the kernel does not create
+  a dynamic TLS block.  There is no signal delivery, and multi-threaded
+  processes cannot `fork`/`exec` yet.
 - `AddressSpace::fork_copy()` is serialized by the per-mm range lock, so a
   concurrent mapping operation cannot change the source page tables during
   the copy.  The parent and child have private physical pages; a child write
@@ -737,9 +756,10 @@ not a proof of the full Rust implementation.
 The next milestone is running a static Clang binary on Canq and compiling a C
 file.  The staged plan is in [`docs/clang.md`](docs/clang.md).  Stage 0,
 process image replacement via `execve`, the read-only exec image backend,
-argv/envp stack setup, FPU context switching, a 1 GiB/1 MiB-stack memory
-layout, and a read-only newc initramfs with file descriptors are implemented;
-TLS and a writable VFS/output path remain.
+argv/envp stack setup, auxv/TLS handoff, FPU context switching, a
+1 GiB/1 MiB-stack memory layout, a read-only newc initramfs with file
+descriptors, and a static musl hello are implemented; a writable VFS/output
+path and the larger syscall surface needed by Clang remain.
 
 ## Layout
 
@@ -765,10 +785,11 @@ src/
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
   child_table.rs  fixed child-slot table and Kani-checked slot allocator
   fs.rs           newc initramfs parser and read-only file lookup
-  user.rs         ELF loader, syscalls (clone/fork/wait/execve/sleep), user tests
+  user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
   console.rs      16550 UART
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
+user/musl/        static musl hello fixture and rebuild script
 intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
 loom_models/      Loom/permutation models (host-only, not linked into kernel)
 verify/           Kani proofs for frame_alloc, asid_alloc, paging_core, refcount and child_table
@@ -791,13 +812,17 @@ specs/
 
 - Threads share an address space through refcounted `AddressSpace` objects.
   `fork`/`wait`/`waitpid`/exit status exist, but only for single-threaded
-  processes.  `execve` is minimal and TLS is not set up; there is no signal
-  handling or per-thread exit status.  Orphaned children are reaped by a kernel task, not reparented to
-  a user-space init.  `clone` remains the shared-mm thread primitive.
-- The user ABI is deliberately tiny (`write`, `exit`, `yield`, `getpid`,
+  processes.  `execve` is minimal; static musl initializes TLS from the
+  auxv, but there is no dynamic TLS or signal handling and no per-thread
+  exit status.  Orphaned children are reaped by a kernel task, not
+  reparented to a user-space init.  `clone` remains the shared-mm thread
+  primitive.
+- The user ABI is deliberately small (`write`, `exit`, `yield`, `getpid`,
   `mmap`, `munmap`, `mprotect`, `clone`, `sleep`, `fork`, `wait`,
-  `waitpid`).  There is no `read`, no demand paging, no COW, and no signal
-  delivery; the image, stack and anonymous mappings are fully resident.
+  `waitpid`, the read-only `openat`/`read`/`close`/`lseek` set, and the Linux
+  numbers listed above).  There is no `brk`, no demand paging, no COW, and
+  no signal delivery; the image, stack and anonymous mappings are fully
+  resident.
   Empty page-table subtrees are reclaimed immediately when local, or on the
   last remote switch-out.  A fixed 64-entry VMA table bounds the number of
   distinct regions per process; a full table returns ENOMEM and `mmap`
@@ -805,8 +830,12 @@ specs/
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the
-  kernel remains identity-mapped in the low half.  A higher-half kernel or
-  a larger user VA layout is future work.
+  kernel remains identity-mapped in the low half.  ELF `PT_LOAD` segments
+  and the entry point must therefore lie inside that window.  Default
+  statically linked binaries put `.text` near 0x10000, so the musl hello is
+  relinked with `--image-base=0x100000000`; a prebuilt Clang binary will
+  need the same treatment or a runtime relocation loader.  A higher-half
+  kernel or a larger user VA layout is future work.
 - ASIDs are recycled through an 8 KiB bitmap allocator: at most 65535
   address spaces can coexist, but completed processes return their ASID.
   Reuse is safe because switch-out flushes the ASID before clearing the

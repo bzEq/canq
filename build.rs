@@ -47,8 +47,12 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let cpio_path = out_dir.join("initramfs.cpio");
     let elf_data = std::fs::read(&elf).unwrap();
+    let musl_hello = dir.join("user/musl/hello");
+    assert!(musl_hello.exists(), "musl hello fixture missing");
+    let hello_data = std::fs::read(&musl_hello).unwrap();
     let mut cpio = Vec::new();
     add_cpio(&mut cpio, 1, b"bin/canq-user", 0o100644, &elf_data);
+    add_cpio(&mut cpio, 3, b"bin/hello", 0o100644, &hello_data);
     add_cpio(
         &mut cpio,
         2,
@@ -63,6 +67,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", user_dir.join("src/main.rs").display());
     println!("cargo:rerun-if-changed={}", user_dir.join("Cargo.toml").display());
     println!("cargo:rerun-if-changed={}", user_dir.join("user.ld").display());
+    println!("cargo:rerun-if-changed={}", musl_hello.display());
 }
 
 fn add_cpio(out: &mut Vec<u8>, ino: u32, name: &[u8], mode: u32, data: &[u8]) {

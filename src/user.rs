@@ -34,10 +34,11 @@ const MODE_ORPHAN: usize = 10;
 const MODE_EXEC: usize = 11;
 const MODE_FPU: usize = 12;
 const MODE_FS: usize = 13;
+const MODE_MUSL: usize = 14;
 
-const MODE_ARGS: [&[u8]; 14] = [
+const MODE_ARGS: [&[u8]; 16] = [
     b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12",
-    b"13",
+    b"13", b"14", b"15",
 ];
 const MAX_USER_ARGS: usize = 8;
 
@@ -62,6 +63,23 @@ const SYS_OPENAT: usize = 16;
 const SYS_CLOSE: usize = 17;
 const SYS_LSEEK: usize = 18;
 
+const LINUX_SET_TID_ADDRESS: usize = 96;
+const LINUX_SET_ROBUST_LIST: usize = 99;
+const LINUX_OPENAT: usize = 56;
+const LINUX_CLOSE: usize = 57;
+const LINUX_LSEEK: usize = 62;
+const LINUX_READ: usize = 63;
+const LINUX_WRITE: usize = 64;
+const LINUX_EXIT: usize = 93;
+const LINUX_EXIT_GROUP: usize = 94;
+const LINUX_GETPID: usize = 172;
+const LINUX_MMAP: usize = 222;
+const LINUX_MUNMAP: usize = 215;
+const LINUX_MPROTECT: usize = 226;
+const LINUX_EXECVE: usize = 221;
+const LINUX_WAIT4: usize = 260;
+const MAP_ANONYMOUS: usize = 0x20;
+
 const WNOHANG: usize = 1;
 
 const ECHILD: isize = -10;
@@ -73,6 +91,7 @@ const ENOSYS: isize = -38;
 const ENOENT: isize = -2;
 const ENAMETOOLONG: isize = -36;
 const E2BIG: isize = -7;
+const EBADF: isize = -9;
 
 const MAX_USER_WRITE: usize = 256;
 const MAX_USER_READ: usize = 4096;
@@ -279,9 +298,40 @@ pub fn load_image(elf: &[u8]) -> Result<*mut AddressSpace, &'static str> {
         return Err(e);
     }
 
+    // Locate the program headers in the loaded image for `AT_PHDR`.  A
+    // binary whose first segment starts after the ELF header (the Rust test
+    // image does this) has no mapped header page; static musl binaries must
+    // include the headers in a PT_LOAD segment.
+    let mut phdr = 0usize;
+    let mut i = 0;
+    while i < phnum {
+        let off = phoff + i * phentsize;
+        if rd32(elf, off)? == PT_LOAD {
+            let p_offset = rd64(elf, off + 8)? as usize;
+            let p_vaddr = rd64(elf, off + 16)? as usize;
+            let p_filesz = rd64(elf, off + 32)? as usize;
+            let phend = phoff
+                .checked_add(phnum * phentsize)
+                .ok_or("program header overflow")?;
+            if phoff >= p_offset
+                && phend
+                    <= p_offset
+                        .checked_add(p_filesz)
+                        .ok_or("segment offset overflow")?
+                && p_vaddr >= mm::USER_BASE
+            {
+                phdr = p_vaddr + (phoff - p_offset);
+                break;
+            }
+        }
+        i += 1;
+    }
     unsafe {
         (*as_).entry = entry;
         (*as_).stack_top = mm::USER_STACK_TOP;
+        (*as_).phdr = phdr;
+        (*as_).phnum = phnum;
+        (*as_).phentsize = phentsize;
     }
     Ok(as_)
 }
@@ -322,6 +372,25 @@ fn write_user_u64(as_: *mut AddressSpace, va: usize, value: u64) -> bool {
 /// Build the standard `[argc, argv..., NULL, envp..., NULL]` stack layout
 /// below the initial user stack pointer.  Strings are written first, then
 /// the pointer arrays, so the arrays never overwrite the strings.
+const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
+const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_PLATFORM: u64 = 15;
+const AT_HWCAP: u64 = 16;
+const AT_CLKTCK: u64 = 17;
+const AT_SECURE: u64 = 23;
+const AT_RANDOM: u64 = 25;
+const AT_EXECFN: u64 = 31;
+const AUX_PAIRS: usize = 16;
+
 fn build_user_stack(
     as_: *mut AddressSpace,
     argv: &[&[u8]],
@@ -357,7 +426,31 @@ fn build_user_stack(
         env_ptrs[i] = sp;
     }
 
-    let words = 1 + argv.len() + 1 + envp.len() + 1;
+    // A platform string and 16 bytes for AT_RANDOM.  The bytes are a fixed
+    // pattern, not a security boundary; they only give musl a nonzero stack
+    // canary.
+    let platform = b"riscv64\0";
+    sp = sp.checked_sub(platform.len())?;
+    if sp < low || !write_user_bytes(as_, sp, platform) {
+        return None;
+    }
+    let platform_ptr = sp;
+    sp = sp.checked_sub(16)?;
+    if sp < low {
+        return None;
+    }
+    let mut random = [0u8; 16];
+    let mut i = 0;
+    while i < random.len() {
+        random[i] = 0x5a ^ (i as u8).wrapping_mul(17);
+        i += 1;
+    }
+    if !write_user_bytes(as_, sp, &random) {
+        return None;
+    }
+    let random_ptr = sp;
+
+    let words = 1 + argv.len() + 1 + envp.len() + 1 + (AUX_PAIRS + 1) * 2;
     sp = sp.checked_sub(words * 8)? & !15;
     if sp < low {
         return None;
@@ -387,6 +480,39 @@ fn build_user_stack(
         cursor += 8;
     }
     if !write_user_u64(as_, cursor, 0) {
+        return None;
+    }
+    cursor += 8;
+
+    let execfn = if argv.is_empty() { 0 } else { arg_ptrs[0] };
+    let (phdr, phnum, phentsize, entry) = unsafe {
+        ((*as_).phdr, (*as_).phnum, (*as_).phentsize, (*as_).entry)
+    };
+    let aux: [(u64, u64); AUX_PAIRS] = [
+        (AT_PHDR, phdr as u64),
+        (AT_PHENT, phentsize as u64),
+        (AT_PHNUM, phnum as u64),
+        (AT_PAGESZ, PAGE_SIZE as u64),
+        (AT_BASE, 0),
+        (AT_ENTRY, entry as u64),
+        (AT_UID, 0),
+        (AT_EUID, 0),
+        (AT_GID, 0),
+        (AT_EGID, 0),
+        (AT_PLATFORM, platform_ptr as u64),
+        (AT_HWCAP, 0),
+        (AT_CLKTCK, 100),
+        (AT_SECURE, 0),
+        (AT_RANDOM, random_ptr as u64),
+        (AT_EXECFN, execfn as u64),
+    ];
+    for (kind, value) in aux {
+        if !write_user_u64(as_, cursor, kind) || !write_user_u64(as_, cursor + 8, value) {
+            return None;
+        }
+        cursor += 16;
+    }
+    if !write_user_u64(as_, cursor, AT_NULL) || !write_user_u64(as_, cursor + 8, 0) {
         return None;
     }
     Some((sp, argv_ptr, envp_ptr))
@@ -691,6 +817,85 @@ fn sys_write(ptr: usize, len: usize) -> isize {
         }
         Err(e) => e,
     }
+}
+
+fn sys_write_fd(fd: usize, ptr: usize, len: usize) -> isize {
+    if fd == 1 || fd == 2 {
+        sys_write(ptr, len)
+    } else if fd == 0 {
+        EINVAL
+    } else {
+        EBADF
+    }
+}
+
+fn is_linux_syscall(nr: usize) -> bool {
+    matches!(
+        nr,
+        LINUX_OPENAT
+            | LINUX_CLOSE
+            | LINUX_LSEEK
+            | LINUX_READ
+            | LINUX_WRITE
+            | LINUX_EXIT
+            | LINUX_EXIT_GROUP
+            | LINUX_GETPID
+            | LINUX_MMAP
+            | LINUX_MUNMAP
+            | LINUX_MPROTECT
+            | LINUX_EXECVE
+            | LINUX_WAIT4
+            | LINUX_SET_TID_ADDRESS
+            | LINUX_SET_ROBUST_LIST
+    )
+}
+
+fn linux_ecall(
+    frame: &mut TrapFrame,
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) {
+    let ret = match nr {
+        LINUX_OPENAT => sys_openat(a0, a1, a2, a3),
+        LINUX_CLOSE => sys_close(a0),
+        LINUX_LSEEK => sys_lseek(a0, a1 as isize, a2),
+        LINUX_READ => sys_read(a0, a1, a2),
+        LINUX_WRITE => sys_write_fd(a0, a1, a2),
+        LINUX_EXIT | LINUX_EXIT_GROUP => {
+            let status = a0 & 0xff;
+            USER_EXIT_CODE.store(status, Ordering::Release);
+            USER_DONE.fetch_add(1, Ordering::Release);
+            task_exit_with_status(status);
+        }
+        LINUX_GETPID => unsafe { (*current_task()).id as isize },
+        LINUX_MMAP => {
+            if a3 & MAP_ANONYMOUS == 0 || a4 != usize::MAX || a5 != 0 {
+                ENOSYS
+            } else {
+                sys_mmap(a1, a2)
+            }
+        }
+        LINUX_MUNMAP => sys_munmap(a0, a1),
+        LINUX_MPROTECT => sys_mprotect(a0, a1, a2),
+        LINUX_EXECVE => {
+            let result = sys_execve(frame, a0, a1, a2);
+            if result == 0 {
+                return;
+            }
+            result
+        }
+        LINUX_WAIT4 => sys_waitpid(a0 as isize, a1, a2),
+        LINUX_SET_TID_ADDRESS => unsafe { (*current_task()).id as isize },
+        LINUX_SET_ROBUST_LIST => 0,
+        _ => ENOSYS,
+    };
+    frame.regs[10] = ret as usize;
+    frame.sepc += 4;
 }
 
 fn sys_sleep(ms: usize) -> isize {
@@ -1011,6 +1216,13 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
     let a1 = frame.regs[11];
     let a2 = frame.regs[12];
     let a3 = frame.regs[13];
+    let a4 = frame.regs[14];
+    let a5 = frame.regs[15];
+
+    if is_linux_syscall(nr) {
+        linux_ecall(frame, nr, a0, a1, a2, a3, a4, a5);
+        return;
+    }
 
     if nr == SYS_EXECVE {
         let ret = sys_execve(frame, a0, a1, a2);
@@ -1757,6 +1969,24 @@ pub fn run_tests() {
     );
     crate::println!("[user] execve: process image replaced and reaped");
 
+    // ---- static musl hello: Linux ABI startup and TLS ----
+    let reaped_before = mm::reaped_count();
+    let as_musl = load_image(USER_ELF).expect("user: load musl launcher image");
+    spawn_user_on(2, "user-musl", as_musl, MODE_MUSL, PRIO_MED);
+    // The launcher mm is replaced by exec; the musl mm is reaped on exit.
+    wait_for_user(reaped_before + 2);
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: static musl hello exited with a failure code"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        5,
+        "user: static musl hello faulted"
+    );
+    crate::println!("[user] musl: static hello exited cleanly");
+
     // ---- FPU state across task switches: two tasks alternate on CPU 1 ----
     let reaped_before = mm::reaped_count();
     let as_f1 = load_image(USER_ELF).expect("user: load FPU image 1");
@@ -1766,7 +1996,7 @@ pub fn run_tests() {
     wait_for_user(reaped_before + 2);
     assert_eq!(
         USER_DONE.load(Ordering::Acquire),
-        24,
+        25,
         "user: FPU test did not finish both tasks"
     );
     assert_eq!(
@@ -1788,7 +2018,7 @@ pub fn run_tests() {
     wait_for_user(reaped_before + 1);
     assert_eq!(
         USER_DONE.load(Ordering::Acquire),
-        25,
+        26,
         "user: fs test did not finish"
     );
     assert_eq!(

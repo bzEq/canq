@@ -43,6 +43,7 @@ const MODE_ORPHAN: usize = 10;
 const MODE_EXEC: usize = 11;
 const MODE_FPU: usize = 12;
 const MODE_FS: usize = 13;
+const MODE_MUSL: usize = 14;
 
 const WNOHANG: usize = 1;
 
@@ -870,6 +871,18 @@ fn exec_test() -> ! {
     exit(121);
 }
 
+fn musl_test() -> ! {
+    write(b"[user] musl test: exec a static musl hello\n");
+    let path = b"/bin/hello\0";
+    let argv = [b"hello\0".as_ptr(), core::ptr::null()];
+    let envp = [b"CANQ=1\0".as_ptr(), core::ptr::null()];
+    let result = execve_args(path, &argv, &envp);
+    if result < 0 {
+        exit(150);
+    }
+    exit(151);
+}
+
 fn fpu_test() -> ! {
     write(b"[user] FPU test: alternating 64-bit floating point\n");
     let mut x = 1.5f64;
@@ -1022,6 +1035,7 @@ pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
         MODE_EXEC => exec_test(),
         MODE_FPU => fpu_test(),
         MODE_FS => fs_test(),
+        MODE_MUSL => musl_test(),
         _ => exit(10),
     }
 }
