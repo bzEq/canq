@@ -69,15 +69,19 @@ const LINUX_OPENAT: usize = 56;
 const LINUX_CLOSE: usize = 57;
 const LINUX_LSEEK: usize = 62;
 const LINUX_READ: usize = 63;
+const LINUX_READV: usize = 65;
+const LINUX_WRITEV: usize = 66;
 const LINUX_WRITE: usize = 64;
 const LINUX_EXIT: usize = 93;
 const LINUX_EXIT_GROUP: usize = 94;
 const LINUX_GETPID: usize = 172;
+const LINUX_BRK: usize = 214;
 const LINUX_MMAP: usize = 222;
 const LINUX_MUNMAP: usize = 215;
 const LINUX_MPROTECT: usize = 226;
 const LINUX_EXECVE: usize = 221;
 const LINUX_WAIT4: usize = 260;
+const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
 
 const WNOHANG: usize = 1;
@@ -93,7 +97,7 @@ const ENAMETOOLONG: isize = -36;
 const E2BIG: isize = -7;
 const EBADF: isize = -9;
 
-const MAX_USER_WRITE: usize = 256;
+const MAX_USER_WRITE: usize = 1024;
 const MAX_USER_READ: usize = 4096;
 
 static USER_DONE: AtomicUsize = AtomicUsize::new(0);
@@ -829,6 +833,38 @@ fn sys_write_fd(fd: usize, ptr: usize, len: usize) -> isize {
     }
 }
 
+fn sys_writev(fd: usize, iov_ptr: usize, count: usize) -> isize {
+    if fd != 1 && fd != 2 {
+        return if fd == 0 { EINVAL } else { EBADF };
+    }
+    if count > 8 || iov_ptr == 0 && count != 0 {
+        return EINVAL;
+    }
+    let mut total = 0usize;
+    let mut i = 0;
+    while i < count {
+        let mut raw = [0u8; 16];
+        if let Err(error) = copy_from_user(iov_ptr + i * 16, &mut raw) {
+            return error;
+        }
+        let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
+        let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
+        if len > MAX_USER_WRITE {
+            return EINVAL;
+        }
+        if len != 0 {
+            let mut buf = [0u8; MAX_USER_WRITE];
+            if let Err(error) = copy_from_user(base, &mut buf[..len]) {
+                return error;
+            }
+            console::write_bytes(&buf[..len]);
+            total += len;
+        }
+        i += 1;
+    }
+    total as isize
+}
+
 fn is_linux_syscall(nr: usize) -> bool {
     matches!(
         nr,
@@ -837,6 +873,8 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_LSEEK
             | LINUX_READ
             | LINUX_WRITE
+            | LINUX_READV
+            | LINUX_WRITEV
             | LINUX_EXIT
             | LINUX_EXIT_GROUP
             | LINUX_GETPID
@@ -847,6 +885,7 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_WAIT4
             | LINUX_SET_TID_ADDRESS
             | LINUX_SET_ROBUST_LIST
+            | LINUX_BRK
     )
 }
 
@@ -866,6 +905,8 @@ fn linux_ecall(
         LINUX_LSEEK => sys_lseek(a0, a1 as isize, a2),
         LINUX_READ => sys_read(a0, a1, a2),
         LINUX_WRITE => sys_write_fd(a0, a1, a2),
+        LINUX_WRITEV => sys_writev(a0, a1, a2),
+        LINUX_READV => ENOSYS,
         LINUX_EXIT | LINUX_EXIT_GROUP => {
             let status = a0 & 0xff;
             USER_EXIT_CODE.store(status, Ordering::Release);
@@ -876,10 +917,18 @@ fn linux_ecall(
         LINUX_MMAP => {
             if a3 & MAP_ANONYMOUS == 0 || a4 != usize::MAX || a5 != 0 {
                 ENOSYS
+            } else if a3 & MAP_FIXED != 0 {
+                // The first Clang stage only needs a fixed PROT_NONE guard.
+                if a2 != 0 {
+                    ENOSYS
+                } else {
+                    sys_mmap_fixed_none(a0, a1)
+                }
             } else {
                 sys_mmap(a1, a2)
             }
         }
+        LINUX_BRK => sys_brk(a0),
         LINUX_MUNMAP => sys_munmap(a0, a1),
         LINUX_MPROTECT => sys_mprotect(a0, a1, a2),
         LINUX_EXECVE => {
@@ -935,6 +984,31 @@ fn sys_mmap(len: usize, prot: usize) -> isize {
         }
         Err(e) => mmap_errno(e),
     }
+}
+
+fn sys_mmap_fixed_none(addr: usize, len: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    crate::cpu::enable_irqs();
+    let result = unsafe { (*as_).mmap_fixed_none(addr, len) };
+    crate::cpu::disable_irqs();
+    match result {
+        Ok(va) => va as isize,
+        Err(e) => mmap_errno(e),
+    }
+}
+
+fn sys_brk(addr: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    crate::cpu::enable_irqs();
+    let result = unsafe { (*as_).set_brk(addr) };
+    crate::cpu::disable_irqs();
+    result as isize
 }
 
 fn sys_munmap(addr: usize, len: usize) -> isize {

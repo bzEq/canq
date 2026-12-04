@@ -91,6 +91,8 @@ Still to do:
 - `fstat`, `stat`, `getdents`, `readlinkat` and directory traversal.
 - A writable in-memory filesystem for `/tmp` and compiler output.
 - File-backed `mmap` for a dynamic loader and for Clang's shared libraries.
+- A dynamic ELF loader (`PT_INTERP`, ET_DYN mappings) if the chosen Clang
+  build is not static.
 - Preserve/close-on-exec fd semantics; the current `execve` resets the mm's
   fd table.
 
@@ -104,19 +106,30 @@ the frame bitmap covers 262144 frames, the per-process user stack is 1 MiB,
 and one anonymous `mmap` may request up to 64 MiB.
 
 **File/syscall status: partial.**  The Linux generic numbers for
-`openat`, `close`, `lseek`, `read`, `write`, `exit`, `exit_group`, `getpid`,
-`mmap`, `munmap`, `mprotect`, `execve`, `wait4`, `set_tid_address` and
-`set_robust_list` are dispatched.  The musl hello proves the startup path.
+`openat`, `close`, `lseek`, `read`, `write`, `writev`, `exit`, `exit_group`,
+`getpid`, `brk`, `mmap`, `munmap`, `mprotect`, `execve`, `wait4`,
+`set_tid_address` and `set_robust_list` are dispatched.  The musl hello
+proves the startup path.
+
+**Allocator status: implemented.**  Linux `brk` maps the top 256 MiB of the
+user window.  Anonymous `mmap(PROT_NONE)` reserves a VMA without a leaf PTE;
+`mprotect` allocates frames when the range becomes accessible.  `MAP_FIXED`
+PROT_NONE is supported over untracked `brk` pages, which is the guard-page
+pattern musl's mallocng uses.  The musl hello exercises `malloc`/`free`,
+`printf`/`dprintf` (`writev`) and a lazily protected `PROT_NONE` mapping.
 
 Still to do:
 
-- Add `brk`; musl's allocator falls back to it for small allocations.
 - Add `clock_gettime`, `getrandom`, `uname`, `getuid`/`geteuid`/`getgid`/
   `getegid`, `prlimit64`, `rt_sigaction`, `rt_sigprocmask`, `ioctl`,
   `fcntl`, `fstat`/`newfstatat`, `readlinkat`, `getcwd` and
   `sched_getaffinity` as `--version` requires them.
 - Add file-backed mappings if the chosen Clang build requires them.
 - Add `futex`/threads only if the chosen Clang build needs them.
+
+**Allocator acceptance met for musl mallocng.**  Still missing for Clang's
+runtime: time/random/uname/stat/ioctl syscalls, writable output, and the
+binary-layout decision above.
 
 Acceptance: static Clang starts its runtime and reaches `--version`.
 

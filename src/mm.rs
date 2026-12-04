@@ -39,8 +39,11 @@ pub const USER_SCRATCH_VA: usize = USER_BASE + 0x00a0_0000;
 
 /// Runtime `mmap` window (well above the image and stack).
 pub const USER_MMAP_BASE: usize = USER_BASE + 0x0400_0000;
-pub const USER_MMAP_LIMIT: usize = USER_BASE + 0x3f00_0000;
-/// Bound one `mmap` call to 1 MiB so a bad length cannot exhaust frames in
+pub const USER_MMAP_LIMIT: usize = USER_BASE + 0x3000_0000;
+/// `brk` heap: the top 256 MiB of the user window, above the mmap window.
+pub const USER_HEAP_BASE: usize = USER_MMAP_LIMIT;
+pub const USER_HEAP_LIMIT: usize = USER_LIMIT;
+/// Bound one `mmap` call to 64 MiB so a bad length cannot exhaust frames in
 /// one syscall.
 pub const MAX_MMAP_PAGES: usize = 16384;
 /// Fixed per-mm VMA capacity.  A full table fails the operation instead of
@@ -51,6 +54,7 @@ const _: () = assert!(USER_BASE == (USER_ROOT_INDEX << 30));
 const _: () = assert!(USER_LIMIT <= ((USER_ROOT_INDEX + 1) << 30));
 const _: () = assert!(USER_MMAP_BASE > USER_STACK_TOP);
 const _: () = assert!(USER_MMAP_LIMIT > USER_MMAP_BASE && USER_MMAP_LIMIT <= USER_LIMIT);
+const _: () = assert!(USER_HEAP_BASE == USER_MMAP_LIMIT && USER_HEAP_LIMIT == USER_LIMIT);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MmapError {
@@ -113,10 +117,14 @@ const PROT_WRITE: usize = 1 << 1;
 const PROT_EXEC: usize = 1 << 2;
 
 fn prot_flags(prot: usize) -> Result<PteFlags, MmapError> {
-    // PROT_READ (1) is implicit in every PTE we install.  PROT_NONE is not
-    // supported yet (Sv39 has no accessible leaf without R/W/X).
-    if prot == 0 || prot & !0x7 != 0 {
+    // PROT_READ (1) is implicit in every accessible PTE we install.
+    // PROT_NONE is represented by a VMA-only reservation with no leaf PTE;
+    // mprotect allocates the page when it becomes accessible.
+    if prot & !0x7 != 0 {
         return Err(MmapError::Invalid);
+    }
+    if prot == 0 {
+        return Ok(PteFlags::user_none());
     }
     let write = prot & PROT_WRITE != 0;
     let exec = prot & PROT_EXEC != 0;
@@ -165,6 +173,9 @@ pub struct AddressSpace {
     pub phdr: usize,
     pub phnum: usize,
     pub phentsize: usize,
+    /// Current `brk` break.  Pages up to `ceil(brk)` are mapped RW but are
+    /// not registered in the VMA table; `brk` is a separate fixed window.
+    brk: Cell<usize>,
     /// Sorted, non-overlapping VM regions.  Guarded by `MM_LOCK`; `Cell` lets
     /// the shared `&self` mapping path update the table without an `&mut`.
     vmas: [Cell<VmRegion>; MAX_VMAS],
@@ -292,6 +303,7 @@ impl AddressSpace {
                     phdr: 0,
                     phnum: 0,
                     phentsize: 0,
+                    brk: Cell::new(USER_HEAP_BASE),
                     vmas: [const { Cell::new(VMA_EMPTY) }; MAX_VMAS],
                     vma_len: Cell::new(0),
                     fds: IrqSpinLock::new(init_fd_table()),
@@ -597,7 +609,11 @@ impl AddressSpace {
             assert!(region.start.is_multiple_of(PAGE_SIZE), "unaligned VMA");
             assert!(region.end() > region.start, "empty VMA range");
             assert!(region.end() <= USER_LIMIT, "VMA outside user window");
-            assert!(region.flags.user() && region.flags.valid(), "non-user VMA");
+            assert!(region.flags.user(), "non-user VMA");
+            assert!(
+                region.flags.is_none() || region.flags.valid(),
+                "invalid VMA flags"
+            );
             if i != 0 {
                 assert!(region.start >= previous_end, "overlapping VMAs");
                 assert!(
@@ -610,10 +626,17 @@ impl AddressSpace {
 
             let mut va = region.start;
             while va < region.end() {
-                let (_, flags) = pt
-                    .translate(&mem, va)
-                    .expect("VMA page has no PTE");
-                assert_eq!(flags, region.flags, "PTE/VMA flags disagree");
+                if region.flags.is_none() {
+                    assert!(
+                        pt.translate(&mem, va).is_none(),
+                        "PROT_NONE VMA page has a PTE"
+                    );
+                } else {
+                    let (_, flags) = pt
+                        .translate(&mem, va)
+                        .expect("VMA page has no PTE");
+                    assert_eq!(flags, region.flags, "PTE/VMA flags disagree");
+                }
                 va += PAGE_SIZE;
             }
             i += 1;
@@ -633,10 +656,14 @@ impl AddressSpace {
                         let leaf = mem.read_pte(l0, j);
                         if leaf & PTE_V != 0 {
                             let va = USER_BASE + (i << 21) + (j << 12);
-                            assert!(
-                                self.vma_flags_at_locked(va).is_some(),
-                                "user PTE outside every VMA"
-                            );
+                            // The brk heap is a fixed window outside the VMA
+                            // table; set_brk owns those PTEs.
+                            if va < USER_HEAP_BASE {
+                                assert!(
+                                    self.vma_flags_at_locked(va).is_some(),
+                                    "user PTE outside every VMA"
+                                );
+                            }
                         }
                         j += 1;
                     }
@@ -740,6 +767,7 @@ impl AddressSpace {
             (*dst).phdr = self.phdr;
             (*dst).phnum = self.phnum;
             (*dst).phentsize = self.phentsize;
+            (*dst).brk.set(self.brk.get());
         }
         self.copy_vmas_to(dst);
         unsafe {
@@ -984,6 +1012,18 @@ impl AddressSpace {
         };
         let end = start + size;
 
+        if flags.is_none() {
+            let region = VmRegion {
+                start,
+                pages,
+                flags,
+            };
+            return match self.vma_insert_locked(region) {
+                Ok(()) => Ok(start),
+                Err(error) => Err(error),
+            };
+        }
+
         let pt = PageTable::from_root(self.root);
         let mut mem = KernelMem;
         let mut mapped = 0;
@@ -1036,6 +1076,161 @@ impl AddressSpace {
         Ok(start)
     }
 
+    /// Map a PROT_NONE reservation at a fixed address.  This is the subset
+    /// of Linux `MAP_FIXED` that musl's mallocng needs for its heap guard
+    /// page.  The range must not overlap a tracked VMA; untracked `brk`
+    /// pages are unmapped first.
+    pub fn mmap_fixed_none(&self, addr: usize, len: usize) -> Result<usize, MmapError> {
+        assert!(
+            crate::cpu::irqs_enabled(),
+            "mmap_fixed_none requires IRQs enabled"
+        );
+        let _range = self.mmap_lock.lock();
+        if len == 0 || len > MAX_MMAP_PAGES * PAGE_SIZE || !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(MmapError::Invalid);
+        }
+        let pages = len.div_ceil(PAGE_SIZE);
+        let size = pages * PAGE_SIZE;
+        let end = addr.checked_add(size).ok_or(MmapError::Invalid)?;
+        if addr < USER_BASE || end > USER_LIMIT {
+            return Err(MmapError::Invalid);
+        }
+
+        {
+            let _guard = MM_LOCK.lock();
+            let mut i = 0;
+            while i < pages {
+                if self
+                    .vma_flags_at_locked(addr + i * PAGE_SIZE)
+                    .is_some()
+                {
+                    return Err(MmapError::AddressInUse);
+                }
+                i += 1;
+            }
+        }
+
+        // `brk` pages are outside the VMA table; remove any leaf PTEs so the
+        // reservation really is inaccessible.
+        let pt = PageTable::from_root(self.root);
+        let mut mem = KernelMem;
+        let mut i = 0;
+        while i < pages {
+            let va = addr + i * PAGE_SIZE;
+            let old;
+            let mask;
+            {
+                let _guard = MM_LOCK.lock();
+                match pt.unmap(&mut mem, va) {
+                    Ok(pte) => {
+                        old = pte;
+                        let me = this_cpu().id as usize;
+                        mask = self.active_mask() | (1usize << me);
+                    }
+                    Err(PagingError::NotMapped) => {
+                        i += 1;
+                        continue;
+                    }
+                    Err(_) => return Err(MmapError::Invalid),
+                }
+            }
+            paging::shootdown(va, self.asid, mask);
+            let frame = PhysFrame::from_address(pte_pa(old));
+            let _ = frames::free_frame(frame);
+            i += 1;
+        }
+
+        let _guard = MM_LOCK.lock();
+        self.vma_insert_locked(VmRegion {
+            start: addr,
+            pages,
+            flags: PteFlags::user_none(),
+        })?;
+        Ok(addr)
+    }
+
+    /// Move the break to `addr`.  Linux returns the old break when the
+    /// request cannot be satisfied; this method does the same and never
+    /// shrinks the mapping (mallocng only grows it).
+    pub fn set_brk(&self, addr: usize) -> usize {
+        assert!(crate::cpu::irqs_enabled(), "brk requires IRQs enabled");
+        let _range = self.mmap_lock.lock();
+        let current = self.brk.get();
+        if addr == 0 {
+            return current;
+        }
+        if addr < USER_HEAP_BASE || addr > USER_HEAP_LIMIT {
+            return current;
+        }
+        if addr <= current {
+            self.brk.set(addr);
+            return addr;
+        }
+
+        let start = (current + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let end = match addr.checked_add(PAGE_SIZE - 1) {
+            Some(v) => v & !(PAGE_SIZE - 1),
+            None => return current,
+        };
+        if end > USER_HEAP_LIMIT || end < start {
+            return current;
+        }
+
+        let pt = PageTable::from_root(self.root);
+        let mut mem = KernelMem;
+        let mut va = start;
+        while va < end {
+            let mut done = false;
+            {
+                let _guard = MM_LOCK.lock();
+                if pt.translate(&mem, va).is_some() {
+                    done = true;
+                }
+            }
+            if !done {
+                let frame = match frames::alloc_frame() {
+                    Some(frame) => frame,
+                    None => {
+                        self.rollback_brk(start, va);
+                        return current;
+                    }
+                };
+                let pa = frame.address();
+                unsafe {
+                    core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
+                }
+                let _guard = MM_LOCK.lock();
+                if let Err(error) = pt.map(&mut mem, va, pa, PteFlags::user_rw()) {
+                    let _ = frames::free_frame(frame);
+                    drop(_guard);
+                    if error != PagingError::AlreadyMapped {
+                        self.rollback_brk(start, va);
+                        return current;
+                    }
+                }
+            }
+            va += PAGE_SIZE;
+        }
+        self.brk.set(addr);
+        addr
+    }
+
+    /// Free pages installed by a failed `set_brk`.  The pages were never
+    /// exposed to U-mode through a completed brk call.
+    fn rollback_brk(&self, start: usize, end: usize) {
+        let pt = PageTable::from_root(self.root);
+        let mut mem = KernelMem;
+        let mut va = start;
+        while va < end {
+            let _guard = MM_LOCK.lock();
+            if let Ok(old) = pt.unmap(&mut mem, va) {
+                let frame = PhysFrame::from_address(pte_pa(old));
+                let _ = frames::free_frame(frame);
+            }
+            va += PAGE_SIZE;
+        }
+    }
+
     /// Remove `len` bytes previously returned by `mmap`, free their frames,
     /// and split/coalesce the VMA table.
     ///
@@ -1070,7 +1265,12 @@ impl AddressSpace {
             }
             let mut i = 0;
             while i < pages {
-                if pt.translate(&mem, addr + i * PAGE_SIZE).is_none() {
+                let va = addr + i * PAGE_SIZE;
+                let vflags = self
+                    .vma_flags_at_locked(va)
+                    .ok_or(MmapError::NotMapped)?;
+                let mapped = pt.translate(&mem, va).is_some();
+                if mapped == vflags.is_none() {
                     return Err(MmapError::NotMapped);
                 }
                 i += 1;
@@ -1085,7 +1285,7 @@ impl AddressSpace {
             let n = core::cmp::min(paging::MAX_SHOOTDOWN_PAGES, pages - done);
             let chunk_start = addr + done * PAGE_SIZE;
             let mut old_ptes = [0u64; paging::MAX_SHOOTDOWN_PAGES];
-            let mut unmapped = 0;
+            let mut any = false;
             let mask;
             {
                 let _guard = MM_LOCK.lock();
@@ -1097,28 +1297,28 @@ impl AddressSpace {
                     match pt.unmap(&mut mem, va) {
                         Ok(old) => {
                             old_ptes[i] = old;
-                            unmapped += 1;
-                            i += 1;
+                            any = true;
                         }
+                        Err(PagingError::NotMapped) => {}
                         Err(_) => break,
                     }
+                    i += 1;
                 }
             }
 
-            if unmapped != n {
-                // The per-mm range lock excludes another munmap/unmap from
-                // changing these PTEs; a mismatch here is a kernel bug.
-                panic!("munmap lost a validated PTE at {chunk_start:#x}");
+            if any {
+                paging::shootdown_range(chunk_start, n, self.asid, mask);
             }
-            paging::shootdown_range(chunk_start, unmapped, self.asid, mask);
             let mut i = 0;
-            while i < unmapped {
-                let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
-                assert!(
-                    frames::free_frame(frame).is_ok(),
-                    "mmap frame double free: {:#x}",
-                    frame.address()
-                );
+            while i < n {
+                if old_ptes[i] != 0 {
+                    let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
+                    assert!(
+                        frames::free_frame(frame).is_ok(),
+                        "mmap frame double free: {:#x}",
+                        frame.address()
+                    );
+                }
                 i += 1;
             }
             done += n;
@@ -1136,7 +1336,10 @@ impl AddressSpace {
     /// Change the protection of `[addr, addr + len)` and shoot down the
     /// changed translations on every active hart.
     ///
-    /// The whole range must already be mapped.  W|X is rejected.
+    /// The whole range must be covered by one VMA.  A `PROT_NONE` VMA has no
+    /// leaf PTEs; changing it to an accessible protection allocates frames,
+    /// and changing accessible pages to `PROT_NONE` frees them.  This is the
+    /// subset musl's mallocng uses for its guarded meta areas.
     pub fn mprotect(&self, addr: usize, len: usize, prot: usize) -> Result<(), MmapError> {
         assert!(
             crate::cpu::irqs_enabled(),
@@ -1145,7 +1348,7 @@ impl AddressSpace {
         let _range = self.mmap_lock.lock();
         let flags = prot_flags(prot)?;
         if len == 0
-            || len > USER_MMAP_LIMIT - USER_MMAP_BASE
+            || len > USER_LIMIT - USER_BASE
             || !addr.is_multiple_of(PAGE_SIZE)
         {
             return Err(MmapError::Invalid);
@@ -1160,21 +1363,50 @@ impl AddressSpace {
 
         let pt = PageTable::from_root(self.root);
         let mut mem = KernelMem;
+        let old_flags;
+        let mut any_none = false;
         {
             let _guard = MM_LOCK.lock();
             if !self.vma_contains_range_locked(addr, end) {
                 return Err(MmapError::NotMapped);
             }
+            let first = self
+                .vma_flags_at_locked(addr)
+                .ok_or(MmapError::NotMapped)?;
+            let mut uniform = true;
             let mut i = 0;
             while i < pages {
-                if pt.translate(&mem, addr + i * PAGE_SIZE).is_none() {
+                let va = addr + i * PAGE_SIZE;
+                let vflags = self
+                    .vma_flags_at_locked(va)
+                    .ok_or(MmapError::NotMapped)?;
+                if vflags != first {
+                    uniform = false;
+                }
+                if vflags.is_none() {
+                    any_none = true;
+                }
+                let mapped = pt.translate(&mem, va).is_some();
+                if vflags.is_none() {
+                    if mapped {
+                        return Err(MmapError::Invalid);
+                    }
+                } else if !mapped {
                     return Err(MmapError::NotMapped);
                 }
                 i += 1;
             }
+            old_flags = first;
+            if (any_none || flags.is_none()) && !uniform {
+                return Err(MmapError::Invalid);
+            }
             if self.vma_remove_len_locked(addr, end) > MAX_VMAS {
                 return Err(MmapError::NoSpace);
             }
+        }
+
+        if any_none || flags.is_none() {
+            return self.mprotect_lazy(addr, pages, old_flags, flags, pt, mem);
         }
 
         let mut done = 0;
@@ -1203,6 +1435,125 @@ impl AddressSpace {
                 .expect("mprotect VMA table changed after precheck");
         }
         Ok(())
+    }
+
+    fn mprotect_lazy(
+        &self,
+        addr: usize,
+        pages: usize,
+        old: PteFlags,
+        new: PteFlags,
+        pt: PageTable,
+        mut mem: KernelMem,
+    ) -> Result<(), MmapError> {
+        if old == new {
+            return Ok(());
+        }
+        let end = addr + pages * PAGE_SIZE;
+
+        if old.is_none() {
+            // PROT_NONE -> accessible: allocate and map every page.
+            let mut mapped = 0;
+            while mapped < pages {
+                let frame = match frames::alloc_frame() {
+                    Some(frame) => frame,
+                    None => {
+                        self.rollback_lazy(addr, mapped);
+                        return Err(MmapError::NoSpace);
+                    }
+                };
+                let pa = frame.address();
+                unsafe {
+                    core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
+                }
+                let result = {
+                    let _guard = MM_LOCK.lock();
+                    pt.map(&mut mem, addr + mapped * PAGE_SIZE, pa, new)
+                };
+                if result.is_err() {
+                    let _ = frames::free_frame(frame);
+                    self.rollback_lazy(addr, mapped);
+                    return Err(MmapError::Invalid);
+                }
+                mapped += 1;
+            }
+        } else {
+            // accessible -> PROT_NONE: remove the leaf PTEs and free frames.
+            let mut done = 0;
+            while done < pages {
+                let n = core::cmp::min(paging::MAX_SHOOTDOWN_PAGES, pages - done);
+                let chunk_start = addr + done * PAGE_SIZE;
+                let mut old_ptes = [0u64; paging::MAX_SHOOTDOWN_PAGES];
+                let mut any = false;
+                let mask;
+                {
+                    let _guard = MM_LOCK.lock();
+                    let me = this_cpu().id as usize;
+                    mask = self.active_mask() | (1usize << me);
+                    let mut i = 0;
+                    while i < n {
+                        if let Ok(old) = pt.unmap(&mut mem, chunk_start + i * PAGE_SIZE) {
+                            old_ptes[i] = old;
+                            any = true;
+                        }
+                        i += 1;
+                    }
+                }
+                if any {
+                    paging::shootdown_range(chunk_start, n, self.asid, mask);
+                }
+                let mut i = 0;
+                while i < n {
+                    if old_ptes[i] != 0 {
+                        let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
+                        let _ = frames::free_frame(frame);
+                    }
+                    i += 1;
+                }
+                done += n;
+            }
+        }
+
+        let _guard = MM_LOCK.lock();
+        self.vma_set_flags_locked(addr, end, new)
+            .expect("mprotect VMA table changed after precheck");
+        Ok(())
+    }
+
+    fn rollback_lazy(&self, start: usize, pages: usize) {
+        if pages == 0 {
+            return;
+        }
+        let pt = PageTable::from_root(self.root);
+        let mut mem = KernelMem;
+        let mut old_ptes = [0u64; paging::MAX_SHOOTDOWN_PAGES];
+        let mut done = 0;
+        while done < pages {
+            let n = core::cmp::min(paging::MAX_SHOOTDOWN_PAGES, pages - done);
+            let chunk_start = start + done * PAGE_SIZE;
+            let mask;
+            {
+                let _guard = MM_LOCK.lock();
+                let me = this_cpu().id as usize;
+                mask = self.active_mask() | (1usize << me);
+                let mut i = 0;
+                while i < n {
+                    if let Ok(old) = pt.unmap(&mut mem, chunk_start + i * PAGE_SIZE) {
+                        old_ptes[i] = old;
+                    }
+                    i += 1;
+                }
+            }
+            paging::shootdown_range(chunk_start, n, self.asid, mask);
+            let mut i = 0;
+            while i < n {
+                if old_ptes[i] != 0 {
+                    let _ = frames::free_frame(PhysFrame::from_address(pte_pa(old_ptes[i])));
+                }
+                i += 1;
+            }
+            done += n;
+        }
     }
 
     /// Roll back a partially installed mmap.  The range may have been visible

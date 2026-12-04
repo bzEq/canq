@@ -291,7 +291,12 @@ fn normal() -> ! {
     if mmap(0, PROT_READ) >= 0 {
         exit(16);
     }
-    if mmap(PAGE_SIZE, 0) >= 0 {
+    // PROT_NONE reserves a VMA without installing a leaf PTE.
+    let reserved = mmap(PAGE_SIZE, 0);
+    if reserved < 0 {
+        exit(18);
+    }
+    if munmap(reserved as usize, PAGE_SIZE) != 0 {
         exit(18);
     }
     if munmap(0, PAGE_SIZE) >= 0 {

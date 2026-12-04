@@ -16,6 +16,11 @@ pub const PTE_G: u64 = 1 << 5;
 pub const PTE_A: u64 = 1 << 6;
 pub const PTE_D: u64 = 1 << 7;
 
+/// Software-only marker for a PROT_NONE VMA page.  It never reaches a PTE:
+/// the page has no leaf entry and the kernel allocates one when the page is
+/// mprotect'ed back to an accessible protection.
+pub const PTE_SW_NONE: u64 = 1 << 63;
+
 const PTE_FLAG_MASK: u64 = 0xff;
 const PTE_PPN_SHIFT: u64 = 10;
 const PTE_PPN_BITS: u64 = 44;
@@ -79,6 +84,15 @@ impl PteFlags {
 
     pub const fn user_ro() -> Self {
         Self(PTE_V | PTE_R | PTE_U | PTE_A | PTE_D)
+    }
+
+    /// Reserve a user range without installing a leaf PTE.
+    pub const fn user_none() -> Self {
+        Self(PTE_U | PTE_SW_NONE)
+    }
+
+    pub const fn is_none(&self) -> bool {
+        self.0 & PTE_SW_NONE != 0
     }
 }
 

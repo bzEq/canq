@@ -68,11 +68,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=257398 allocated=4746 reserved=4746
+[frame] self-test ok: free=257384 allocated=4760 reserved=4760
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=256863 allocated=5281 reserved=4746
+[test] frames: free=256849 allocated=5295 reserved=4760
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -89,7 +89,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 31832 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 31704 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -141,8 +141,12 @@ canq: hart 1 start -> 0
 [user] musl test: exec a static musl hello
 hello from static musl
 tls ok
+malloc ok
+lazy mmap ok
+musl dprintf: 42
+musl printf: 42
 [user] musl: static hello exited cleanly
-[user] all user-mode tests passed; frames free=256862 allocated=5282 reserved=4746
+[user] all user-mode tests passed; frames free=256848 allocated=5296 reserved=4760
 ALL TESTS PASSED
 ```
 
@@ -216,8 +220,10 @@ The test (4 CPUs):
  14. a file test: open `/hello.txt` from the newc initramfs, read, lseek,
      re-read, close, and verify missing paths/bad fds fail;
  15. a static musl hello: `execve` a checked-in riscv64 musl binary linked at
-     4 GiB, let musl parse the auxv, initialize TLS and run `main`, then
-     verify its exit status and frame accounting.
+     4 GiB, let musl parse the auxv, initialize TLS and run `main`; `main`
+     uses `malloc`/`free`, `printf`/`dprintf`, a `PROT_NONE` anonymous
+     mapping with a lazily protected page, and `munmap`.  The kernel checks
+     its exit status and frame accounting.
 
 Before those scenarios, kernel-side checks force a partial `mmap` rollback,
 race two overlapping `munmap`s, verify that empty L0/L1 page-table subtrees
@@ -343,7 +349,8 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
 - `src/user.rs` loads the embedded user ELF: it validates the ELF64 program
   headers, maps each PT_LOAD segment with W^X user permissions (RX/R/RW),
   copies file bytes, zeroes BSS, and maps a 256-page (1 MiB) user stack with
-  an unmapped guard page.  The loader rejects overlapping segments, W+X
+  an unmapped guard page.  `brk` pages live in their own fixed window and
+  are not tracked in the VMA table.  The loader rejects overlapping segments, W+X
   segments, non-canonical addresses, and entries outside the user window.
 - Syscall ABI: `a7` selects the call, `a0..a5` are arguments, and the result
   is returned in `a0`.  Implemented calls are `write(ptr, len)`, `exit(code)`,
@@ -353,8 +360,8 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   `execve(path, argv, envp)`, `openat`, `read`, `close`, `lseek`, and the
   test-only `touched()`.  The same trap also dispatches the Linux generic
   syscall numbers used by static musl: `openat`, `close`, `lseek`, `read`,
-  `write`, `exit`/`exit_group`, `getpid`, `mmap`, `munmap`, `mprotect`,
-  `execve`, `wait4`, `set_tid_address` and `set_robust_list`.  `execve` copies
+  `write`, `writev`, `exit`/`exit_group`, `getpid`, `brk`, `mmap`, `munmap`,
+  `mprotect`, `execve`, `wait4`, `set_tid_address` and `set_robust_list`.  `execve` copies
   user `argv`/`envp` into the new stack and resolves a read-only image
   backend.  The initial stack also carries the standard auxiliary vector
   (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_ENTRY`, `AT_RANDOM`,
@@ -370,7 +377,13 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   (64 entries): `{start, end, flags}`.  The image, stack and anonymous
   `mmap` ranges are all registered, and the table is copied by `fork`.
   `mmap` takes the first VMA gap and maps zeroed pages as RO NX, RW NX or RX
-  (W|X and PROT_NONE are rejected), up to 64 MiB per call.  `munmap` splits
+  (W|X is rejected; PROT_NONE reserves the range without a leaf PTE), up to
+  64 MiB per call.  `MAP_FIXED` is supported for a PROT_NONE reservation over
+  untracked `brk` pages, which is what musl's mallocng guard page uses.
+  `mprotect` can turn a PROT_NONE VMA into accessible pages by allocating
+  frames, and can turn accessible pages back into a PROT_NONE reservation.
+  `brk` owns the top 256 MiB of the user window (above the mmap window) and
+  maps pages without VMA entries; `check_vmas` exempts that fixed window.  `munmap` splits
   and coalesces VMAs, then for each 64-page batch unmaps the PTEs under
   `MM_LOCK`, performs one per-mm shootdown with IRQs enabled, and frees the
   frames.  `mprotect` changes PTE flags in 64-page batches with the same
@@ -790,6 +803,7 @@ src/
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
 user/musl/        static musl hello fixture and rebuild script
+                  (needs a riscv64 musl sysroot and compiler-rt builtins)
 intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
 loom_models/      Loom/permutation models (host-only, not linked into kernel)
 verify/           Kani proofs for frame_alloc, asid_alloc, paging_core, refcount and child_table
@@ -819,10 +833,10 @@ specs/
   primitive.
 - The user ABI is deliberately small (`write`, `exit`, `yield`, `getpid`,
   `mmap`, `munmap`, `mprotect`, `clone`, `sleep`, `fork`, `wait`,
-  `waitpid`, the read-only `openat`/`read`/`close`/`lseek` set, and the Linux
-  numbers listed above).  There is no `brk`, no demand paging, no COW, and
-  no signal delivery; the image, stack and anonymous mappings are fully
-  resident.
+  `waitpid`, the read-only `openat`/`read`/`close`/`lseek` set, `brk`,
+  PROT_NONE reservations and the Linux numbers listed above).  There is no
+  demand paging, no COW, no writable filesystem, and no signal delivery; the
+  image, stack, heap and anonymous mappings are fully resident.
   Empty page-table subtrees are reclaimed immediately when local, or on the
   last remote switch-out.  A fixed 64-entry VMA table bounds the number of
   distinct regions per process; a full table returns ENOMEM and `mmap`
@@ -830,12 +844,14 @@ specs/
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the
-  kernel remains identity-mapped in the low half.  ELF `PT_LOAD` segments
-  and the entry point must therefore lie inside that window.  Default
-  statically linked binaries put `.text` near 0x10000, so the musl hello is
-  relinked with `--image-base=0x100000000`; a prebuilt Clang binary will
-  need the same treatment or a runtime relocation loader.  A higher-half
-  kernel or a larger user VA layout is future work.
+  kernel remains identity-mapped in the low half.  The layout is image +
+  stack near the bottom, a runtime mmap window at 64 MiB .. 768 MiB, and a
+  256 MiB `brk` heap at 768 MiB .. 1 GiB.  ELF `PT_LOAD` segments and the
+  entry point must therefore lie inside that window.  Default statically
+  linked binaries put `.text` near 0x10000, so the musl hello is relinked
+  with `--image-base=0x100000000`; a prebuilt Clang binary will need the
+  same treatment or a runtime relocation loader.  A higher-half kernel or a
+  larger user VA layout is future work.
 - ASIDs are recycled through an 8 KiB bitmap allocator: at most 65535
   address spaces can coexist, but completed processes return their ASID.
   Reuse is safe because switch-out flushes the ASID before clearing the

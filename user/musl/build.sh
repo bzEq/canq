@@ -7,10 +7,11 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cc=${CC:-riscv64-linux-musl-gcc}
 sysroot=${MUSL_SYSROOT:?set MUSL_SYSROOT to the riscv64 musl prefix}
+builtins=${COMPILER_RT_BUILTINS:-$sysroot/lib/libclang_rt.builtins-riscv64.a}
 "$cc" --sysroot="$sysroot" -march=rv64gc -mabi=lp64d -O2 -c "$here/hello.c" -o "$here/hello.o"
 "$cc" --sysroot="$sysroot" -march=rv64gc -mabi=lp64d -static -nostdlib \
     -Wl,--image-base=0x100000000 -Wl,--defsym=_DYNAMIC=0x100000000 \
     -Wl,--build-id=none -Wl,-e,_start \
     "$sysroot/lib/crt1.o" "$here/hello.o" "$sysroot/lib/libc.a" \
-    -o "$here/hello"
+    "$builtins" -o "$here/hello"
 rm -f "$here/hello.o"
