@@ -26,7 +26,7 @@ for the first milestone.
 - A kernel test execs the embedded freestanding program and verifies frame
   accounting.
 
-Still missing for Clang: `argv`/`envp`, TLS and a file-backed VFS.
+Still missing for Clang: TLS and a file-backed VFS.
 
 ## Stage 1: user ABI foundation
 
@@ -34,9 +34,12 @@ Still missing for Clang: `argv`/`envp`, TLS and a file-backed VFS.
 `fpu_save`/`fpu_restore` preserve `f0..f31`/`fcsr` across task switches.
 Two user FPU tasks alternate on one CPU in the self-test.
 
+**argv/envp status: implemented.**  The initial process and `execve` build
+the standard `[argc, argv..., NULL, envp..., NULL]` layout on the new user
+stack; user-provided argv/envp are copied from the old address space.
+
 Still to do:
 
-- Build `argv`/`envp` on the new user stack during `execve`.
 - Set up the static musl thread pointer (`tp`) and TLS block.
 - Add a small static musl smoke-test program before attempting Clang.
 

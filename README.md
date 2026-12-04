@@ -68,11 +68,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28048 allocated=4720 reserved=4720
+[frame] self-test ok: free=28047 allocated=4721 reserved=4721
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=27961 allocated=4807 reserved=4720
+[test] frames: free=27960 allocated=4808 reserved=4721
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -89,7 +89,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 29824 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 30024 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -135,7 +135,7 @@ canq: hart 1 start -> 0
 [user] FPU test: registers preserved across switches
 [user] FPU test: registers preserved across switches
 [user] FPU: state survived two tasks sharing CPU 1
-[user] all user-mode tests passed; frames free=27960 allocated=4808 reserved=4720
+[user] all user-mode tests passed; frames free=27959 allocated=4809 reserved=4721
 ALL TESTS PASSED
 ```
 
@@ -333,7 +333,9 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   `mprotect(addr, len, prot)`, `clone(entry, stack, arg, cpu)`, `sleep(ms)`,
   `fork()`, `wait(pid)`, `waitpid(pid, status, options)`,
   `execve(path, argv, envp)`, and the test-only `touched()`.  `execve`
-  currently ignores `argv`/`envp` and resolves a read-only image backend.  `write` validates every page with the process
+  copies user `argv`/`envp` into the new stack and resolves a read-only
+  image backend; TLS setup is still missing.  `write` validates every page
+  with the process
   page table and copies with `sstatus.SUM=1`; bad pointers return `-EFAULT`,
   unknown calls return `-ENOSYS`.
 - `clone` creates a U-mode thread sharing the caller's mm: it validates that
@@ -383,7 +385,7 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   race two overlapping `munmap` calls, and verify page-table reclamation.
 - Limitations: `fork` requires a single-threaded process, the fixed 64-entry
   VMA table returns ENOMEM when full (mapping rollback is tested), a fixed
-  1 GiB user window, no demand paging or COW, no `exec`, and no
+  1 GiB user window, no demand paging or COW, minimal `execve`, and no
   signals/TLS.  `munmap` is restricted to the anonymous mmap window;
   `mprotect` can change any registered user VMA.  User page-table frames are
   freed on exit and empty subtrees are reclaimed at runtime when no remote
@@ -410,8 +412,9 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   status; a fatal user trap reports 139.
 - `clone` remains the thread primitive: it shares the address space and
   does not create a parent/child wait relationship.  `execve` replaces the
-  current image but does not set up argv/envp or TLS yet.  There is no
-  signal delivery, and multi-threaded processes cannot `fork`/`exec` yet.
+  current image and copies argv/envp to the new stack; TLS is not set up yet.
+  There is no signal delivery, and multi-threaded processes cannot
+  `fork`/`exec` yet.
 - `AddressSpace::fork_copy()` is serialized by the per-mm range lock, so a
   concurrent mapping operation cannot change the source page tables during
   the copy.  The parent and child have private physical pages; a child write
@@ -724,9 +727,9 @@ not a proof of the full Rust implementation.
 
 The next milestone is running a static Clang binary on Canq and compiling a C
 file.  The staged plan is in [`docs/clang.md`](docs/clang.md).  Stage 0,
-process image replacement via `execve` and the read-only exec image backend,
-is implemented; argv/envp, TLS, FPU state, a real initramfs/VFS and the larger
-memory layout remain.
+process image replacement via `execve`, the read-only exec image backend,
+argv/envp stack setup and FPU context switching are implemented; TLS, a real
+initramfs/VFS and the larger memory layout remain.
 
 ## Layout
 
@@ -778,8 +781,8 @@ specs/
 
 - Threads share an address space through refcounted `AddressSpace` objects.
   `fork`/`wait`/`waitpid`/exit status exist, but only for single-threaded
-  processes; there is no `exec`, signal handling, TLS, or per-thread exit
-  status.  Orphaned children are reaped by a kernel task, not reparented to
+  processes.  `execve` is minimal and TLS is not set up; there is no signal
+  handling or per-thread exit status.  Orphaned children are reaped by a kernel task, not reparented to
   a user-space init.  `clone` remains the shared-mm thread primitive.
 - The user ABI is deliberately tiny (`write`, `exit`, `yield`, `getpid`,
   `mmap`, `munmap`, `mprotect`, `clone`, `sleep`, `fork`, `wait`,

@@ -34,6 +34,11 @@ const MODE_ORPHAN: usize = 10;
 const MODE_EXEC: usize = 11;
 const MODE_FPU: usize = 12;
 
+const MODE_ARGS: [&[u8]; 13] = [
+    b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12",
+];
+const MAX_USER_ARGS: usize = 8;
+
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
 const SYS_WRITE: usize = 1;
@@ -61,6 +66,7 @@ const ENOMEM: isize = -12;
 const ENOSYS: isize = -38;
 const ENOENT: isize = -2;
 const ENAMETOOLONG: isize = -36;
+const E2BIG: isize = -7;
 
 const MAX_USER_WRITE: usize = 256;
 
@@ -277,6 +283,108 @@ pub fn load_image(elf: &[u8]) -> Result<*mut AddressSpace, &'static str> {
 
 /// Spawn the first task of a newly loaded address space.  Takes ownership of
 /// the caller's `AddressSpace` reference.
+fn write_user_bytes(as_: *mut AddressSpace, va: usize, bytes: &[u8]) -> bool {
+    let mut off = 0;
+    while off < bytes.len() {
+        let cur = va + off;
+        let (pa, flags) = match unsafe { (*as_).translate(cur) } {
+            Some(mapping) => mapping,
+            None => return false,
+        };
+        if !flags.user() || !flags.writable() {
+            return false;
+        }
+        let page_left = PAGE_SIZE - (cur & (PAGE_SIZE - 1));
+        let n = core::cmp::min(page_left, bytes.len() - off);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr().add(off),
+                pa as *mut u8,
+                n,
+            );
+        }
+        off += n;
+    }
+    true
+}
+
+fn write_user_u64(as_: *mut AddressSpace, va: usize, value: u64) -> bool {
+    write_user_bytes(as_, va, &value.to_ne_bytes())
+}
+
+/// Build the standard `[argc, argv..., NULL, envp..., NULL]` stack layout
+/// below the initial user stack pointer.  Strings are written first, then
+/// the pointer arrays, so the arrays never overwrite the strings.
+fn build_user_stack(
+    as_: *mut AddressSpace,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Option<(usize, usize, usize)> {
+    if argv.len() > MAX_USER_ARGS || envp.len() > MAX_USER_ARGS {
+        return None;
+    }
+    let top = unsafe { (*as_).stack_top };
+    let low = top - mm::USER_STACK_PAGES * PAGE_SIZE;
+    let mut sp = top;
+
+    let mut arg_ptrs = [0usize; MAX_USER_ARGS];
+    for (i, arg) in argv.iter().enumerate() {
+        sp = sp.checked_sub(arg.len() + 1)?;
+        if sp < low
+            || !write_user_bytes(as_, sp, arg)
+            || !write_user_bytes(as_, sp + arg.len(), &[0])
+        {
+            return None;
+        }
+        arg_ptrs[i] = sp;
+    }
+    let mut env_ptrs = [0usize; MAX_USER_ARGS];
+    for (i, env) in envp.iter().enumerate() {
+        sp = sp.checked_sub(env.len() + 1)?;
+        if sp < low
+            || !write_user_bytes(as_, sp, env)
+            || !write_user_bytes(as_, sp + env.len(), &[0])
+        {
+            return None;
+        }
+        env_ptrs[i] = sp;
+    }
+
+    let words = 1 + argv.len() + 1 + envp.len() + 1;
+    sp = sp.checked_sub(words * 8)? & !15;
+    if sp < low {
+        return None;
+    }
+
+    let argc = argv.len() as u64;
+    if !write_user_u64(as_, sp, argc) {
+        return None;
+    }
+    let argv_ptr = sp + 8;
+    let mut cursor = argv_ptr;
+    for ptr in &arg_ptrs[..argv.len()] {
+        if !write_user_u64(as_, cursor, *ptr as u64) {
+            return None;
+        }
+        cursor += 8;
+    }
+    if !write_user_u64(as_, cursor, 0) {
+        return None;
+    }
+    cursor += 8;
+    let envp_ptr = cursor;
+    for ptr in &env_ptrs[..envp.len()] {
+        if !write_user_u64(as_, cursor, *ptr as u64) {
+            return None;
+        }
+        cursor += 8;
+    }
+    if !write_user_u64(as_, cursor, 0) {
+        return None;
+    }
+    Some((sp, argv_ptr, envp_ptr))
+}
+
 pub fn spawn_user_on(
     cpu: usize,
     name: &'static str,
@@ -285,7 +393,24 @@ pub fn spawn_user_on(
     prio: u8,
 ) -> *mut Task {
     let entry = unsafe { (*as_).entry };
-    let sp = unsafe { (*as_).stack_top };
+    let mode_arg = MODE_ARGS[mode];
+    let (sp, argv, envp) = build_user_stack(
+        as_,
+        &[b"/bin/canq-user", mode_arg],
+        &[],
+    )
+    .expect("user: failed to build argv stack");
+    let mut frame = TrapFrame {
+        regs: [0; 32],
+        sepc: entry,
+        sstatus: SSTATUS_SPIE | SSTATUS_FS_INITIAL,
+        scause: 0,
+        stval: 0,
+    };
+    frame.regs[2] = sp;
+    frame.regs[10] = 2;
+    frame.regs[11] = argv;
+    frame.regs[12] = envp;
     sched::spawn_user_task(
         cpu,
         name,
@@ -295,9 +420,9 @@ pub fn spawn_user_on(
             kentry: user_entry,
             entry,
             sp,
-            arg: mode,
+            arg: 0,
             parent: core::ptr::null_mut(),
-            frame: None,
+            frame: Some(frame),
         },
     )
 }
@@ -418,14 +543,37 @@ fn copy_path(ptr: usize, dst: &mut [u8]) -> Result<usize, isize> {
     Err(ENAMETOOLONG)
 }
 
+fn copy_user_argv(
+    ptr: usize,
+    bufs: &mut [[u8; 64]; MAX_USER_ARGS],
+    lens: &mut [usize; MAX_USER_ARGS],
+) -> Result<usize, isize> {
+    if ptr == 0 {
+        return Ok(0);
+    }
+    let mut i = 0;
+    while i < MAX_USER_ARGS {
+        let mut word = [0u8; 8];
+        copy_from_user(ptr + i * 8, &mut word)?;
+        let item = u64::from_ne_bytes(word) as usize;
+        if item == 0 {
+            return Ok(i);
+        }
+        let len = copy_path(item, &mut bufs[i])?;
+        lens[i] = len;
+        i += 1;
+    }
+    Err(E2BIG)
+}
+
 /// Replace the current process with an ELF from the read-only image backend.
 /// `argv`/`envp` are not interpreted yet; the embedded test program still
 /// receives its mode in `a0`.
 fn sys_execve(
     frame: &mut TrapFrame,
     path_ptr: usize,
-    _argv: usize,
-    _envp: usize,
+    argv_ptr: usize,
+    envp_ptr: usize,
 ) -> isize {
     let task = current_task();
     let old = unsafe { (*task).mm };
@@ -445,12 +593,54 @@ fn sys_execve(
         Some(data) => data,
         None => return ENOENT,
     };
+
+    let mut arg_bufs = [[0u8; 64]; MAX_USER_ARGS];
+    let mut arg_lens = [0usize; MAX_USER_ARGS];
+    let mut argc = match copy_user_argv(argv_ptr, &mut arg_bufs, &mut arg_lens) {
+        Ok(n) => n,
+        Err(error) => return error,
+    };
+    let mut env_bufs = [[0u8; 64]; MAX_USER_ARGS];
+    let mut env_lens = [0usize; MAX_USER_ARGS];
+    let envc = match copy_user_argv(envp_ptr, &mut env_bufs, &mut env_lens) {
+        Ok(n) => n,
+        Err(error) => return error,
+    };
+    let mut args: [&[u8]; MAX_USER_ARGS] = [b""; MAX_USER_ARGS];
+    let mut envs: [&[u8]; MAX_USER_ARGS] = [b""; MAX_USER_ARGS];
+    let mut i = 0;
+    while i < argc {
+        args[i] = &arg_bufs[i][..arg_lens[i]];
+        i += 1;
+    }
+    i = 0;
+    while i < envc {
+        envs[i] = &env_bufs[i][..env_lens[i]];
+        i += 1;
+    }
+
     let new_as = match load_image(data) {
         Ok(as_) => as_,
         Err(_) => return ENOMEM,
     };
     let entry = unsafe { (*new_as).entry };
-    let stack = unsafe { (*new_as).stack_top };
+
+    // With no user argv, provide the legacy [path, mode] pair so the
+    // embedded test image can still select its scenario.
+    let default_args: [&[u8]; 2] = [&path[..len], b"0"];
+    let (stack, argv, envp) = if argc == 0 {
+        argc = 2;
+        match build_user_stack(new_as, &default_args, &envs[..envc]) {
+            Some(layout) => layout,
+            None => return ENOMEM,
+        }
+    } else {
+        match build_user_stack(new_as, &args[..argc], &envs[..envc]) {
+            Some(layout) => layout,
+            None => return ENOMEM,
+        }
+    };
+
     unsafe {
         (*task).mm = new_as;
         (*task).user_entry = entry;
@@ -469,7 +659,9 @@ fn sys_execve(
 
     frame.regs = [0; 32];
     frame.regs[2] = stack;
-    frame.regs[10] = 0;
+    frame.regs[10] = argc;
+    frame.regs[11] = argv;
+    frame.regs[12] = envp;
     frame.sepc = entry;
     frame.sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
     frame.scause = 0;

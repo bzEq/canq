@@ -186,8 +186,13 @@ fn waitpid(pid: isize, status: *mut u32, options: usize) -> isize {
     syscall3(SYS_WAITPID, pid as usize, status as usize, options)
 }
 
-fn execve(path: &[u8]) -> isize {
-    syscall3(SYS_EXECVE, path.as_ptr() as usize, 0, 0)
+fn execve_args(path: &[u8], argv: &[*const u8], envp: &[*const u8]) -> isize {
+    syscall3(
+        SYS_EXECVE,
+        path.as_ptr() as usize,
+        argv.as_ptr() as usize,
+        envp.as_ptr() as usize,
+    )
 }
 
 /// Exercise the user stack: fill it, checksum it, and return the checksum.
@@ -831,9 +836,13 @@ fn orphan_test() -> ! {
     exit(0);
 }
 
+#[allow(clippy::manual_c_str_literals)]
 fn exec_test() -> ! {
     write(b"[user] exec test: replacing the process image\n");
-    let result = execve(b"/bin/canq-user\0");
+    let path = b"/bin/canq-user\0";
+    let argv = [path.as_ptr(), b"0\0".as_ptr(), core::ptr::null()];
+    let envp = [b"CANQ=1\0".as_ptr(), core::ptr::null()];
+    let result = execve_args(path, &argv, &envp);
     if result < 0 {
         exit(120);
     }
@@ -918,8 +927,34 @@ fn mprotect_fault_test() -> ! {
     exit(93);
 }
 
+unsafe fn entry_mode(argv: *const *const u8) -> usize {
+    if argv.is_null() {
+        return 10;
+    }
+    let arg = *argv.add(1);
+    if arg.is_null() {
+        return 10;
+    }
+    let mut mode = 0usize;
+    let mut i = 0;
+    while i < 3 {
+        let byte = *arg.add(i);
+        if byte == 0 {
+            return mode;
+        }
+        if !byte.is_ascii_digit() {
+            return 10;
+        }
+        mode = mode * 10 + (byte - b'0') as usize;
+        i += 1;
+    }
+    10
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[no_mangle]
-pub extern "C" fn _start(mode: usize) -> ! {
+pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
+    let mode = unsafe { entry_mode(argv) };
     match mode {
         0 => normal(),
         1 => fault_test(),
