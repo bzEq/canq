@@ -211,3 +211,8 @@ specs/
 - Only a polled UART; next: PLIC external interrupts and block devices.
 - The TLA+ model is a protocol-level abstraction; there is no mechanized
   refinement proof between the model and the Rust code.
+
+## License
+
+Canq is licensed under the GNU General Public License, version 2 only
+(`GPL-2.0-only`). The full license text is in [LICENSE](LICENSE).
