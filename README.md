@@ -15,16 +15,19 @@ A minimal, runnable SMP RISC-V 64 kernel:
   subtle "woken while still running" race, the page-table structure, and the
   per-address-space TLB shootdown protocol.
 
-The current v0.5.1 scope: kernel threads plus user-mode processes and threads
+The current v0.6.0 scope: kernel threads plus user-mode processes and threads
 sharing a reference-counted Sv39 address space, an `ecall` ABI (including
 `clone`, `fork`/`wait`, `sleep`, runtime `mmap`/`munmap`, and VA reuse),
 recycled ASIDs, and batched, concurrent per-mm TLB shootdown.  A sleepable
 per-mm range lock serializes whole mapping operations, and empty page-table
 subtrees are reclaimed at runtime.  The kernel also has a timer queue backed by
 `intrusive_heap` and blocking `sleep`/`fork`/`wait` semantics; the timer
-handshake, fork/wait lifecycle and address-space copy are modelled in TLA+,
-and the copy-leaf primitive is Kani-proven.  Tasks are still pinned to CPUs;
-there is no load balancing, demand paging, or file system yet.
+handshake, fork/wait lifecycle and address-space copy are modelled in TLA+.
+The copy-leaf primitive and the address-space refcount are Kani-proven, fork
+copies are checked page-by-page in tests, allocation failures are injected at
+every copy allocation point, and repeated QEMU runs gate the result.  Tasks are
+still pinned to CPUs; there is no load balancing, demand paging, or file
+system yet.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -33,6 +36,7 @@ wakeups.
 ```sh
 ./run.sh      # build and run the kernel self-test on QEMU (exit code 0 = pass)
 ./check.sh    # kernel self-test + TLC safety/liveness + reachability witnesses
+make verify   # check.sh + Kani + ten repeated QEMU stress runs
 ```
 
 Dependencies (already prepared under `tools/` in this workspace):
@@ -55,19 +59,22 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28063 allocated=4705 reserved=4705
+[frame] self-test ok: free=28059 allocated=4709 reserved=4709
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2236
-[test] frames: free=27984 allocated=4784 reserved=4705
+[test] frames: free=27980 allocated=4788 reserved=4709
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
 [test] timer: short sleep woke first (seq 1 < 2)
+[test] timer: 8 concurrent sleepers woke, queue empty
+[user] fork-copy fault injection: all allocation points clean
+[user] fork-copy stress: 32 verified copies, parent isolated
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 22808 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 22936 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -92,7 +99,7 @@ canq: hart 1 start -> 0
 [user] fork test: child status 42, parent page unchanged
 [user] exit code=0
 [user] fork/wait test: child status 42, private address space
-[user] all user-mode tests passed; frames free=27983 allocated=4785 reserved=4705
+[user] all user-mode tests passed; frames free=27979 allocated=4789 reserved=4709
 ALL TESTS PASSED
 ```
 
@@ -140,13 +147,13 @@ The test (4 CPUs):
      `wait(pid)` returns 42 while the parent's copy of the page is unchanged.
 
 Before those scenarios, kernel-side checks force a partial `mmap` rollback,
-race two overlapping `munmap`s, and verify that empty L0/L1 page-table
-subtrees are reclaimed.
+race two overlapping `munmap`s, verify that empty L0/L1 page-table subtrees
+are reclaimed, inject a fork-copy allocation failure at every allocation
+point, and run 32 randomized copy/verify/isolation rounds.  The timer test
+additionally wakes eight concurrent sleepers.
 
-Fifteen consecutive 0.5.0 QEMU runs passed, including the PI, four-hart
-concurrent-shootdown, timer, page-table-reclaim, overlapping-munmap,
-shared-mm thread and fork/wait checks; the 0.5.1 verification build passed
-ten more.  `./check.sh` passed end to end.
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.6.0 gates on `make verify`,
+which runs `./check.sh`, Kani, and ten further QEMU boots.
 
 ## Physical memory
 
@@ -469,7 +476,8 @@ Key points:
 ```sh
 make tlc        # scheduler, allocators, paging, timer, fork, address-space copy
 make race       # prove the critical race is reachable (expects a violation)
-make kani       # bounded proofs for the frame allocator, ASIDs and Sv39
+make kani       # frame/ASID/Sv39, refcount and copy_leaf proofs
+make verify     # check.sh + Kani + ten repeated QEMU stress runs
 make heap-test  # host tests for the intrusive timer heap
 make heap-build # no_std build of the heap for riscv64gc-unknown-none-elf
 ```
@@ -535,11 +543,13 @@ rejection, reuse, and arbitrary alloc/free invariants), and 11 Sv39 harnesses
 (PTE round-trip, map/translate/unmap, cross-2 MiB walk, W^X rejection,
 protect preserving the PA, user/kernel flag separation, user mapping,
 canonical user-window checks, user W^X rejection, and two `copy_leaf`
-harnesses for fork's leaf-copy primitive) — all 21 pass with 0 failures.
-The timer handshake and fork/wait lifecycle are covered by the TLA+ models;
-the concrete copy-leaf primitive is also Kani-proven.  The full page-table
-traversal and timer-queue internals remain QEMU-tested rather than formally
-refined to the Rust implementation.
+harnesses for fork's leaf-copy primitive), and 2 reference-count harnesses
+(last release is unique and arbitrary retain/release sequences match an
+integer model) — all 23 pass with 0 failures.  The timer handshake and
+fork/wait lifecycle are covered by the TLA+ models; the concrete copy-leaf
+and refcount primitives are also Kani-proven.  The full page-table traversal
+and timer-queue internals remain runtime-checked rather than formally refined
+to the Rust implementation.
 
 TLC results: safety and liveness both finish with `468 distinct states` and
 `No error has been found` (the set-based encoding keeps the PI model small).
@@ -564,6 +574,29 @@ The Timer model abstracts the intrusive heap and timer-lock/IRQ interleaving;
 Fork abstracts page contents to AddressSpaceCopy.  None of these is yet a
 mechanized refinement proof against the Rust implementation.
 
+## Engineering-confidence verification
+
+The project does **not** claim Rust ↔ TLA+ refinement.  Instead, the runtime
+paths are backed by four layers:
+
+- **Kani on real code**: `RefCount`, `PageTable::copy_leaf` and the existing
+  frame/ASID/Sv39 cores.  Bounds are explicit in each harness.
+- **Runtime invariants**: `sched::check_children` validates parent links and
+  duplicate child slots after fork/wait; the timer asserts that a sleep can
+  only return unblocked and that a deadline never fires for a dead task; the
+  refcount asserts underflow/overflow.
+- **Fork-copy equivalence and fault injection**: with test verification
+  enabled, `AddressSpace::fork_copy` walks both page tables and checks every
+  mapping's flags, contents, fresh physical frame and leaf count.  An
+  allocation budget fails the copy at every table/page allocation point; the
+  test checks that the source is untouched and no frames leak.
+- **Repeated stress**: `make verify` runs `check.sh`, Kani, and ten further
+  QEMU boots.  The kernel self-test also performs 32 randomized
+  copy/verify/isolation rounds and eight concurrent timer sleepers.
+
+`make verify` is the single gate.  It is bounded/evidence-based verification,
+not a proof of the full Rust implementation.
+
 ## Layout
 
 ```
@@ -583,13 +616,14 @@ src/
   frames.rs       RAM layout, reservations, task stacks
   paging_core.rs  Sv39 PTE/walk/map/unmap/protect (arch independent)
   paging.rs       kernel address space, W^X, satp, TLB shootdown
+  refcount.rs     AtomicUsize refcount shared with Kani
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, mmap
   user.rs         ELF loader, syscalls (clone/fork/wait/sleep), user tests
   console.rs      16550 UART
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
 intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
-verify/           Kani proofs for frame_alloc, asid_alloc and paging_core
+verify/           Kani proofs for frame_alloc, asid_alloc, paging_core and refcount
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
   PageTable.tla   TLA+ model of the abstract Sv39 mapping
@@ -640,8 +674,11 @@ specs/
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
 - Only a polled UART; next: PLIC external interrupts and block devices.
-- The TLA+ model is a protocol-level abstraction; there is no mechanized
-  refinement proof between the model and the Rust code.
+- Verification is bounded/evidence-based: Kani harnesses have explicit
+  bounds, fork-copy equivalence runs only when tests enable it, and there is
+  no Loom/permutation model yet.  The TLA+ models are protocol-level
+  abstractions; there is no mechanized refinement proof between the models
+  and the Rust code.
 
 ## License
 

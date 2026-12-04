@@ -515,6 +515,7 @@ fn sys_fork(frame: &mut TrapFrame) -> isize {
             frame: Some(child_frame),
         },
     );
+    sched::check_children(parent);
     unsafe { (*child).id as isize }
 }
 
@@ -542,6 +543,7 @@ fn sys_wait(pid: isize) -> isize {
                 unsafe {
                     (*parent).children[i].store(core::ptr::null_mut(), Ordering::Release)
                 };
+                sched::check_children(parent);
                 return status as isize;
             }
             running = true;
@@ -684,6 +686,81 @@ fn overlapping_munmap_test() {
     crate::println!("[user] overlapping munmap: serialized, one winner");
 }
 
+/// Fault-inject every fork-copy allocation point and verify that the child
+/// is rolled back without touching the source or leaking frames.
+fn fork_copy_fault_test() {
+    let before = frames::stats();
+    let as_ = AddressSpace::new().expect("user: fault-copy address space");
+    let base = unsafe { (*as_).mmap(4 * PAGE_SIZE, 1 << 1) }.expect("user: fault-copy mmap");
+    let mut i = 0;
+    while i < 4 {
+        let (pa, _) = unsafe { (*as_).translate(base + i * PAGE_SIZE) }.expect("fault-copy map");
+        unsafe { (pa as *mut u64).write_volatile(0xC0DE_0000 + i as u64) };
+        i += 1;
+    }
+    let source_stats = frames::stats();
+    mm::set_verify_fork_copy(true);
+    let mut fail_after = 0;
+    while fail_after < 16 {
+        if let Some(child) = unsafe { (*as_).fork_copy_with_fail(fail_after) } {
+            unsafe { AddressSpace::destroy(child) };
+        }
+        assert_eq!(
+            frames::stats(),
+            source_stats,
+            "user: fork-copy fault injection leaked at {fail_after}"
+        );
+        fail_after += 1;
+    }
+    mm::set_verify_fork_copy(false);
+    unsafe { AddressSpace::destroy(as_) };
+    assert_eq!(
+        frames::stats(),
+        before,
+        "user: fork-copy fault test leaked frames"
+    );
+    crate::println!("[user] fork-copy fault injection: all allocation points clean");
+}
+
+/// Randomized copy/verify/isolation loop.
+fn fork_copy_stress_test() {
+    let before = frames::stats();
+    let mut seed = 0x5eed_1234_9abc_def0u64;
+    mm::set_verify_fork_copy(true);
+    let mut round = 0;
+    while round < 32 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let pages = 1 + (seed as usize % 6);
+        let as_ = AddressSpace::new().expect("user: stress-copy address space");
+        let base = unsafe { (*as_).mmap(pages * PAGE_SIZE, 1 << 1) }.expect("user: stress mmap");
+        let mut i = 0;
+        while i < pages {
+            let (pa, _) = unsafe { (*as_).translate(base + i * PAGE_SIZE) }.expect("stress map");
+            unsafe { (pa as *mut u64).write_volatile(seed ^ i as u64) };
+            i += 1;
+        }
+        let child = unsafe { (*as_).fork_copy() }.expect("user: stress fork_copy");
+        let (child_pa, _) = unsafe { (*child).translate(base) }.expect("stress child map");
+        unsafe { (child_pa as *mut u64).write_volatile(0xdead_beef) };
+        let (parent_pa, _) = unsafe { (*as_).translate(base) }.expect("stress parent map");
+        assert_eq!(
+            unsafe { (parent_pa as *const u64).read_volatile() },
+            seed,
+            "user: child write reached the parent"
+        );
+        unsafe { AddressSpace::destroy(child) };
+        unsafe { AddressSpace::destroy(as_) };
+        assert_eq!(
+            frames::stats(),
+            before,
+            "user: fork-copy stress leaked at round {round}"
+        );
+        round += 1;
+    }
+    mm::set_verify_fork_copy(false);
+    crate::println!("[user] fork-copy stress: 32 verified copies, parent isolated");
+}
+
 /// Check that unmapping the last page of a subtree releases its L0/L1 tables.
 fn page_table_reclaim_test() {
     let before = frames::stats();
@@ -756,6 +833,8 @@ fn mmap_rollback_test() {
 
 pub fn run_tests() {
     assert!(MAX_CPUS >= 3, "user tests need at least three harts");
+    fork_copy_fault_test();
+    fork_copy_stress_test();
     page_table_reclaim_test();
     overlapping_munmap_test();
     mmap_rollback_test();
@@ -900,6 +979,7 @@ pub fn run_tests() {
     );
 
     // ---- fork/wait/exit status ----
+    mm::set_verify_fork_copy(true);
     let as6 = load_image(USER_ELF).expect("user: load fork image");
     spawn_user_on(1, "user-fork", as6, MODE_FORK, PRIO_MED);
     // The child and parent own separate address spaces, so this phase reaps
@@ -920,6 +1000,7 @@ pub fn run_tests() {
         4,
         "user: fork test faulted"
     );
+    mm::set_verify_fork_copy(false);
     crate::println!("[user] fork/wait test: child status 42, private address space");
 
     let after = frames::stats();

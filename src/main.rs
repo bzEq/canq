@@ -5,12 +5,12 @@
 //! Solaris turnstiles (FIFO/priority wait queue + direct ownership handoff
 //! + priority inheritance).
 //!
-//! v0.5.1 scope: kernel threads plus user processes/threads sharing refcounted
+//! v0.6.0 scope: kernel threads plus user processes/threads sharing refcounted
 //! Sv39 address spaces, U-mode, a minimal ecall ABI, batched concurrent
 //! per-mm TLB shootdown, a sleepable per-mm range lock, runtime page-table
-//! reclamation, a timer queue with blocking sleep, and fork/wait/exit status.
-//! Tasks are still pinned per CPU; there is no load balancing or file system
-//! yet.
+//! reclamation, a timer queue with blocking sleep, fork/wait/exit status, and
+//! implementation-level Kani/runtime verification.  Tasks are still pinned per
+//! CPU; there is no load balancing or file system yet.
 
 #![no_std]
 #![no_main]
@@ -26,6 +26,7 @@ mod mm;
 mod paging;
 mod paging_core;
 mod panic;
+mod refcount;
 mod sbi;
 mod sched;
 mod sync;
@@ -83,6 +84,7 @@ static SLEEP_DONE: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_SEQ: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_A_SEQ: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_B_SEQ: AtomicUsize = AtomicUsize::new(0);
+static SLEEP_MANY_DONE: AtomicUsize = AtomicUsize::new(0);
 
 // TLB shootdown test state.
 const SHOOT_VA: usize = 0x5000_0000;
@@ -362,6 +364,17 @@ extern "C" fn test_main(_arg: usize) {
     assert_eq!(timer::pending(), 0, "timer queue not empty after sleep");
     crate::println!("[test] timer: short sleep woke first (seq {a_seq} < {b_seq})");
 
+    SLEEP_MANY_DONE.store(0, Ordering::Relaxed);
+    for i in 0..8 {
+        spawn_on(1 + (i & 1), "sleep-many", sleep_many_worker, i, PRIO_HIGH);
+    }
+    let many_mask = (1usize << 8) - 1;
+    while SLEEP_MANY_DONE.load(Ordering::Acquire) & many_mask != many_mask {
+        yield_now();
+    }
+    assert_eq!(timer::pending(), 0, "timer queue not empty after stress");
+    crate::println!("[test] timer: 8 concurrent sleepers woke, queue empty");
+
     // ---- user mode, address spaces, syscalls, per-mm shootdown ----
     user::run_tests();
 
@@ -453,6 +466,14 @@ extern "C" fn sleep_worker(arg: usize) {
         SLEEP_B_SEQ.store(seq, Ordering::Release);
     }
     SLEEP_DONE.fetch_or(1usize << arg, Ordering::Release);
+    task_exit();
+}
+
+/// One of eight concurrent sleepers with staggered deadlines.
+extern "C" fn sleep_many_worker(arg: usize) {
+    let ms = 10 + ((arg as u64 * 13) % 70);
+    timer::sleep_ms(ms);
+    SLEEP_MANY_DONE.fetch_or(1usize << arg, Ordering::Release);
     task_exit();
 }
 

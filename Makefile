@@ -1,4 +1,4 @@
-.PHONY: build run check tlc race clean heap-test heap-build
+.PHONY: build run check tlc race clean heap-test heap-build kani verify stress
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -34,6 +34,28 @@ race:
 
 check:
 	./check.sh
+
+# Engineering-confidence gate: TLC + QEMU self-test + heap + Kani + stress.
+verify: check kani
+	@echo "== QEMU stress: 10 runs =="
+	@for i in $$(seq 1 10); do \
+		if ! ./run.sh > /tmp/canq-verify-$$i.log 2>&1; then \
+			echo "stress run $$i failed"; tail -30 /tmp/canq-verify-$$i.log; exit 1; \
+		fi; \
+		if ! grep -q "ALL TESTS PASSED" /tmp/canq-verify-$$i.log; then \
+			echo "stress run $$i did not pass"; tail -30 /tmp/canq-verify-$$i.log; exit 1; \
+		fi; \
+		echo "stress run $$i: passed"; \
+	done
+	@echo "verify: all checks passed"
+
+stress:
+	@for i in $$(seq 1 10); do \
+		if ! ./run.sh > /tmp/canq-stress-$$i.log 2>&1 || ! grep -q "ALL TESTS PASSED" /tmp/canq-stress-$$i.log; then \
+			echo "stress run $$i failed"; tail -30 /tmp/canq-stress-$$i.log; exit 1; \
+		fi; \
+		echo "stress run $$i: passed"; \
+	done
 
 # Host tests for the standalone intrusive timer heap.
 heap-test:

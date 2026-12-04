@@ -262,10 +262,42 @@ pub fn spawn_user_task(
             }
             let slot = slot.expect("parent child table full");
             parent.children[slot].store(t, Ordering::Release);
+            check_children(ctx.parent);
         }
     }
     unsafe { activate(t, cpu, prio) };
     t
+}
+
+/// Validate the parent/child table after a lifecycle transition.
+pub fn check_children(parent: *mut Task) {
+    assert!(!parent.is_null());
+    let parent_ref = unsafe { &*parent };
+    let mut seen = [core::ptr::null_mut::<Task>(); MAX_CHILDREN];
+    let mut n = 0;
+    let mut i = 0;
+    while i < MAX_CHILDREN {
+        let child = parent_ref.children[i].load(Ordering::Acquire);
+        if !child.is_null() {
+            assert!(!seen[..n].contains(&child), "duplicate child slot");
+            assert_eq!(
+                unsafe { (*child).parent.load(Ordering::Acquire) },
+                parent,
+                "child parent link mismatch"
+            );
+            let state = unsafe { (*child).state.load(Ordering::Acquire) };
+            assert!(
+                state == TASK_RUNNING
+                    || state == TASK_RUNNABLE
+                    || state == TASK_BLOCKED
+                    || state == TASK_DEAD,
+                "invalid child state"
+            );
+            seen[n] = child;
+            n += 1;
+        }
+        i += 1;
+    }
 }
 
 /// Make a fully initialized task visible to the scheduler.

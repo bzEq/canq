@@ -421,3 +421,54 @@ mod paging_proofs {
         );
     }
 }
+
+#[path = "../../src/refcount.rs"]
+mod refcount;
+
+#[cfg(kani)]
+mod refcount_proofs {
+    use super::refcount::RefCount;
+
+    /// The last release returns true exactly once, after which the count is
+    /// zero; retain increments a live count.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn last_release_is_unique() {
+        let n: usize = kani::any();
+        kani::assume(n >= 1 && n <= 4);
+        let r = RefCount::new(n);
+        let mut i = 1;
+        while i < n {
+            assert!(!r.release());
+            i += 1;
+        }
+        assert!(r.release());
+        assert_eq!(r.get(), 0);
+    }
+
+    /// Arbitrary retain/release sequences agree with a plain integer model.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn random_ops_match_model() {
+        let r = RefCount::new(1);
+        let mut model: usize = 1;
+        let mut i = 0;
+        while i < 4 {
+            let op: bool = kani::any();
+            if op {
+                r.retain();
+                model += 1;
+            } else if model > 1 {
+                assert!(!r.release());
+                model -= 1;
+            } else {
+                assert!(r.release());
+                model = 0;
+                break;
+            }
+            assert_eq!(r.get(), model);
+            i += 1;
+        }
+        assert_eq!(r.get(), model);
+    }
+}

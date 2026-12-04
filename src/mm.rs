@@ -12,7 +12,7 @@
 //! for a process therefore targets exactly the harts in that mask.
 
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::alloc;
 use crate::asid_alloc::{AsidAllocator, MAX_WORDS};
@@ -21,8 +21,10 @@ use crate::frame_alloc::PhysFrame;
 use crate::frames;
 use crate::paging::{self, KernelMem};
 use crate::paging_core::{
-    pte_is_leaf, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE, PTE_V,
+    pte_flags, pte_is_leaf, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE,
+    PTE_V,
 };
+use crate::refcount::RefCount;
 use crate::sync::{IrqSpinLock, Mutex};
 
 /// User mappings live in this 1 GiB window (root entry 4).
@@ -95,13 +97,19 @@ static REAPED: AtomicUsize = AtomicUsize::new(0);
 /// snapshot.  It is a leaf lock: it is never held while waiting for a
 /// shootdown acknowledgement.
 static MM_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+/// Test-only switch: verify every fork copy against the source page tables.
+static VERIFY_FORK_COPY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_verify_fork_copy(enabled: bool) {
+    VERIFY_FORK_COPY.store(enabled, Ordering::Release);
+}
 
 pub struct AddressSpace {
     root: usize,
     asid: u16,
     /// Task references.  Threads sharing an mm each hold one; the last
     /// release frees the root, user pages and ASID.
-    refs: AtomicUsize,
+    refs: RefCount,
     /// Serializes whole `mmap`/`munmap`/`unmap` operations.  Unlike
     /// `MM_LOCK`, this can sleep, so a thread waiting for an overlapping
     /// range operation does not spin with IRQs disabled.
@@ -117,6 +125,66 @@ pub struct AddressSpace {
     mmap_free_len: Cell<usize>,
     /// Harts that currently have this address space loaded (mm_cpumask).
     active: AtomicUsize,
+}
+
+/// Page-table memory used by fork: every table/leaf allocation consumes one
+/// optional fault-injection budget slot.
+struct ForkMem {
+    inner: KernelMem,
+    budget: Option<usize>,
+}
+
+impl ForkMem {
+    fn new(budget: Option<usize>) -> Self {
+        Self {
+            inner: KernelMem,
+            budget,
+        }
+    }
+
+    fn consume(&mut self) -> bool {
+        match self.budget {
+            Some(0) => false,
+            Some(n) => {
+                self.budget = Some(n - 1);
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Allocate a fresh leaf frame and copy the source page into it.
+    fn alloc_page(&mut self, src_pa: usize) -> Option<usize> {
+        if !self.consume() {
+            return None;
+        }
+        let frame = frames::alloc_frame()?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src_pa as *const u8,
+                frame.address() as *mut u8,
+                PAGE_SIZE,
+            );
+        }
+        Some(frame.address())
+    }
+}
+
+impl PageTableMemory for ForkMem {
+    fn alloc_table(&mut self) -> Option<usize> {
+        if !self.consume() {
+            return None;
+        }
+        self.inner.alloc_table()
+    }
+
+    fn read_pte(&self, table: usize, index: usize) -> u64 {
+        self.inner.read_pte(table, index)
+    }
+
+    fn write_pte(&mut self, table: usize, index: usize, pte: u64) {
+        self.inner.write_pte(table, index, pte);
+    }
 }
 
 impl AddressSpace {
@@ -166,7 +234,7 @@ impl AddressSpace {
                 AddressSpace {
                     root,
                     asid,
-                    refs: AtomicUsize::new(1),
+                    refs: RefCount::new(1),
                     mmap_lock: Mutex::new(()),
                     entry: 0,
                     stack_top: 0,
@@ -193,11 +261,7 @@ impl AddressSpace {
     /// Add a task reference.  Used by `clone` before handing the shared mm to
     /// a new task.
     pub fn retain(&self) {
-        let old = self.refs.fetch_add(1, Ordering::AcqRel);
-        assert!(
-            old != 0 && old != usize::MAX,
-            "address space refcount overflow"
-        );
+        self.refs.retain();
     }
 
     /// Drop a task reference.  Returns `true` when this was the last one; the
@@ -206,9 +270,7 @@ impl AddressSpace {
     pub unsafe fn release(as_: *mut AddressSpace) -> bool {
         assert!(!as_.is_null());
         let as_ = unsafe { &*as_ };
-        let old = as_.refs.fetch_sub(1, Ordering::AcqRel);
-        assert!(old > 0, "address space refcount underflow");
-        old == 1
+        as_.refs.release()
     }
 
     pub fn active_mask(&self) -> usize {
@@ -216,7 +278,7 @@ impl AddressSpace {
     }
 
     pub fn refs(&self) -> usize {
-        self.refs.load(Ordering::Acquire)
+        self.refs.get()
     }
 
     /// Deep-copy this address space for `fork`.  Only valid for a
@@ -224,6 +286,16 @@ impl AddressSpace {
     /// Takes `mmap_lock` internally and returns a new, inactive address space
     /// with its own ASID.
     pub fn fork_copy(&self) -> Option<*mut AddressSpace> {
+        self.fork_copy_impl(None)
+    }
+
+    /// Test entry point: fail the copy after `fail_after` page-table/page
+    /// allocations, leaving the source untouched and rolling back the child.
+    pub fn fork_copy_with_fail(&self, fail_after: usize) -> Option<*mut AddressSpace> {
+        self.fork_copy_impl(Some(fail_after))
+    }
+
+    fn fork_copy_impl(&self, budget: Option<usize>) -> Option<*mut AddressSpace> {
         assert!(
             crate::cpu::irqs_enabled(),
             "fork_copy requires IRQs enabled"
@@ -234,42 +306,31 @@ impl AddressSpace {
         }
 
         let dst = AddressSpace::new()?;
-        let src_mem = KernelMem;
-        let mut dst_mem = KernelMem;
-        let src_l1 = pte_pa(src_mem.read_pte(self.root, USER_ROOT_INDEX));
+        let mut mem = ForkMem::new(budget);
+        let src_l1 = pte_pa(mem.read_pte(self.root, USER_ROOT_INDEX));
         if src_l1 != 0 {
             let dst_pt = PageTable::from_root(unsafe { (*dst).root });
             let mut i = 0;
             while i < 512 {
-                let pte = src_mem.read_pte(src_l1, i);
+                let pte = mem.read_pte(src_l1, i);
                 if pte & PTE_V != 0 {
                     assert!(!pte_is_leaf(pte), "2 MiB user huge page");
                     let src_l0 = pte_pa(pte);
                     let mut j = 0;
                     while j < 512 {
-                        let leaf = src_mem.read_pte(src_l0, j);
+                        let leaf = mem.read_pte(src_l0, j);
                         if leaf & PTE_V != 0 {
                             assert!(pte_is_leaf(leaf), "non-leaf in L0 table");
-                            let frame = match frames::alloc_frame() {
-                                Some(frame) => frame,
+                            let new_pa = match mem.alloc_page(pte_pa(leaf)) {
+                                Some(pa) => pa,
                                 None => {
                                     unsafe { AddressSpace::destroy(dst) };
                                     return None;
                                 }
                             };
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    pte_pa(leaf) as *const u8,
-                                    frame.address() as *mut u8,
-                                    PAGE_SIZE,
-                                );
-                            }
                             let va = USER_BASE + (i << 21) + (j << 12);
-                            if dst_pt
-                                .copy_leaf(&mut dst_mem, va, leaf, frame.address())
-                                .is_err()
-                            {
-                                let _ = frames::free_frame(frame);
+                            if dst_pt.copy_leaf(&mut mem, va, leaf, new_pa).is_err() {
+                                let _ = frames::free_frame(PhysFrame::from_address(new_pa));
                                 unsafe { AddressSpace::destroy(dst) };
                                 return None;
                             }
@@ -295,7 +356,111 @@ impl AddressSpace {
             }
             (*dst).mmap_free_len.set(len);
         }
+        if VERIFY_FORK_COPY.load(Ordering::Acquire) {
+            self.verify_copy(dst);
+        }
         Some(dst)
+    }
+
+    /// Test-only deep comparison of a forked address space: same mappings,
+    /// flags and page contents, fresh leaf frames, no destination aliases,
+    /// and identical mmap allocator state.
+    fn verify_copy(&self, dst: *mut AddressSpace) {
+        assert!(!dst.is_null());
+        assert_eq!(unsafe { (*dst).refs() }, 1);
+        assert_eq!(unsafe { (*dst).active.load(Ordering::Acquire) }, 0);
+        assert_ne!(unsafe { (*dst).asid }, self.asid);
+        let src_mem = KernelMem;
+        let dst_mem = KernelMem;
+        let src_l1 = pte_pa(src_mem.read_pte(self.root, USER_ROOT_INDEX));
+        let dst_l1 = pte_pa(dst_mem.read_pte(unsafe { (*dst).root }, USER_ROOT_INDEX));
+        let mut dst_pas = [0usize; 256];
+        let mut count = 0usize;
+
+        if src_l1 != 0 {
+            let mut i = 0;
+            while i < 512 {
+                let pte = src_mem.read_pte(src_l1, i);
+                if pte & PTE_V != 0 {
+                    assert!(!pte_is_leaf(pte), "source huge page");
+                    let src_l0 = pte_pa(pte);
+                    let mut j = 0;
+                    while j < 512 {
+                        let leaf = src_mem.read_pte(src_l0, j);
+                        if leaf & PTE_V != 0 {
+                            assert!(pte_is_leaf(leaf), "source non-leaf");
+                            let va = USER_BASE + (i << 21) + (j << 12);
+                            let (pa, flags) = unsafe { (*dst).translate(va) }
+                                .expect("fork_copy: destination mapping missing");
+                            assert_eq!(flags, pte_flags(leaf), "fork_copy: flags changed");
+                            assert_ne!(pa, pte_pa(leaf), "fork_copy: shared leaf frame");
+                            let src_bytes = unsafe {
+                                core::slice::from_raw_parts(pte_pa(leaf) as *const u8, PAGE_SIZE)
+                            };
+                            let dst_bytes = unsafe {
+                                core::slice::from_raw_parts(pa as *const u8, PAGE_SIZE)
+                            };
+                            assert_eq!(src_bytes, dst_bytes, "fork_copy: content mismatch");
+                            assert!(count < dst_pas.len(), "too many pages to verify");
+                            assert!(
+                                !dst_pas[..count].contains(&pa),
+                                "fork_copy: duplicate destination frame"
+                            );
+                            dst_pas[count] = pa;
+                            count += 1;
+                        }
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        let mut dst_count = 0usize;
+        if dst_l1 != 0 {
+            let mut i = 0;
+            while i < 512 {
+                let pte = dst_mem.read_pte(dst_l1, i);
+                if pte & PTE_V != 0 {
+                    assert!(!pte_is_leaf(pte), "destination huge page");
+                    let dst_l0 = pte_pa(pte);
+                    let mut j = 0;
+                    while j < 512 {
+                        let leaf = dst_mem.read_pte(dst_l0, j);
+                        if leaf & PTE_V != 0 {
+                            assert!(pte_is_leaf(leaf), "destination non-leaf");
+                            let pa = pte_pa(leaf);
+                            assert!(
+                                dst_pas[..count].contains(&pa),
+                                "fork_copy: extra destination frame"
+                            );
+                            dst_count += 1;
+                        }
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+        assert_eq!(dst_count, count, "fork_copy: leaf count mismatch");
+        assert_eq!(unsafe { (*dst).entry }, self.entry);
+        assert_eq!(unsafe { (*dst).stack_top }, self.stack_top);
+        assert_eq!(
+            unsafe { (*dst).mmap_next.load(Ordering::Acquire) },
+            self.mmap_next.load(Ordering::Acquire)
+        );
+        assert_eq!(
+            unsafe { (*dst).mmap_free_len.get() },
+            self.mmap_free_len.get()
+        );
+        let mut i = 0;
+        while i < self.mmap_free_len.get() {
+            let a = self.mmap_free[i].get();
+            let b = unsafe { (*dst).mmap_free[i].get() };
+            assert_eq!(a.start, b.start, "fork_copy: free-list start");
+            assert_eq!(a.pages, b.pages, "fork_copy: free-list pages");
+            i += 1;
+        }
     }
 
     /// Map a fresh user page before it becomes visible to U-mode.  Replacing
@@ -777,7 +942,7 @@ impl AddressSpace {
         free_asid(as_.asid);
         as_.root = 0;
         as_.asid = 0;
-        as_.refs.store(0, Ordering::Release);
+        as_.refs.clear();
     }
 }
 

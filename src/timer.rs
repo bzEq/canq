@@ -11,7 +11,7 @@ use core::sync::atomic::Ordering;
 use intrusive_heap::{HeapLink, HeapNode, IntrusiveHeap};
 
 use crate::cpu::{irq_restore, irq_save};
-use crate::sched::{self, current_task, Task, TASK_BLOCKED};
+use crate::sched::{self, current_task, Task, TASK_BLOCKED, TASK_DEAD};
 use crate::sync::IrqSpinLock;
 use crate::trap::{rdtime, TICK_INTERVAL};
 
@@ -64,6 +64,10 @@ pub fn sleep_ticks(ticks: u64) {
     }
     sched::schedule();
     irq_restore(flags);
+    assert!(
+        unsafe { (*cur).state.load(Ordering::Acquire) } != TASK_BLOCKED,
+        "sleep returned while still blocked"
+    );
 }
 
 /// Block the current task for at least `ms` milliseconds.
@@ -97,6 +101,10 @@ pub fn handle_expired(now: u64) {
                 _ => break,
             }
         };
+        assert!(
+            unsafe { (*task).state.load(Ordering::Acquire) } != TASK_DEAD,
+            "timer fired for a dead task"
+        );
         unsafe { sched::wake_after_handoff(task) };
     }
 }
