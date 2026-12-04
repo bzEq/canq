@@ -27,6 +27,8 @@ const MODE_MMAP: usize = 3;
 const MODE_THREAD: usize = 4;
 const MODE_FORK: usize = 5;
 const MODE_FUZZ: usize = 6;
+const MODE_MPROTECT: usize = 7;
+const MODE_MPROTECT_FAULT: usize = 8;
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -41,6 +43,7 @@ const SYS_CLONE: usize = 8;
 const SYS_SLEEP: usize = 9;
 const SYS_FORK: usize = 10;
 const SYS_WAIT: usize = 11;
+const SYS_MPROTECT: usize = 12;
 
 const ECHILD: isize = -10;
 const EAGAIN: isize = -11;
@@ -136,8 +139,9 @@ unsafe fn load_segments(
         }
         let flags = segment_flags(p_flags)?;
 
-        let mut va = p_vaddr & !(PAGE_SIZE - 1);
+        let start = p_vaddr & !(PAGE_SIZE - 1);
         let end = (vend + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let mut va = start;
         while va < end {
             let frame = frames::alloc_frame().ok_or("out of frames")?;
             let pa = frame.address();
@@ -164,6 +168,13 @@ unsafe fn load_segments(
             }
             va += PAGE_SIZE;
         }
+        if end > start
+            && (*as_)
+                .add_region(start, (end - start) / PAGE_SIZE, flags)
+                .is_err()
+        {
+            return Err("too many VMA regions for ELF");
+        }
         i += 1;
     }
 
@@ -183,7 +194,8 @@ unsafe fn map_stack(as_: *mut AddressSpace) -> Result<(), &'static str> {
         return Err("stack guard overlaps image");
     }
 
-    let mut va = top - mm::USER_STACK_PAGES * PAGE_SIZE;
+    let start = top - mm::USER_STACK_PAGES * PAGE_SIZE;
+    let mut va = start;
     while va < top {
         if (*as_).translate(va).is_some() {
             return Err("stack overlaps image");
@@ -197,6 +209,9 @@ unsafe fn map_stack(as_: *mut AddressSpace) -> Result<(), &'static str> {
         }
         va += PAGE_SIZE;
     }
+    (*as_)
+        .add_region(start, mm::USER_STACK_PAGES, PteFlags::user_rw())
+        .map_err(|_| "too many VMA regions for stack")?;
     Ok(())
 }
 
@@ -415,6 +430,20 @@ fn sys_munmap(addr: usize, len: usize) -> isize {
     }
 }
 
+fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    crate::cpu::enable_irqs();
+    let result = unsafe { (*as_).mprotect(addr, len, prot) };
+    crate::cpu::disable_irqs();
+    match result {
+        Ok(()) => 0,
+        Err(e) => mmap_errno(e),
+    }
+}
+
 /// Create a thread sharing the caller's address space.
 ///
 /// `entry` is the U-mode function, `stack` its initial sp, `arg` the value in
@@ -587,6 +616,7 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
         }
         SYS_MMAP => sys_mmap(a0, a1),
         SYS_MUNMAP => sys_munmap(a0, a1),
+        SYS_MPROTECT => sys_mprotect(a0, a1, a2),
         SYS_CLONE => sys_clone(a0, a1, a2, a3),
         SYS_SLEEP => sys_sleep(a0),
         SYS_FORK => sys_fork(frame),
@@ -762,6 +792,92 @@ fn fork_copy_stress_test() {
     crate::println!("[user] fork-copy stress: 32 verified copies, parent isolated");
 }
 
+/// Exercise the VMA table: split/merge, protection changes, partial unmap,
+/// first-fit reuse, fork copy and table-full rollback.
+fn vma_test() {
+    const RW: usize = 1 << 1;
+    const RO: usize = 1 << 0;
+
+    let before = frames::stats();
+    let as_ = AddressSpace::new().expect("user: VMA address space");
+    let base = unsafe { (*as_).mmap(4 * PAGE_SIZE, RW) }.expect("user: VMA mmap");
+
+    unsafe { (*as_).mprotect(base + PAGE_SIZE, 2 * PAGE_SIZE, RO) }
+        .expect("user: VMA mprotect split");
+    let (_, flags) = unsafe { (*as_).translate(base) }.expect("VMA page 0");
+    assert!(flags.writable(), "VMA page 0 lost write permission");
+    let (_, flags) = unsafe { (*as_).translate(base + PAGE_SIZE) }.expect("VMA page 1");
+    assert!(!flags.writable(), "VMA page 1 stayed writable");
+    let (_, flags) = unsafe { (*as_).translate(base + 3 * PAGE_SIZE) }.expect("VMA page 3");
+    assert!(flags.writable(), "VMA page 3 lost write permission");
+    unsafe { (*as_).check_vmas() };
+
+    unsafe { (*as_).mprotect(base, 4 * PAGE_SIZE, RW) }
+        .expect("user: VMA mprotect merge");
+    unsafe { (*as_).check_vmas() };
+
+    assert_eq!(
+        unsafe { (*as_).mprotect(base, PAGE_SIZE, RW | (1 << 2)) },
+        Err(MmapError::Invalid),
+        "user: mprotect accepted W|X"
+    );
+    assert_eq!(
+        unsafe { (*as_).mprotect(base, 5 * PAGE_SIZE, RO) },
+        Err(MmapError::NotMapped),
+        "user: mprotect accepted an unmapped tail"
+    );
+    assert_eq!(
+        unsafe { (*as_).mprotect(base + 1, PAGE_SIZE, RO) },
+        Err(MmapError::Invalid),
+        "user: mprotect accepted an unaligned address"
+    );
+
+    unsafe { (*as_).mprotect(base + PAGE_SIZE, 2 * PAGE_SIZE, RO) }
+        .expect("user: VMA fork mprotect");
+    mm::set_verify_fork_copy(true);
+    let child = unsafe { (*as_).fork_copy() }.expect("user: VMA fork copy");
+    unsafe { (*child).check_vmas() };
+    unsafe { AddressSpace::destroy(child) };
+    mm::set_verify_fork_copy(false);
+
+    unsafe { (*as_).munmap(base + PAGE_SIZE, PAGE_SIZE) }
+        .expect("user: VMA partial munmap");
+    let reuse = unsafe { (*as_).mmap(PAGE_SIZE, RW) }.expect("user: VMA gap reuse");
+    assert_eq!(reuse, base + PAGE_SIZE, "VMA first-fit did not reuse the hole");
+    unsafe { (*as_).check_vmas() };
+    unsafe { (*as_).munmap(base, 4 * PAGE_SIZE) }.expect("user: VMA cleanup");
+    unsafe { AddressSpace::destroy(as_) };
+    assert_eq!(frames::stats(), before, "user: VMA test leaked frames");
+
+    // Fill the fixed table with alternating permissions so adjacent VMAs
+    // cannot coalesce, then verify that one more mapping rolls back cleanly.
+    let as_ = AddressSpace::new().expect("user: VMA full address space");
+    let base = unsafe { (*as_).mmap(PAGE_SIZE, RW) }.expect("user: VMA first page");
+    let mut i = 1;
+    while i < mm::MAX_VMAS {
+        let prot = if i % 2 == 0 { RW } else { RO };
+        unsafe { (*as_).mmap(PAGE_SIZE, prot) }.expect("user: VMA fill");
+        i += 1;
+    }
+    unsafe { (*as_).check_vmas() };
+    let full = frames::stats();
+    assert_eq!(
+        unsafe { (*as_).mmap(PAGE_SIZE, RW) },
+        Err(MmapError::NoSpace),
+        "user: VMA table did not reject the extra region"
+    );
+    assert_eq!(
+        frames::stats(),
+        full,
+        "user: failed VMA insert leaked frames"
+    );
+    unsafe { (*as_).munmap(base, mm::MAX_VMAS * PAGE_SIZE) }
+        .expect("user: VMA full cleanup");
+    unsafe { AddressSpace::destroy(as_) };
+    assert_eq!(frames::stats(), before, "user: VMA full test leaked frames");
+    crate::println!("[user] VMA: mprotect split/merge, fork, reuse and full-table rollback");
+}
+
 /// Check that unmapping the last page of a subtree releases its L0/L1 tables.
 fn page_table_reclaim_test() {
     let before = frames::stats();
@@ -836,6 +952,7 @@ pub fn run_tests() {
     assert!(MAX_CPUS >= 3, "user tests need at least three harts");
     fork_copy_fault_test();
     fork_copy_stress_test();
+    vma_test();
     page_table_reclaim_test();
     overlapping_munmap_test();
     mmap_rollback_test();
@@ -883,6 +1000,9 @@ pub fn run_tests() {
         (*as3)
             .map(mm::USER_SCRATCH_VA, scratch.address(), PteFlags::user_rw())
             .expect("user: map scratch");
+        (*as3)
+            .add_region(mm::USER_SCRATCH_VA, 1, PteFlags::user_rw())
+            .expect("user: register scratch VMA");
     }
     TLB_TOUCHED.store(false, Ordering::Release);
     spawn_user_on(1, "user-tlb", as3, MODE_TLB, PRIO_MED);
@@ -1028,6 +1148,48 @@ pub fn run_tests() {
     );
     crate::paging::check_idle_slots();
     crate::println!("[user] syscall fuzz: 10k operations, parent and four children reaped");
+
+    // ---- mprotect: legal changes and actual write protection ----
+    let reaped_before = mm::reaped_count();
+    let as8 = load_image(USER_ELF).expect("user: load mprotect image");
+    spawn_user_on(1, "user-mprotect", as8, MODE_MPROTECT, PRIO_MED);
+    wait_for_user(reaped_before + 1);
+    assert_eq!(
+        USER_DONE.load(Ordering::Acquire),
+        15,
+        "user: mprotect test did not finish"
+    );
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: mprotect test exited with a failure code"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        4,
+        "user: mprotect test faulted"
+    );
+
+    let reaped_before = mm::reaped_count();
+    let as9 = load_image(USER_ELF).expect("user: load mprotect fault image");
+    spawn_user_on(2, "user-mprotect-fault", as9, MODE_MPROTECT_FAULT, PRIO_MED);
+    wait_for_user(reaped_before + 1);
+    assert_eq!(
+        USER_DONE.load(Ordering::Acquire),
+        16,
+        "user: mprotect fault test did not finish"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        5,
+        "user: mprotect read-only page did not fault on write"
+    );
+    assert_eq!(
+        LAST_FAULT_STVAL.load(Ordering::Acquire),
+        LAST_MMAP_VA.load(Ordering::Acquire),
+        "user: mprotect faulted at the wrong address"
+    );
+    crate::println!("[user] mprotect: split/merge validated, read-only write trapped");
 
     let after = frames::stats();
     assert_eq!(after, baseline, "user: frame accounting drifted");

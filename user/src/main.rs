@@ -27,11 +27,15 @@ const SYS_CLONE: usize = 8;
 const SYS_SLEEP: usize = 9;
 const SYS_FORK: usize = 10;
 const SYS_WAIT: usize = 11;
+const SYS_MPROTECT: usize = 12;
 
 const MODE_FUZZ: usize = 6;
+const MODE_MPROTECT: usize = 7;
+const MODE_MPROTECT_FAULT: usize = 8;
 
 const PROT_READ: usize = 1;
 const PROT_WRITE: usize = 2;
+const PROT_EXEC: usize = 4;
 const PAGE_SIZE: usize = 4096;
 
 /// Must match `mm::USER_SCRATCH_VA` in the kernel.
@@ -148,6 +152,10 @@ fn mmap(len: usize, prot: usize) -> isize {
 
 fn munmap(addr: usize, len: usize) -> isize {
     syscall3(SYS_MUNMAP, addr, len, 0)
+}
+
+fn mprotect(addr: usize, len: usize, prot: usize) -> isize {
+    syscall3(SYS_MPROTECT, addr, len, prot)
 }
 
 fn clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
@@ -574,6 +582,33 @@ fn fuzz_test() -> ! {
     let mut sleeps = 0;
 
     while iter < ITERS {
+        // Periodically flip a writable mapping to read-only and back, so the
+        // fuzzer exercises mprotect and its per-mm shootdown.
+        if iter % 257 == 128 {
+            let slot = rng.below(SLOTS);
+            if pages[slot] != 0 && !read_only[slot] {
+                if mprotect(va[slot], pages[slot] * PAGE_SIZE, PROT_READ) != 0 {
+                    exit(94);
+                }
+                let mut page = 0;
+                while page < pages[slot] {
+                    let p = (va[slot] + page * PAGE_SIZE) as *const u64;
+                    if unsafe { p.read_volatile() } != pat[slot] {
+                        exit(95);
+                    }
+                    page += 1;
+                }
+                if mprotect(
+                    va[slot],
+                    pages[slot] * PAGE_SIZE,
+                    PROT_READ | PROT_WRITE,
+                ) != 0
+                {
+                    exit(96);
+                }
+            }
+        }
+
         // Kernel-visible timing and process-lifecycle operations at fixed
         // points, independent of the random opcode stream.
         if iter != 0 && iter % SLEEP_STEP == SLEEP_STEP / 2 && sleeps < SLEEPS {
@@ -713,6 +748,68 @@ fn fuzz_test() -> ! {
     exit(0)
 }
 
+fn mprotect_test() -> ! {
+    write(b"[user] mprotect test: changing protections\n");
+    let base = mmap(2 * PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if base <= 0 {
+        exit(80);
+    }
+    let base = base as usize;
+    unsafe {
+        (base as *mut u64).write_volatile(0x4d50_524f_5445_4354);
+        ((base + PAGE_SIZE) as *mut u64).write_volatile(0x4d50_524f_5445_4355);
+    }
+
+    if mprotect(base, PAGE_SIZE, PROT_READ) != 0 {
+        exit(81);
+    }
+    if unsafe { (base as *const u64).read_volatile() } != 0x4d50_524f_5445_4354 {
+        exit(82);
+    }
+    if mprotect(base, PAGE_SIZE, PROT_READ | PROT_WRITE) != 0 {
+        exit(83);
+    }
+    unsafe { (base as *mut u64).write_volatile(0x4d50_524f_5445_4356) };
+
+    if mprotect(base, 0, PROT_READ) >= 0 {
+        exit(84);
+    }
+    if mprotect(base, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC) >= 0 {
+        exit(85);
+    }
+    if mprotect(base + 1, PAGE_SIZE, PROT_READ) >= 0 {
+        exit(86);
+    }
+    if mprotect(base, 3 * PAGE_SIZE, PROT_READ) >= 0 {
+        exit(87);
+    }
+    if munmap(base, 2 * PAGE_SIZE) != 0 {
+        exit(88);
+    }
+    write(b"[user] mprotect test: split/merge and validation passed\n");
+    exit(0);
+}
+
+fn mprotect_fault_test() -> ! {
+    write(b"[user] mprotect fault test: writing a read-only page\n");
+    let base = mmap(PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if base <= 0 {
+        exit(90);
+    }
+    let base = base as usize;
+    unsafe { (base as *mut u64).write_volatile(0x524f_5041_4745_5f31) };
+    if mprotect(base, PAGE_SIZE, PROT_READ) != 0 {
+        exit(91);
+    }
+    let value = unsafe { (base as *const u64).read_volatile() };
+    if value != 0x524f_5041_4745_5f31 {
+        exit(92);
+    }
+    // Must fault: the PTE no longer has write permission.
+    unsafe { (base as *mut u64).write_volatile(0xdead_beef) };
+    exit(93);
+}
+
 #[no_mangle]
 pub extern "C" fn _start(mode: usize) -> ! {
     match mode {
@@ -723,6 +820,8 @@ pub extern "C" fn _start(mode: usize) -> ! {
         4 => thread_test(),
         5 => fork_test(),
         MODE_FUZZ => fuzz_test(),
+        MODE_MPROTECT => mprotect_test(),
+        MODE_MPROTECT_FAULT => mprotect_fault_test(),
         _ => exit(10),
     }
 }

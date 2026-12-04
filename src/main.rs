@@ -5,10 +5,11 @@
 //! Solaris turnstiles (FIFO/priority wait queue + direct ownership handoff
 //! + priority inheritance).
 //!
-//! v0.6.1 scope: kernel threads plus user processes/threads sharing refcounted
-//! Sv39 address spaces, U-mode, a minimal ecall ABI, batched concurrent
-//! per-mm TLB shootdown, a sleepable per-mm range lock, runtime page-table
-//! reclamation, a timer queue with blocking sleep, fork/wait/exit status, and
+//! 0.7 development scope: kernel threads plus user processes/threads sharing
+//! refcounted Sv39 address spaces, U-mode, a minimal ecall ABI, a sorted
+//! per-mm VMA table with mmap/munmap/mprotect, batched concurrent per-mm TLB
+//! shootdown, a sleepable per-mm range lock, runtime page-table reclamation,
+//! a timer queue with blocking sleep, fork/wait/exit status, and
 //! implementation-level Kani/runtime/Loom verification plus a seeded syscall
 //! fuzzer.  Tasks are still pinned per CPU; there is no load balancing or
 //! file system yet.
