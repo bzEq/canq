@@ -3,6 +3,7 @@ use crate::sched::Task;
 core::arch::global_asm!(include_str!("asm/boot.S"));
 core::arch::global_asm!(include_str!("asm/trap.S"));
 core::arch::global_asm!(include_str!("asm/switch.S"));
+core::arch::global_asm!(include_str!("asm/fpu.S"));
 
 #[allow(improper_ctypes)]
 extern "C" {
@@ -12,4 +13,8 @@ extern "C" {
     pub fn __switch_to(prev: *mut Task, next: *mut Task) -> *mut Task;
     /// SBI HSM entry for secondary harts (boot.S).
     pub fn secondary_entry();
+    /// Save f0..f31 and fcsr into a 33-word buffer.
+    pub fn fpu_save(state: *mut u64);
+    /// Restore f0..f31 and fcsr from a 33-word buffer.
+    pub fn fpu_restore(state: *const u64);
 }

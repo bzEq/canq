@@ -30,10 +30,14 @@ Still missing for Clang: `argv`/`envp`, TLS and a file-backed VFS.
 
 ## Stage 1: user ABI foundation
 
+**FPU status: implemented.**  `sstatus.FS` is enabled at boot, and
+`fpu_save`/`fpu_restore` preserve `f0..f31`/`fcsr` across task switches.
+Two user FPU tasks alternate on one CPU in the self-test.
+
+Still to do:
+
 - Build `argv`/`envp` on the new user stack during `execve`.
 - Set up the static musl thread pointer (`tp`) and TLS block.
-- Enable the RISC-V FPU (`sstatus.FS`) and save/restore `f0..f31`/`fcsr`
-  across task switches.
 - Add a small static musl smoke-test program before attempting Clang.
 
 Acceptance: a static musl `hello` runs from `execve` and exits cleanly.

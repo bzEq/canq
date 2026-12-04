@@ -10,6 +10,7 @@ pub const TICK_INTERVAL: u64 = 100_000;
 pub const SSTATUS_SPIE: usize = 1 << 5;
 pub const SSTATUS_SPP: usize = 1 << 8;
 pub const SSTATUS_SUM: usize = 1 << 18;
+pub const SSTATUS_FS_INITIAL: usize = 1 << 13;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

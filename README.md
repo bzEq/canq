@@ -22,7 +22,8 @@ The current development scope (towards v0.7.0): kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
 `ecall` ABI (including `clone`, `fork`/`wait`, `execve`, `sleep`, runtime
 `mmap`/`munmap`/`mprotect`, and VA reuse), a sorted per-mm VMA table, recycled
-ASIDs, and batched, concurrent per-mm TLB shootdown.  A sleepable
+ASIDs, per-task FPU context switching, and batched, concurrent per-mm TLB
+shootdown.  A sleepable
 per-mm range lock serializes whole mapping operations, and empty page-table
 subtrees are reclaimed at runtime.  The kernel also has a timer queue backed by
 `intrusive_heap` and blocking `sleep`/`fork`/`wait` semantics; the timer
@@ -67,11 +68,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28050 allocated=4718 reserved=4718
+[frame] self-test ok: free=28048 allocated=4720 reserved=4720
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=27963 allocated=4805 reserved=4718
+[test] frames: free=27961 allocated=4807 reserved=4720
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -88,7 +89,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 29336 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 29824 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -129,7 +130,12 @@ canq: hart 1 start -> 0
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] execve: process image replaced and reaped
-[user] all user-mode tests passed; frames free=27962 allocated=4806 reserved=4718
+[user] FPU test: alternating 64-bit floating point
+[user] FPU test: alternating 64-bit floating point
+[user] FPU test: registers preserved across switches
+[user] FPU test: registers preserved across switches
+[user] FPU: state survived two tasks sharing CPU 1
+[user] all user-mode tests passed; frames free=27960 allocated=4808 reserved=4720
 ALL TESTS PASSED
 ```
 
@@ -159,7 +165,7 @@ The test (4 CPUs):
 - two timer workers sleep 20 ms and 100 ms; the shorter sleep must wake first
   and the timer queue must drain to empty;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
-- twelve user-mode scenarios:
+- thirteen user-mode scenarios:
   1. a normal ELF that exercises `write/getpid/yield/sleep` syscalls, the
      user stack, `.data`/`.bss`, bad-pointer rejection, unknown syscalls, and
      `t0`/`tp` preservation across traps;
@@ -197,7 +203,9 @@ The test (4 CPUs):
      must keep running and the kernel reaper must remove it;
  12. an `execve` test: the current image is replaced with an ELF from the
      read-only image backend, the old address space is destroyed, and the
-     new image exits cleanly.
+     new image exits cleanly;
+ 13. an FPU test: two user tasks alternate on CPU 1 while carrying a 64-bit
+     floating-point accumulator across switches.
 
 Before those scenarios, kernel-side checks force a partial `mmap` rollback,
 race two overlapping `munmap`s, verify that empty L0/L1 page-table subtrees
@@ -727,6 +735,7 @@ src/
   asm/boot.S      boot, BSS clearing, HSM secondary entry
   asm/trap.S      full trap frame save/restore
   asm/switch.S    __switch_to and first_switch
+  asm/fpu.S       FPU register save/restore
   cpu.rs          per-hart state (tp register), IRQ primitives
   sched.rs        Task, runqueue, schedule, switch, exit, mm switch
   sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)

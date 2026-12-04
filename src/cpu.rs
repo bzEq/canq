@@ -63,6 +63,18 @@ pub fn set_this_cpu(id: usize) {
 
 /// Disable supervisor interrupts, returning the old SIE bit (0 or 2).
 #[inline(always)]
+/// Enable the FPU in S-mode and mark it Initial.  User traps restore their
+/// own FS bits in `sstatus`; task switches save/restore the register file.
+pub fn enable_fpu() {
+    unsafe {
+        asm!(
+            "csrs sstatus, {}",
+            in(reg) crate::trap::SSTATUS_FS_INITIAL,
+            options(nomem, nostack)
+        );
+    }
+}
+
 pub fn irq_save() -> usize {
     let old: usize;
     unsafe { asm!("csrrci {}, sstatus, 2", out(reg) old, options(nomem, nostack)) };

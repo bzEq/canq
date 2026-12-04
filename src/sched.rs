@@ -49,6 +49,30 @@ const MAX_PI_CHAIN: usize = 8;
 pub use crate::child_table::MAX_CHILDREN;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FpuState {
+    pub regs: [u64; 32],
+    pub fcsr: u64,
+}
+
+impl FpuState {
+    pub const fn zero() -> Self {
+        Self {
+            regs: [0; 32],
+            fcsr: 0,
+        }
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u64 {
+        self as *mut FpuState as *mut u64
+    }
+
+    pub fn as_ptr(&self) -> *const u64 {
+        self as *const FpuState as *const u64
+    }
+}
+
+#[repr(C)]
 pub struct Task {
     /// Saved kernel stack pointer. MUST stay at offset 0 (asm/switch.S).
     pub sp: usize,
@@ -91,6 +115,8 @@ pub struct Task {
     /// list, except that an unlocker links the turnstile into the blocked
     /// handoff target before waking it.
     pub owned: LinkedList<OwnerAdapter>,
+    /// Floating-point register state, saved/restored on every task switch.
+    pub fpu: FpuState,
     /// Turnstile this task is blocked on; null when not blocked.
     /// Read lock-free by the PI chain walk.
     pub waiting_on: AtomicPtr<Turnstile>,
@@ -188,6 +214,7 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             base_prio: prio,
             pi: AtomicU32::new(prio as u32),
             owned: LinkedList::new(OwnerAdapter::new()),
+            fpu: FpuState::zero(),
             waiting_on: AtomicPtr::new(core::ptr::null_mut()),
         },
     );
@@ -455,6 +482,13 @@ pub fn schedule() {
     // satp changes.
     unsafe {
         crate::mm::switch_to((*prev).mm, (*next).mm);
+    }
+
+    // Save the outgoing user FPU state and install the incoming one before
+    // switching stacks.  FS is enabled for kernel mode at boot.
+    unsafe {
+        crate::asm::fpu_save((*prev).fpu.as_mut_ptr());
+        crate::asm::fpu_restore((*next).fpu.as_ptr());
     }
 
     // Here we switch the register state and the stack. On resume, the

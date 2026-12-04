@@ -143,6 +143,7 @@ pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
 
     assert!(hartid < MAX_CPUS, "hartid out of range");
     cpu::set_this_cpu(hartid);
+    cpu::enable_fpu();
     trap::init_trap_vector();
 
     // Physical memory first: task stacks are allocated from here.
@@ -185,6 +186,7 @@ pub extern "C" fn rust_secondary(hartid: usize) -> ! {
         core::hint::spin_loop();
     }
     cpu::set_this_cpu(hartid);
+    cpu::enable_fpu();
     trap::init_trap_vector();
     paging::enable();
     trap::init_timer();

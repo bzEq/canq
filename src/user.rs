@@ -16,7 +16,7 @@ use crate::sched::{
     self, current_task, task_exit, task_exit_with_status, Task, UserContext, MAX_CHILDREN,
     PRIO_MED, TASK_DEAD,
 };
-use crate::trap::{TrapFrame, SSTATUS_SPIE, SSTATUS_SUM};
+use crate::trap::{TrapFrame, SSTATUS_FS_INITIAL, SSTATUS_SPIE, SSTATUS_SUM};
 
 static USER_ELF: &[u8] = crate::fs::USER_ELF;
 
@@ -32,6 +32,7 @@ const MODE_MPROTECT_FAULT: usize = 8;
 const MODE_WAITPID: usize = 9;
 const MODE_ORPHAN: usize = 10;
 const MODE_EXEC: usize = 11;
+const MODE_FPU: usize = 12;
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -318,7 +319,7 @@ extern "C" fn user_entry(_kernel_arg: usize) {
                 regs: [0; 32],
                 sepc: entry,
                 // SPP = 0 (return to U), SPIE = 1 (enable interrupts in U).
-                sstatus: SSTATUS_SPIE,
+                sstatus: SSTATUS_SPIE | SSTATUS_FS_INITIAL,
                 scause: 0,
                 stval: 0,
             };
@@ -456,7 +457,9 @@ fn sys_execve(
         (*task).user_sp = stack;
         (*task).user_arg = 0;
         (*task).user_frame = None;
+        (*task).fpu = crate::sched::FpuState::zero();
     }
+    unsafe { crate::asm::fpu_restore((*task).fpu.as_ptr()) };
 
     crate::mm::switch_to(old, new_as);
     if unsafe { AddressSpace::release(old) } {
@@ -468,7 +471,7 @@ fn sys_execve(
     frame.regs[2] = stack;
     frame.regs[10] = 0;
     frame.sepc = entry;
-    frame.sstatus = SSTATUS_SPIE;
+    frame.sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
     frame.scause = 0;
     frame.stval = 0;
     0
@@ -627,6 +630,8 @@ fn sys_fork(frame: &mut TrapFrame) -> isize {
         return EAGAIN;
     }
 
+    unsafe { crate::asm::fpu_save((*parent).fpu.as_mut_ptr()) };
+
     crate::cpu::enable_irqs();
     let child_as = unsafe { (*as_).fork_copy() };
     crate::cpu::disable_irqs();
@@ -653,6 +658,7 @@ fn sys_fork(frame: &mut TrapFrame) -> isize {
             frame: Some(child_frame),
         },
     );
+    unsafe { (*child).fpu = (*parent).fpu };
     sched::check_children(parent);
     unsafe { (*child).id as isize }
 }
@@ -1487,6 +1493,30 @@ pub fn run_tests() {
         "user: exec test faulted"
     );
     crate::println!("[user] execve: process image replaced and reaped");
+
+    // ---- FPU state across task switches: two tasks alternate on CPU 1 ----
+    let reaped_before = mm::reaped_count();
+    let as_f1 = load_image(USER_ELF).expect("user: load FPU image 1");
+    let as_f2 = load_image(USER_ELF).expect("user: load FPU image 2");
+    spawn_user_on(1, "user-fpu-a", as_f1, MODE_FPU, PRIO_MED);
+    spawn_user_on(1, "user-fpu-b", as_f2, MODE_FPU, PRIO_MED);
+    wait_for_user(reaped_before + 2);
+    assert_eq!(
+        USER_DONE.load(Ordering::Acquire),
+        24,
+        "user: FPU test did not finish both tasks"
+    );
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: FPU test exited with a failure code"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        5,
+        "user: FPU test faulted"
+    );
+    crate::println!("[user] FPU: state survived two tasks sharing CPU 1");
 
     let after = frames::stats();
     assert_eq!(after, baseline, "user: frame accounting drifted");
