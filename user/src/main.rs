@@ -14,7 +14,7 @@
 
 use core::arch::asm;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const SYS_WRITE: usize = 1;
 const SYS_EXIT: usize = 2;
@@ -23,6 +23,7 @@ const SYS_GETPID: usize = 4;
 const SYS_TOUCHED: usize = 5;
 const SYS_MMAP: usize = 6;
 const SYS_MUNMAP: usize = 7;
+const SYS_CLONE: usize = 8;
 
 const PROT_READ: usize = 1;
 const PROT_WRITE: usize = 2;
@@ -34,6 +35,14 @@ const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
 static mut BSS: [u64; 16] = [0; 16];
 static DATA: AtomicU64 = AtomicU64::new(0xC0FF_EE00_1234_5678);
+
+// Shared by the main thread and the clone()d helper thread.
+static THREAD_TOUCHED: AtomicUsize = AtomicUsize::new(0);
+static THREAD_GO: AtomicUsize = AtomicUsize::new(0);
+static THREAD_READY_MAIN: AtomicUsize = AtomicUsize::new(0);
+static THREAD_READY_HELPER: AtomicUsize = AtomicUsize::new(0);
+static THREAD_B_VA: AtomicUsize = AtomicUsize::new(0);
+static THREAD_EXIT_DONE: AtomicUsize = AtomicUsize::new(0);
 
 core::arch::global_asm!(
     r#"
@@ -89,6 +98,22 @@ fn syscall3(n: usize, a0: usize, a1: usize, a2: usize) -> isize {
     ret as isize
 }
 
+fn syscall4(n: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: usize;
+    unsafe {
+        asm!(
+            "ecall",
+            inlateout("a0") a0 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a3") a3,
+            in("a7") n,
+            options(nostack),
+        );
+    }
+    ret as isize
+}
+
 fn write(bytes: &[u8]) -> isize {
     syscall3(SYS_WRITE, bytes.as_ptr() as usize, bytes.len(), 0)
 }
@@ -118,6 +143,10 @@ fn mmap(len: usize, prot: usize) -> isize {
 
 fn munmap(addr: usize, len: usize) -> isize {
     syscall3(SYS_MUNMAP, addr, len, 0)
+}
+
+fn clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
+    syscall4(SYS_CLONE, entry, stack, arg, cpu)
 }
 
 /// Exercise the user stack: fill it, checksum it, and return the checksum.
@@ -242,8 +271,9 @@ fn tlb_test() -> ! {
 }
 
 fn mmap_test() -> ! {
-    write(b"[user] mmap test: mapping two pages\n");
-    let base = mmap(2 * PAGE_SIZE, PROT_READ | PROT_WRITE);
+    const PAGES: usize = 8;
+    write(b"[user] mmap test: mapping eight pages\n");
+    let base = mmap(PAGES * PAGE_SIZE, PROT_READ | PROT_WRITE);
     if base <= 0 {
         exit(20);
     }
@@ -257,14 +287,24 @@ fn mmap_test() -> ! {
         }
     }
 
-    // Unmap the first page; the second page (zero-filled by mmap) must
-    // remain accessible.
-    if munmap(base, PAGE_SIZE) != 0 {
+    // Free the whole range.  The VA free-list must hand the first four pages
+    // back on the next mmap(), with fresh zero-filled frames.
+    if munmap(base, PAGES * PAGE_SIZE) != 0 {
         exit(22);
     }
-    let second = unsafe { ((base + PAGE_SIZE) as *const u64).read_volatile() };
-    if second != 0 {
+    let reuse = mmap(4 * PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if reuse <= 0 {
         exit(23);
+    }
+    if reuse as usize != base {
+        exit(24);
+    }
+    let zero = unsafe { (base as *const u64).read_volatile() };
+    if zero != 0 {
+        exit(25);
+    }
+    if munmap(base, 4 * PAGE_SIZE) != 0 {
+        exit(26);
     }
 
     // This access must now fault; the kernel records stval == base.
@@ -272,7 +312,160 @@ fn mmap_test() -> ! {
         core::ptr::read_volatile(base as *const u64);
     }
     // If the unmap did not take effect, report failure instead of looping.
-    exit(24);
+    exit(27);
+}
+
+extern "C" fn thread_helper(shared_va: usize) -> ! {
+    // Read once so this hart's TLB caches the translation.
+    unsafe {
+        core::ptr::read_volatile(shared_va as *const u64);
+    }
+    THREAD_TOUCHED.store(1, Ordering::Release);
+
+    let mut spins = 0u64;
+    while THREAD_GO.load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+        spins += 1;
+        if spins > 20_000_000 {
+            exit(30);
+        }
+    }
+
+    THREAD_READY_HELPER.store(1, Ordering::Release);
+    spins = 0;
+    while THREAD_READY_MAIN.load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+        spins += 1;
+        if spins > 20_000_000 {
+            exit(31);
+        }
+    }
+
+    // Run a concurrent munmap with the main thread: both harts are in the
+    // same mm, so each shootdown must target the other hart.
+    let b = THREAD_B_VA.load(Ordering::Acquire);
+    if munmap(b, PAGE_SIZE) != 0 {
+        exit(32);
+    }
+
+    // The main thread unmaps shared_va.  This access must fault after the
+    // per-mm shootdown reaches this hart.
+    spins = 0;
+    loop {
+        unsafe {
+            core::ptr::read_volatile(shared_va as *const u64);
+        }
+        spins += 1;
+        if spins > 20_000_000 {
+            exit(33);
+        }
+    }
+}
+
+extern "C" fn exit_helper(_arg: usize) -> ! {
+    THREAD_EXIT_DONE.store(1, Ordering::Release);
+    exit(0);
+}
+
+fn thread_test() -> ! {
+    write(b"[user] thread test: two harts share one mm\n");
+
+    let stack = mmap(4 * PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if stack <= 0 {
+        exit(34);
+    }
+    let stack2 = mmap(4 * PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if stack2 <= 0 {
+        exit(41);
+    }
+    let b = mmap(PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if b <= 0 {
+        exit(35);
+    }
+    let d = mmap(PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if d <= 0 {
+        exit(42);
+    }
+    // Map the shared page last so the kernel test can compare the helper's
+    // fault address with LAST_MMAP_VA.
+    let a = mmap(PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if a <= 0 {
+        exit(36);
+    }
+
+    const D_MAGIC: u64 = 0x5448_5245_4144_5f31;
+    unsafe {
+        (d as *mut u64).write_volatile(D_MAGIC);
+    }
+
+    THREAD_B_VA.store(b as usize, Ordering::Release);
+    THREAD_TOUCHED.store(0, Ordering::Release);
+    THREAD_GO.store(0, Ordering::Release);
+    THREAD_READY_MAIN.store(0, Ordering::Release);
+    THREAD_READY_HELPER.store(0, Ordering::Release);
+    THREAD_EXIT_DONE.store(0, Ordering::Release);
+
+    let stack_top = stack as usize + 4 * PAGE_SIZE;
+    let tid = clone(thread_helper as usize, stack_top, a as usize, 2);
+    if tid <= 0 {
+        exit(37);
+    }
+
+    let mut spins = 0u64;
+    while THREAD_TOUCHED.load(Ordering::Acquire) == 0 {
+        yield_now();
+        spins += 1;
+        if spins > 20_000_000 {
+            exit(38);
+        }
+    }
+
+    THREAD_GO.store(1, Ordering::Release);
+    THREAD_READY_MAIN.store(1, Ordering::Release);
+    spins = 0;
+    while THREAD_READY_HELPER.load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+        spins += 1;
+        if spins > 20_000_000 {
+            exit(39);
+        }
+    }
+
+    if munmap(a as usize, PAGE_SIZE) != 0 {
+        exit(40);
+    }
+
+    // A second helper exits first.  Its address-space reference must be
+    // dropped without destroying the mm; the main thread then keeps using
+    // `d`, which would fault if the page tables had been freed early.
+    let tid2 = clone(exit_helper as usize, stack2 as usize + 4 * PAGE_SIZE, 0, 1);
+    if tid2 <= 0 {
+        exit(43);
+    }
+    spins = 0;
+    while THREAD_EXIT_DONE.load(Ordering::Acquire) == 0 {
+        yield_now();
+        spins += 1;
+        if spins > 20_000_000 {
+            exit(44);
+        }
+    }
+    // The helper runs on this CPU; the yields let finish_task_switch() reap
+    // it and drop its reference before the check below.
+    for _ in 0..8 {
+        yield_now();
+    }
+    let value = unsafe { (d as *const u64).read_volatile() };
+    if value != D_MAGIC {
+        exit(45);
+    }
+    unsafe {
+        (d as *mut u64).write_volatile(D_MAGIC ^ 0xffff);
+        if (d as *const u64).read_volatile() != D_MAGIC ^ 0xffff {
+            exit(46);
+        }
+    }
+    exit(0);
 }
 
 #[no_mangle]
@@ -282,6 +475,7 @@ pub extern "C" fn _start(mode: usize) -> ! {
         1 => fault_test(),
         2 => tlb_test(),
         3 => mmap_test(),
+        4 => thread_test(),
         _ => exit(10),
     }
 }

@@ -15,17 +15,18 @@ A minimal, runnable SMP RISC-V 64 kernel:
   subtle "woken while still running" race, the page-table structure, and the
   per-address-space TLB shootdown protocol.
 
-The current v0.3 scope: kernel threads plus user-mode processes with private
-Sv39 address spaces, an `ecall` ABI (including runtime `mmap`/`munmap`),
-recycled ASIDs, and per-mm TLB shootdown.  Tasks are pinned to CPUs; there is
-no load balancing, demand paging, or file system yet.  Four harts run on QEMU
-`virt`, with a polled 16550 UART and timer + SBI IPI wakeups.
+The current v0.4 scope: kernel threads plus user-mode processes and threads
+sharing a reference-counted Sv39 address space, an `ecall` ABI (including
+`clone`, runtime `mmap`/`munmap`, and VA reuse), recycled ASIDs, and batched,
+concurrent per-mm TLB shootdown.  Tasks are pinned to CPUs; there is no load
+balancing, demand paging, or file system yet.  Four harts run on QEMU `virt`,
+with a polled 16550 UART and timer + SBI IPI wakeups.
 
 ## Quick start
 
 ```sh
 ./run.sh      # build and run the kernel self-test on QEMU (exit code 0 = pass)
-./check.sh    # kernel self-test + TLC safety/liveness + race reachability witness
+./check.sh    # kernel self-test + TLC safety/liveness + reachability witnesses
 ```
 
 Dependencies (already prepared under `tools/` in this workspace):
@@ -48,29 +49,36 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28070 allocated=4698 reserved=4698
+[frame] self-test ok: free=28067 allocated=4701 reserved=4701
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
-[test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=27991 allocated=4777 reserved=4698
+[test] counter=3400 expected=3400 turnstile_blocks=2236
+[test] frames: free=27988 allocated=4780 reserved=4701
 [paging] TLB shootdown ok: 3 acks
+[paging] concurrent shootdowns ok: 16 requests in 8 rounds, max 2 in flight
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
-[user] embedded user ELF: 20784 bytes; testing U-mode on CPUs 1 and 2
+[user] mmap rollback: partial mapping shot down and freed
+[user] embedded user ELF: 22320 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
 [user] normal program exited 0 after 15 syscalls
 [user] fault test: writing kernel memory
-[user] fatal trap: scause=0xf sepc=0x1000003da stval=0x80000000 (task killed)
+[user] fatal trap: scause=0xf sepc=0x100000814 stval=0x80000000 (task killed)
 [user] kernel-memory store from U-mode trapped and killed the task
 [user] TLB test: touching scratch page
-[user] fatal trap: scause=0xd sepc=0x1000002da stval=0x100a00000 (task killed)
+[user] fatal trap: scause=0xd sepc=0x1000006b2 stval=0x100a00000 (task killed)
 [paging] per-mm TLB shootdown ok (ASID 1)
 [user] TLB test faulted only after the shootdown
-[user] mmap test: mapping two pages
-[user] fatal trap: scause=0xd sepc=0x100000398 stval=0x104000000 (task killed)
-[user] mmap/munmap test: mapped 2 pages, unmapped the first, faulted at 0x104000000
-[user] all user-mode tests passed; frames free=27990 allocated=4778 reserved=4698
+[user] mmap test: mapping eight pages
+[user] fatal trap: scause=0xd sepc=0x1000007c6 stval=0x104000000 (task killed)
+[user] mmap/munmap test: mapped 8 pages, reused 4 after munmap, faulted at 0x104000000 (2 shootdown requests)
+[user] thread test: two harts share one mm
+[user] fatal trap: scause=0xd sepc=0x1000003d8 stval=0x10400a000 (task killed)
+[user] exit code=0
+[user] exit code=0
+[user] thread test: shared mm survived a thread exit; concurrent munmap shot down the remote helper at 0x10400a000
+[user] all user-mode tests passed; frames free=27987 allocated=4781 reserved=4701
 ALL TESTS PASSED
 ```
 
@@ -90,7 +98,7 @@ The test (4 CPUs):
   `pi-med` finishes; the test asserts the pre-unlock effective priority is
   24, it drops back to 8 after unlock, and `H_seq < M_seq`;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
-- four user-mode scenarios, each with its own address space:
+- five user-mode scenarios:
   1. a normal ELF that exercises `write/getpid/yield` syscalls, the user
      stack, `.data`/`.bss`, bad-pointer rejection, unknown syscalls, and
      `t0`/`tp` preservation across traps;
@@ -99,13 +107,27 @@ The test (4 CPUs):
   3. a per-mm shootdown test: the user loads a scratch page, the kernel
      unmaps it and waits for the shootdown ack, and the next user access must
      fault instead of reusing a stale TLB entry;
-  4. a runtime `mmap`/`munmap` test: the user maps two zeroed RW pages,
-     writes and reads the first, unmaps it, verifies the second page is
-     still accessible and zero-filled, and then faults on the first page.
-     The kernel checks the fault address and frees both pages and the
-     per-process page tables by the end of the test.
+  4. a runtime `mmap`/`munmap` test: the user maps eight zeroed RW pages,
+     frees the whole range, verifies that the next `mmap` reuses the same VA
+     with fresh zero-filled frames, frees it again, and then faults.  The
+     kernel checks the fault address, that the two `munmap` calls used only
+     two shootdown requests (batched ranges), and that frame accounting
+     returns to the baseline;
+  5. a shared-mm thread test: two harts run `clone`d threads in one address
+     space, each performs a concurrent `munmap` of a different page, and the
+     main thread's unmap must shoot down the remote helper's stale
+     translation.  A second helper then exits first to verify that dropping
+     one address-space reference does not destroy the mm while the main
+     thread keeps using it.
 
-Five consecutive release runs passed, including the PI and user-mode checks.
+Before those scenarios, a kernel-side check pre-maps the second page of a
+two-page `mmap` request, forces `mmap` to fail after installing the first
+page, and verifies that the partial mapping is unmapped, shot down and
+freed.
+
+Twenty consecutive QEMU release runs passed, including the PI, repeated
+concurrent-shootdown and shared-mm thread checks; `./check.sh` passed end to
+end.
 
 ## Physical memory
 
@@ -118,9 +140,10 @@ Five consecutive release runs passed, including the PI and user-mode checks.
   bitmaps), then manages the rest. `init()` must run on the boot hart
   before any task is created.
 - Task stacks (8 contiguous frames) and per-process address spaces come from
-  the frame allocator; `finish_task_switch()` frees a dead task's address
-  space and stack. Small kernel objects still use the bump allocator in
-  `alloc.rs`.
+  the frame allocator.  `finish_task_switch()` drops a dead task's mm
+  reference and frees its kernel stack; the last reference destroys the page
+  tables and user pages.  Small kernel objects still use the bump allocator
+  in `alloc.rs`.
 - `frames::self_test()` runs at boot and checks double free, reserved-frame
   rejection, accounting and contiguous allocation/free.
 - Verified two ways: `specs/FrameAlloc.tla` (TLC) and the Kani proofs in
@@ -142,24 +165,34 @@ Five consecutive release runs passed, including the PI and user-mode checks.
 - `satp` is set to Sv39/ASID 0 on the kernel root on every hart.  The boot
   self-test translates known text/data/device ranges, then maps, touches,
   protects and unmaps a scratch page, and rejects a W|X mapping.
-- Runtime unmapping uses a TLB shootdown: update the PTE, `fence`, publish
-  `{gen, va, asid, target mask}` under a seqlock, IPI every target hart, and
-  wait for all acks (the initiator also self-acks) before the frame is freed.
-  The IPI path issues `sfence.vma va, asid` and decrements the pending count.
-  Kernel unmaps use ASID 0 and `sfence.vma va, zero`, which also flushes
-  global mappings.  One request is outstanding at a time; callers must be in
-  task context with IRQs enabled.
+- Runtime unmapping uses a batched, concurrent TLB shootdown: update the
+  PTEs, `fence`, publish `{gen, start, pages, asid, target mask}` in one of
+  eight slots under a per-slot seqlock, IPI every target hart, and wait for
+  all acks (the initiator also self-acks) before freeing any frame.  The IPI
+  handler scans every busy slot, issues `sfence.vma va, asid` for each page,
+  and only then decrements the pending count.  Kernel unmaps use ASID 0 and
+  `sfence.vma va, zero`, which also flushes global mappings.  `munmap` splits
+  a range into batches of at most 64 pages, so one request never holds a slot
+  for an unbounded time.  Callers must be in task context with IRQs enabled;
+  a busy slot is only waited for with IRQs enabled.
 - The runtime kernel test maps a page, has CPUs 1..3 load it, unmaps it and
   waits for the three shootdown acks (`[paging] TLB shootdown ok: 3 acks`).
-  The user-mode test additionally exercises the per-mm (non-zero ASID) path.
+  Eight rounds of two synchronized workers unmap different kernel pages at
+  the same time; the test asserts that at least two requests were in flight
+  simultaneously (`[paging] concurrent shootdowns ok: 16 requests in 8
+  rounds, max 2 in flight`).  The user-mode tests exercise the per-mm
+  (non-zero ASID) path, a shared mm across two harts, and a batched
+  `munmap`.
 - Verified by 9 Kani harnesses (PTE round-trip, map/translate/unmap,
   cross-2 MiB walk, W^X rejection, protect preserving the PA, user/kernel
   flag separation, user mapping, and canonical user-window checks), the
   abstract `specs/PageTable.tla` model (no alias, W^X, valid flags), and the
-  `specs/TlbShootdown.tla` per-mm protocol model (`FreedNotCached`,
-  `CachedImpliesActive`, and `PendingDrains`).
-- Not yet: huge pages, reclaiming kernel page-table frames, and concurrent
-  shootdown requests.  ASIDs are recycled (see below).
+  `specs/TlbShootdown.tla` model of batched concurrent shootdowns
+  (`FreedNotCached`, `CachedImpliesActive`, `RequestSound`, and
+  `PendingDrains`).  The companion witness configs prove that a two-page
+  batch and two in-flight requests are reachable.
+- Not yet: huge pages and reclaiming kernel page-table frames.  ASIDs are
+  recycled (see below).
 
 ## User mode and address spaces
 
@@ -169,9 +202,11 @@ Five consecutive release runs passed, including the PI and user-mode checks.
   (4 GiB .. 5 GiB); user PTEs have U=1, kernel PTEs do not, so U-mode cannot
   touch kernel memory or page tables.  Each address space gets a non-zero
   ASID (0 is the kernel) from `src/asid_alloc.rs` and tracks an `mm_cpumask`
-  of harts that currently have it loaded.  Destroying a process frees its
-  ASID for reuse: every hart flushes that ASID when it switches away, and
-  `destroy` asserts the active mask is empty, so no hart can still hold a
+  of harts that currently have it loaded.  `AddressSpace.refs` counts the
+  tasks sharing it: `clone` retains a reference before spawning a thread,
+  every task releases its reference when reaped, and only the last release
+  frees the user pages, page tables, root and ASID.  Destroying an address
+  space asserts the active mask is empty, so no hart can still hold a
   translation for the recycled ASID.
 - `mm::switch_to()` is called from `schedule()` before `__switch_to`.  On a
   switch away it executes `sfence.vma zero, asid`, clears the hart's active
@@ -194,34 +229,46 @@ Five consecutive release runs passed, including the PI and user-mode checks.
   segments, non-canonical addresses, and entries outside the user window.
 - Syscall ABI: `a7` selects the call, `a0..a5` are arguments, and the result
   is returned in `a0`.  Implemented calls are `write(ptr, len)`, `exit(code)`,
-  `yield()`, `getpid()`, `mmap(len, prot)`, `munmap(addr, len)`, and the
-  test-only `touched()`.  `write` validates every page with the process page
-  table and copies with `sstatus.SUM=1`; bad pointers return `-EFAULT`,
-  unknown calls return `-ENOSYS`.
-- Runtime `mmap` uses a per-process bump cursor at `USER_MMAP_BASE`
-  (64 MiB) and maps anonymous zeroed pages as RO NX, RW NX, or RX (W|X and
-  PROT_NONE are rejected), up to 1 MiB per call.  `munmap` validates the whole range,
-  unmaps each page through the per-mm shootdown (with IRQs temporarily
-  enabled in the syscall), and frees the frames.  The VA range is not
-  reclaimed yet, and empty page-table subtrees are kept until process exit.
+  `yield()`, `getpid()`, `mmap(len, prot)`, `munmap(addr, len)`,
+  `clone(entry, stack, arg, cpu)`, and the test-only `touched()`.  `write`
+  validates every page with the process page table and copies with
+  `sstatus.SUM=1`; bad pointers return `-EFAULT`, unknown calls return
+  `-ENOSYS`.
+- `clone` creates a U-mode thread sharing the caller's mm: it validates that
+  `entry` is user-executable and that the top of `stack` is user-writable,
+  retains the address-space reference, and spawns the child on the requested
+  online hart.  There is no process wait/exit-status ABI yet; the test
+  synchronizes through user-space atomics.
+- Runtime `mmap` maps anonymous zeroed pages as RO NX, RW NX, or RX (W|X and
+  PROT_NONE are rejected), up to 1 MiB per call.  Reclaimed VA extents from
+  `munmap` are kept in a fixed per-mm first-fit free-list (32 extents) and
+  coalesced; new mappings otherwise advance `USER_MMAP_BASE` upward.
+  `munmap` validates the whole range, then for each 64-page batch unmaps the
+  PTEs under `MM_LOCK`, performs one per-mm shootdown with IRQs enabled,
+  frees the frames, and finally returns the range to the free-list.  A failed
+  `mmap` follows the same unmap/shootdown/free order for the pages it had
+  already installed.  Empty page-table subtrees are kept until process exit.
 - User faults (page faults, access faults, illegal instructions, breakpoints,
-  misaligned accesses) from SPP=0 kill the task, print the trap frame, and
-  let `finish_task_switch()` destroy the address space and free every user
-  page, page-table frame, root frame, and kernel stack.  Frame accounting
-  returns exactly to the pre-test baseline.
-- The test runs the same embedded ELF in four modes: normal, deliberate
-  kernel-memory write, per-mm TLB shootdown, and runtime `mmap`/`munmap`.
-  The TLB test makes the user load a scratch page, unmaps it from the kernel
-  with a non-zero ASID, waits for the remote ack, frees the frame, and
-  verifies that the next user access faults rather than using a stale
-  translation.  The mmap test maps two zeroed pages, unmaps the first, checks
-  that the second is still accessible, and then faults on the first; the
-  kernel verifies the fault address and that frame accounting returns to the
-  baseline.
-- Limitations: one task per address space (no threads/shared mm refcounts),
-  a fixed 1 GiB user window, no demand paging, COW or `mprotect`, `mmap` VA
-  space is not reclaimed by `munmap`, and one shootdown per unmapped page.
-  User page-table frames are freed on exit; kernel page-table frames are not.
+  misaligned accesses) from SPP=0 kill only the faulting task, print the trap
+  frame, and let `finish_task_switch()` release its mm reference and kernel
+  stack.  The shared mm is destroyed only when the last thread exits, at
+  which point every user page, page-table frame, and root frame is freed.
+  Frame accounting returns exactly to the pre-test baseline.
+- The test runs the same embedded ELF in five modes: normal, deliberate
+  kernel-memory write, per-mm TLB shootdown, runtime `mmap`/`munmap`, and
+  shared-mm threads.  The TLB test makes the user load a scratch page, unmaps
+  it from the kernel with a non-zero ASID, waits for the remote ack, frees
+  the frame, and verifies that the next user access faults rather than using
+  a stale translation.  The mmap test maps eight zeroed pages, frees them,
+  reuses the same VA with fresh frames, frees that range, and then faults;
+  the kernel verifies the fault address and request count.  The thread test
+  runs two harts in one mm with concurrent `munmap`s, has the remote helper
+  fault after the main thread's shootdown, then lets a second helper exit
+  first and verifies the main thread can still use the shared mm.
+- Limitations: the 32-entry per-mm VA free-list can leak ranges when it
+  overflows (the physical frames are still freed), a fixed 1 GiB user window,
+  no demand paging, COW or `mprotect`, and no `fork`/wait ABI.  User
+  page-table frames are freed on exit; kernel page-table frames are not.
 
 ## Intrusive timer heap
 
@@ -358,7 +405,7 @@ Key points:
 `specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
 
 ```sh
-make tlc        # scheduler/turnstile, frame allocator, page table, per-mm shootdown
+make tlc        # scheduler/turnstile, frame allocator, page table, batched shootdown
 make race       # prove the critical race is reachable (expects a violation)
 make kani       # bounded proofs for the frame allocator, ASIDs and Sv39
 make heap-test  # host tests for the intrusive timer heap
@@ -390,11 +437,15 @@ TLC reports `144 distinct states` and `No error has been found`.
 `specs/PageTable.tla` checks the abstract mapping structure under
 map/unmap/protect interleavings (`NoAlias`, `WxorX`, `ValidAll`); TLC
 reports `14800 distinct states` and `No error has been found`.
-`specs/TlbShootdown.tla` checks the per-address-space shootdown protocol:
+`specs/TlbShootdown.tla` checks the batched, concurrent shootdown protocol:
 `FreedNotCached` (no CPU holds a translation for a freed page),
 `CachedImpliesActive` (a cached page always belongs to the mm currently
-loaded on that CPU), `MappedNotFreed`, and the `PendingDrains` liveness
-property under fairness (17096 total states, 2 MMs, 3 pages, 3 CPUs).
+loaded on that CPU), `MappedNotFreed`, `RequestSound` (an in-flight request
+only covers unmapped, not-yet-freed pages), and the `PendingDrains` liveness
+property under fairness (453922 distinct states, up to 2 MMs, 3 pages, 2
+CPUs, 2 in-flight requests, and 2-page batches).  The witness configs in
+`specs/TlbShootdownWitness.tla` independently prove that a two-page batch
+and two concurrent requests are reachable.
 
 `make kani` runs the bounded proofs in `verify/` against the exact kernel
 source: 5 frame-allocator harnesses (reserved frames never allocated,
@@ -421,9 +472,11 @@ PI property is actually exercised.
 Model boundaries: one turnstile, one-hop inheritance in the model (the
 kernel's bounded multi-hop chain walk is not modelled yet), CPU-affine tasks,
 a `MaxTickets` bound to keep the state space finite, set-based run/wait
-queues (FIFO within equal priority is encoded by ticket tie-breaks), one
-shootdown request at a time, a bounded `MaxOps`, and no weak-memory or
-assembly-level modelling (the latter is covered by the QEMU tests).
+queues (FIFO within equal priority is encoded by ticket tie-breaks),
+shootdown batches of at most two pages and at most two concurrent requests,
+a bounded `MaxOps`, and no weak-memory or assembly-level modelling (the
+latter is covered by the QEMU tests).  The model does not include the fixed
+eight-slot limit or the free-list capacity; those are implementation bounds.
 
 ## Layout
 
@@ -443,8 +496,8 @@ src/
   frames.rs       RAM layout, reservations, task stacks
   paging_core.rs  Sv39 PTE/walk/map/unmap/protect (arch independent)
   paging.rs       kernel address space, W^X, satp, TLB shootdown
-  mm.rs           per-process AddressSpace, ASIDs, switch/destroy, mmap
-  user.rs         ELF loader, syscalls, user-mode self-tests
+  mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, mmap
+  user.rs         ELF loader, syscalls (including clone), user-mode tests
   console.rs      16550 UART
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
@@ -453,7 +506,9 @@ verify/           Kani proofs for frame_alloc, asid_alloc and paging_core
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
   PageTable.tla   TLA+ model of the abstract Sv39 mapping
-  TlbShootdown.tla TLA+ model of the per-mm shootdown protocol
+  TlbShootdown.tla TLA+ model of batched concurrent shootdowns
+  TlbShootdownWitness.tla reachability witnesses for batching/concurrency
+  TlbShootdown*.cfg main, concurrency and batching configurations
   Canq.tla        TLA+ model of the scheduler + turnstile
   Canq.cfg        safety checks
   CanqLive.cfg    liveness checks
@@ -462,14 +517,15 @@ specs/
 
 ## Limitations and next steps
 
-- User processes are single-threaded: one task owns one address space.  There
-  are no threads, `clone`, shared-mm refcounts, or `fork`; next: a process
-  abstraction with reference-counted address spaces and a wait/exit ABI.
+- Threads share an address space through refcounted `AddressSpace` objects,
+  but there is no separate process abstraction, `fork`, or wait/exit-status
+  ABI.  `clone` starts a new user thread; there is no TLS setup, signal
+  handling, or per-thread exit status.
 - The user ABI is deliberately tiny (`write`, `exit`, `yield`, `getpid`,
-  `mmap`, `munmap`).  There is no `read`, no demand paging, no COW, no
-  `mprotect`, and no signal delivery; the image, stack and anonymous
-  mappings are fully resident.  `munmap` frees frames but does not reclaim
-  VA space yet.
+  `mmap`, `munmap`, `clone`).  There is no `read`, no demand paging, no COW,
+  no `mprotect`, and no signal delivery; the image, stack and anonymous
+  mappings are fully resident.  `munmap` reclaims VA through a fixed-size
+  free-list; a full table leaks the range (not the frames).
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the
   kernel remains identity-mapped in the low half.  A higher-half kernel or
   a larger user VA layout is future work.
@@ -483,10 +539,10 @@ specs/
 - Task stacks and user pages are freed on task exit, but kernel objects are
   still bump allocated and never freed; a slab/free-list allocator is future
   work.
-- TLB shootdown handles one request at a time and waits for every ack; there
-  is no batching, timeout, or concurrent request queue.  Per-mm active masks,
-  ASID recycling and the switch-out flush are implemented, but lazy TLB is
-  not.
+- TLB shootdown uses eight fixed request slots, batches of at most 64 pages,
+  and waits for every ack; there is no timeout or dynamic queue.  Per-mm
+  active masks, ASID recycling and the switch-out flush are implemented, but
+  lazy TLB is not.
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
 - Only a polled UART; next: PLIC external interrupts and block devices.

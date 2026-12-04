@@ -27,22 +27,96 @@ extern "C" {
 
 static ROOT: AtomicUsize = AtomicUsize::new(0);
 
-// TLB shootdown state.  One request at a time (SD_BUSY); the request is
-// published with a seqlock (SD_SEQ odd while being written) so an IPI
-// handler never observes a torn {gen, mask, va} snapshot.
-static SD_BUSY: AtomicBool = AtomicBool::new(false);
-static SD_SEQ: AtomicU64 = AtomicU64::new(0);
-static SD_GEN: AtomicU64 = AtomicU64::new(0);
-static SD_VA: AtomicUsize = AtomicUsize::new(0);
-static SD_ASID: AtomicUsize = AtomicUsize::new(0);
-static SD_MASK: AtomicUsize = AtomicUsize::new(0);
-static SD_PENDING: AtomicUsize = AtomicUsize::new(0);
-static SD_ACKED: [AtomicU64; MAX_CPUS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+/// A single shootdown request flushes at most this many pages.  `munmap`
+/// splits larger ranges into batches.
+pub const MAX_SHOOTDOWN_PAGES: usize = 64;
+
+/// Number of concurrent shootdown slots.  Multiple harts may have a request
+/// in flight at once; each slot is published with its own seqlock.
+const SHOOTDOWN_SLOTS: usize = 8;
+
+struct ShootdownSlot {
+    busy: AtomicBool,
+    seq: AtomicU64,
+    gen: AtomicU64,
+    start: AtomicUsize,
+    pages: AtomicUsize,
+    asid: AtomicUsize,
+    mask: AtomicUsize,
+    pending: AtomicUsize,
+    acked: [AtomicU64; MAX_CPUS],
+}
+
+impl ShootdownSlot {
+    const fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+            gen: AtomicU64::new(0),
+            start: AtomicUsize::new(0),
+            pages: AtomicUsize::new(0),
+            asid: AtomicUsize::new(0),
+            mask: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
+            acked: [const { AtomicU64::new(0) }; MAX_CPUS],
+        }
+    }
+}
+
+static SLOTS: [ShootdownSlot; SHOOTDOWN_SLOTS] = [const { ShootdownSlot::new() }; SHOOTDOWN_SLOTS];
+static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static MAX_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of shootdown requests issued (test/debug).
+pub fn shootdown_requests() -> usize {
+    REQUESTS.load(Ordering::Relaxed)
+}
+
+/// Highest number of requests that were in flight at the same time.
+pub fn max_concurrent_shootdowns() -> usize {
+    MAX_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Reset the high-water mark to the current number of in-flight requests.
+pub fn reset_max_concurrent_shootdowns() {
+    MAX_ACTIVE.store(ACTIVE.load(Ordering::Acquire), Ordering::Release);
+}
+
+fn note_request_start() {
+    let active = ACTIVE.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut max = MAX_ACTIVE.load(Ordering::Relaxed);
+    while active > max {
+        match MAX_ACTIVE.compare_exchange_weak(
+            max,
+            active,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(observed) => max = observed,
+        }
+    }
+}
+
+fn note_request_end() {
+    ACTIVE.fetch_sub(1, Ordering::Release);
+}
+
+fn claim_slot() -> &'static ShootdownSlot {
+    loop {
+        for slot in SLOTS.iter() {
+            if slot
+                .busy
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return slot;
+            }
+        }
+        core::hint::spin_loop();
+    }
+}
 
 pub(crate) struct KernelMem;
 
@@ -228,24 +302,20 @@ pub fn unmap_page(va: usize) -> Result<u64, PagingError> {
     Ok(old)
 }
 
-/// Invalidate `va` for `asid` on every hart in `mask`, including the
-/// initiator, and wait for all acknowledgements.
+/// Invalidate `pages` pages starting at `va` for `asid` on every hart in
+/// `mask`, including the initiator, and wait for all acknowledgements.
 ///
 /// ASID 0 means the kernel address space and flushes all ASIDs (including
 /// global mappings); a non-zero ASID only flushes that process's entries.
-pub(crate) fn shootdown(va: usize, asid: u16, mask: usize) {
+pub(crate) fn shootdown_range(va: usize, pages: usize, asid: u16, mask: usize) {
     assert!(va % PAGE_SIZE == 0);
+    assert!(pages > 0 && pages <= MAX_SHOOTDOWN_PAGES);
     assert!(irqs_enabled(), "shootdown requires IRQs enabled");
     let me = this_cpu().id as usize;
     assert!(mask & (1usize << me) != 0, "shootdown mask must include self");
 
-    while SD_BUSY
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-
+    let slot = claim_slot();
+    note_request_start();
     let pending = mask.count_ones() as usize;
 
     // Make the caller's PTE update visible before any hart is asked to
@@ -254,62 +324,92 @@ pub(crate) fn shootdown(va: usize, asid: u16, mask: usize) {
         asm!("fence rw, rw", options(nostack));
     }
 
-    // Publish the request atomically with respect to local preemption;
-    // remote handlers are still protected by the seqlock.
+    // Publish under the slot's seqlock.  IRQs are disabled only while the
+    // fields are written; remote readers spin on the odd sequence.
     let flags = irq_save();
-    let seq = SD_SEQ.load(Ordering::Relaxed);
-    SD_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed); // odd: writing
-    SD_VA.store(va, Ordering::Relaxed);
-    SD_ASID.store(asid as usize, Ordering::Relaxed);
-    SD_MASK.store(mask, Ordering::Relaxed);
-    SD_PENDING.store(pending, Ordering::Relaxed);
-    let gen = SD_GEN.load(Ordering::Relaxed).wrapping_add(1);
-    SD_GEN.store(gen, Ordering::Release);
-    SD_SEQ.store(seq.wrapping_add(2), Ordering::Release); // even: published
+    let seq = slot.seq.load(Ordering::Relaxed);
+    slot.seq.store(seq.wrapping_add(1), Ordering::Relaxed); // odd: writing
+    slot.start.store(va, Ordering::Relaxed);
+    slot.pages.store(pages, Ordering::Relaxed);
+    slot.asid.store(asid as usize, Ordering::Relaxed);
+    slot.mask.store(mask, Ordering::Relaxed);
+    slot.pending.store(pending, Ordering::Relaxed);
+    let gen = slot.gen.load(Ordering::Relaxed).wrapping_add(1);
+    slot.gen.store(gen, Ordering::Release);
+    slot.seq.store(seq.wrapping_add(2), Ordering::Release); // even: published
     irq_restore(flags);
+
+    REQUESTS.fetch_add(1, Ordering::Relaxed);
 
     let ipi_mask = mask & !(1usize << me);
     if ipi_mask != 0 {
         sbi::send_ipi(ipi_mask);
     }
 
-    // Local flush and self-ack (included in `pending`).
+    // Local range flush and self-ack (included in `pending`).  IRQs are
+    // disabled so a nested IPI handler on this hart cannot observe the same
+    // slot before `acked` is updated and acknowledge it twice.
+    let flags = irq_save();
     handle_shootdown_ipi();
+    irq_restore(flags);
 
-    while SD_PENDING.load(Ordering::Acquire) != 0 {
+    while slot.pending.load(Ordering::Acquire) != 0 {
         core::hint::spin_loop();
     }
-    SD_BUSY.store(false, Ordering::Release);
+    slot.busy.store(false, Ordering::Release);
+    note_request_end();
 }
 
-/// Called from the supervisor-software-interrupt (IPI) trap path.
+pub(crate) fn shootdown(va: usize, asid: u16, mask: usize) {
+    shootdown_range(va, 1, asid, mask);
+}
+
+fn flush_range(start: usize, pages: usize, asid: u16) {
+    let mut i = 0;
+    while i < pages {
+        flush_page_asid(start + i * PAGE_SIZE, asid);
+        i += 1;
+    }
+}
+
+/// Called from the supervisor-software-interrupt (IPI) trap path and by the
+/// initiator for its own self-ack.  Scans every slot, so one IPI can
+/// acknowledge multiple concurrent requests.
 pub fn handle_shootdown_ipi() {
     let me = this_cpu().id as usize;
-    loop {
-        let s1 = SD_SEQ.load(Ordering::Acquire);
-        if s1 & 1 != 0 {
-            continue; // writer in progress
+    for slot in SLOTS.iter() {
+        if !slot.busy.load(Ordering::Acquire) {
+            continue;
         }
-        let gen = SD_GEN.load(Ordering::Acquire);
-        if gen == 0 {
-            return;
+        loop {
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                continue; // writer in progress
+            }
+            let gen = slot.gen.load(Ordering::Acquire);
+            if gen == 0 {
+                break;
+            }
+            if slot.acked[me].load(Ordering::Relaxed) == gen {
+                break;
+            }
+            let mask = slot.mask.load(Ordering::Relaxed);
+            if (mask >> me) & 1 == 0 {
+                break; // this hart was not targeted by this request
+            }
+            let start = slot.start.load(Ordering::Relaxed);
+            let pages = slot.pages.load(Ordering::Relaxed);
+            let asid = slot.asid.load(Ordering::Relaxed) as u16;
+            if slot.seq.load(Ordering::Acquire) != s1 {
+                continue; // snapshot torn by a concurrent writer
+            }
+            debug_assert!(pages > 0 && pages <= MAX_SHOOTDOWN_PAGES);
+            flush_range(start, pages, asid);
+            slot.acked[me].store(gen, Ordering::Relaxed);
+            let old = slot.pending.fetch_sub(1, Ordering::Release);
+            assert!(old > 0, "shootdown pending underflow");
+            break;
         }
-        if SD_ACKED[me].load(Ordering::Relaxed) == gen {
-            return;
-        }
-        let mask = SD_MASK.load(Ordering::Relaxed);
-        if (mask >> me) & 1 == 0 {
-            return; // this hart was not targeted by this request
-        }
-        let va = SD_VA.load(Ordering::Relaxed);
-        let asid = SD_ASID.load(Ordering::Relaxed) as u16;
-        if SD_SEQ.load(Ordering::Acquire) != s1 {
-            continue; // snapshot torn by a new request
-        }
-        flush_page_asid(va, asid);
-        SD_ACKED[me].store(gen, Ordering::Relaxed);
-        SD_PENDING.fetch_sub(1, Ordering::Release);
-        return;
     }
 }
 

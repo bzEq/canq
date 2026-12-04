@@ -37,6 +37,33 @@ echo
 echo "== TLC: TLB shootdown =="
 "$java" "${common[@]}" -config specs/TlbShootdown.cfg specs/TlbShootdown.tla
 
+# Run a check whose invariant is expected to be violated; finding the
+# violation proves that the modelled feature is reachable.
+expect_violation() {
+    local cfg=$1 module=$2 invariant=$3
+    local log
+    log=$(mktemp)
+    if "$java" "${common[@]}" -config "$cfg" "$module" >"$log" 2>&1; then
+        echo "ERROR: $invariant was not reachable"
+        rm -f "$log"
+        exit 1
+    fi
+    if grep -q "Invariant $invariant is violated" "$log"; then
+        echo "OK: $invariant reachable (expected invariant violation)"
+    else
+        echo "ERROR: TLC failed for an unexpected reason:"
+        tail -20 "$log"
+        rm -f "$log"
+        exit 1
+    fi
+    rm -f "$log"
+}
+
+echo
+echo "== TLC: shootdown concurrency/batching witnesses =="
+expect_violation specs/TlbShootdownConcurrent.cfg specs/TlbShootdownWitness.tla NoConcurrent
+expect_violation specs/TlbShootdownBatch.cfg specs/TlbShootdownWitness.tla NoBatch
+
 echo
 echo "== TLC: race witness (must be reachable) =="
 log=$(mktemp)

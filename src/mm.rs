@@ -11,6 +11,7 @@
 //! process's active mask; on a switch in the hart is added.  TLB shootdown
 //! for a process therefore targets exactly the harts in that mask.
 
+use core::cell::Cell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::alloc;
@@ -39,6 +40,8 @@ pub const USER_MMAP_LIMIT: usize = USER_BASE + 0x3f00_0000;
 /// Bound one `mmap` call to 1 MiB so a bad length cannot exhaust frames in
 /// one syscall.
 pub const MAX_MMAP_PAGES: usize = 256;
+/// Fixed free-list capacity for reclaimed mmap VA ranges.
+const MAX_MMAP_EXTENTS: usize = 32;
 
 const _: () = assert!(USER_BASE == (USER_ROOT_INDEX << 30));
 const _: () = assert!(USER_LIMIT <= ((USER_ROOT_INDEX + 1) << 30));
@@ -51,6 +54,12 @@ pub enum MmapError {
     NoSpace,
     AddressInUse,
     NotMapped,
+}
+
+#[derive(Clone, Copy)]
+struct MmapExtent {
+    start: usize,
+    pages: usize,
 }
 
 const PROT_WRITE: usize = 1 << 1;
@@ -90,11 +99,18 @@ static MM_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 pub struct AddressSpace {
     root: usize,
     asid: u16,
+    /// Task references.  Threads sharing an mm each hold one; the last
+    /// release frees the root, user pages and ASID.
+    refs: AtomicUsize,
     pub entry: usize,
     pub stack_top: usize,
-    /// Next free VA for runtime `mmap`.  This is a bump allocator: `munmap`
-    /// frees frames but does not reclaim VA space yet.
+    /// Next never-used VA for runtime `mmap`; freed ranges are additionally
+    /// recorded in `mmap_free`.
     mmap_next: AtomicUsize,
+    /// Reclaimed mmap VA extents (first-fit).  Guarded by `MM_LOCK`; `Cell`
+    /// lets the shared `&self` mapping path update it without an `&mut`.
+    mmap_free: [Cell<MmapExtent>; MAX_MMAP_EXTENTS],
+    mmap_free_len: Cell<usize>,
     /// Harts that currently have this address space loaded (mm_cpumask).
     active: AtomicUsize,
 }
@@ -146,9 +162,13 @@ impl AddressSpace {
                 AddressSpace {
                     root,
                     asid,
+                    refs: AtomicUsize::new(1),
                     entry: 0,
                     stack_top: 0,
                     mmap_next: AtomicUsize::new(USER_MMAP_BASE),
+                    mmap_free: [const { Cell::new(MmapExtent { start: 0, pages: 0 }) };
+                        MAX_MMAP_EXTENTS],
+                    mmap_free_len: Cell::new(0),
                     active: AtomicUsize::new(0),
                 },
             );
@@ -163,6 +183,27 @@ impl AddressSpace {
 
     pub fn asid(&self) -> u16 {
         self.asid
+    }
+
+    /// Add a task reference.  Used by `clone` before handing the shared mm to
+    /// a new task.
+    pub fn retain(&self) {
+        let old = self.refs.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            old != 0 && old != usize::MAX,
+            "address space refcount overflow"
+        );
+    }
+
+    /// Drop a task reference.  Returns `true` when this was the last one; the
+    /// caller must then call `destroy` (after freeing its own resources) so
+    /// that the address-space struct is not used after the root is freed.
+    pub unsafe fn release(as_: *mut AddressSpace) -> bool {
+        assert!(!as_.is_null());
+        let as_ = unsafe { &*as_ };
+        let old = as_.refs.fetch_sub(1, Ordering::AcqRel);
+        assert!(old > 0, "address space refcount underflow");
+        old == 1
     }
 
     pub fn active_mask(&self) -> usize {
@@ -205,13 +246,80 @@ impl AddressSpace {
         Ok(old)
     }
 
-    /// Create `len` bytes of anonymous user memory at the next bump-allocated
-    /// VA.  The mapping is zeroed and RW NX, read-only NX, or RX according to
-    /// `prot`; W|X is rejected.
+    /// Take `pages` from the first fitting free extent.  Caller holds
+    /// `MM_LOCK`.
+    fn take_free_extent(&self, pages: usize) -> Option<usize> {
+        let len = self.mmap_free_len.get();
+        let mut i = 0;
+        while i < len {
+            let extent = self.mmap_free[i].get();
+            if extent.pages >= pages {
+                let start = extent.start;
+                if extent.pages == pages {
+                    let last = len - 1;
+                    if i != last {
+                        self.mmap_free[i].set(self.mmap_free[last].get());
+                    }
+                    self.mmap_free_len.set(last);
+                } else {
+                    self.mmap_free[i].set(MmapExtent {
+                        start: extent.start + pages * PAGE_SIZE,
+                        pages: extent.pages - pages,
+                    });
+                }
+                return Some(start);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Return a reclaimed mmap range, coalescing adjacent extents.  Caller
+    /// holds `MM_LOCK`.  If the fixed table is full the range is leaked; the
+    /// physical frames have already been freed.
+    fn return_extent(&self, start: usize, pages: usize) {
+        let mut start = start;
+        let mut pages = pages;
+        let mut len = self.mmap_free_len.get();
+        let mut i = 0;
+        while i < len {
+            let extent = self.mmap_free[i].get();
+            let extent_end = extent.start + extent.pages * PAGE_SIZE;
+            let end = start + pages * PAGE_SIZE;
+            if extent_end == start || end == extent.start {
+                if extent_end == start {
+                    start = extent.start;
+                }
+                pages += extent.pages;
+                len -= 1;
+                if i != len {
+                    self.mmap_free[i].set(self.mmap_free[len].get());
+                }
+                self.mmap_free_len.set(len);
+                i = 0; // rescan after coalescing
+                continue;
+            }
+            i += 1;
+        }
+        if len < MAX_MMAP_EXTENTS {
+            self.mmap_free[len].set(MmapExtent { start, pages });
+            self.mmap_free_len.set(len + 1);
+        }
+    }
+
+    /// Create `len` bytes of anonymous user memory.  A reclaimed extent from
+    /// `munmap` is reused first (first-fit); otherwise the bump cursor is
+    /// advanced.  The mapping is zeroed and RW NX, read-only NX, or RX
+    /// according to `prot`; W|X is rejected.
     ///
-    /// The mapping is not visible to U-mode until the syscall returns, so a
-    /// failure can be rolled back without a TLB shootdown.
+    /// Another thread of the same mm can observe PTEs as they are installed,
+    /// so a failed partial mapping is unmapped and shot down before its
+    /// frames are freed.  Must be called with IRQs enabled in task context.
     pub fn mmap(&self, len: usize, prot: usize) -> Result<usize, MmapError> {
+        assert!(
+            crate::cpu::irqs_enabled(),
+            "mmap requires IRQs enabled for rollback"
+        );
         let flags = prot_flags(prot)?;
         if len == 0 || len > MAX_MMAP_PAGES * PAGE_SIZE {
             return Err(MmapError::Invalid);
@@ -223,27 +331,49 @@ impl AddressSpace {
         // activation and munmap.  The lock is held across frame allocation;
         // mmap is not a latency-critical path.
         let _guard = MM_LOCK.lock();
-        let start = self.mmap_next.load(Ordering::Acquire);
-        let end = start.checked_add(size).ok_or(MmapError::NoSpace)?;
+
+        let from_free;
+        let start;
+        if let Some(free_start) = self.take_free_extent(pages) {
+            start = free_start;
+            from_free = true;
+        } else {
+            start = self.mmap_next.load(Ordering::Acquire);
+            from_free = false;
+        }
+
+        let end = match start.checked_add(size) {
+            Some(end) => end,
+            None => {
+                if from_free {
+                    self.return_extent(start, pages);
+                }
+                return Err(MmapError::NoSpace);
+            }
+        };
         if end > USER_MMAP_LIMIT {
+            if from_free {
+                self.return_extent(start, pages);
+            }
             return Err(MmapError::NoSpace);
         }
 
         let pt = PageTable::from_root(self.root);
         let mut mem = KernelMem;
         let mut mapped = 0;
+        let mut error = None;
         while mapped < pages {
             let va = start + mapped * PAGE_SIZE;
             if pt.translate(&mem, va).is_some() {
-                self.cleanup_mmap(start, mapped);
-                return Err(MmapError::AddressInUse);
+                error = Some(MmapError::AddressInUse);
+                break;
             }
 
             let frame = match frames::alloc_frame() {
                 Some(frame) => frame,
                 None => {
-                    self.cleanup_mmap(start, mapped);
-                    return Err(MmapError::NoSpace);
+                    error = Some(MmapError::NoSpace);
+                    break;
                 }
             };
             let pa = frame.address();
@@ -252,22 +382,36 @@ impl AddressSpace {
             }
             if pt.map(&mut mem, va, pa, flags).is_err() {
                 let _ = frames::free_frame(frame);
-                self.cleanup_mmap(start, mapped);
-                return Err(MmapError::NoSpace);
+                error = Some(MmapError::NoSpace);
+                break;
             }
             mapped += 1;
         }
 
-        self.mmap_next.store(end, Ordering::Release);
+        if let Some(error) = error {
+            drop(_guard);
+            if mapped != 0 {
+                self.rollback_mmap(start, mapped);
+            }
+            if from_free {
+                let _guard = MM_LOCK.lock();
+                self.return_extent(start, pages);
+            }
+            return Err(error);
+        }
+
+        if !from_free {
+            self.mmap_next.store(end, Ordering::Release);
+        }
         Ok(start)
     }
 
-    /// Remove `len` bytes previously returned by `mmap` and free their
-    /// frames.  The VA range is not reclaimed (the mmap cursor is a bump
-    /// allocator); only the physical memory is returned.
+    /// Remove `len` bytes previously returned by `mmap`, free their frames,
+    /// and return the VA range to the per-mm free-list for reuse.
     ///
-    /// Must be called with IRQs enabled in task context: each page uses the
-    /// per-mm TLB shootdown.
+    /// The range is split into `MAX_SHOOTDOWN_PAGES` batches; each batch is
+    /// unmapped under `MM_LOCK`, shot down once, and only then are its frames
+    /// freed.  Must be called with IRQs enabled in task context.
     pub fn munmap(&self, addr: usize, len: usize) -> Result<(), MmapError> {
         if len == 0 || len > USER_MMAP_LIMIT - USER_MMAP_BASE || addr % PAGE_SIZE != 0 {
             return Err(MmapError::Invalid);
@@ -280,44 +424,122 @@ impl AddressSpace {
             return Err(MmapError::Invalid);
         }
 
-        // Validate the whole range before freeing anything.
+        // Validate the whole range before freeing anything.  A concurrent
+        // double-munmap from another thread may still race after this check;
+        // the per-chunk unmap path handles NotMapped without panicking.
         let pt = PageTable::from_root(self.root);
-        let mem = KernelMem;
-        let mut i = 0;
-        while i < pages {
-            if pt.translate(&mem, addr + i * PAGE_SIZE).is_none() {
-                return Err(MmapError::NotMapped);
+        {
+            let mem = KernelMem;
+            let mut i = 0;
+            while i < pages {
+                if pt.translate(&mem, addr + i * PAGE_SIZE).is_none() {
+                    return Err(MmapError::NotMapped);
+                }
+                i += 1;
             }
-            i += 1;
         }
 
-        i = 0;
-        while i < pages {
-            let va = addr + i * PAGE_SIZE;
-            let old = self.unmap(va).map_err(|_| MmapError::NotMapped)?;
-            let frame = PhysFrame::from_address(pte_pa(old));
-            assert!(
-                frames::free_frame(frame).is_ok(),
-                "mmap frame double free: {:#x}",
-                frame.address()
-            );
-            i += 1;
+        let mut mem = KernelMem;
+        let mut done = 0;
+        while done < pages {
+            let n = core::cmp::min(paging::MAX_SHOOTDOWN_PAGES, pages - done);
+            let chunk_start = addr + done * PAGE_SIZE;
+            let mut old_ptes = [0u64; paging::MAX_SHOOTDOWN_PAGES];
+            let mut unmapped = 0;
+            let mask;
+            {
+                let _guard = MM_LOCK.lock();
+                let me = this_cpu().id as usize;
+                mask = self.active_mask() | (1usize << me);
+                let mut i = 0;
+                while i < n {
+                    let va = chunk_start + i * PAGE_SIZE;
+                    match pt.unmap(&mut mem, va) {
+                        Ok(old) => {
+                            old_ptes[i] = old;
+                            unmapped += 1;
+                            i += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            if unmapped != 0 {
+                paging::shootdown_range(chunk_start, unmapped, self.asid, mask);
+                let mut i = 0;
+                while i < unmapped {
+                    let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
+                    assert!(
+                        frames::free_frame(frame).is_ok(),
+                        "mmap frame double free: {:#x}",
+                        frame.address()
+                    );
+                    i += 1;
+                }
+            }
+            if unmapped != n {
+                // A concurrent munmap raced us.  The pages we did remove are
+                // already flushed and freed; leave the VA extent alone.
+                return Err(MmapError::NotMapped);
+            }
+            done += n;
+        }
+
+        {
+            let _guard = MM_LOCK.lock();
+            self.return_extent(addr, pages);
         }
         Ok(())
     }
 
-    /// Roll back a partially created mmap.  The caller holds `MM_LOCK` and
-    /// the range was never returned to U-mode, so no shootdown is needed.
-    fn cleanup_mmap(&self, start: usize, pages: usize) {
+    /// Roll back a partially installed mmap.  The range may have been visible
+    /// to other threads of the same mm, so remove the PTEs and shoot them down
+    /// before freeing the frames.
+    ///
+    /// Must be called with IRQs enabled and without `MM_LOCK`.
+    fn rollback_mmap(&self, start: usize, pages: usize) {
         let pt = PageTable::from_root(self.root);
         let mut mem = KernelMem;
-        let mut i = 0;
-        while i < pages {
-            if let Ok(old) = pt.unmap(&mut mem, start + i * PAGE_SIZE) {
-                let frame = PhysFrame::from_address(pte_pa(old));
-                let _ = frames::free_frame(frame);
+        let mut done = 0;
+        while done < pages {
+            let n = core::cmp::min(paging::MAX_SHOOTDOWN_PAGES, pages - done);
+            let chunk_start = start + done * PAGE_SIZE;
+            let mut old_ptes = [0u64; paging::MAX_SHOOTDOWN_PAGES];
+            let mut valid = 0u64;
+            let mask;
+            {
+                let _guard = MM_LOCK.lock();
+                let me = this_cpu().id as usize;
+                mask = self.active_mask() | (1usize << me);
+                let mut i = 0;
+                while i < n {
+                    let va = chunk_start + i * PAGE_SIZE;
+                    if let Ok(old) = pt.unmap(&mut mem, va) {
+                        old_ptes[i] = old;
+                        valid |= 1u64 << i;
+                    }
+                    i += 1;
+                }
             }
-            i += 1;
+            if valid != 0 {
+                // Flush the whole chunk: a concurrent munmap may have removed
+                // some entries, and flushing an absent VA is harmless.
+                paging::shootdown_range(chunk_start, n, self.asid, mask);
+                let mut i = 0;
+                while i < n {
+                    if valid & (1u64 << i) != 0 {
+                        let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
+                        assert!(
+                            frames::free_frame(frame).is_ok(),
+                            "mmap rollback double free: {:#x}",
+                            frame.address()
+                        );
+                    }
+                    i += 1;
+                }
+            }
+            done += n;
         }
     }
 
@@ -385,6 +607,7 @@ impl AddressSpace {
         free_asid(as_.asid);
         as_.root = 0;
         as_.asid = 0;
+        as_.refs.store(0, Ordering::Release);
     }
 }
 

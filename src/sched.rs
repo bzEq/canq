@@ -55,6 +55,11 @@ pub struct Task {
     pub kstack: *const u8,
     /// Per-process address space; null for kernel threads and idle.
     pub mm: *mut AddressSpace,
+    /// User-mode entry point, initial user sp and argument.  Zero for kernel
+    /// tasks; used by the `user_entry` trampoline.
+    pub user_entry: usize,
+    pub user_sp: usize,
+    pub user_arg: usize,
     pub rq_link: LinkedListLink,
     pub wait_link: LinkedListLink,
     /// Number of times this task blocked on a turnstile.
@@ -113,6 +118,9 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             name,
             kstack: core::ptr::null(),
             mm: core::ptr::null_mut(),
+            user_entry: 0,
+            user_sp: 0,
+            user_arg: 0,
             rq_link: LinkedListLink::new(),
             wait_link: LinkedListLink::new(),
             blocks: AtomicU32::new(0),
@@ -183,7 +191,48 @@ pub fn spawn_with_mm(
         (*t).mm = mm;
         (*t).sp = init_context(stack as usize + crate::frames::STACK_SIZE, entry, arg);
     }
+    unsafe { activate(t, cpu, prio) };
+    t
+}
 
+/// User entry context for a task that starts in U-mode.
+#[derive(Clone, Copy)]
+pub struct UserContext {
+    /// Kernel trampoline entered by `first_switch` (normally `user_entry`).
+    pub kentry: extern "C" fn(usize),
+    pub entry: usize,
+    pub sp: usize,
+    pub arg: usize,
+}
+
+/// Spawn a U-mode task.  Takes ownership of one `mm` reference; the caller
+/// must have acquired it for this task.  Used for both the initial process
+/// and `clone`d threads sharing the same address space.
+pub fn spawn_user_task(
+    cpu: usize,
+    name: &'static str,
+    prio: u8,
+    mm: *mut AddressSpace,
+    ctx: UserContext,
+) -> *mut Task {
+    assert!(prio > PRIO_IDLE && prio <= PRIO_MAX, "invalid task priority");
+    assert!(!mm.is_null(), "user task without address space");
+    let t = unsafe { alloc_task_struct(cpu, name, prio) };
+    let stack = crate::frames::alloc_stack();
+    unsafe {
+        (*t).kstack = stack;
+        (*t).mm = mm;
+        (*t).user_entry = ctx.entry;
+        (*t).user_sp = ctx.sp;
+        (*t).user_arg = ctx.arg;
+        (*t).sp = init_context(stack as usize + crate::frames::STACK_SIZE, ctx.kentry, 0);
+    }
+    unsafe { activate(t, cpu, prio) };
+    t
+}
+
+/// Make a fully initialized task visible to the scheduler.
+unsafe fn activate(t: *mut Task, cpu: usize, prio: u8) {
     let flags = irq_save();
     {
         let mut rq = CPUS[cpu].rq.lock_raw();
@@ -200,7 +249,6 @@ pub fn spawn_with_mm(
         sbi::send_ipi(1usize << cpu);
     }
     irq_restore(flags);
-    t
 }
 
 /// Must be called with IRQs disabled and the target rq lock held.
@@ -317,17 +365,21 @@ pub(crate) unsafe fn finish_task_switch(last: *mut Task) {
         // dead root and user pages is safe.
         (*last).reaped.store(true, Ordering::Relaxed);
         let mm = (*last).mm;
-        let had_mm = !mm.is_null();
-        if had_mm {
+        let last_ref = if !mm.is_null() {
             (*last).mm = core::ptr::null_mut();
-            crate::mm::AddressSpace::destroy(mm);
-        }
+            crate::mm::AddressSpace::release(mm)
+        } else {
+            false
+        };
+        // Free the kernel stack before the address space so that the test's
+        // "reaped" accounting sees both resources already returned.
         let kstack = (*last).kstack;
         if !kstack.is_null() {
             crate::frames::free_stack(kstack);
             (*last).kstack = core::ptr::null();
         }
-        if had_mm {
+        if last_ref {
+            crate::mm::AddressSpace::destroy(mm);
             crate::mm::note_reaped();
         }
     }

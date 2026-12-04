@@ -8,11 +8,11 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::console;
-use crate::cpu::MAX_CPUS;
+use crate::cpu::{CPUS, MAX_CPUS};
 use crate::frames;
 use crate::mm::{self, AddressSpace, MmapError};
 use crate::paging_core::{pte_pa, PagingError, PteFlags, PAGE_SIZE};
-use crate::sched::{self, current_task, task_exit, Task, PRIO_MED};
+use crate::sched::{self, current_task, task_exit, Task, UserContext, PRIO_MED};
 use crate::trap::{TrapFrame, SSTATUS_SPIE, SSTATUS_SUM};
 
 static USER_ELF: &[u8] = include_bytes!(env!("USER_ELF"));
@@ -21,6 +21,7 @@ const MODE_NORMAL: usize = 0;
 const MODE_FAULT: usize = 1;
 const MODE_TLB: usize = 2;
 const MODE_MMAP: usize = 3;
+const MODE_THREAD: usize = 4;
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -31,6 +32,7 @@ const SYS_GETPID: usize = 4;
 const SYS_TOUCHED: usize = 5;
 const SYS_MMAP: usize = 6;
 const SYS_MUNMAP: usize = 7;
+const SYS_CLONE: usize = 8;
 
 const EFAULT: isize = -14;
 const EINVAL: isize = -22;
@@ -236,6 +238,8 @@ pub fn load_image(elf: &[u8]) -> Result<*mut AddressSpace, &'static str> {
 
 // ---- syscalls and traps ---------------------------------------------------
 
+/// Spawn the first task of a newly loaded address space.  Takes ownership of
+/// the caller's `AddressSpace` reference.
 pub fn spawn_user_on(
     cpu: usize,
     name: &'static str,
@@ -243,25 +247,43 @@ pub fn spawn_user_on(
     mode: usize,
     prio: u8,
 ) -> *mut Task {
-    sched::spawn_with_mm(cpu, name, user_entry, mode, prio, as_)
+    let entry = unsafe { (*as_).entry };
+    let sp = unsafe { (*as_).stack_top };
+    sched::spawn_user_task(
+        cpu,
+        name,
+        prio,
+        as_,
+        UserContext {
+            kentry: user_entry,
+            entry,
+            sp,
+            arg: mode,
+        },
+    )
 }
 
-extern "C" fn user_entry(mode: usize) {
+extern "C" fn user_entry(_kernel_arg: usize) {
     let t = current_task();
-    let as_ = unsafe { (*t).mm };
-    assert!(!as_.is_null(), "user task without address space");
-    let as_ = unsafe { &*as_ };
+    let mm = unsafe { (*t).mm };
+    assert!(!mm.is_null(), "user task without address space");
+
+    // The per-task context is used for both the initial process and threads
+    // created by clone(); the AddressSpace itself only owns the page tables.
+    let entry = unsafe { (*t).user_entry };
+    let sp = unsafe { (*t).user_sp };
+    let arg = unsafe { (*t).user_arg };
 
     let mut frame = TrapFrame {
         regs: [0; 32],
-        sepc: as_.entry,
+        sepc: entry,
         // SPP = 0 (return to U), SPIE = 1 (enable interrupts in U).
         sstatus: SSTATUS_SPIE,
         scause: 0,
         stval: 0,
     };
-    frame.regs[2] = as_.stack_top;
-    frame.regs[10] = mode;
+    frame.regs[2] = sp;
+    frame.regs[10] = arg;
     unsafe { crate::trap::enter_user(&mut frame) }
 }
 
@@ -332,7 +354,12 @@ fn sys_mmap(len: usize, prot: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    match unsafe { (*as_).mmap(len, prot) } {
+    // mmap needs IRQs enabled so a failed partial mapping can be rolled back
+    // with a per-mm shootdown.  Trap entry cleared SIE.
+    crate::cpu::enable_irqs();
+    let result = unsafe { (*as_).mmap(len, prot) };
+    crate::cpu::disable_irqs();
+    match result {
         Ok(va) => {
             LAST_MMAP_VA.store(va, Ordering::Release);
             va as isize
@@ -358,6 +385,54 @@ fn sys_munmap(addr: usize, len: usize) -> isize {
     }
 }
 
+/// Create a thread sharing the caller's address space.
+///
+/// `entry` is the U-mode function, `stack` its initial sp, `arg` the value in
+/// a0, and `cpu` the target hart.  The parent gets the new task id; the child
+/// starts directly at `entry`.
+fn sys_clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
+    let t = current_task();
+    let as_ = unsafe { (*t).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    if cpu >= MAX_CPUS || !CPUS[cpu].online.load(Ordering::Acquire) {
+        return EINVAL;
+    }
+    if !stack.is_multiple_of(16) {
+        return EINVAL;
+    }
+
+    let as_ref = unsafe { &*as_ };
+    let entry_ok = as_ref
+        .translate(entry)
+        .is_some_and(|(_, f)| f.user() && f.executable());
+    let stack_ok = stack > mm::USER_BASE
+        && stack <= mm::USER_LIMIT
+        && as_ref
+            .translate(stack - 8)
+            .is_some_and(|(_, f)| f.user() && f.writable());
+    if !entry_ok || !stack_ok {
+        return EFAULT;
+    }
+
+    // The child owns a new reference; spawn_user_task takes it over.
+    as_ref.retain();
+    let child = sched::spawn_user_task(
+        cpu,
+        "user-thread",
+        PRIO_MED,
+        as_,
+        UserContext {
+            kentry: user_entry,
+            entry,
+            sp: stack,
+            arg,
+        },
+    );
+    unsafe { (*child).id as isize }
+}
+
 pub fn handle_ecall(frame: &mut TrapFrame) {
     debug_assert_eq!(frame.scause, 8);
     USER_ECALLS.fetch_add(1, Ordering::Relaxed);
@@ -365,6 +440,8 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
     let nr = frame.regs[17];
     let a0 = frame.regs[10];
     let a1 = frame.regs[11];
+    let a2 = frame.regs[12];
+    let a3 = frame.regs[13];
 
     let ret = match nr {
         SYS_WRITE => sys_write(a0, a1),
@@ -385,6 +462,7 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
         }
         SYS_MMAP => sys_mmap(a0, a1),
         SYS_MUNMAP => sys_munmap(a0, a1),
+        SYS_CLONE => sys_clone(a0, a1, a2, a3),
         _ => ENOSYS,
     };
 
@@ -411,15 +489,62 @@ fn wait_for_user(n: usize) {
     while USER_DONE.load(Ordering::Acquire) < n {
         sched::yield_now();
     }
-    // Wait until the next task has reaped the dead task's address space and
-    // kernel stack, so frame accounting is stable.
+    // Wait until the phase's address space (and therefore every task sharing
+    // it) has been reaped, so frame accounting is stable.
     while mm::reaped_count() < n {
         sched::yield_now();
     }
 }
 
+/// Force a partial `mmap` failure and check that the pages installed before
+/// the error are unmapped, shot down and freed.
+fn mmap_rollback_test() {
+    let before = frames::stats();
+    let as_ = load_image(USER_ELF).expect("user: load rollback image");
+    let blocker = frames::alloc_frame().expect("user: rollback blocker");
+    unsafe {
+        (*as_)
+            .map(
+                mm::USER_MMAP_BASE + PAGE_SIZE,
+                blocker.address(),
+                PteFlags::user_rw(),
+            )
+            .expect("user: map rollback blocker");
+    }
+
+    let requests_before = crate::paging::shootdown_requests();
+    let result = unsafe { (*as_).mmap(2 * PAGE_SIZE, 1 << 1) };
+    assert_eq!(
+        result,
+        Err(MmapError::AddressInUse),
+        "user: mmap rollback did not hit the blocking page"
+    );
+    assert!(
+        unsafe { (*as_).translate(mm::USER_MMAP_BASE) }.is_none(),
+        "user: failed mmap left its first page mapped"
+    );
+    assert!(
+        unsafe { (*as_).translate(mm::USER_MMAP_BASE + PAGE_SIZE) }.is_some(),
+        "user: failed mmap removed the blocking page"
+    );
+    let requests = crate::paging::shootdown_requests() - requests_before;
+    assert_eq!(
+        requests, 1,
+        "user: failed mmap did not shoot down its partial range"
+    );
+
+    unsafe { AddressSpace::destroy(as_) };
+    assert_eq!(
+        frames::stats(),
+        before,
+        "user: mmap rollback leaked frames"
+    );
+    crate::println!("[user] mmap rollback: partial mapping shot down and freed");
+}
+
 pub fn run_tests() {
     assert!(MAX_CPUS >= 3, "user tests need at least three harts");
+    mmap_rollback_test();
     let baseline = frames::stats();
     crate::println!(
         "[user] embedded user ELF: {} bytes; testing U-mode on CPUs 1 and 2",
@@ -474,10 +599,9 @@ pub fn run_tests() {
     let old = unsafe { (*as3).unmap(mm::USER_SCRATCH_VA) }.expect("user: unmap scratch");
     assert_eq!(pte_pa(old), scratch.address());
     frames::free_frame(scratch).expect("user: free scratch frame");
-    crate::println!(
-        "[paging] per-mm TLB shootdown ok (ASID {})",
-        unsafe { (*as3).asid() }
-    );
+    crate::println!("[paging] per-mm TLB shootdown ok (ASID {})", unsafe {
+        (*as3).asid()
+    });
 
     wait_for_user(3);
     assert_eq!(
@@ -493,9 +617,15 @@ pub fn run_tests() {
     crate::println!("[user] TLB test faulted only after the shootdown");
 
     // ---- runtime mmap/munmap ----
+    let requests_before = crate::paging::shootdown_requests();
     let as4 = load_image(USER_ELF).expect("user: load mmap image");
     spawn_user_on(2, "user-mmap", as4, MODE_MMAP, PRIO_MED);
     wait_for_user(4);
+    let mmap_requests = crate::paging::shootdown_requests() - requests_before;
+    assert!(
+        mmap_requests <= 2,
+        "user: 8+4 page munmap used {mmap_requests} shootdown requests"
+    );
     assert_eq!(
         USER_FAULTS.load(Ordering::Acquire),
         3,
@@ -512,7 +642,40 @@ pub fn run_tests() {
         "user: mmap test faulted at the wrong address"
     );
     crate::println!(
-        "[user] mmap/munmap test: mapped 2 pages, unmapped the first, faulted at {mmap_va:#x}"
+        "[user] mmap/munmap test: mapped 8 pages, reused 4 after munmap, faulted at {mmap_va:#x} ({mmap_requests} shootdown requests)"
+    );
+
+    // ---- shared address space / threads ----
+    let as5 = load_image(USER_ELF).expect("user: load thread image");
+    spawn_user_on(1, "user-thread", as5, MODE_THREAD, PRIO_MED);
+    wait_for_user(5);
+    assert_eq!(
+        USER_DONE.load(Ordering::Acquire),
+        7,
+        "user: thread test did not finish all three tasks"
+    );
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: thread test exited with a failure code"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        4,
+        "user: thread helper did not fault after the main thread's munmap"
+    );
+    let shared_va = LAST_MMAP_VA.load(Ordering::Acquire);
+    assert!(
+        shared_va >= mm::USER_MMAP_BASE,
+        "user: thread shared page is outside the mmap window"
+    );
+    assert_eq!(
+        LAST_FAULT_STVAL.load(Ordering::Acquire),
+        shared_va,
+        "user: thread helper faulted at the wrong address"
+    );
+    crate::println!(
+        "[user] thread test: shared mm survived a thread exit; concurrent munmap shot down the remote helper at {shared_va:#x}"
     );
 
     let after = frames::stats();
