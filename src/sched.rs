@@ -1,14 +1,20 @@
 //! Task and scheduler, modelled on Linux's `__schedule()` / `switch_to()`:
 //!
-//! * one runqueue per CPU, protected by a spinlock
+//! * one runqueue per CPU, protected by a spinlock; the runqueue picks the
+//!   highest *effective* priority task (FIFO within the same priority)
 //! * `switch_to()` saves only callee-saved state and switches stacks
 //! * `need_resched` is set by the timer/IPI and consumed by `schedule()`
 //! * a `TASK_DEAD` task is never enqueued; its stack is reaped later by
 //!   the task that switched away from it (`finish_task_switch`)
 //!
 //! Tasks are pinned to a CPU in this minimal version (no load balancing).
+//!
+//! Priority inheritance: `base_prio` is the static priority, `eprio` is the
+//! effective one.  A waiter donates its `eprio` to the turnstile owner; if
+//! the owner is itself blocked, `propagate_priority()` walks the turnstile
+//! chain through `waiting_on` (bounded, with cycle detection).
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, UnsafeRef};
 
@@ -16,15 +22,25 @@ use crate::alloc;
 use crate::asm::{first_switch, __switch_to};
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
 use crate::sbi;
+use crate::sync::Turnstile;
 
 pub const TASK_RUNNING: u8 = 0;
 pub const TASK_RUNNABLE: u8 = 1;
 pub const TASK_BLOCKED: u8 = 2;
 pub const TASK_DEAD: u8 = 3;
 
+/// Static priorities. Higher wins; idle is always runnable last.
+pub const PRIO_IDLE: u8 = 0;
+pub const PRIO_LOW: u8 = 8;
+pub const PRIO_MED: u8 = 16;
+pub const PRIO_HIGH: u8 = 24;
+pub const PRIO_MAX: u8 = 31;
+
 pub const STACK_SIZE: usize = 32 * 1024;
 /// ra + sp + s0..s11, see asm/switch.S.
 const CTX_FRAME_SIZE: usize = 112;
+/// Bound for turnstile-chain walks (also breaks deadlock cycles).
+const MAX_PI_CHAIN: usize = 8;
 
 #[repr(C)]
 pub struct Task {
@@ -42,6 +58,13 @@ pub struct Task {
     /// Number of times this task blocked on a turnstile.
     pub blocks: AtomicU32,
     pub reaped: AtomicBool,
+    /// Static priority, fixed at spawn time.
+    pub base_prio: u8,
+    /// Effective priority (base + inherited donations).
+    pub eprio: AtomicU8,
+    /// Turnstile this task is blocked on; null when not blocked.
+    /// Read lock-free by the PI chain walk.
+    pub waiting_on: AtomicPtr<Turnstile>,
 }
 
 const _: () = assert!(core::mem::offset_of!(Task, sp) == 0);
@@ -72,7 +95,7 @@ pub fn current_task() -> *mut Task {
     this_cpu().current.load(Ordering::Relaxed)
 }
 
-unsafe fn alloc_task_struct(cpu: usize, name: &'static str) -> *mut Task {
+unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Task {
     let p = alloc::alloc_bytes(
         core::mem::size_of::<Task>(),
         core::mem::align_of::<Task>(),
@@ -91,6 +114,9 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str) -> *mut Task {
             wait_link: LinkedListLink::new(),
             blocks: AtomicU32::new(0),
             reaped: AtomicBool::new(false),
+            base_prio: prio,
+            eprio: AtomicU8::new(prio),
+            waiting_on: AtomicPtr::new(core::ptr::null_mut()),
         },
     );
     p
@@ -116,7 +142,7 @@ unsafe fn init_context(stack_top: usize, entry: extern "C" fn(usize), arg: usize
 /// Create the idle context for a hart. Its kernel stack is the hart's
 /// boot stack; the saved sp is filled in the first time it switches away.
 pub fn create_idle(cpu: usize) -> *mut Task {
-    let t = unsafe { alloc_task_struct(cpu, "idle") };
+    let t = unsafe { alloc_task_struct(cpu, "idle", PRIO_IDLE) };
     unsafe {
         (*t).state.store(TASK_RUNNING, Ordering::Relaxed);
         let c = &CPUS[cpu];
@@ -131,8 +157,10 @@ pub fn spawn_on(
     name: &'static str,
     entry: extern "C" fn(usize),
     arg: usize,
+    prio: u8,
 ) -> *mut Task {
-    let t = unsafe { alloc_task_struct(cpu, name) };
+    assert!(prio > PRIO_IDLE && prio <= PRIO_MAX, "invalid task priority");
+    let t = unsafe { alloc_task_struct(cpu, name, prio) };
     let stack = alloc::alloc_bytes(STACK_SIZE, 16);
     unsafe {
         (*t).kstack = stack;
@@ -144,7 +172,14 @@ pub fn spawn_on(
         let mut rq = CPUS[cpu].rq.lock_raw();
         unsafe { enqueue_locked(&mut rq, t) };
     }
-    if cpu != this_cpu().id as usize {
+    if cpu == this_cpu().id as usize {
+        // A higher-priority local task should preempt the spawner at the
+        // next scheduling point.
+        let cur = current_task();
+        if !cur.is_null() && prio > unsafe { (*cur).eprio.load(Ordering::Relaxed) } {
+            this_cpu().need_resched.store(true, Ordering::Relaxed);
+        }
+    } else {
         sbi::send_ipi(1usize << cpu);
     }
     irq_restore(flags);
@@ -162,11 +197,46 @@ pub unsafe fn enqueue_locked(rq: &mut RunQueue, t: *mut Task) {
     rq.nr += 1;
 }
 
+/// Take the highest-eprio task from the runqueue, FIFO among equals.
+/// The queue is scanned twice (find + rebuild) because the effective
+/// priority can change while a task is queued (PI donation/restore).
 unsafe fn dequeue_locked(rq: &mut RunQueue) -> Option<*mut Task> {
-    let t = rq.tasks.pop_front().map(UnsafeRef::into_raw)?;
-    (*t).on_rq.store(false, Ordering::Relaxed);
+    if rq.tasks.is_empty() {
+        return None;
+    }
+
+    let mut best: *mut Task = core::ptr::null_mut();
+    let mut best_prio = 0u8;
+    for t in rq.tasks.iter() {
+        let p = t as *const Task as *mut Task;
+        let prio = (*p).eprio.load(Ordering::Relaxed);
+        if best.is_null() || prio > best_prio {
+            best = p;
+            best_prio = prio;
+        }
+    }
+    if best.is_null() {
+        return None;
+    }
+
+    // Rebuild the queue without the chosen task, preserving FIFO order.
+    let mut rest: LinkedList<RqAdapter> = LinkedList::new(RqAdapter::new());
+    let mut removed = false;
+    while let Some(t) = rq.tasks.pop_front() {
+        let p = UnsafeRef::into_raw(t);
+        if !removed && p == best {
+            removed = true;
+        } else {
+            rest.push_back(UnsafeRef::from_raw(p));
+        }
+    }
+    while let Some(t) = rest.pop_front() {
+        rq.tasks.push_back(t);
+    }
+
+    (*best).on_rq.store(false, Ordering::Relaxed);
     rq.nr -= 1;
-    Some(t)
+    Some(best)
 }
 
 /// Linux-style scheduler core. Must be called with IRQs disabled.
@@ -247,6 +317,7 @@ pub fn task_exit() -> ! {
     let _flags = irq_save();
     unsafe {
         let cur = current_task();
+        debug_assert!((*cur).waiting_on.load(Ordering::Relaxed).is_null());
         (*cur).state.store(TASK_DEAD, Ordering::Relaxed);
     }
     schedule();
@@ -273,8 +344,59 @@ pub unsafe fn wake_after_handoff(t: *mut Task) {
             enqueue_locked(&mut rq, t);
         }
     }
-    if cpu != this_cpu().id as usize {
+    if cpu == this_cpu().id as usize {
+        // The woken task may outrank whatever is running right now.
+        let cur = current_task();
+        if !cur.is_null() && (*t).eprio.load(Ordering::Relaxed) > (*cur).eprio.load(Ordering::Relaxed)
+        {
+            this_cpu().need_resched.store(true, Ordering::Release);
+        }
+    } else {
         sbi::send_ipi(1usize << cpu);
     }
 }
 
+/// Ask the CPU running `t` to reschedule. Harmless if `t` is blocked or
+/// already running; the IPI is only a latency optimisation.
+unsafe fn kick_task(t: *mut Task) {
+    let cpu = (*t).cpu as usize;
+    if cpu == this_cpu().id as usize {
+        return;
+    }
+    CPUS[cpu].need_resched.store(true, Ordering::Release);
+    sbi::send_ipi(1usize << cpu);
+}
+
+/// Raise `task` to at least `prio`, then follow its turnstile chain and
+/// donate to each blocked owner until a runnable task is reached.
+///
+/// Called with IRQs disabled while the caller holds a turnstile lock; the
+/// chain is read through atomics, so no other turnstile lock is taken.
+pub unsafe fn propagate_priority(mut task: *mut Task, prio: u8) {
+    let mut seen = [core::ptr::null_mut::<Task>(); MAX_PI_CHAIN];
+    let mut depth = 0;
+
+    while !task.is_null() && depth < MAX_PI_CHAIN {
+        if seen[..depth].contains(&task) {
+            // Turnstile chain cycle: the locks are already deadlocked.
+            break;
+        }
+        seen[depth] = task;
+        depth += 1;
+
+        let old = (*task).eprio.load(Ordering::Relaxed);
+        if prio <= old {
+            // Already at least this high; the chain got this donation
+            // (or a stronger one) when it was raised.
+            break;
+        }
+        (*task).eprio.store(prio, Ordering::Relaxed);
+        kick_task(task);
+
+        let ts = (*task).waiting_on.load(Ordering::Relaxed);
+        if ts.is_null() {
+            break;
+        }
+        task = (*ts).owner.load(Ordering::Relaxed);
+    }
+}

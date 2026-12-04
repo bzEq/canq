@@ -1,21 +1,23 @@
 //! Kernel synchronization.
 //!
 //! `IrqSpinLock` is the low-level primitive. `Mutex` is the Solaris-style
-//! turnstile mutex:
+//! turnstile mutex with priority inheritance:
 //!
-//! * a contended locker enqueues itself in the mutex's turnstile (FIFO)
-//! * the unlocker pops the first waiter and hands ownership directly to it
-//!   (no thundering herd, no lost wakeup)
-//! * the woken task re-checks `owner == current` and returns from lock()
+//! * a contended locker enqueues itself in the mutex's turnstile (FIFO
+//!   within a priority) and donates its effective priority to the owner
+//! * `unlock()` picks the highest-priority waiter and hands ownership
+//!   directly to it (no thundering herd, no lost wakeup)
+//! * the owner's effective priority is restored from its base priority
+//!   when it releases the last waiter
 //!
 //! Solaris allocates turnstiles from a hash table keyed by the object
-//! address; this minimal kernel embeds one turnstile per mutex. The
-//! owner pointer is also the hook where turnstile-chain priority
-//! inheritance will be added.
+//! address; this minimal kernel embeds one turnstile per mutex.  The owner
+//! pointer and `Task::waiting_on` implement the turnstile chain used by
+//! `sched::propagate_priority()`.
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use intrusive_collections::{LinkedList, UnsafeRef};
 
@@ -100,20 +102,21 @@ impl<T> DerefMut for IrqSpinLockGuard<'_, T> {
 }
 
 struct TurnstileInner {
-    owner: *mut Task,
     waiters: LinkedList<WaitAdapter>,
     blocked_total: u64,
 }
 
 pub struct Turnstile {
+    /// Lock-free readable by the PI chain walk; written under `inner`.
+    pub owner: AtomicPtr<Task>,
     inner: IrqSpinLock<TurnstileInner>,
 }
 
 impl Turnstile {
     pub const fn new() -> Self {
         Self {
+            owner: AtomicPtr::new(core::ptr::null_mut()),
             inner: IrqSpinLock::new(TurnstileInner {
-                owner: core::ptr::null_mut(),
                 waiters: LinkedList::new(WaitAdapter::new()),
                 blocked_total: 0,
             }),
@@ -133,6 +136,54 @@ pub struct MutexGuard<'a, T> {
     mutex: &'a Mutex<T>,
 }
 
+/// Pop the highest-eprio waiter, FIFO among equals, preserving the order
+/// of the remaining waiters.
+fn take_highest_waiter(list: &mut LinkedList<WaitAdapter>) -> Option<*mut Task> {
+    if list.is_empty() {
+        return None;
+    }
+
+    let mut best: *mut Task = core::ptr::null_mut();
+    let mut best_prio = 0u8;
+    for t in list.iter() {
+        let p = t as *const Task as *mut Task;
+        let prio = unsafe { (*p).eprio.load(Ordering::Relaxed) };
+        if best.is_null() || prio > best_prio {
+            best = p;
+            best_prio = prio;
+        }
+    }
+    if best.is_null() {
+        return None;
+    }
+
+    let mut rest: LinkedList<WaitAdapter> = LinkedList::new(WaitAdapter::new());
+    let mut removed = false;
+    while let Some(t) = list.pop_front() {
+        let p = UnsafeRef::into_raw(t);
+        if !removed && p == best {
+            removed = true;
+        } else {
+            unsafe { rest.push_back(UnsafeRef::from_raw(p)) };
+        }
+    }
+    while let Some(t) = rest.pop_front() {
+        list.push_back(t);
+    }
+    Some(best)
+}
+
+fn max_waiter_prio(list: &LinkedList<WaitAdapter>) -> u8 {
+    let mut max = 0u8;
+    for t in list.iter() {
+        let prio = t.eprio.load(Ordering::Relaxed);
+        if prio > max {
+            max = prio;
+        }
+    }
+    max
+}
+
 impl<T> Mutex<T> {
     pub const fn new(data: T) -> Self {
         Self {
@@ -149,18 +200,26 @@ impl<T> Mutex<T> {
         loop {
             let acquired = {
                 let mut t = self.turnstile.inner.lock_raw();
-                if t.owner.is_null() {
-                    t.owner = cur;
+                let owner = self.turnstile.owner.load(Ordering::Relaxed);
+                if owner.is_null() {
+                    self.turnstile.owner.store(cur, Ordering::Relaxed);
                     true
-                } else if woken && t.owner == cur {
+                } else if woken && owner == cur {
                     // Ownership was handed to us by unlock().
                     true
                 } else {
                     unsafe {
                         (*cur).state.store(TASK_BLOCKED, Ordering::Relaxed);
                         (*cur).blocks.fetch_add(1, Ordering::Relaxed);
+                        (*cur)
+                            .waiting_on
+                            .store(&self.turnstile as *const Turnstile as *mut Turnstile, Ordering::Relaxed);
                         t.blocked_total += 1;
                         t.waiters.push_back(UnsafeRef::from_raw(cur));
+                        // Priority inheritance: donate our effective
+                        // priority to the owner and up its chain.
+                        let prio = (*cur).eprio.load(Ordering::Relaxed);
+                        sched::propagate_priority(owner, prio);
                     }
                     false
                 }
@@ -185,14 +244,34 @@ impl<T> Mutex<T> {
 
         {
             let mut t = self.turnstile.inner.lock_raw();
-            debug_assert_eq!(t.owner, cur);
-            if let Some(w) = t.waiters.pop_front() {
-                let w = UnsafeRef::into_raw(w);
-                // Direct handoff: the woken task will observe owner == it.
-                t.owner = w;
+
+            debug_assert_eq!(
+                self.turnstile.owner.load(Ordering::Relaxed),
+                cur,
+                "unlock by a non-owner"
+            );
+
+            if let Some(w) = take_highest_waiter(&mut t.waiters) {
+                unsafe {
+                    (*w).waiting_on.store(core::ptr::null_mut(), Ordering::Relaxed);
+                }
+                self.turnstile.owner.store(w, Ordering::Relaxed);
                 wake = w;
             } else {
-                t.owner = core::ptr::null_mut();
+                self.turnstile
+                    .owner
+                    .store(core::ptr::null_mut(), Ordering::Relaxed);
+            }
+
+            // The old owner no longer inherits from this turnstile; the
+            // new owner inherits whatever waiters are left.
+            let remaining = max_waiter_prio(&t.waiters);
+            unsafe {
+                (*cur).eprio.store((*cur).base_prio, Ordering::Relaxed);
+                if !wake.is_null() {
+                    let base = (*wake).base_prio;
+                    (*wake).eprio.store(base.max(remaining), Ordering::Relaxed);
+                }
             }
         }
 
@@ -231,4 +310,3 @@ impl<T> Drop for MutexGuard<'_, T> {
         self.mutex.unlock();
     }
 }
-

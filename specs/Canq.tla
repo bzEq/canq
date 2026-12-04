@@ -1,31 +1,34 @@
------------------------------- MODULE Canq ------------------------------
-\* A TLA+ model of the Canq scheduler + Solaris-style turnstile mutex.
+------------------------------- MODULE Canq -------------------------------
+\* A TLA+ model of the Canq scheduler + Solaris-style turnstile mutex
+\* with priority inheritance.
 \*
 \* The model mirrors the Rust implementation:
 \*
 \*   Rust                               TLA+
 \*   ----                               ----
 \*   spawn_on()                         Spawn
-\*   schedule()                         Switch
-\*   Mutex::lock() slow path            LockEnqueue
+\*   schedule()                         Switch  (highest eprio, FIFO on ties)
+\*   Mutex::lock() slow path            LockEnqueue  (+ donation)
 \*   Mutex::lock() handoff acquire      LockAcquire
-\*   Mutex::unlock()                    Unlock
+\*   Mutex::unlock()                    Unlock  (highest waiter, restore)
 \*   task_exit()                        Done
-\*   Task.on_rq                         onrq
+\*   Task.on_rq                         p \in ready[c]
+\*   Task.base_prio                     Prio[p]
+\*   Task.eprio                         eprio[p]
 \*   turnstile owner                    owner
-\*   turnstile wait queue               q
+\*   turnstile wait queue               q (set; ticket breaks ties)
 \*   blocked-but-not-yet-scheduled      pc = S_BLOCKING
 \*   direct ownership handoff           woken
 \*
-\* The interesting race is a waiter that is still running (pc = S_BLOCKING,
-\* interrupts disabled, about to call schedule()) being handed the lock by
-\* an unlocker on another CPU.  The waiter is then both queued in the
-\* runqueue and still on its CPU; `onrq` makes enqueueing idempotent and
-\* `woken` makes the return from schedule() observe the handoff.
+\* Run/wait queues are modelled as sets (not sequences) to keep TLC's
+\* state space tractable.  FIFO within equal priority is modelled by the
+\* ticket tie-break in Pick/Best.
 \*
-\* v0 models CPU-affine tasks and does not model priority inheritance.
+\* v0 models one turnstile and CPU-affine tasks.  Multi-hop turnstile
+\* chains are implemented in the kernel (bounded walk) but not modelled
+\* here yet; OwnerInherits is the one-hop PI safety property.
 
-EXTENDS Naturals, Sequences, FiniteSets, TLC
+EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS Procs, NCpu, MaxTickets
 
@@ -34,6 +37,9 @@ ASSUME MaxTickets \in Nat /\ MaxTickets > 0
 
 CPU == 0 .. (NCpu - 1)
 home(p) == (p - 1) % NCpu
+
+\* Static priorities: task id doubles as its base priority.
+Prio == [p \in Procs |-> p]
 
 \* pc values
 S_INIT     == 0
@@ -49,33 +55,46 @@ IDLE       == 0
 VARIABLES
     pc,          \* [Procs -> 0..5]
     cur,         \* [CPU -> Procs \cup {IDLE}]
-    rq,          \* [CPU -> Seq(Procs)]
-    onrq,        \* [Procs -> BOOLEAN]
+    ready,       \* [CPU -> SUBSET Procs]
     owner,       \* Procs \cup {NO_OWNER}
-    q,           \* turnstile FIFO
-    inq,         \* [Procs -> BOOLEAN]  in turnstile queue
+    q,           \* SUBSET Procs: turnstile waiters
     woken,       \* [Procs -> BOOLEAN]  handoff pending
     in_cs,       \* [Procs -> BOOLEAN]  executing critical section
+    eprio,       \* [Procs -> Nat]      effective priority
     ticket,      \* [Procs -> Nat]      FIFO ticket
     nextTicket,
     granted,
     lastGrant
 
-vars == <<pc, cur, rq, onrq, owner, q, inq, woken, in_cs,
-          ticket, nextTicket, granted, lastGrant>>
+vars == <<pc, cur, ready, owner, q, woken, in_cs,
+          eprio, ticket, nextTicket, granted, lastGrant>>
 
-SeqToSet(s) == { s[i] : i \in 1 .. Len(s) }
+max2(a, b) == IF a >= b THEN a ELSE b
+
+onrq(p) == \E c \in CPU : p \in ready[c]
+is_cur(p) == \E c \in CPU : cur[c] = p
+inq(p) == p \in q
+
+\* Highest-eprio element, FIFO among equals.
+Best(s) ==
+    CHOOSE x \in s :
+        \A y \in s :
+            eprio[y] < eprio[x]
+            \/ (eprio[y] = eprio[x] /\ ticket[x] <= ticket[y])
+
+Pick(s) == IF s = {} THEN IDLE ELSE Best(s)
+
+MaxEprio(s) == IF s = {} THEN 0 ELSE eprio[Best(s)]
 
 Init ==
     /\ pc = [p \in Procs |-> S_INIT]
     /\ cur = [c \in CPU |-> IDLE]
-    /\ rq = [c \in CPU |-> <<>>]
-    /\ onrq = [p \in Procs |-> FALSE]
+    /\ ready = [c \in CPU |-> {}]
     /\ owner = NO_OWNER
-    /\ q = <<>>
-    /\ inq = [p \in Procs |-> FALSE]
+    /\ q = {}
     /\ woken = [p \in Procs |-> FALSE]
     /\ in_cs = [p \in Procs |-> FALSE]
+    /\ eprio = [p \in Procs |-> Prio[p]]
     /\ ticket = [p \in Procs |-> 0]
     /\ nextTicket = 1
     /\ granted = 0
@@ -85,94 +104,87 @@ Init ==
 Spawn(p) ==
     /\ pc[p] = S_INIT
     /\ pc' = [pc EXCEPT ![p] = S_READY]
-    /\ rq' = [rq EXCEPT ![home(p)] = Append(@, p)]
-    /\ onrq' = [onrq EXCEPT ![p] = TRUE]
-    /\ UNCHANGED <<cur, owner, q, inq, woken, in_cs,
-                    ticket, nextTicket, granted, lastGrant>>
+    /\ ready' = [ready EXCEPT ![home(p)] = @ \cup {p}]
+    /\ UNCHANGED <<cur, owner, q, woken, in_cs,
+                    eprio, ticket, nextTicket, granted, lastGrant>>
 
 \* ------------------------------------------------------------- schedule
-\* Pick the next task on a CPU.  A running task is put back at the tail
-\* (unless a waker already queued it); blocking/blocked/dead tasks are
-\* not enqueued.
 Switch(c) ==
     LET prev == cur[c]
         prevPc == IF prev = IDLE THEN S_INIT ELSE pc[prev]
-        enq == prevPc = S_RUNNING /\ ~onrq[prev]
-        q1 == IF prev = IDLE THEN rq[c]
-              ELSE IF enq THEN Append(rq[c], prev)
-              ELSE rq[c]
-        nxt == IF q1 = <<>> THEN IDLE ELSE Head(q1)
-        q2 == IF q1 = <<>> THEN q1 ELSE Tail(q1)
+        enq == prevPc = S_RUNNING
+        ready1 == [d \in CPU |->
+            IF d = c /\ enq /\ prev /= IDLE THEN ready[d] \cup {prev}
+            ELSE ready[d]]
+        nxt == Pick(ready1[c])
+        ready2 == [d \in CPU |->
+            IF d = c /\ nxt /= IDLE THEN ready1[d] \ {nxt}
+            ELSE ready1[d]]
     IN
     /\ prev = IDLE \/ prevPc \in {S_RUNNING, S_BLOCKING, S_BLOCKED, S_DEAD}
     /\ cur' = [cur EXCEPT ![c] = nxt]
-    /\ rq' = [rq EXCEPT ![c] = q2]
-    /\ onrq' = [p \in Procs |->
-          IF p = nxt THEN FALSE
-          ELSE IF p = prev /\ enq THEN TRUE
-          ELSE onrq[p]]
+    /\ ready' = ready2
     /\ pc' = [p \in Procs |->
           IF p = nxt THEN S_RUNNING
           ELSE IF p = prev /\ prevPc = S_RUNNING THEN S_READY
           ELSE IF p = prev /\ prevPc = S_BLOCKING THEN
-                 IF onrq[p] THEN S_READY ELSE S_BLOCKED
+                 IF \E d \in CPU : p \in ready1[d] THEN S_READY ELSE S_BLOCKED
           ELSE pc[p]]
-    /\ UNCHANGED <<owner, q, inq, woken, in_cs,
-                    ticket, nextTicket, granted, lastGrant>>
+    /\ UNCHANGED <<owner, q, woken, in_cs,
+                    eprio, ticket, nextTicket, granted, lastGrant>>
 
 \* ------------------------------------------------------ mutex slow path
-\* Contended lock: enqueue in the turnstile and mark ourselves as about
-\* to block.  We are still executing until the following Switch.
 LockEnqueue(p) ==
     /\ pc[p] = S_RUNNING
-    /\ ~onrq[p]
+    /\ ~onrq(p)
     /\ ~in_cs[p]
     /\ ~woken[p]
     /\ owner /= NO_OWNER
     /\ owner /= p
-    /\ ~inq[p]
+    /\ ~inq(p)
+    /\ nextTicket <= MaxTickets
     /\ pc' = [pc EXCEPT ![p] = S_BLOCKING]
-    /\ q' = Append(q, p)
-    /\ inq' = [inq EXCEPT ![p] = TRUE]
+    /\ q' = q \cup {p}
     /\ ticket' = [ticket EXCEPT ![p] = nextTicket]
-    /\ nextTicket <= MaxTickets   \* bound the model: finitely many contended lock attempts
     /\ nextTicket' = nextTicket + 1
-    /\ UNCHANGED <<cur, rq, onrq, owner, woken, in_cs,
-                    granted, lastGrant>>
+    /\ eprio' = [x \in Procs |->
+          IF x = owner THEN max2(eprio[x], eprio[p]) ELSE eprio[x]]
+    /\ UNCHANGED <<cur, ready, owner, woken, in_cs, granted, lastGrant>>
 
 \* --------------------------------------------------- mutex acquire path
-\* Either the mutex was free, or unlock() handed it to us.
 LockAcquire(p) ==
     /\ pc[p] = S_RUNNING
-    /\ ~onrq[p]
+    /\ ~onrq(p)
     /\ ~in_cs[p]
     /\ \/ owner = NO_OWNER
        \/ (owner = p /\ woken[p])
     /\ owner' = p
     /\ woken' = [woken EXCEPT ![p] = FALSE]
     /\ in_cs' = [in_cs EXCEPT ![p] = TRUE]
-    /\ UNCHANGED <<pc, cur, rq, onrq, q, inq,
-                    ticket, nextTicket, granted, lastGrant>>
+    /\ UNCHANGED <<pc, cur, ready, q,
+                    eprio, ticket, nextTicket, granted, lastGrant>>
 
 \* ---------------------------------------------------------------- unlock
-\* Leave the critical section; either release or hand off to the FIFO
-\* head.  The woken task is queued on its home CPU and flagged woken.
 Unlock(p) ==
     /\ owner = p
     /\ in_cs[p]
     /\ pc[p] = S_RUNNING
-    /\ LET noW == q = <<>>
-           w == IF noW THEN p ELSE Head(q)
+    /\ LET noW == q = {}
+           w == IF noW THEN p ELSE Best(q)
+           q2 == IF noW THEN q ELSE q \ {w}
        IN
        /\ in_cs' = [in_cs EXCEPT ![p] = FALSE]
        /\ owner' = IF noW THEN NO_OWNER ELSE w
-       /\ q' = IF noW THEN q ELSE Tail(q)
-       /\ inq' = [x \in Procs |-> IF ~noW /\ x = w THEN FALSE ELSE inq[x]]
+       /\ q' = q2
        /\ woken' = [x \in Procs |-> IF ~noW /\ x = w THEN TRUE ELSE woken[x]]
-       /\ rq' = [c \in CPU |-> IF ~noW /\ home(w) = c THEN Append(rq[c], w) ELSE rq[c]]
-       /\ onrq' = [x \in Procs |-> IF ~noW /\ x = w THEN TRUE ELSE onrq[x]]
-       /\ pc' = [x \in Procs |-> IF ~noW /\ x = w /\ pc[w] = S_BLOCKED
-                                   THEN S_READY ELSE pc[x]]
+       /\ ready' = [d \in CPU |->
+              IF ~noW /\ home(w) = d THEN ready[d] \cup {w} ELSE ready[d]]
+       /\ pc' = [x \in Procs |->
+              IF ~noW /\ x = w /\ pc[w] = S_BLOCKED THEN S_READY ELSE pc[x]]
+       /\ eprio' = [x \in Procs |->
+              IF x = p THEN Prio[p]
+              ELSE IF ~noW /\ x = w THEN max2(Prio[w], MaxEprio(q2))
+              ELSE eprio[x]]
        /\ granted' = IF noW THEN granted ELSE granted + 1
        /\ lastGrant' = IF noW THEN lastGrant ELSE ticket[w]
        /\ UNCHANGED <<cur, ticket, nextTicket>>
@@ -180,12 +192,12 @@ Unlock(p) ==
 \* ------------------------------------------------------------------ exit
 Done(p) ==
     /\ pc[p] = S_RUNNING
-    /\ ~onrq[p]
+    /\ ~onrq(p)
     /\ ~in_cs[p]
     /\ owner /= p
     /\ pc' = [pc EXCEPT ![p] = S_DEAD]
-    /\ UNCHANGED <<cur, rq, onrq, owner, q, inq, woken, in_cs,
-                    ticket, nextTicket, granted, lastGrant>>
+    /\ UNCHANGED <<cur, ready, owner, q, woken, in_cs,
+                    eprio, ticket, nextTicket, granted, lastGrant>>
 
 Next ==
     \/ \E p \in Procs :
@@ -202,13 +214,12 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ pc \in [Procs -> 0 .. 5]
     /\ cur \in [CPU -> Procs \cup {IDLE}]
-    /\ rq \in [CPU -> Seq(Procs)]
-    /\ onrq \in [Procs -> BOOLEAN]
+    /\ ready \in [CPU -> SUBSET Procs]
     /\ owner \in Procs \cup {NO_OWNER}
-    /\ q \in Seq(Procs)
-    /\ inq \in [Procs -> BOOLEAN]
+    /\ q \in SUBSET Procs
     /\ woken \in [Procs -> BOOLEAN]
     /\ in_cs \in [Procs -> BOOLEAN]
+    /\ eprio \in [Procs -> Nat]
     /\ ticket \in [Procs -> Nat]
     /\ nextTicket \in Nat
     /\ granted \in Nat
@@ -218,60 +229,48 @@ MutualExclusion ==
     \A p1, p2 \in Procs :
         p1 /= p2 => ~(in_cs[p1] /\ in_cs[p2])
 
-\* The owner is exactly the task executing the CS, or a task that has
-\* been handed ownership and has not yet returned from lock().
 OwnerConsistent ==
     \A p \in Procs :
         /\ in_cs[p] => owner = p
         /\ (owner = p /\ ~in_cs[p]) => woken[p]
 
 NoLostWaiter ==
-    q /= <<>> => owner /= NO_OWNER
+    q /= {} => owner /= NO_OWNER
 
 WokenNotQueued ==
-    \A p \in Procs : woken[p] => ~inq[p]
+    \A p \in Procs : woken[p] => ~inq(p)
 
-QueueMatchesInq ==
-    \A p \in Procs : inq[p] <=> p \in SeqToSet(q)
-
-QueueUnique ==
-    \A i, j \in 1 .. Len(q) : i /= j => q[i] /= q[j]
-
-OnRqConsistent ==
+OnRqState ==
     \A p \in Procs :
-        onrq[p] <=> \E c \in CPU : p \in SeqToSet(rq[c])
-
-RqUnique ==
-    \A p \in Procs :
-        \A c1, c2 \in CPU :
-            c1 /= c2 => ~(p \in SeqToSet(rq[c1]) /\ p \in SeqToSet(rq[c2]))
-    /\ \A c \in CPU :
-        \A i, j \in 1 .. Len(rq[c]) : i /= j => rq[c][i] /= rq[c][j]
-
-OnCpuState ==
-    \A p \in Procs :
-        /\ (pc[p] = S_RUNNING \/ pc[p] = S_BLOCKING)
-               => (\E c \in CPU : cur[c] = p)
-        /\ pc[p] = S_READY => ~(\E c \in CPU : cur[c] = p)
-
-BlockedState ==
-    \A p \in Procs :
-        /\ pc[p] = S_BLOCKED => (~onrq[p] /\ ~(\E c \in CPU : cur[c] = p))
-        /\ pc[p] = S_READY => onrq[p]
-        \* A TASK_DEAD task may still be cur until the next Switch.
-        /\ pc[p] = S_DEAD => ~onrq[p]
+        /\ pc[p] = S_READY => onrq(p)
+        /\ pc[p] = S_RUNNING => is_cur(p) /\ ~onrq(p)
+        /\ pc[p] = S_BLOCKING => is_cur(p)
+        /\ pc[p] = S_BLOCKED => ~onrq(p) /\ ~is_cur(p)
+        /\ pc[p] = S_DEAD => ~onrq(p)
 
 CsState ==
     \A p \in Procs :
         in_cs[p] => pc[p] \in {S_RUNNING, S_READY}
 
-\* Reachability witness: a waiter that is still running (about to call
-\* schedule) has already been handed ownership.  Used by CanqRace.cfg to
-\* prove that the interesting interleaving is reachable.
-RaceState == \E p \in Procs : woken[p] /\ pc[p] = S_BLOCKING
+\* ---- priority inheritance ----
 
-\* Direct handoff must serve waiters strictly in FIFO ticket order.
-Fifo == lastGrant = granted
+EprioAtLeastBase ==
+    \A p \in Procs : eprio[p] >= Prio[p]
+
+\* While p waits, the owner inherits at least p's effective priority.
+OwnerInherits ==
+    \A p \in Procs :
+        inq(p) /\ owner /= NO_OWNER => eprio[owner] >= eprio[p]
+
+\* After a handoff with no waiters left, the old owner is back at base.
+RestoredWhenIdle ==
+    \A p \in Procs :
+        /\ ~in_cs[p] /\ owner = p /\ q = {}
+        => eprio[p] = Prio[p]
+
+\* Reachability witness: a waiter that is still running (about to call
+\* schedule) has already been handed ownership.  Used by CanqRace.cfg.
+RaceState == \E p \in Procs : woken[p] /\ pc[p] = S_BLOCKING
 
 NoRace == ~RaceState
 

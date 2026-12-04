@@ -2,11 +2,12 @@
 //!
 //! Context switching follows Linux (`__schedule` / `context_switch` /
 //! `switch_to` / `finish_task_switch`); blocking synchronization follows
-//! Solaris turnstiles (FIFO wait queue + direct ownership handoff).
+//! Solaris turnstiles (FIFO/priority wait queue + direct ownership handoff
+//! + priority inheritance).
 //!
-//! v0 scope: kernel threads only, pinned per CPU, preemptive round-robin,
-//! per-CPU runqueues, turnstile mutex, timer + IPI wakeups. No user mode,
-//! no VM, no load balancing, no priority inheritance yet.
+//! v0 scope: kernel threads only, pinned per CPU, preemptive priority
+//! scheduling, per-CPU runqueues, turnstile mutex, timer + IPI wakeups.
+//! No user mode, no VM, no load balancing yet.
 
 #![no_std]
 #![no_main]
@@ -21,10 +22,12 @@ mod sched;
 mod sync;
 mod trap;
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use cpu::MAX_CPUS;
-use sched::{spawn_on, task_exit, yield_now};
+use sched::{
+    spawn_on, task_exit, yield_now, PRIO_HIGH, PRIO_LOW, PRIO_MED,
+};
 use sync::Mutex;
 
 const WORKERS_PER_CPU: usize = 2;
@@ -32,6 +35,11 @@ const WORKER_ROUNDS: usize = 300;
 const SPINNERS_PER_CPU: usize = 2;
 const SPIN_ITERS: usize = 200_000;
 const HOG_YIELDS: usize = 50;
+/// Below PRIO_LOW so the checker never starves test tasks.
+const PRIO_CHECKER: u8 = 4;
+
+const PI_L_WORK: usize = 500_000;
+const PI_M_WORK: usize = 20_000_000;
 
 const TOTAL_WORKERS: usize = MAX_CPUS * WORKERS_PER_CPU;
 const TOTAL_SPINNERS: usize = MAX_CPUS * SPINNERS_PER_CPU;
@@ -45,12 +53,26 @@ static WORKERS_DONE: AtomicUsize = AtomicUsize::new(0);
 static SPINNERS_DONE: AtomicUsize = AtomicUsize::new(0);
 static HOG_DONE: AtomicBool = AtomicBool::new(false);
 
+// Priority-inversion test state.
+static PI_MUTEX: Mutex<u64> = Mutex::new(0);
+static PI_H_TRYING: AtomicBool = AtomicBool::new(false);
+static PI_H_DONE: AtomicBool = AtomicBool::new(false);
+static PI_M_DONE: AtomicBool = AtomicBool::new(false);
+static PI_DONE: AtomicBool = AtomicBool::new(false);
+static PI_OK: AtomicBool = AtomicBool::new(false);
+static PI_L_EPRIO: AtomicU8 = AtomicU8::new(0);
+static PI_L_EPRIO_AFTER: AtomicU8 = AtomicU8::new(0);
+static PI_ORDER: AtomicU32 = AtomicU32::new(0);
+static PI_H_SEQ: AtomicU32 = AtomicU32::new(0);
+static PI_M_SEQ: AtomicU32 = AtomicU32::new(0);
+
 #[no_mangle]
 pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
     console::init();
     crate::println!();
     crate::println!("canq: RISC-V64 multicore kernel");
     crate::println!("canq: Linux-style context switch + Solaris-style turnstiles");
+    crate::println!("canq: priority inheritance enabled");
     crate::println!("canq: boot hart {hartid}, {MAX_CPUS} harts configured");
 
     assert!(hartid < MAX_CPUS, "hartid out of range");
@@ -95,12 +117,12 @@ pub extern "C" fn rust_secondary(hartid: usize) -> ! {
 fn spawn_tests() {
     // Grab the mutex early and hold it across yields, so the workers are
     // forced into the turnstile blocking path.
-    spawn_on(0, "hog", hog, 0);
+    spawn_on(0, "hog", hog, 0, PRIO_LOW);
 
     let mut id = 0;
     for cpu in 0..MAX_CPUS {
         for _ in 0..WORKERS_PER_CPU {
-            spawn_on(cpu, "worker", worker, id);
+            spawn_on(cpu, "worker", worker, id, PRIO_MED);
             id += 1;
         }
     }
@@ -108,11 +130,11 @@ fn spawn_tests() {
     // Spinners never yield: they prove timer preemption works.
     for cpu in 0..MAX_CPUS {
         for _ in 0..SPINNERS_PER_CPU {
-            spawn_on(cpu, "spinner", spinner, 0);
+            spawn_on(cpu, "spinner", spinner, 0, PRIO_MED);
         }
     }
 
-    spawn_on(0, "test-main", test_main, 0);
+    spawn_on(0, "test-main", test_main, 0, PRIO_CHECKER);
 }
 
 extern "C" fn worker(arg: usize) {
@@ -176,13 +198,114 @@ extern "C" fn test_main(_arg: usize) {
     let blocked = SHARED.blocked_count();
     crate::println!("[test] counter={value} expected={EXPECTED} turnstile_blocks={blocked}");
 
-    if value == EXPECTED && blocked > 0 {
+    // ---- priority-inversion scenario (all tasks pinned to CPU 0) ----
+    //
+    // L (low) holds PI_MUTEX. H (high) blocks on it, donating its
+    // priority to L. M (medium) then spins without touching the mutex.
+    // With PI, L keeps running and completes before M; without PI, M
+    // starves L and finishes first, so H is unblocked too late.
+    spawn_on(0, "pi-low", pi_low, 0, PRIO_LOW);
+    while !PI_DONE.load(Ordering::Acquire) {
+        yield_now();
+    }
+
+    let pi_eprio = PI_L_EPRIO.load(Ordering::Relaxed);
+    let h_seq = PI_H_SEQ.load(Ordering::Relaxed);
+    let m_seq = PI_M_SEQ.load(Ordering::Relaxed);
+    let pi_ok = PI_OK.load(Ordering::Relaxed);
+    let pi_eprio_after = PI_L_EPRIO_AFTER.load(Ordering::Relaxed);
+    crate::println!(
+        "[test] PI: eprio_before={pi_eprio} (want {PRIO_HIGH}), eprio_after={pi_eprio_after} (want {PRIO_LOW}), H_seq={h_seq}, M_seq={m_seq}"
+    );
+
+    if value == EXPECTED && blocked > 0 && pi_ok {
         crate::println!("ALL TESTS PASSED");
         exit_qemu(0);
     } else {
-        crate::println!("TEST FAILED");
+        crate::println!(
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok}"
+        );
         exit_qemu(1);
     }
+}
+
+/// Low-priority lock holder in the PI scenario.
+extern "C" fn pi_low(_arg: usize) {
+    let mut g = PI_MUTEX.lock();
+    *g += 1;
+
+    // Spawn the high-priority contender while we hold the mutex.
+    spawn_on(0, "pi-high", pi_high, 0, PRIO_HIGH);
+    yield_now(); // let H run, set PI_H_TRYING and block on PI_MUTEX
+
+    while !PI_H_TRYING.load(Ordering::Acquire) {
+        yield_now();
+    }
+
+    // Spawn the medium-priority CPU hog. With PI, L has inherited H's
+    // priority and keeps the CPU; without PI, M preempts L.
+    spawn_on(0, "pi-med", pi_med, 0, PRIO_MED);
+    yield_now();
+
+    // Critical-section work. It must finish before M does if PI works.
+    let mut x: u64 = 0x1234_5678_9ABC_DEF0;
+    for _ in 0..PI_L_WORK {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+    }
+    core::hint::black_box(x);
+
+    // Record the effective priority while still holding the mutex.
+    let eprio = unsafe { (*sched::current_task()).eprio.load(Ordering::Relaxed) };
+    PI_L_EPRIO.store(eprio, Ordering::Relaxed);
+
+    *g += 100;
+    drop(g); // unlock: hand off to H and restore L's priority
+
+    // The lock is released, so the inherited priority must be gone.
+    let eprio_after = unsafe { (*sched::current_task()).eprio.load(Ordering::Relaxed) };
+    PI_L_EPRIO_AFTER.store(eprio_after, Ordering::Relaxed);
+
+    while !(PI_H_DONE.load(Ordering::Acquire) && PI_M_DONE.load(Ordering::Acquire)) {
+        yield_now();
+    }
+
+    let eprio_after = PI_L_EPRIO_AFTER.load(Ordering::Relaxed);
+    let ok = eprio >= PRIO_HIGH
+        && eprio_after == PRIO_LOW
+        && PI_H_SEQ.load(Ordering::Relaxed) < PI_M_SEQ.load(Ordering::Relaxed);
+    PI_OK.store(ok, Ordering::Release);
+    PI_DONE.store(true, Ordering::Release);
+    task_exit();
+}
+
+/// High-priority waiter in the PI scenario.
+extern "C" fn pi_high(_arg: usize) {
+    PI_H_TRYING.store(true, Ordering::Release);
+    {
+        let mut g = PI_MUTEX.lock(); // blocks; donates PI_HIGH to L
+        *g += 1;
+        let seq = PI_ORDER.fetch_add(1, Ordering::Relaxed);
+        PI_H_SEQ.store(seq, Ordering::Relaxed);
+    }
+    PI_H_DONE.store(true, Ordering::Release);
+    task_exit();
+}
+
+/// Medium-priority CPU hog: deliberately never touches PI_MUTEX.
+extern "C" fn pi_med(_arg: usize) {
+    let mut x: u64 = 0xDEAD_BEEF_0BAD_F00D;
+    for _ in 0..PI_M_WORK {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+    }
+    core::hint::black_box(x);
+    let seq = PI_ORDER.fetch_add(1, Ordering::Relaxed);
+    PI_M_SEQ.store(seq, Ordering::Relaxed);
+    PI_M_DONE.store(true, Ordering::Release);
+    task_exit();
 }
 
 /// QEMU virt has the SiFive test finisher at 0x0010_0000.

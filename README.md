@@ -5,9 +5,9 @@ A minimal, runnable SMP RISC-V 64 kernel:
 - **Linux-style context switching**: `__schedule` / `context_switch` /
   `switch_to` / `finish_task_switch`, per-CPU runqueues, only callee-saved
   registers are saved, and the kernel stack is switched;
-- **Solaris-style turnstile synchronization**: a FIFO wait queue with direct
-  ownership handoff, so a waiter observes `owner == self` when `schedule()`
-  returns;
+- **Solaris-style turnstile synchronization**: a priority-ordered wait queue
+  with direct ownership handoff and priority inheritance, so a waiter observes
+  `owner == self` when `schedule()` returns;
 - **`intrusive-collections` building blocks**: both runqueues and turnstile
   wait queues are `LinkedList<UnsafeRef<Task>>` with the list links embedded
   in each task;
@@ -15,8 +15,8 @@ A minimal, runnable SMP RISC-V 64 kernel:
   the subtle "woken while still running" race.
 
 The current v0 scope: kernel threads only (no user mode or syscalls),
-CPU-pinned tasks, preemptive round-robin, four harts on QEMU `virt`, polled
-16550 UART, and timer + SBI IPI wakeups.
+CPU-pinned tasks, preemptive priority scheduling, four harts on QEMU `virt`,
+polled 16550 UART, and timer + SBI IPI wakeups.
 
 ## Quick start
 
@@ -38,10 +38,12 @@ Dependencies (already prepared under `tools/` in this workspace):
 ```
 canq: RISC-V64 multicore kernel
 canq: Linux-style context switch + Solaris-style turnstiles
+canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
+[test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
 ALL TESTS PASSED
 ```
 
@@ -54,9 +56,15 @@ The test (4 CPUs):
   into the turnstile blocking path;
 - 1 test-main that waits for every task and then checks the counter and the
   number of turnstile blocks;
+- a priority-inversion scenario on CPU 0: low-priority `pi-low` holds a
+  mutex, high-priority `pi-high` blocks on it (donating its priority), then
+  medium-priority `pi-med` spins without touching the mutex. With PI,
+  `pi-low` runs at 24, completes, and hands the lock to `pi-high` before
+  `pi-med` finishes; the test asserts the pre-unlock effective priority is
+  24, it drops back to 8 after unlock, and `H_seq < M_seq`;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed.
 
-Five consecutive release runs passed.
+Five consecutive release runs passed, including the PI assertions.
 
 ## Context switching (Linux style)
 
@@ -95,8 +103,10 @@ returning from the trap, mirroring Linux's preempt-at-IRQ-exit path.
 
 Each `Mutex<T>` embeds a `Turnstile`:
 
-- `owner`: the current holder;
-- `waiters`: the FIFO wait queue (an intrusive linked list);
+- `owner`: the current holder (an atomic pointer, readable lock-free by the
+  PI chain walk);
+- `waiters`: the wait queue (an intrusive linked list, priority-ordered on
+  wake; FIFO within equal priority);
 - `blocked_total`: a block counter used by the tests.
 
 `lock()` contention path:
@@ -105,7 +115,10 @@ Each `Mutex<T>` embeds a `Turnstile`:
 irq_save
 turnstile.lock_raw()
 if owner == null       -> owner = self; return
-else                   -> state = BLOCKED; waiters.push_back(self)
+else                   -> state = BLOCKED
+                          waiting_on = &turnstile
+                          waiters.push_back(self)
+                          propagate_priority(owner, self.eprio)
 drop turnstile lock
 schedule()             // enter the scheduler with IRQs disabled
 ```
@@ -115,9 +128,12 @@ schedule()             // enter the scheduler with IRQs disabled
 ```
 irq_save
 turnstile.lock_raw()
-w = waiters.pop_front()
-if w: owner = w; woken[w] = true; enqueue w on its CPU runqueue
+w = highest_priority_waiter()          // FIFO among equals
+if w: waiting_on[w] = null
+      owner = w; woken[w] = true; enqueue w on its CPU runqueue
 else: owner = null
+self.eprio = self.base_prio            // drop inherited priority
+if w: w.eprio = max(w.base_prio, max remaining waiter eprio)
 drop turnstile lock
 if w is on another CPU: SBI IPI
 irq_restore
@@ -125,19 +141,25 @@ irq_restore
 
 Key points:
 
+- **Priority inheritance**: a waiter donates its effective priority to the
+  owner. If the owner is itself blocked, `propagate_priority()` follows
+  `Task::waiting_on` up the turnstile chain (bounded to 8 hops with cycle
+  detection) and kicks the affected CPUs. The owner is restored to its base
+  priority when it releases the mutex, and the new owner inherits the
+  remaining waiters' maximum.
 - **No lost wakeups**: a waiter marks itself `BLOCKED` and enqueues while
-  holding the turnstile lock, and an unlocker can only pop it afterwards.
+  holding the turnstile lock, and an unlocker can only remove it afterwards.
   If the waiter has already been woken and queued by the time it calls
   `schedule()`, `on_rq` makes the enqueue idempotent and the scheduler may
   simply pick it and continue.
 - **Direct handoff**: after waking, the waiter re-checks `owner == self` and
-  returns from `lock()` without contending again. This is FIFO and avoids a
-  thundering herd.
+  returns from `lock()` without contending again. This avoids a thundering
+  herd and preserves FIFO within a priority level.
 - **Deliberate differences from Solaris** (see `src/sync.rs`): the turnstile
   is embedded in the mutex instead of living in a global hash table; wake-one
-  plus ownership handoff instead of wake-all; priority inheritance via
-  turnstile chains is not implemented yet (the `owner` pointer is the hook
-  where PI will be added).
+  plus ownership handoff instead of wake-all; priority restoration for nested
+  locks (a task holding several mutexes) is not tracked yet; the chain walk is
+  bounded rather than unbounded.
 
 ## TLA+ model checking
 
@@ -148,33 +170,40 @@ make tlc     # safety + liveness
 make race    # prove the critical race is reachable (expects a violation)
 ```
 
-Verified invariants (2 tasks, 2 CPUs, at most 3 contended enqueues):
+Verified invariants (3 tasks with priorities 1..3, 1 CPU, at most 2
+contended enqueues; the race config uses 2 tasks on 2 CPUs):
 
 - `MutualExclusion`: at most one task in the critical section at any time;
 - `OwnerConsistent`: the task in the critical section is the owner, and a
   pending handoff owner always has `woken` set;
 - `NoLostWaiter`: a non-empty turnstile queue implies an owner exists (there
   is never a waiter without someone able to wake it);
-- `QueueMatchesInq` / `QueueUnique`: the wait queue matches `inq` and has no
-  duplicates;
-- `OnRqConsistent` / `RqUnique`: `on_rq` exactly matches the per-CPU
-  runqueues, and a task never appears on two queues;
-- `OnCpuState` / `BlockedState`: running/blocked/ready/dead states agree with
-  the CPU and runqueue state;
-- `Fifo`: direct handoff strictly follows ticket FIFO order;
+- `WokenNotQueued` / `OnRqState` / `CsState`: handoff, runqueue, current-task
+  and critical-section states are mutually consistent;
+- `EprioAtLeastBase`: effective priority never drops below the static one;
+- `OwnerInherits`: while a task waits, the owner's effective priority is at
+  least the waiter's — the core anti-inversion guarantee;
+- `RestoredWhenIdle`: after a handoff with no waiters, the old owner is back
+  at its base priority;
 - liveness: under fairness, `blocked => eventually in the critical section`.
 
-TLC results: safety checks `371 distinct states`; liveness checks
-`742 total distinct states`; both report `No error has been found`.
-`specs/CanqRace.cfg` finds a state with
-`pc = <<S_BLOCKING, S_RUNNING>>, woken = <<TRUE, ...>>, onrq = <<TRUE, ...>>`,
-proving that the model covers the trickiest interleaving: a waiter that is
-still running on its CPU has already been handed the lock by an unlocker on
-another CPU.
+TLC results: safety and liveness both finish with `468 distinct states` and
+`No error has been found` (the set-based encoding keeps the PI model small).
+`specs/CanqRace.cfg` finds a state where a waiter has `woken = TRUE` while
+still `pc = S_BLOCKING` and queued on its runqueue, proving that the model
+covers the trickiest interleaving: a waiter that is still running on its CPU
+has already been handed the lock by an unlocker on another CPU.
 
-Model boundaries: CPU-affine tasks, no priority inheritance, a `MaxTickets`
-bound to keep the state space finite, and no weak-memory or assembly-level
-modelling (the latter is covered by the QEMU tests).
+A negative control was also run: removing the donation from `LockEnqueue`
+makes TLC report `Invariant OwnerInherits is violated`, confirming that the
+PI property is actually exercised.
+
+Model boundaries: one turnstile, one-hop inheritance in the model (the
+kernel's bounded multi-hop chain walk is not modelled yet), CPU-affine tasks,
+a `MaxTickets` bound to keep the state space finite, set-based run/wait
+queues (FIFO within equal priority is encoded by ticket tie-breaks), and no
+weak-memory or assembly-level modelling (the latter is covered by the QEMU
+tests).
 
 ## Layout
 
@@ -206,8 +235,8 @@ specs/
   stealing or push/pull balancing.
 - The bump allocator never frees task stacks; `finish_task_switch` is the
   place where reclamation will be added.
-- No priorities or PI yet; next: Solaris turnstile chains on top of
-  `Turnstile`.
+- PI chains use a bounded 8-hop walk; nested-lock priority restoration and
+  an unbounded Solaris-style chain are future work.
 - Only a polled UART; next: PLIC external interrupts and block devices.
 - The TLA+ model is a protocol-level abstraction; there is no mechanized
   refinement proof between the model and the Rust code.
