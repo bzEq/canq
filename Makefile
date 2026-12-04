@@ -23,7 +23,7 @@ tlc:
 kani:
 	cd verify && cargo kani
 
-# Loom/permutation models for refcount, shootdown slots and timer wakeups.
+# Loom/permutation models for refcount, shootdown, timer and turnstile.
 loom:
 	cd loom_models && cargo test --target x86_64-unknown-linux-gnu
 

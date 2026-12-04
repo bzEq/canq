@@ -9,10 +9,13 @@
 //!
 //! Tasks are pinned to a CPU in this minimal version (no load balancing).
 //!
-//! Priority inheritance: `base_prio` is the static priority, `eprio` is the
-//! effective one.  A waiter donates its `eprio` to the turnstile owner; if
-//! the owner is itself blocked, `propagate_priority()` walks the turnstile
-//! chain through `waiting_on` (bounded, with cycle detection).
+//! Priority inheritance: `base_prio` is the static priority, `pi` packs the
+//! effective one with a sequence number.  A waiter donates its `eprio` to the
+//! turnstile owner; if the owner is itself blocked, `propagate_priority()`
+//! walks the turnstile chain through `waiting_on` (bounded, with cycle
+//! detection).  `recompute_priority()` restores the maximum of the base
+//! priority and all turnstiles the task still owns, so nested-lock donations
+//! survive releasing an unrelated lock.
 
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
@@ -23,7 +26,7 @@ use crate::asm::{first_switch, __switch_to};
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
 use crate::mm::AddressSpace;
 use crate::sbi;
-use crate::sync::Turnstile;
+use crate::sync::{OwnerAdapter, Turnstile};
 use crate::trap::TrapFrame;
 
 pub const TASK_RUNNING: u8 = 0;
@@ -78,11 +81,45 @@ pub struct Task {
     pub reaped: AtomicBool,
     /// Static priority, fixed at spawn time.
     pub base_prio: u8,
-    /// Effective priority (base + inherited donations).
-    pub eprio: AtomicU8,
+    /// Effective priority in the low 8 bits and a PI sequence in the upper
+    /// 24 bits.  Packing both in one word lets a lowering update be a single
+    /// CAS against the sequence, so it cannot overwrite a concurrent
+    /// donation.
+    pub pi: AtomicU32,
+    /// Turnstiles currently owned by this task.  Only the owner mutates the
+    /// list, except that an unlocker links the turnstile into the blocked
+    /// handoff target before waking it.
+    pub owned: LinkedList<OwnerAdapter>,
     /// Turnstile this task is blocked on; null when not blocked.
     /// Read lock-free by the PI chain walk.
     pub waiting_on: AtomicPtr<Turnstile>,
+}
+
+impl Task {
+    #[inline]
+    pub fn eprio(&self) -> u8 {
+        (self.pi.load(Ordering::Relaxed) & 0xff) as u8
+    }
+
+    /// Raise the effective priority to at least `prio` and bump the PI
+    /// sequence.  Returns `(old, new)`; the sequence bump also records
+    /// structural changes such as a new lower-priority waiter, so a
+    /// concurrent recomputation retries.
+    fn raise_priority(&self, prio: u8) -> (u8, u8) {
+        loop {
+            let word = self.pi.load(Ordering::Acquire);
+            let old = (word & 0xff) as u8;
+            let new = old.max(prio);
+            let next = (word & !0xff).wrapping_add(1 << 8) | new as u32;
+            if self
+                .pi
+                .compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return (old, new);
+            }
+        }
+    }
 }
 
 const _: () = assert!(core::mem::offset_of!(Task, sp) == 0);
@@ -141,7 +178,8 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             blocks: AtomicU32::new(0),
             reaped: AtomicBool::new(false),
             base_prio: prio,
-            eprio: AtomicU8::new(prio),
+            pi: AtomicU32::new(prio as u32),
+            owned: LinkedList::new(OwnerAdapter::new()),
             waiting_on: AtomicPtr::new(core::ptr::null_mut()),
         },
     );
@@ -311,7 +349,7 @@ unsafe fn activate(t: *mut Task, cpu: usize, prio: u8) {
         // A higher-priority local task should preempt the spawner at the
         // next scheduling point.
         let cur = current_task();
-        if !cur.is_null() && prio > unsafe { (*cur).eprio.load(Ordering::Relaxed) } {
+        if !cur.is_null() && prio > unsafe { (*cur).eprio() } {
             this_cpu().need_resched.store(true, Ordering::Relaxed);
         }
     } else {
@@ -343,7 +381,7 @@ unsafe fn dequeue_locked(rq: &mut RunQueue) -> Option<*mut Task> {
     let mut best_prio = 0u8;
     for t in rq.tasks.iter() {
         let p = t as *const Task as *mut Task;
-        let prio = (*p).eprio.load(Ordering::Relaxed);
+        let prio = (*p).eprio();
         if best.is_null() || prio > best_prio {
             best = p;
             best_prio = prio;
@@ -482,6 +520,7 @@ pub fn task_exit_with_status(status: usize) -> ! {
     unsafe {
         let cur = current_task();
         debug_assert!((*cur).waiting_on.load(Ordering::Relaxed).is_null());
+        assert!((*cur).owned.is_empty(), "task exited while holding a turnstile");
         (*cur).exit_status.store(status, Ordering::Release);
         (*cur).state.store(TASK_DEAD, Ordering::Release);
     }
@@ -512,7 +551,7 @@ pub unsafe fn wake_after_handoff(t: *mut Task) {
     if cpu == this_cpu().id as usize {
         // The woken task may outrank whatever is running right now.
         let cur = current_task();
-        if !cur.is_null() && (*t).eprio.load(Ordering::Relaxed) > (*cur).eprio.load(Ordering::Relaxed)
+        if !cur.is_null() && (*t).eprio() > (*cur).eprio()
         {
             this_cpu().need_resched.store(true, Ordering::Release);
         }
@@ -537,7 +576,7 @@ unsafe fn kick_task(t: *mut Task) {
 ///
 /// Called with IRQs disabled while the caller holds a turnstile lock; the
 /// chain is read through atomics, so no other turnstile lock is taken.
-pub unsafe fn propagate_priority(mut task: *mut Task, prio: u8) {
+pub unsafe fn propagate_priority(mut task: *mut Task, mut prio: u8) {
     let mut seen = [core::ptr::null_mut::<Task>(); MAX_PI_CHAIN];
     let mut depth = 0;
 
@@ -549,19 +588,102 @@ pub unsafe fn propagate_priority(mut task: *mut Task, prio: u8) {
         seen[depth] = task;
         depth += 1;
 
-        let old = (*task).eprio.load(Ordering::Relaxed);
-        if prio <= old {
-            // Already at least this high; the chain got this donation
-            // (or a stronger one) when it was raised.
+        let (old, new) = (*task).raise_priority(prio);
+        if new == old {
+            // Already at least this high.  The chain was propagated when the
+            // task was raised or when it blocked on its current turnstile.
             break;
         }
-        (*task).eprio.store(prio, Ordering::Relaxed);
         kick_task(task);
 
         let ts = (*task).waiting_on.load(Ordering::Relaxed);
         if ts.is_null() {
             break;
         }
+        prio = new;
         task = (*ts).owner.load(Ordering::Relaxed);
     }
+}
+
+/// Recompute `task`'s effective priority from its base priority and all
+/// turnstiles it currently owns.
+///
+/// Called after a turnstile is released (or handed off), with IRQs disabled
+/// and no turnstile lock held.  The PI word's sequence makes the lowering
+/// CAS safe against a concurrent donation: a donation bumps the sequence or
+/// raises the priority first, so a stale lowering either fails its CAS or is
+/// immediately overwritten.
+pub unsafe fn recompute_priority(task: *mut Task) {
+    debug_assert!(!task.is_null());
+    debug_assert!(!irqs_enabled());
+
+    let mut tries = 0;
+    // A bounded retry leaves the priority high rather than risking a stale
+    // low value under a donation storm; high is always safe for correctness.
+    while tries < 8 {
+        tries += 1;
+        let before = (*task).pi.load(Ordering::Acquire);
+        let mut candidate = (*task).base_prio;
+        for ts in (*task).owned.iter() {
+            let waiter = ts.max_waiter_prio();
+            if waiter > candidate {
+                candidate = waiter;
+            }
+        }
+        if (*task).pi.load(Ordering::Acquire) != before {
+            continue;
+        }
+
+        let old = (before & 0xff) as u8;
+        if candidate > old {
+            // A donation should already have raised us; repair defensively
+            // without propagating a lower value.
+            let _ = (*task).raise_priority(candidate);
+            return;
+        }
+        if candidate == old {
+            return;
+        }
+        let next = (before & !0xff) | candidate as u32;
+        if (*task)
+            .pi
+            .compare_exchange(before, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Validate the turnstile ownership and effective-priority state of `task`.
+/// Test/debug: call when the relevant tasks are quiescent.
+pub unsafe fn check_pi(task: *mut Task) {
+    assert!(!task.is_null());
+    let flags = irq_save();
+    let task_ref = &*task;
+    let mut candidate = task_ref.base_prio;
+    let mut seen = [core::ptr::null_mut::<Turnstile>(); 32];
+
+    for (n, ts) in task_ref.owned.iter().enumerate() {
+        assert!(n < seen.len(), "too many held turnstiles");
+        let ptr = ts as *const Turnstile as *mut Turnstile;
+        assert!(!seen[..n].contains(&ptr), "duplicate held turnstile");
+        seen[n] = ptr;
+        assert_eq!(
+            ts.owner.load(Ordering::Relaxed),
+            task,
+            "held turnstile owner mismatch"
+        );
+        let waiter = ts.max_waiter_prio();
+        if waiter > candidate {
+            candidate = waiter;
+        }
+    }
+
+    assert_eq!(
+        task_ref.eprio(),
+        candidate,
+        "effective priority does not match held turnstiles"
+    );
+    irq_restore(flags);
 }

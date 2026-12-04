@@ -42,7 +42,7 @@ wakeups.
 ./run.sh      # build and run the kernel self-test on QEMU (exit code 0 = pass)
 ./check.sh    # kernel self-test + heap + Loom + TLC safety/liveness/witnesses
 make verify   # check.sh + Kani + ten repeated QEMU stress runs
-make loom     # Loom permutations for refcount, shootdown and timer handshakes
+make loom     # Loom permutations for refcount, shootdown, timer and turnstile
 ```
 
 Dependencies (already prepared under `tools/` in this workspace):
@@ -65,15 +65,17 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28058 allocated=4710 reserved=4710
+[frame] self-test ok: free=28056 allocated=4712 reserved=4712
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=27979 allocated=4789 reserved=4710
+[test] frames: free=27977 allocated=4791 reserved=4712
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
+[test] turnstile: nested release kept eprio=24, final eprio=8
+[test] turnstile: chain X=24->8, L=24->16
 [test] timer: short sleep woke first (seq 1 < 2)
 [test] timer: 8 concurrent sleepers woke, queue empty
 [test] timer: early expiry ignored, duplicate expiry woke once
@@ -82,7 +84,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 27576 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 27704 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -110,7 +112,7 @@ canq: hart 1 start -> 0
 [user] syscall fuzz: 10000 seeded operations
 [user] syscall fuzz: mappings cleaned
 [user] syscall fuzz: 10k operations, parent and four children reaped
-[user] all user-mode tests passed; frames free=27978 allocated=4790 reserved=4710
+[user] all user-mode tests passed; frames free=27976 allocated=4792 reserved=4712
 ALL TESTS PASSED
 ```
 
@@ -129,6 +131,14 @@ The test (4 CPUs):
   `pi-low` runs at 24, completes, and hands the lock to `pi-high` before
   `pi-med` finishes; the test asserts the pre-unlock effective priority is
   24, it drops back to 8 after unlock, and `H_seq < M_seq`;
+- a nested-lock restoration scenario on CPU 0: low-priority `nest-low`
+  holds two mutexes, medium `nest-med` waits on the second and high
+  `nest-high` waits on the first.  Releasing only the second lock must keep
+  the effective priority at 24; releasing the first then drops it to 8;
+- a two-hop donation chain: `chain-h` waits on A held by `chain-l`, while
+  `chain-l` waits on B held by `chain-x`; the donation must reach X (24),
+  then X restores to 8 after releasing B and L restores to 16 after
+  releasing A;
 - two timer workers sleep 20 ms and 100 ms; the shorter sleep must wake first
   and the timer queue must drain to empty;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
@@ -430,14 +440,22 @@ Each `Mutex<T>` embeds a `Turnstile`:
   PI chain walk);
 - `waiters`: the wait queue (an intrusive linked list, priority-ordered on
   wake; FIFO within equal priority);
+- `owner_link`: links the turnstile into the owner's `Task::owned` list, so
+  priority restoration can consider every lock the task still holds;
 - `blocked_total`: a block counter used by the tests.
+
+`Task::pi` packs the effective priority in the low 8 bits and a PI sequence
+in the upper 24 bits.  Raising a priority is one CAS; lowering it is a CAS
+that also matches the sequence, so a concurrent donation either invalidates
+the CAS or immediately overwrites the lowered value.
 
 `lock()` contention path:
 
 ```
 irq_save
 turnstile.lock_raw()
-if owner == null       -> owner = self; return
+if owner == null       -> owner = self; link into Task::owned; return
+if owner == self       -> panic("recursive turnstile lock")
 else                   -> state = BLOCKED
                           waiting_on = &turnstile
                           waiters.push_back(self)
@@ -451,14 +469,15 @@ schedule()             // enter the scheduler with IRQs disabled
 ```
 irq_save
 turnstile.lock_raw()
+unlink self from Task::owned
 w = highest_priority_waiter()          // FIFO among equals
 if w: waiting_on[w] = null
-      owner = w; woken[w] = true; enqueue w on its CPU runqueue
+      owner = w; link turnstile into w.owned
 else: owner = null
-self.eprio = self.base_prio            // drop inherited priority
-if w: w.eprio = max(w.base_prio, max remaining waiter eprio)
 drop turnstile lock
-if w is on another CPU: SBI IPI
+recompute_priority(self)               // all remaining held locks
+if w: recompute_priority(w)
+      wake w on its CPU runqueue (or SBI IPI)
 irq_restore
 ```
 
@@ -467,9 +486,13 @@ Key points:
 - **Priority inheritance**: a waiter donates its effective priority to the
   owner. If the owner is itself blocked, `propagate_priority()` follows
   `Task::waiting_on` up the turnstile chain (bounded to 8 hops with cycle
-  detection) and kicks the affected CPUs. The owner is restored to its base
-  priority when it releases the mutex, and the new owner inherits the
-  remaining waiters' maximum.
+  detection) and kicks the affected CPUs.
+- **Nested-lock restoration**: `recompute_priority()` takes the maximum of
+  the task's base priority and the waiter priority of every turnstile it
+  still owns.  Releasing one of several contended mutexes therefore does not
+  drop a donation that belongs to another held mutex; releasing the last one
+  restores the base priority.  The handoff target is recomputed the same way
+  before it is woken.
 - **No lost wakeups**: a waiter marks itself `BLOCKED` and enqueues while
   holding the turnstile lock, and an unlocker can only remove it afterwards.
   If the waiter has already been woken and queued by the time it calls
@@ -480,9 +503,9 @@ Key points:
   herd and preserves FIFO within a priority level.
 - **Deliberate differences from Solaris** (see `src/sync.rs`): the turnstile
   is embedded in the mutex instead of living in a global hash table; wake-one
-  plus ownership handoff instead of wake-all; priority restoration for nested
-  locks (a task holding several mutexes) is not tracked yet; the chain walk is
-  bounded rather than unbounded.
+  plus ownership handoff instead of wake-all; the chain walk is bounded
+  rather than unbounded.  The per-task held-lock list makes nested
+  restoration possible without a global turnstile hash.
 
 ## TLA+ model checking
 
@@ -492,7 +515,7 @@ Key points:
 make tlc        # scheduler, allocators, paging, timer, fork, address-space copy
 make race       # prove the critical race is reachable (expects a violation)
 make kani       # frame/ASID/Sv39, refcount and copy_leaf proofs
-make loom       # refcount, shootdown slot and timer handshake permutations
+make loom       # refcount, shootdown, timer and turnstile permutations
 make verify     # check.sh + Kani + ten repeated QEMU stress runs
 make heap-test  # host tests for the intrusive timer heap
 make heap-build # no_std build of the heap for riscv64gc-unknown-none-elf
@@ -599,15 +622,19 @@ paths are backed by five layers:
 - **Kani on real code**: `RefCount`, `PageTable::copy_leaf` and the existing
   frame/ASID/Sv39 cores.  Bounds are explicit in each harness.
 - **Loom/permutation models**: `loom_models/` mirrors the refcount last-release
-  handshake, the shootdown slot seqlock/generation/ack protocol, and the timer
-  insert/expire critical section.  The models explore preemptions, duplicate
-  acknowledgements, early expiry and the lost-wakeup interleaving.
+  handshake, the shootdown slot seqlock/generation/ack protocol, the timer
+  insert/expire critical section, and turnstile direct handoff with
+  priority-ordered waiters.  The models explore preemptions, duplicate
+  acknowledgements, early expiry, lost wakeups and mutual exclusion.
 - **Runtime invariants**: `sched::check_children` validates parent links and
   duplicate child slots after fork/wait; the timer asserts that a sleep can
   only return unblocked and that a deadline never fires for a dead task; the
   refcount asserts underflow/overflow; every shootdown verifies its final
   pending count and per-hart generation, and `check_idle_slots` validates all
-  eight slots after stress.
+  eight slots after stress.  `sched::check_pi` verifies that each held
+  turnstile still points at the task and that its effective priority equals
+  the maximum of its base priority and all held waiter priorities; task exit
+  panics if a turnstile is still held.
 - **Fork-copy equivalence and fault injection**: with test verification
   enabled, `AddressSpace::fork_copy` walks both page tables and checks every
   mapping's flags, contents, fresh physical frame and leaf count.  An
@@ -623,7 +650,8 @@ paths are backed by five layers:
 
 `make verify` runs `check.sh` (QEMU, heap, Loom, TLC), Kani, and ten further
 QEMU boots.  The kernel self-test also performs 32 randomized
-copy/verify/isolation rounds and eight concurrent timer sleepers.
+copy/verify/isolation rounds, eight concurrent timer sleepers, nested-lock
+priority restoration and a two-hop H -> A -> B donation chain.
 
 `make verify` is the single gate.  It is bounded/evidence-based verification,
 not a proof of the full Rust implementation.

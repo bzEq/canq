@@ -80,6 +80,31 @@ static PI_ORDER: AtomicU32 = AtomicU32::new(0);
 static PI_H_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI_M_SEQ: AtomicU32 = AtomicU32::new(0);
 
+// Nested-turnstile priority-restoration test state.
+static NEST_A: Mutex<u64> = Mutex::new(0);
+static NEST_B: Mutex<u64> = Mutex::new(0);
+static NEST_MARK: AtomicU32 = AtomicU32::new(0);
+static NEST_AFTER_B: AtomicU8 = AtomicU8::new(0);
+static NEST_AFTER_A: AtomicU8 = AtomicU8::new(0);
+static NEST_DONE: AtomicBool = AtomicBool::new(false);
+
+const NEST_M_BLOCKED: u32 = 1 << 0;
+const NEST_H_BLOCKED: u32 = 1 << 1;
+const NEST_M_DONE: u32 = 1 << 2;
+const NEST_H_DONE: u32 = 1 << 3;
+
+// Multi-hop turnstile chain test state: H -> A (L) -> B (X).
+static CHAIN_A: Mutex<u64> = Mutex::new(0);
+static CHAIN_B: Mutex<u64> = Mutex::new(0);
+static CHAIN_MARK: AtomicU32 = AtomicU32::new(0);
+static CHAIN_X_BEFORE: AtomicU8 = AtomicU8::new(0);
+static CHAIN_X_AFTER: AtomicU8 = AtomicU8::new(0);
+static CHAIN_L_BEFORE: AtomicU8 = AtomicU8::new(0);
+static CHAIN_L_AFTER: AtomicU8 = AtomicU8::new(0);
+static CHAIN_DONE: AtomicBool = AtomicBool::new(false);
+const CHAIN_L_DONE: u32 = 1 << 0;
+const CHAIN_H_DONE: u32 = 1 << 1;
+
 // Timer sleep ordering test state.
 static SLEEP_DONE: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -353,6 +378,12 @@ extern "C" fn test_main(_arg: usize) {
         "[test] PI: eprio_before={pi_eprio} (want {PRIO_HIGH}), eprio_after={pi_eprio_after} (want {PRIO_LOW}), H_seq={h_seq}, M_seq={m_seq}"
     );
 
+    // ---- nested turnstiles: releasing one lock must not drop priority ----
+    turnstile_nested_test();
+
+    // ---- multi-hop donation: H -> A(L) -> B(X) ----
+    turnstile_chain_test();
+
     // ---- timer queue: shorter sleep wakes first ----
     SLEEP_DONE.store(0, Ordering::Relaxed);
     SLEEP_SEQ.store(0, Ordering::Relaxed);
@@ -423,6 +454,205 @@ extern "C" fn test_main(_arg: usize) {
     }
 }
 
+/// Low-priority lock holder in the nested-turnstile test.
+extern "C" fn nest_low(_arg: usize) {
+    let a = NEST_A.lock();
+    let b = NEST_B.lock();
+
+    // M blocks on B (donating PRIO_MED) while L still holds A.
+    spawn_on(0, "nest-m", nest_med, 0, PRIO_MED);
+    yield_now();
+    while unsafe { (*sched::current_task()).eprio() } < PRIO_MED {
+        yield_now();
+    }
+
+    // H blocks on A (donating PRIO_HIGH).
+    spawn_on(0, "nest-h", nest_high, 0, PRIO_HIGH);
+    yield_now();
+    while unsafe { (*sched::current_task()).eprio() } < PRIO_HIGH {
+        yield_now();
+    }
+    unsafe { sched::check_pi(sched::current_task()) };
+
+    // Releasing B must not lower L below H's donation on A.
+    drop(b);
+    let after_b = unsafe { (*sched::current_task()).eprio() };
+    NEST_AFTER_B.store(after_b, Ordering::Release);
+    unsafe { sched::check_pi(sched::current_task()) };
+
+    // Releasing the last contended lock drops L back to its base priority.
+    drop(a);
+    let after_a = unsafe { (*sched::current_task()).eprio() };
+    NEST_AFTER_A.store(after_a, Ordering::Release);
+    unsafe { sched::check_pi(sched::current_task()) };
+
+    while NEST_MARK.load(Ordering::Acquire) & (NEST_M_DONE | NEST_H_DONE)
+        != (NEST_M_DONE | NEST_H_DONE)
+    {
+        yield_now();
+    }
+    NEST_DONE.store(true, Ordering::Release);
+    task_exit();
+}
+
+/// Medium waiter in the nested-turnstile test (blocks on B).
+extern "C" fn nest_med(_arg: usize) {
+    NEST_MARK.fetch_or(NEST_M_BLOCKED, Ordering::Release);
+    {
+        let mut b = NEST_B.lock();
+        *b += 1;
+    }
+    NEST_MARK.fetch_or(NEST_M_DONE, Ordering::Release);
+    task_exit();
+}
+
+/// High waiter in the nested-turnstile test (blocks on A).
+extern "C" fn nest_high(_arg: usize) {
+    NEST_MARK.fetch_or(NEST_H_BLOCKED, Ordering::Release);
+    {
+        let mut a = NEST_A.lock();
+        *a += 1;
+    }
+    NEST_MARK.fetch_or(NEST_H_DONE, Ordering::Release);
+    task_exit();
+}
+
+/// Verify that releasing one of two contended turnstiles preserves the
+/// priority inherited from the other, and that the last release restores
+/// the base priority.
+fn turnstile_nested_test() {
+    NEST_MARK.store(0, Ordering::Relaxed);
+    NEST_AFTER_B.store(0, Ordering::Relaxed);
+    NEST_AFTER_A.store(0, Ordering::Relaxed);
+    NEST_DONE.store(false, Ordering::Relaxed);
+
+    spawn_on(0, "nest-low", nest_low, 0, PRIO_LOW);
+    while !NEST_DONE.load(Ordering::Acquire) {
+        yield_now();
+    }
+
+    let after_b = NEST_AFTER_B.load(Ordering::Acquire);
+    let after_a = NEST_AFTER_A.load(Ordering::Acquire);
+    assert_eq!(
+        after_b, PRIO_HIGH,
+        "releasing one turnstile dropped the other's inherited priority"
+    );
+    assert_eq!(
+        after_a, PRIO_LOW,
+        "last turnstile release did not restore the base priority"
+    );
+    assert_eq!(
+        NEST_MARK.load(Ordering::Acquire) & (NEST_M_DONE | NEST_H_DONE),
+        NEST_M_DONE | NEST_H_DONE,
+        "nested turnstile waiters did not finish"
+    );
+    crate::println!(
+        "[test] turnstile: nested release kept eprio={after_b}, final eprio={after_a}"
+    );
+}
+
+/// Low-priority tail of the multi-hop chain: X holds B.
+extern "C" fn chain_x(_arg: usize) {
+    let b = CHAIN_B.lock();
+
+    // L blocks on B while holding A, donating PRIO_MED to X.
+    spawn_on(0, "chain-l", chain_l, 0, PRIO_MED);
+    yield_now();
+    while unsafe { (*sched::current_task()).eprio() } < PRIO_MED {
+        yield_now();
+    }
+
+    // H blocks on A, donating PRIO_HIGH through L to X.
+    spawn_on(0, "chain-h", chain_h, 0, PRIO_HIGH);
+    yield_now();
+    while unsafe { (*sched::current_task()).eprio() } < PRIO_HIGH {
+        yield_now();
+    }
+    CHAIN_X_BEFORE.store(unsafe { (*sched::current_task()).eprio() }, Ordering::Release);
+    unsafe { sched::check_pi(sched::current_task()) };
+
+    // Hand B to L; X no longer owns a contended lock.
+    drop(b);
+    CHAIN_X_AFTER.store(unsafe { (*sched::current_task()).eprio() }, Ordering::Release);
+    unsafe { sched::check_pi(sched::current_task()) };
+
+    while CHAIN_MARK.load(Ordering::Acquire) & (CHAIN_L_DONE | CHAIN_H_DONE)
+        != (CHAIN_L_DONE | CHAIN_H_DONE)
+    {
+        yield_now();
+    }
+    CHAIN_DONE.store(true, Ordering::Release);
+    task_exit();
+}
+
+/// Middle of the chain: L owns A and blocks on X's B.
+extern "C" fn chain_l(_arg: usize) {
+    let a = CHAIN_A.lock();
+    {
+        let mut b = CHAIN_B.lock();
+        *b += 1;
+        CHAIN_L_BEFORE.store(unsafe { (*sched::current_task()).eprio() }, Ordering::Release);
+        unsafe { sched::check_pi(sched::current_task()) };
+
+        // H waits on A; releasing A must leave L at its base priority
+        // because it still owns B (which has no waiters).
+        drop(a);
+        CHAIN_L_AFTER.store(unsafe { (*sched::current_task()).eprio() }, Ordering::Release);
+        unsafe { sched::check_pi(sched::current_task()) };
+    }
+    CHAIN_MARK.fetch_or(CHAIN_L_DONE, Ordering::Release);
+    task_exit();
+}
+
+/// Head of the chain: H blocks on A.
+extern "C" fn chain_h(_arg: usize) {
+    {
+        let mut a = CHAIN_A.lock();
+        *a += 1;
+    }
+    CHAIN_MARK.fetch_or(CHAIN_H_DONE, Ordering::Release);
+    task_exit();
+}
+
+/// Verify two-hop priority propagation and unstaged restoration.
+fn turnstile_chain_test() {
+    CHAIN_MARK.store(0, Ordering::Relaxed);
+    CHAIN_X_BEFORE.store(0, Ordering::Relaxed);
+    CHAIN_X_AFTER.store(0, Ordering::Relaxed);
+    CHAIN_L_BEFORE.store(0, Ordering::Relaxed);
+    CHAIN_L_AFTER.store(0, Ordering::Relaxed);
+    CHAIN_DONE.store(false, Ordering::Relaxed);
+
+    spawn_on(0, "chain-x", chain_x, 0, PRIO_LOW);
+    while !CHAIN_DONE.load(Ordering::Acquire) {
+        yield_now();
+    }
+
+    let x_before = CHAIN_X_BEFORE.load(Ordering::Acquire);
+    let x_after = CHAIN_X_AFTER.load(Ordering::Acquire);
+    let l_before = CHAIN_L_BEFORE.load(Ordering::Acquire);
+    let l_after = CHAIN_L_AFTER.load(Ordering::Acquire);
+    assert_eq!(
+        x_before, PRIO_HIGH,
+        "two-hop donation did not reach the tail owner"
+    );
+    assert_eq!(
+        x_after, PRIO_LOW,
+        "tail owner did not restore its base priority"
+    );
+    assert_eq!(
+        l_before, PRIO_HIGH,
+        "middle owner lost the head waiter's donation"
+    );
+    assert_eq!(
+        l_after, PRIO_MED,
+        "middle owner did not restore after releasing A"
+    );
+    crate::println!(
+        "[test] turnstile: chain X={x_before}->{x_after}, L={l_before}->{l_after}"
+    );
+}
+
 /// Low-priority lock holder in the PI scenario.
 extern "C" fn pi_low(_arg: usize) {
     let mut g = PI_MUTEX.lock();
@@ -451,14 +681,14 @@ extern "C" fn pi_low(_arg: usize) {
     core::hint::black_box(x);
 
     // Record the effective priority while still holding the mutex.
-    let eprio = unsafe { (*sched::current_task()).eprio.load(Ordering::Relaxed) };
+    let eprio = unsafe { (*sched::current_task()).eprio() };
     PI_L_EPRIO.store(eprio, Ordering::Relaxed);
 
     *g += 100;
     drop(g); // unlock: hand off to H and restore L's priority
 
     // The lock is released, so the inherited priority must be gone.
-    let eprio_after = unsafe { (*sched::current_task()).eprio.load(Ordering::Relaxed) };
+    let eprio_after = unsafe { (*sched::current_task()).eprio() };
     PI_L_EPRIO_AFTER.store(eprio_after, Ordering::Relaxed);
 
     while !(PI_H_DONE.load(Ordering::Acquire) && PI_M_DONE.load(Ordering::Acquire)) {
