@@ -59,6 +59,14 @@ canq: hart 1 start -> 0
 [paging] TLB shootdown ok: 3 acks
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
 [rtos] sem=ok queue=ok sleep=ok timers=ok join=ok
+[demo] canq RTOS demo: 5 heartbeats, 6 queued messages, 1 alarm
+[demo] heartbeat 1/5
+[demo] alarm fired: IRQ-context callback posted the semaphore
+[demo] heartbeat 2/5
+[demo] heartbeat 3/5
+[demo] heartbeat 4/5
+[demo] heartbeat 5/5
+[demo] complete: beats=5/5 msgs_ok=6/6 alarms=1
 ALL TESTS PASSED
 ```
 
@@ -85,7 +93,13 @@ The test (4 CPUs):
   blocking consumption by two producers), a bounded message queue (FIFO order
   plus blocking send and recv), `task_sleep` (timer-driven wake of the
   calling task), the timer pool (cancel before expiry, re-arm, slot reuse,
-  and a chain of one-shots re-armed by a refiller task), and `task_join`.
+  and a chain of one-shots re-armed by a refiller task), and `task_join`;
+- a demo application (`src/demo.rs`) written against the public RTOS API
+  only — canq's "hello world": tasks spawned round-robin and reaped with
+  `task_join`, `task_sleep`-paced heartbeats, a one-shot timer alarm whose
+  interrupt-context callback posts a semaphore, and a blocking
+  producer/consumer pair over a bounded message queue. Its `[demo] complete`
+  line is part of the final verdict.
 
 Five consecutive release runs passed, including the PI assertions.
 
@@ -393,6 +407,7 @@ src/
   paging_core.rs  Sv39/Sv32 PTE/walk/map/unmap/protect (arch independent core)
   paging.rs       kernel address space, W^X, satp, TLB flush (RV64)
   console.rs      16550 UART
+  demo.rs         application demo on the RTOS API (canq's "hello world")
   main.rs         boot flow and self-tests
 intrusive_heap/   intrusive binary min-heap crate (timer queue building block)
 verify/           Kani proofs for src/frame_alloc.rs and paging_core.rs

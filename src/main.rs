@@ -20,6 +20,7 @@ mod alloc;
 mod asm;
 mod console;
 mod cpu;
+mod demo;
 mod frame_alloc;
 mod frames;
 mod paging;
@@ -317,12 +318,15 @@ extern "C" fn test_main(_arg: usize) {
     // ---- RTOS services: semaphore, queue, sleep, timers, join ----
     let rtos_ok = rtos_tests();
 
-    if value == EXPECTED && blocked > 0 && pi_ok && rtos_ok {
+    // ---- Demo application on top of the RTOS API ----
+    let demo_ok = demo::run();
+
+    if value == EXPECTED && blocked > 0 && pi_ok && rtos_ok && demo_ok {
         crate::println!("ALL TESTS PASSED");
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok}"
         );
         exit_qemu(1);
     }
