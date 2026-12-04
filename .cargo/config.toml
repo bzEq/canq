@@ -5,3 +5,9 @@ target = "riscv64gc-unknown-none-elf"
 # Keep code in the low 2 GiB so the identity-mapped kernel can use
 # medany addressing, and never emit TLS/thread-pointer accesses.
 rustflags = ["-C", "relocation-model=static"]
+
+[target.riscv32imac-unknown-none-elf]
+# Same rationale as the RV64 target: static relocation model, no TLS.
+# The kernel image lives at 0x8020_0000 with heap/stacks below 0x8300_0000,
+# well inside the medany range.
+rustflags = ["-C", "relocation-model=static"]

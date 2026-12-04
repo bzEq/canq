@@ -1,6 +1,7 @@
 # Canq
 
-A minimal, runnable SMP RISC-V 64 kernel:
+A minimal, runnable SMP RISC-V kernel (RV64 and RV32) with a small RTOS
+layer on top:
 
 - **Linux-style context switching**: `__schedule` / `context_switch` /
   `switch_to` / `finish_task_switch`, per-CPU runqueues, only callee-saved
@@ -8,27 +9,35 @@ A minimal, runnable SMP RISC-V 64 kernel:
 - **Solaris-style turnstile synchronization**: a priority-ordered wait queue
   with direct ownership handoff and priority inheritance, so a waiter observes
   `owner == self` when `schedule()` returns;
+- **RTOS services**: counting semaphores, a bounded message queue with
+  blocking send/recv, intrusive-heap timers with `task_sleep`, and
+  `task_spawn` / `task_join` (see "RTOS services" below);
+- **RV32 support**: the same sources build for `riscv32imac` and run with
+  the MMU off (see "RV32 notes" below);
 - **`intrusive-collections` building blocks**: both runqueues and turnstile
   wait queues are `LinkedList<UnsafeRef<Task>>` with the list links embedded
-  in each task;
+  in each task; the timer queue is an `intrusive_heap` binary min-heap;
 - **TLA+ model checking with TLC**: the scheduler, the turnstile protocol, and
   the subtle "woken while still running" race.
 
-The current v0 scope: kernel threads only (no user mode or syscalls),
+The current scope: kernel threads only (no user mode or syscalls),
 CPU-pinned tasks, preemptive priority scheduling, four harts on QEMU `virt`,
-polled 16550 UART, and timer + SBI IPI wakeups.
+polled 16550 UART, timer + SBI IPI wakeups, and the RTOS layer above.
 
 ## Quick start
 
 ```sh
-./run.sh      # build and run the kernel self-test on QEMU (exit code 0 = pass)
+./run.sh      # RV64: build and run the kernel self-test on QEMU (exit code 0 = pass)
+./run32.sh    # RV32: the same self-test on qemu-system-riscv32 + RV32 OpenSBI
 ./check.sh    # kernel self-test + TLC safety/liveness + race reachability witness
+make build32  # RV32-only build (cargo build --release --target riscv32imac-...)
 ```
 
 Dependencies (already prepared under `tools/` in this workspace):
 
-- Rust target `riscv64gc-unknown-none-elf`
-- `qemu-system-riscv64` + OpenSBI (locally unpacked in `tools/sysroot`)
+- Rust targets `riscv64gc-unknown-none-elf` and `riscv32imac-unknown-none-elf`
+- `qemu-system-riscv64` / `qemu-system-riscv32` + matching OpenSBI firmware
+  (locally unpacked in `tools/sysroot`)
 - JDK 21 and `tla2tools.jar` (`tools/jdk`, `tools/tla2tools.jar`)
 
 `scripts/setup-tools.sh` documents how these tools are fetched.
@@ -49,8 +58,12 @@ canq: hart 1 start -> 0
 [test] frames: free=28004 allocated=4764 reserved=4685
 [paging] TLB shootdown ok: 3 acks
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
+[rtos] sem=ok queue=ok sleep=ok timers=ok join=ok
 ALL TESTS PASSED
 ```
+
+On RV32 the paging line reads `[paging] self-test ok: Sv32 tables verified
+structurally (MMU off on RV32)` and the shootdown scenario is skipped.
 
 The test (4 CPUs):
 
@@ -67,7 +80,12 @@ The test (4 CPUs):
   `pi-low` runs at 24, completes, and hands the lock to `pi-high` before
   `pi-med` finishes; the test asserts the pre-unlock effective priority is
   24, it drops back to 8 after unlock, and `H_seq < M_seq`;
-- expected `counter = 8*300 + 1000 = 3400`, with at least one block observed.
+- expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
+- RTOS service self-tests: a counting semaphore (initial-count accounting +
+  blocking consumption by two producers), a bounded message queue (FIFO order
+  plus blocking send and recv), `task_sleep` (timer-driven wake of the
+  calling task), the timer pool (cancel before expiry, re-arm, slot reuse,
+  and a chain of one-shots re-armed by a refiller task), and `task_join`.
 
 Five consecutive release runs passed, including the PI assertions.
 
@@ -89,13 +107,16 @@ Five consecutive release runs passed, including the PI assertions.
 - Verified two ways: `specs/FrameAlloc.tla` (TLC) and the Kani proofs in
   `verify/` (`make kani`).
 
-## Sv39 paging
+## Sv39 paging (RV64)
 
-- `src/paging_core.rs` implements the Sv39 structure: PTE encode/decode,
-  canonical-address checks, the three-level walk, and
-  `map` / `unmap` / `protect` / `translate` for 4 KiB leaves. The page-table
-  memory is abstracted behind `PageTableMemory`, so the same source is used
-  by the kernel and by Kani.
+- `src/paging_core.rs` implements the page-table structure, parameterised by
+  XLEN via `cfg`: Sv39 for RV64 and the host (Kani) build, Sv32 constants for
+  RV32. It provides PTE encode/decode, canonical-address checks, the
+  multi-level walk, and `map` / `unmap` / `protect` / `translate` for 4 KiB
+  leaves. The page-table memory is abstracted behind `PageTableMemory`, so
+  the same source is used by the kernel and by Kani.
+- On RV32 the MMU stays off (see "RV32 notes"); the Sv32 walk is covered by
+  the boot structural self-test and the shared core by Kani.
 - `src/paging.rs` builds the kernel address space: all of RAM is identity
   mapped, then `.text` is tightened to RX, `.rodata` to read-only, and
   everything else (data/bss, heap, stacks, free RAM) is RW NX. The SiFive
@@ -217,6 +238,70 @@ Key points:
   locks (a task holding several mutexes) is not tracked yet; the chain walk is
   bounded rather than unbounded.
 
+## RTOS services
+
+A minimal RTOS layer on top of the scheduler, all in task-visible APIs:
+
+- **Counting semaphores** (`src/sem.rs`): `wait()` blocks the calling task on
+  a turnstile-style intrusive wait list (the same `take_highest_waiter` +
+  `wake_after_handoff` protocol as `Mutex`); `post()` adds a token and wakes
+  the highest-priority waiter. Tokens are fungible: a woken task that finds
+  its token consumed simply re-blocks, so no wakeup is lost. **No priority
+  inheritance** (a waiter owns nothing, so there is no owner to donate to;
+  waiters leave `Task::waiting_on` null and stay invisible to the PI walk).
+  Both operations are safe from task *and* interrupt context.
+- **Bounded message queue** (`src/queue.rs`): `MsgQueue<N>` of `usize`
+  messages — the classic Dijkstra bounded buffer: an `empty` semaphore (free
+  slots) and a `filled` semaphore (queued messages) guard a
+  mutex-protected ring. The mutex is never held across a blocking wait, so
+  `send`/`recv` block exactly when full/empty with no deadlock path.
+- **Timers** (`src/timers.rs`): built on the `intrusive_heap` crate (an
+  intrusive binary min-heap, O(log n) insert/erase, no allocation). A fixed
+  pool of 16 `TimerSlot`s plus the heap live behind a single `IrqSpinLock`.
+  The timer IRQ handler calls `timers::on_tick(now)`, which pops every timer
+  whose deadline has passed and runs its callback **in interrupt context
+  under the timer lock** — callbacks must be short, must not block, and must
+  not call other timer APIs. `task_sleep(ticks)` arms a one-shot timer whose
+  callback wakes the sleeper; granularity is one tick (10 ms). Periodic
+  behaviour is expressed by re-arming: `timer_rearm` changes an armed
+  deadline in place (erase → rewrite the key while unlinked → insert, the
+  pattern the heap crate documents), and the self-test uses a low-rate
+  "refiller" task because callbacks must not touch the timer lock.
+- **Task lifecycle**: `task_spawn()` picks the next CPU round-robin
+  (`spawn_on()` remains for affinity-sensitive tasks); `task_join()` blocks
+  on a per-task join semaphore (`Task::joined`) that `task_exit()` posts —
+  **one joiner per task**.
+
+The self-test (`[rtos] sem=ok queue=ok sleep=ok timers=ok join=ok`) covers
+each service on both RV64 and RV32.
+
+## RV32 notes
+
+The same sources build for `riscv32imac-unknown-none-elf` and run under
+`qemu-system-riscv32` with RV32 OpenSBI (`./run32.sh`):
+
+- **MMU off.** RTOS workloads do not need paging, and the bare-metal targets
+  this kernel is headed for (e.g. ESP32-P4 class) run without one either.
+  `paging::enable()` is a no-op on RV32; the Sv32 table logic is instead
+  verified structurally at boot (`paging::self_test()` builds tables over
+  scratch frames and exercises map/translate/protect/unmap plus the address
+  and flag checks through software walks). `paging_core.rs` is parameterised
+  by XLEN via `cfg` (Sv39 for RV64/host, Sv32 constants for RV32), so the
+  Kani-proven core source is unchanged for the host.
+- **Time without 64-bit atomics or CLINT access.** S-mode cannot read the
+  CLINT mtime MMIO on QEMU virt (OpenSBI keeps the CLINT M-mode only), and
+  the RV32 `time` CSR exposes only the low 32 bits. Each hart therefore
+  keeps a 64-bit shadow clock (`Cpu::now_lo`/`now_hi`, two 32-bit atomics
+  because RV32 has no native 64-bit atomics): the tick handler refreshes it
+  and detects the 2^32 wrap by comparing low halves — ticks are 10 ms apart
+  while the wrap is ~429 s apart, so detection is exact. Readers use a
+  lo-hi-lo retry; the writer stores the low word first.
+- **Per-XLEN assembly and widths.** `asm/boot32.S`, `asm/switch32.S` and
+  `asm/trap32.S` mirror the RV64 files (selected by `cfg` in `asm.rs`); the
+  context frame is 56 bytes (14 × 4) instead of 112; tick counters and
+  seqlocks are 32-bit; SBI `set_timer` passes the 64-bit deadline as a0/a1
+  halves per the SBI calling convention.
+
 ## TLA+ model checking
 
 `specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
@@ -261,7 +346,10 @@ source: 5 frame-allocator harnesses (reserved frames never allocated,
 unique/aligned allocation, reserved/double-free rejection, invariants under
 arbitrary alloc/free sequences, contiguous allocation) and 5 Sv39 harnesses
 (PTE round-trip, map/translate/unmap, cross-2 MiB walk, W^X rejection,
-protect preserving the PA) — all 10 pass with 0 failures.
+protect preserving the PA) — all 10 pass with 0 failures. The host build has
+`usize = 64`, so Kani exercises the Sv39 side of the XLEN-parameterised
+`paging_core`; the RV32/Sv32 side is covered by the boot structural
+self-test.
 
 TLC results: safety and liveness both finish with `468 distinct states` and
 `No error has been found` (the set-based encoding keeps the PI model small).
@@ -285,22 +373,31 @@ tests).
 
 ```
 src/
-  asm/boot.S      boot, BSS clearing, HSM secondary entry
-  asm/trap.S      full trap frame save/restore
-  asm/switch.S    __switch_to and first_switch
-  cpu.rs          per-hart state (tp register), IRQ primitives
-  sched.rs        Task, runqueue, schedule, switch, exit
+  asm/boot.S      boot, BSS clearing, HSM secondary entry (RV64)
+  asm/boot32.S    RV32 boot (BSS clearing, HSM secondary entry)
+  asm/trap.S      full trap frame save/restore (RV64)
+  asm/trap32.S    RV32 trap frame
+  asm/switch.S    __switch_to and first_switch (RV64)
+  asm/switch32.S  RV32 __switch_to and first_switch
+  cpu.rs          per-hart state (tp register), IRQ primitives, RV32 time shadow
+  sched.rs        Task, runqueue, schedule, switch, exit, spawn/join
   sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
-  trap.rs         timer / SSIP (IPI) / exceptions
+  sem.rs          counting semaphore (turnstile wait list, no PI)
+  queue.rs        bounded message queue (blocking send/recv)
+  timers.rs       intrusive-heap timer pool, task_sleep
+  trap.rs         timer / SSIP (IPI) / exceptions, timer dispatch
   sbi.rs          TIME / IPI / HSM
   alloc.rs        bump allocator (small kernel objects)
   frame_alloc.rs  bitmap physical frame allocator (arch independent)
   frames.rs       RAM layout, reservations, task stacks
-  paging_core.rs  Sv39 PTE/walk/map/unmap/protect (arch independent)
-  paging.rs       kernel address space, W^X, satp, TLB flush
+  paging_core.rs  Sv39/Sv32 PTE/walk/map/unmap/protect (arch independent core)
+  paging.rs       kernel address space, W^X, satp, TLB flush (RV64)
   console.rs      16550 UART
   main.rs         boot flow and self-tests
+intrusive_heap/   intrusive binary min-heap crate (timer queue building block)
 verify/           Kani proofs for src/frame_alloc.rs and paging_core.rs
+run.sh            RV64 build + QEMU self-test
+run32.sh          RV32 build + QEMU self-test
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
   PageTable.tla   TLA+ model of the abstract Sv39 mapping
@@ -326,6 +423,15 @@ specs/
   work, and page-table frames are never freed.
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
+- RTOS layer: semaphores have no priority inheritance; `task_join` supports
+  a single joiner per task; timer callbacks run in interrupt context under
+  the timer lock (no blocking, no timer API calls); `task_sleep` granularity
+  is one tick (10 ms); the timer pool is a fixed 16 slots. Next: POSIX-ish
+  timer IDs with cancellation from callbacks, message queues with sizes
+  other than `usize`, and priority-ceiling/PI semaphores.
+- RV32 runs with the MMU off (no paging); enabling an identity-mapped Sv32
+  kernel is possible but out of scope. The RV32 time shadow trails mtime by
+  at most one tick of refresh latency.
 - Only a polled UART; next: PLIC external interrupts and block devices.
 - The TLA+ model is a protocol-level abstraction; there is no mechanized
   refinement proof between the model and the Rust code.

@@ -118,7 +118,7 @@ mod paging_proofs {
     // model of the walk for the tested addresses (the real tables have
     // 512 entries; the logic is index-agnostic).
     struct Mock {
-        frames: [[u64; ENTRIES]; N],
+        frames: [[Pte; ENTRIES]; N],
         used: [bool; N],
     }
 
@@ -153,12 +153,12 @@ mod paging_proofs {
             None
         }
 
-        fn read_pte(&self, table: usize, index: usize) -> u64 {
+        fn read_pte(&self, table: usize, index: usize) -> Pte {
             assert!(index < ENTRIES);
             self.frames[Self::idx(table)][index]
         }
 
-        fn write_pte(&mut self, table: usize, index: usize, pte: u64) {
+        fn write_pte(&mut self, table: usize, index: usize, pte: Pte) {
             assert!(index < ENTRIES);
             self.frames[Self::idx(table)][index] = pte;
         }

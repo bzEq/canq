@@ -1,5 +1,5 @@
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use crate::sched::{RunQueue, Task};
 use crate::sync::IrqSpinLock;
@@ -14,7 +14,18 @@ pub struct Cpu {
     pub id: u32,
     pub online: AtomicBool,
     pub need_resched: AtomicBool,
-    pub ticks: AtomicU64,
+    /// 32-bit so the counter stays a native atomic on RV32 (no 64-bit
+    /// AMOs there); wraps after ~497 days of 10 ms ticks.
+    pub ticks: AtomicU32,
+    /// RV32 only: per-hart 64-bit shadow of mtime, split into two 32-bit
+    /// words because RV32 has no native 64-bit atomics. The writer (this
+    /// hart's tick handler) stores `now_lo` before `now_hi`; readers use
+    /// the lo-hi-lo retry in `trap::rdtime()`. RV64 reads mtime exactly
+    /// from the `time` CSR and needs no shadow.
+    #[cfg(target_arch = "riscv32")]
+    pub now_lo: AtomicU32,
+    #[cfg(target_arch = "riscv32")]
+    pub now_hi: AtomicU32,
     pub current: AtomicPtr<Task>,
     pub idle: AtomicPtr<Task>,
     pub rq: IrqSpinLock<RunQueue>,
@@ -26,7 +37,11 @@ impl Cpu {
             id,
             online: AtomicBool::new(false),
             need_resched: AtomicBool::new(false),
-            ticks: AtomicU64::new(0),
+            ticks: AtomicU32::new(0),
+            #[cfg(target_arch = "riscv32")]
+            now_lo: AtomicU32::new(0),
+            #[cfg(target_arch = "riscv32")]
+            now_hi: AtomicU32::new(0),
             current: AtomicPtr::new(core::ptr::null_mut()),
             idle: AtomicPtr::new(core::ptr::null_mut()),
             rq: IrqSpinLock::new(RunQueue::new()),

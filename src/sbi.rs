@@ -22,8 +22,21 @@ const EID_TIME: usize = 0x5449_4D45; // "TIME"
 const EID_IPI: usize = 0x0073_5049; // "sPI"
 const EID_HSM: usize = 0x0048_534D; // "HSM"
 
+/// Program the next timer expiry (absolute `time` value).
+///
+/// SBI passes 64-bit arguments as a single register on RV64; on RV32 the
+/// low half goes in a0 and the high half in a1 (SBI calling convention).
 pub fn set_timer(time: u64) {
+    #[cfg(target_arch = "riscv64")]
     let _ = sbi_call(EID_TIME, 0, time as usize, 0, 0);
+    #[cfg(target_arch = "riscv32")]
+    let _ = sbi_call(
+        EID_TIME,
+        0,
+        (time as u32) as usize,
+        ((time >> 32) as u32) as usize,
+        0,
+    );
 }
 
 pub fn send_ipi(hart_mask: usize) {

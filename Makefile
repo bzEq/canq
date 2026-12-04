@@ -1,4 +1,4 @@
-.PHONY: build run check tlc race clean
+.PHONY: build build32 run run32 check tlc race clean
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -7,8 +7,14 @@ TLC = $(JAVA) -XX:+UseParallelGC -jar $(TLA_TOOLS) -deadlock -cleanup -workers 4
 build:
 	cargo build --release
 
+build32:
+	cargo build --release --target riscv32imac-unknown-none-elf
+
 run: build
 	./run.sh
+
+run32: build32
+	./run32.sh
 
 tlc:
 	$(TLC) -config specs/Canq.cfg specs/Canq.tla

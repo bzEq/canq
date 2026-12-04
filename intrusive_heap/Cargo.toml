@@ -1,0 +1,12 @@
+[package]
+name = "intrusive-heap"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Intrusive binary min-heap for timer queues"
+
+[workspace]
+
+[lib]
+name = "intrusive_heap"
+path = "src/lib.rs"

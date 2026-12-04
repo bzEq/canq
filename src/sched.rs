@@ -20,8 +20,9 @@ use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, Unsaf
 
 use crate::alloc;
 use crate::asm::{first_switch, __switch_to};
-use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
+use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS, MAX_CPUS};
 use crate::sbi;
+use crate::sem::Semaphore;
 use crate::sync::Turnstile;
 
 pub const TASK_RUNNING: u8 = 0;
@@ -36,8 +37,12 @@ pub const PRIO_MED: u8 = 16;
 pub const PRIO_HIGH: u8 = 24;
 pub const PRIO_MAX: u8 = 31;
 
-/// ra + sp + s0..s11, see asm/switch.S.
+/// ra + sp + s0..s11 (14 slots of XLEN bytes), see asm/switch.S and
+/// asm/switch32.S.
+#[cfg(target_arch = "riscv64")]
 const CTX_FRAME_SIZE: usize = 112;
+#[cfg(target_arch = "riscv32")]
+const CTX_FRAME_SIZE: usize = 56;
 /// Bound for turnstile-chain walks (also breaks deadlock cycles).
 const MAX_PI_CHAIN: usize = 8;
 
@@ -64,6 +69,9 @@ pub struct Task {
     /// Turnstile this task is blocked on; null when not blocked.
     /// Read lock-free by the PI chain walk.
     pub waiting_on: AtomicPtr<Turnstile>,
+    /// Posted by `task_exit`; a single joiner blocks on it in
+    /// `task_join`. Limitation: one joiner per task.
+    pub joined: Semaphore,
 }
 
 const _: () = assert!(core::mem::offset_of!(Task, sp) == 0);
@@ -116,6 +124,7 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             base_prio: prio,
             eprio: AtomicU8::new(prio),
             waiting_on: AtomicPtr::new(core::ptr::null_mut()),
+            joined: Semaphore::new(0),
         },
     );
     p
@@ -183,6 +192,30 @@ pub fn spawn_on(
     }
     irq_restore(flags);
     t
+}
+
+static NEXT_SPAWN_CPU: AtomicU32 = AtomicU32::new(0);
+
+/// Spawn a task on the next CPU in round-robin order; prefer
+/// `spawn_on()` when CPU affinity matters.
+pub fn task_spawn(
+    name: &'static str,
+    entry: extern "C" fn(usize),
+    arg: usize,
+    prio: u8,
+) -> *mut Task {
+    let cpu = (NEXT_SPAWN_CPU.fetch_add(1, Ordering::Relaxed) % MAX_CPUS as u32) as usize;
+    spawn_on(cpu, name, entry, arg, prio)
+}
+
+/// Block until `t` has exited.
+///
+/// Limitation: a task supports a single joiner; joining the same task
+/// twice, or joining a task that never exits, blocks forever.
+pub fn task_join(t: *mut Task) {
+    // SAFETY: `t` comes from task_spawn()/spawn_on(); task structs are
+    // never freed, so the embedded join semaphore stays valid.
+    unsafe { (*t).joined.wait() };
 }
 
 /// Must be called with IRQs disabled and the target rq lock held.
@@ -322,6 +355,9 @@ pub fn task_exit() -> ! {
         let cur = current_task();
         debug_assert!((*cur).waiting_on.load(Ordering::Relaxed).is_null());
         (*cur).state.store(TASK_DEAD, Ordering::Relaxed);
+        // Wake a single joiner blocked in task_join(), if any. The task
+        // struct (with its join semaphore) is never freed.
+        (*cur).joined.post();
     }
     schedule();
     unreachable!("a TASK_DEAD task was scheduled again")

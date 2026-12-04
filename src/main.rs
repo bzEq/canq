@@ -8,6 +8,10 @@
 //! v0 scope: kernel threads only, pinned per CPU, preemptive priority
 //! scheduling, per-CPU runqueues, turnstile mutex, timer + IPI wakeups.
 //! No user mode, no VM, no load balancing yet.
+//!
+//! The RTOS layer adds: counting semaphores (`sem`), a bounded message
+//! queue (`queue`), intrusive-heap timers with `task_sleep` (`timers`),
+//! and `task_spawn`/`task_join`. RV32 runs with the MMU off.
 
 #![no_std]
 #![no_main]
@@ -21,17 +25,21 @@ mod frames;
 mod paging;
 mod paging_core;
 mod panic;
+mod queue;
 mod sbi;
 mod sched;
+mod sem;
 mod sync;
+mod timers;
 mod trap;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use cpu::MAX_CPUS;
+#[cfg(target_arch = "riscv64")]
 use paging_core::{pte_pa, PteFlags};
 use sched::{
-    spawn_on, task_exit, yield_now, PRIO_HIGH, PRIO_LOW, PRIO_MED,
+    spawn_on, task_exit, task_join, task_spawn, yield_now, PRIO_HIGH, PRIO_LOW, PRIO_MED,
 };
 use sync::Mutex;
 
@@ -71,17 +79,47 @@ static PI_ORDER: AtomicU32 = AtomicU32::new(0);
 static PI_H_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI_M_SEQ: AtomicU32 = AtomicU32::new(0);
 
-// TLB shootdown test state.
+// RTOS self-test state.
+static RTOS_SEM: sem::Semaphore = sem::Semaphore::new(0);
+static RTOS_SEM2: sem::Semaphore = sem::Semaphore::new(2);
+static RTOS_SEM_GOT: AtomicU32 = AtomicU32::new(0);
+const RTOS_SEM_WANT: u32 = 6;
+
+static RTOS_QUEUE: queue::MsgQueue<4> = queue::MsgQueue::new();
+static RTOS_QUEUE_BAD: AtomicBool = AtomicBool::new(false);
+/// More than the queue capacity: exercises blocking in both directions.
+const RTOS_QUEUE_MSGS: usize = 9;
+
+const RTOS_SLEEP_WANT: u32 = 3;
+
+static RTOS_TIMER_FIRES: AtomicU32 = AtomicU32::new(0);
+static RTOS_TIMER_BAD: AtomicBool = AtomicBool::new(false);
+const RTOS_TIMER_WANT: u32 = 5;
+
+static RTOS_JOIN_WORK: AtomicBool = AtomicBool::new(false);
+
+// TLB shootdown test state (RV64 only: RV32 runs with the MMU off).
+#[cfg(target_arch = "riscv64")]
 const SHOOT_VA: usize = 0x5000_0000;
+#[cfg(target_arch = "riscv64")]
 static SHOOT_GO: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "riscv64")]
 static SHOOT_DONE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "riscv64")]
 static TOUCH_MASK: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_arch = "riscv64")]
+const ARCH_NAME: &str = "RISC-V64";
+#[cfg(target_arch = "riscv32")]
+const ARCH_NAME: &str = "RISC-V32";
 
 #[no_mangle]
 pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
     console::init();
     crate::println!();
-    crate::println!("canq: RISC-V64 multicore kernel");
+    crate::println!("canq: {ARCH_NAME} multicore kernel");
+    #[cfg(target_arch = "riscv32")]
+    crate::println!("canq: MMU off (RTOS workloads run bare; Sv32 tables verified structurally)");
     crate::println!("canq: Linux-style context switch + Solaris-style turnstiles");
     crate::println!("canq: priority inheritance enabled");
     crate::println!("canq: boot hart {hartid}, {MAX_CPUS} harts configured");
@@ -103,8 +141,10 @@ pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
 
     trap::init_timer();
 
-    // Build and install the Sv39 kernel address space. All kernel accesses
-    // are identity mapped; text is RX, rodata R, everything else RW NX.
+    // Build and install the kernel address space. RV64: Sv39 identity
+    // map, text RX, rodata R, everything else RW NX. RV32: the MMU stays
+    // off (see paging::enable); enable()/self_test() adapt internally.
+    #[cfg(target_arch = "riscv64")]
     paging::init();
     paging::enable();
     paging::self_test();
@@ -224,30 +264,35 @@ extern "C" fn test_main(_arg: usize) {
         "[test] frames: free={free_frames} allocated={allocated_frames} reserved={reserved_frames}"
     );
 
-    // ---- TLB shootdown scenario (all online harts) ----
-    let frame = frames::alloc_frame().expect("shootdown: frame");
-    paging::map_page(SHOOT_VA, frame.address(), PteFlags::kernel_rw())
-        .expect("shootdown: map");
-    paging::flush_tlb();
+    // ---- TLB shootdown scenario (all online harts; RV64 only) ----
+    #[cfg(target_arch = "riscv64")]
+    {
+        let frame = frames::alloc_frame().expect("shootdown: frame");
+        paging::map_page(SHOOT_VA, frame.address(), PteFlags::kernel_rw())
+            .expect("shootdown: map");
+        paging::flush_tlb();
 
-    TOUCH_MASK.store(0, Ordering::Relaxed);
-    SHOOT_DONE.store(false, Ordering::Relaxed);
-    SHOOT_GO.store(false, Ordering::Relaxed);
-    for h in 1..MAX_CPUS {
-        spawn_on(h, "tlb-touch", touch_task, h, PRIO_HIGH);
+        TOUCH_MASK.store(0, Ordering::Relaxed);
+        SHOOT_DONE.store(false, Ordering::Relaxed);
+        SHOOT_GO.store(false, Ordering::Relaxed);
+        for h in 1..MAX_CPUS {
+            spawn_on(h, "tlb-touch", touch_task, h, PRIO_HIGH);
+        }
+        SHOOT_GO.store(true, Ordering::Release);
+
+        let expected = ((1usize << MAX_CPUS) - 1) & !1usize;
+        while TOUCH_MASK.load(Ordering::Acquire) != expected {
+            yield_now();
+        }
+
+        let old = paging::unmap_page(SHOOT_VA).expect("shootdown: unmap");
+        assert_eq!(pte_pa(old), frame.address());
+        frames::free_frame(frame).expect("shootdown: free frame");
+        SHOOT_DONE.store(true, Ordering::Release);
+        crate::println!("[paging] TLB shootdown ok: {} acks", MAX_CPUS - 1);
     }
-    SHOOT_GO.store(true, Ordering::Release);
-
-    let expected = ((1usize << MAX_CPUS) - 1) & !1usize;
-    while TOUCH_MASK.load(Ordering::Acquire) != expected {
-        yield_now();
-    }
-
-    let old = paging::unmap_page(SHOOT_VA).expect("shootdown: unmap");
-    assert_eq!(pte_pa(old), frame.address());
-    frames::free_frame(frame).expect("shootdown: free frame");
-    SHOOT_DONE.store(true, Ordering::Release);
-    crate::println!("[paging] TLB shootdown ok: {} acks", MAX_CPUS - 1);
+    #[cfg(target_arch = "riscv32")]
+    crate::println!("[paging] TLB shootdown skipped on RV32 (MMU off)");
 
     // ---- priority-inversion scenario (all tasks pinned to CPU 0) ----
     //
@@ -269,12 +314,15 @@ extern "C" fn test_main(_arg: usize) {
         "[test] PI: eprio_before={pi_eprio} (want {PRIO_HIGH}), eprio_after={pi_eprio_after} (want {PRIO_LOW}), H_seq={h_seq}, M_seq={m_seq}"
     );
 
-    if value == EXPECTED && blocked > 0 && pi_ok {
+    // ---- RTOS services: semaphore, queue, sleep, timers, join ----
+    let rtos_ok = rtos_tests();
+
+    if value == EXPECTED && blocked > 0 && pi_ok && rtos_ok {
         crate::println!("ALL TESTS PASSED");
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok}"
         );
         exit_qemu(1);
     }
@@ -345,6 +393,7 @@ extern "C" fn pi_high(_arg: usize) {
 }
 
 /// Touch a mapping on a remote CPU, then wait for the shootdown test.
+#[cfg(target_arch = "riscv64")]
 extern "C" fn touch_task(arg: usize) {
     while !SHOOT_GO.load(Ordering::Acquire) {
         core::hint::spin_loop();
@@ -372,6 +421,169 @@ extern "C" fn pi_med(_arg: usize) {
     PI_M_SEQ.store(seq, Ordering::Relaxed);
     PI_M_DONE.store(true, Ordering::Release);
     task_exit();
+}
+
+// ---- RTOS self-tests -----------------------------------------------------
+
+fn rtos_tests() -> bool {
+    let sem_ok = rtos_sem_test();
+    let queue_ok = rtos_queue_test();
+    let sleep_ok = rtos_sleep_test();
+    let timer_ok = rtos_timer_test();
+    let join_ok = rtos_join_test();
+    let ok = sem_ok && queue_ok && sleep_ok && timer_ok && join_ok;
+    crate::println!(
+        "[rtos] sem={} queue={} sleep={} timers={} join={}",
+        onoff(sem_ok),
+        onoff(queue_ok),
+        onoff(sleep_ok),
+        onoff(timer_ok),
+        onoff(join_ok)
+    );
+    ok
+}
+
+fn onoff(b: bool) -> &'static str {
+    if b {
+        "ok"
+    } else {
+        "FAIL"
+    }
+}
+
+/// Counting semaphore: initial-count accounting, then two producer
+/// tasks post and this task consumes through the blocking path.
+fn rtos_sem_test() -> bool {
+    if RTOS_SEM2.count() != 2 {
+        return false;
+    }
+    RTOS_SEM2.wait(); // tokens available: must not block
+    RTOS_SEM2.wait();
+    if RTOS_SEM2.count() != 0 {
+        return false;
+    }
+
+    RTOS_SEM_GOT.store(0, Ordering::Relaxed);
+    task_spawn("sem-a", sem_producer, 0, PRIO_MED);
+    task_spawn("sem-b", sem_producer, 1, PRIO_MED);
+    for _ in 0..RTOS_SEM_WANT {
+        RTOS_SEM.wait(); // blocks until a producer posts
+        RTOS_SEM_GOT.fetch_add(1, Ordering::Relaxed);
+    }
+    RTOS_SEM_GOT.load(Ordering::Relaxed) == RTOS_SEM_WANT
+}
+
+extern "C" fn sem_producer(arg: usize) {
+    for i in 0..3 {
+        let mut x: u64 = ((arg as u64) << 32) | i as u64;
+        for _ in 0..20_000 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        }
+        core::hint::black_box(x);
+        RTOS_SEM.post();
+    }
+    task_exit();
+}
+
+/// Bounded message queue: FIFO order plus blocking in both directions.
+fn rtos_queue_test() -> bool {
+    RTOS_QUEUE_BAD.store(false, Ordering::Relaxed);
+    task_spawn("q-prod", queue_producer, 0, PRIO_MED);
+    for i in 0..RTOS_QUEUE_MSGS {
+        let got = RTOS_QUEUE.recv();
+        if got != i {
+            RTOS_QUEUE_BAD.store(true, Ordering::Relaxed);
+        }
+    }
+    // All messages consumed; the producer has nothing left to send.
+    !RTOS_QUEUE_BAD.load(Ordering::Relaxed) && RTOS_QUEUE.len() == 0
+}
+
+extern "C" fn queue_producer(_arg: usize) {
+    for i in 0..RTOS_QUEUE_MSGS {
+        RTOS_QUEUE.send(i);
+    }
+    task_exit();
+}
+
+/// task_sleep: the calling task blocks for N ticks and is woken by the
+/// timer that armed it.
+fn rtos_sleep_test() -> bool {
+    let t0 = cpu::this_cpu().ticks.load(Ordering::Relaxed);
+    timers::task_sleep(RTOS_SLEEP_WANT);
+    let elapsed = cpu::this_cpu().ticks.load(Ordering::Relaxed) - t0;
+    // One-tick granularity: elapsed must reach the wanted sleep, and a
+    // healthy system wakes far sooner than 1000 ticks (10 s).
+    elapsed >= RTOS_SLEEP_WANT && elapsed < 1000
+}
+
+/// Timers: cancel before expiry, slot reuse, and a chain of one-shots
+/// re-armed by a low-rate refiller task.
+fn rtos_timer_test() -> bool {
+    RTOS_TIMER_FIRES.store(0, Ordering::Relaxed);
+    RTOS_TIMER_BAD.store(false, Ordering::Relaxed);
+
+    // A far-future one-shot: rearm it, cancel it (it must never fire),
+    // and verify its slot is reusable.
+    let far = trap::rdtime() + 1000 * trap::TICK_INTERVAL;
+    let id = timers::timer_start(far, timer_never, 0).expect("timer: slot");
+    let near = trap::rdtime() + 500 * trap::TICK_INTERVAL;
+    if !timers::timer_rearm(id, near) {
+        return false;
+    }
+    if !timers::timer_cancel(id) {
+        return false;
+    }
+    let id2 = timers::timer_start(far, timer_never, 0).expect("timer: slot reuse");
+    timers::timer_cancel(id2);
+
+    // Chain: one initial shot plus RTOS_TIMER_WANT-1 refills.
+    let first = trap::rdtime() + trap::TICK_INTERVAL;
+    timers::timer_start(first, timer_tick_cb, 0).expect("timer: slot");
+    task_spawn("timer-refill", timer_refiller, 0, PRIO_LOW);
+
+    while RTOS_TIMER_FIRES.load(Ordering::Acquire) < RTOS_TIMER_WANT {
+        yield_now();
+    }
+    !RTOS_TIMER_BAD.load(Ordering::Relaxed)
+        && RTOS_TIMER_FIRES.load(Ordering::Relaxed) == RTOS_TIMER_WANT
+}
+
+fn timer_never(_slot: &timers::TimerSlot) {
+    // Must never run: the timer is cancelled well before its deadline.
+    RTOS_TIMER_BAD.store(true, Ordering::Relaxed);
+}
+
+fn timer_tick_cb(_slot: &timers::TimerSlot) {
+    RTOS_TIMER_FIRES.fetch_add(1, Ordering::Relaxed);
+}
+
+extern "C" fn timer_refiller(_arg: usize) {
+    for _ in 1..RTOS_TIMER_WANT {
+        // Wake about one tick after the previous fire, then re-arm.
+        timers::task_sleep(1);
+        let next = trap::rdtime() + trap::TICK_INTERVAL;
+        timers::timer_start(next, timer_tick_cb, 0).expect("timer-refill: slot");
+    }
+    task_exit();
+}
+
+/// task_join: wait for a spawned task to exit.
+fn rtos_join_test() -> bool {
+    RTOS_JOIN_WORK.store(false, Ordering::Relaxed);
+    let t = task_spawn("join-me", join_target, 0, PRIO_HIGH);
+    task_join(t);
+    RTOS_JOIN_WORK.load(Ordering::Acquire)
+}
+
+extern "C" fn join_target(_arg: usize) {
+    let mut x: u64 = 0x1234_5678;
+    for _ in 0..100_000 {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    }
+    core::hint::black_box(x);
+    RTOS_JOIN_WORK.store(true, Ordering::Release);
+    task_exit(); // posts this task's join semaphore
 }
 
 /// QEMU virt has the SiFive test finisher at 0x0010_0000.

@@ -1,8 +1,20 @@
 use crate::sched::Task;
 
+// Per-XLEN assembly: the frame layouts (context switch, trap frame) and
+// the load/store widths differ between RV64 and RV32; the Rust side
+// parameterises on `size_of::<usize>()` / CTX_FRAME_SIZE accordingly.
+#[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(include_str!("asm/boot.S"));
+#[cfg(target_arch = "riscv32")]
+core::arch::global_asm!(include_str!("asm/boot32.S"));
+#[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(include_str!("asm/trap.S"));
+#[cfg(target_arch = "riscv32")]
+core::arch::global_asm!(include_str!("asm/trap32.S"));
+#[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(include_str!("asm/switch.S"));
+#[cfg(target_arch = "riscv32")]
+core::arch::global_asm!(include_str!("asm/switch32.S"));
 
 #[allow(improper_ctypes)]
 extern "C" {

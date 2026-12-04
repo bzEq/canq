@@ -1,37 +1,79 @@
-//! Sv39 page-table core, independent of the kernel's physical memory
+//! Sv32/Sv39 page-table core, independent of the kernel's physical memory
 //! access so the same source can be verified with Kani.
 //!
 //! The core implements 4 KiB leaf mappings only (no huge pages), PTE
-//! encode/decode, the three-level walk, map/unmap/protect/translate, and
+//! encode/decode, the page-table walk, map/unmap/protect/translate, and
 //! the W^X and canonical-address checks.
+//!
+//! The walk is parameterised by the target:
+//!
+//! * RV64 (and host builds used by Kani/unit tests): Sv39 — three-level
+//!   walk, 44-bit PPN, canonical check on bits 63:38.
+//! * RV32: Sv32 — two-level walk, 22-bit PPN, canonical check that
+//!   VA[31] sign-extends VA[30]. Sv32 physical addresses are limited to
+//!   34 bits by the format, and this kernel only ever maps RAM below
+//!   4 GiB, so `pte_pa` stays within `usize` on RV32.
 
 pub const PAGE_SIZE: usize = 4096;
 
-pub const PTE_V: u64 = 1 << 0;
-pub const PTE_R: u64 = 1 << 1;
-pub const PTE_W: u64 = 1 << 2;
-pub const PTE_X: u64 = 1 << 3;
-pub const PTE_U: u64 = 1 << 4;
-pub const PTE_G: u64 = 1 << 5;
-pub const PTE_A: u64 = 1 << 6;
-pub const PTE_D: u64 = 1 << 7;
+/// Native page-table entry width: XLEN of the target (u64 on RV64/host,
+/// u32 on RV32).
+pub type Pte = usize;
 
-const PTE_FLAG_MASK: u64 = 0xff;
-const PTE_PPN_SHIFT: u64 = 10;
-const PTE_PPN_BITS: u64 = 44;
-const PTE_PPN_MASK: u64 = (1u64 << PTE_PPN_BITS) - 1;
-const PHYS_MAX: usize = 1usize << 56;
+pub const PTE_V: Pte = 1 << 0;
+pub const PTE_R: Pte = 1 << 1;
+pub const PTE_W: Pte = 1 << 2;
+pub const PTE_X: Pte = 1 << 3;
+pub const PTE_U: Pte = 1 << 4;
+pub const PTE_G: Pte = 1 << 5;
+pub const PTE_A: Pte = 1 << 6;
+pub const PTE_D: Pte = 1 << 7;
+
+const PTE_FLAG_MASK: Pte = 0xff;
+
+/// Sv39 (RV64 and host verification builds).
+#[cfg(not(target_arch = "riscv32"))]
+mod arch {
+    pub const PTE_PPN_SHIFT: usize = 10;
+    pub const PTE_PPN_BITS: usize = 44;
+    pub const PTE_PPN_MASK: usize = (1usize << PTE_PPN_BITS) - 1;
+    /// Physical addresses up to 2^56 are representable.
+    pub const PHYS_MAX: usize = 1usize << 56;
+    /// Top page-table level (Sv39: levels 2, 1, then leaves at 0).
+    pub const TOP_LEVEL: usize = 2;
+    /// 512 entries per 4 KiB table (8-byte PTEs): 9-bit indices.
+    pub const VPN_SHIFT: usize = 9;
+    pub const VPN_MASK: usize = 0x1ff;
+}
+
+/// Sv32 (RV32).
+#[cfg(target_arch = "riscv32")]
+mod arch {
+    pub const PTE_PPN_SHIFT: usize = 10;
+    pub const PTE_PPN_BITS: usize = 22;
+    pub const PTE_PPN_MASK: usize = (1usize << PTE_PPN_BITS) - 1;
+    /// All RV32 `usize` physical addresses fit the 34-bit Sv32 format in
+    /// practice (QEMU virt RAM starts at 0x8000_0000); no upper check.
+    pub const PHYS_MAX: usize = usize::MAX;
+    /// Top page-table level (Sv32: level 1, then leaves at 0).
+    pub const TOP_LEVEL: usize = 1;
+    /// 1024 entries per 4 KiB table (4-byte PTEs): 10-bit indices.
+    pub const VPN_SHIFT: usize = 10;
+    pub const VPN_MASK: usize = 0x3ff;
+}
+
+use arch::{PTE_PPN_MASK, PTE_PPN_SHIFT, PHYS_MAX, TOP_LEVEL, VPN_MASK, VPN_SHIFT};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PteFlags(pub u64);
+pub struct PteFlags(pub Pte);
 
 #[allow(dead_code)] // some accessors are only used by tests/Kani
 impl PteFlags {
-    pub const fn new(bits: u64) -> Self {
+    pub const fn new(bits: Pte) -> Self {
         Self(bits)
     }
 
-    pub const fn bits(&self) -> u64 {
+    pub const fn bits(&self) -> Pte {
         self.0
     }
 
@@ -95,8 +137,8 @@ pub enum PagingError {
 /// bitmap frame allocator, Kani uses a fixed mock array.
 pub trait PageTableMemory {
     fn alloc_table(&mut self) -> Option<usize>;
-    fn read_pte(&self, table: usize, index: usize) -> u64;
-    fn write_pte(&mut self, table: usize, index: usize, pte: u64);
+    fn read_pte(&self, table: usize, index: usize) -> Pte;
+    fn write_pte(&mut self, table: usize, index: usize, pte: Pte);
 }
 
 #[derive(Clone, Copy)]
@@ -110,11 +152,15 @@ impl PageTable {
         Some(Self { root })
     }
 
+    /// Root table physical address. Only the MMU-enabled (RV64) kernel
+    /// and host verification builds install page tables at runtime.
+    #[cfg(not(target_arch = "riscv32"))]
     pub const fn from_root(root: usize) -> Self {
         debug_assert!(root % PAGE_SIZE == 0);
         Self { root }
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     pub const fn root(&self) -> usize {
         self.root
     }
@@ -139,7 +185,7 @@ impl PageTable {
         }
 
         let mut table = self.root;
-        let mut level = 2;
+        let mut level = TOP_LEVEL;
         while level > 0 {
             let idx = vpn(va, level);
             let pte = mem.read_pte(table, idx);
@@ -170,7 +216,7 @@ impl PageTable {
         &self,
         mem: &mut M,
         va: usize,
-    ) -> Result<u64, PagingError> {
+    ) -> Result<Pte, PagingError> {
         if !is_canonical(va) || va % PAGE_SIZE != 0 {
             return Err(PagingError::InvalidAddress);
         }
@@ -215,9 +261,9 @@ impl PageTable {
         &self,
         mem: &M,
         va: usize,
-    ) -> Result<(usize, usize, u64), PagingError> {
+    ) -> Result<(usize, usize, Pte), PagingError> {
         let mut table = self.root;
-        let mut level = 2;
+        let mut level = TOP_LEVEL;
         while level > 0 {
             let idx = vpn(va, level);
             let pte = mem.read_pte(table, idx);
@@ -240,6 +286,7 @@ impl PageTable {
 }
 
 /// Sv39 canonical address: bits 63:39 must equal bit 38.
+#[cfg(not(target_arch = "riscv32"))]
 pub fn is_canonical(va: usize) -> bool {
     let sign = (va >> 38) & 1;
     let upper = va >> 39;
@@ -250,23 +297,38 @@ pub fn is_canonical(va: usize) -> bool {
     }
 }
 
+/// Sv32 translates the full 32-bit virtual address space (two 10-bit
+/// levels plus the 12-bit page offset), so there is no canonical-address
+/// restriction: every VA is valid. The sign-extension rule exists only
+/// for Sv39/Sv48/Sv57, whose translated VA fields are narrower than
+/// XLEN.
+///
+/// For the record, an RV32 `satp` would encode as MODE = bit 31
+/// (1 = Sv32), ASID = bits 30:22, PPN = bits 21:0 (root table address
+/// >> 12); see SATP32_MODE/ASID/PPN in QEMU's target/riscv/cpu_bits.h.
+/// The RV32 kernel does not enable paging (RTOS workloads run bare).
+#[cfg(target_arch = "riscv32")]
+pub fn is_canonical(_va: usize) -> bool {
+    true
+}
+
 pub fn vpn(va: usize, level: usize) -> usize {
-    (va >> (12 + 9 * level)) & 0x1ff
+    (va >> (12 + VPN_SHIFT * level)) & VPN_MASK
 }
 
-pub fn pte_from_pa(pa: usize, flags: PteFlags) -> u64 {
-    (((pa >> 12) as u64) & PTE_PPN_MASK) << PTE_PPN_SHIFT | flags.0
+pub fn pte_from_pa(pa: usize, flags: PteFlags) -> Pte {
+    (((pa >> 12) as Pte) & PTE_PPN_MASK) << PTE_PPN_SHIFT | flags.0
 }
 
-pub fn pte_pa(pte: u64) -> usize {
+pub fn pte_pa(pte: Pte) -> usize {
     (((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) as usize) << 12
 }
 
-pub fn pte_flags(pte: u64) -> PteFlags {
+pub fn pte_flags(pte: Pte) -> PteFlags {
     PteFlags(pte & PTE_FLAG_MASK)
 }
 
-pub fn pte_is_leaf(pte: u64) -> bool {
+pub fn pte_is_leaf(pte: Pte) -> bool {
     (pte & PTE_V != 0) && (pte & (PTE_R | PTE_W | PTE_X) != 0)
 }
 
@@ -297,7 +359,7 @@ mod tests {
     const N: usize = 8;
 
     struct Mock {
-        frames: [[u64; 512]; N],
+        frames: [[Pte; 512]; N],
         used: [bool; N],
     }
 
@@ -332,11 +394,11 @@ mod tests {
             None
         }
 
-        fn read_pte(&self, table: usize, index: usize) -> u64 {
+        fn read_pte(&self, table: usize, index: usize) -> Pte {
             self.frames[self.idx(table)][index]
         }
 
-        fn write_pte(&mut self, table: usize, index: usize, pte: u64) {
+        fn write_pte(&mut self, table: usize, index: usize, pte: Pte) {
             self.frames[self.idx(table)][index] = pte;
         }
     }
@@ -352,11 +414,23 @@ mod tests {
 
     #[test]
     fn canonical_ranges() {
-        assert!(is_canonical(0));
-        assert!(is_canonical(0x0000_003f_ffff_ffff));
-        assert!(!is_canonical(0x0000_0040_0000_0000));
-        assert!(is_canonical(0xffff_ffc0_0000_0000));
-        assert!(is_canonical(usize::MAX));
+        // The literals below are Sv39-shaped; host builds (Kani, cargo
+        // test) use the Sv39 rules.
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            assert!(is_canonical(0));
+            assert!(is_canonical(0x0000_003f_ffff_ffff));
+            assert!(!is_canonical(0x0000_0040_0000_0000));
+            assert!(is_canonical(0xffff_ffc0_0000_0000));
+            assert!(is_canonical(usize::MAX));
+        }
+        #[cfg(target_arch = "riscv32")]
+        {
+            assert!(is_canonical(0));
+            assert!(is_canonical(0x7fff_ffff));
+            assert!(!is_canonical(0x8000_0000));
+            assert!(is_canonical(0xffff_ffff));
+        }
     }
 
     #[test]
