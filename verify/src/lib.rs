@@ -101,3 +101,145 @@ mod proofs {
         invariants(&a);
     }
 }
+
+#[path = "../../src/paging_core.rs"]
+mod paging_core;
+
+#[cfg(kani)]
+mod paging_proofs {
+    use super::paging_core::*;
+
+    const BASE: usize = 0x1000;
+    const N: usize = 8;
+    const ENTRIES: usize = 8;
+
+    // A small page-table memory: 8 frames, each with 8 PTE slots.  The
+    // harnesses keep every VPN index below ENTRIES, so this is an exact
+    // model of the walk for the tested addresses (the real tables have
+    // 512 entries; the logic is index-agnostic).
+    struct Mock {
+        frames: [[u64; ENTRIES]; N],
+        used: [bool; N],
+    }
+
+    impl Mock {
+        fn new() -> Self {
+            Self {
+                frames: [[0; ENTRIES]; N],
+                used: [false; N],
+            }
+        }
+
+        fn addr(i: usize) -> usize {
+            BASE + i * PAGE_SIZE
+        }
+
+        fn idx(addr: usize) -> usize {
+            (addr - BASE) / PAGE_SIZE
+        }
+    }
+
+    impl PageTableMemory for Mock {
+        fn alloc_table(&mut self) -> Option<usize> {
+            let mut i = 0;
+            while i < N {
+                if !self.used[i] {
+                    self.used[i] = true;
+                    self.frames[i] = [0; ENTRIES];
+                    return Some(Self::addr(i));
+                }
+                i += 1;
+            }
+            None
+        }
+
+        fn read_pte(&self, table: usize, index: usize) -> u64 {
+            assert!(index < ENTRIES);
+            self.frames[Self::idx(table)][index]
+        }
+
+        fn write_pte(&mut self, table: usize, index: usize, pte: u64) {
+            assert!(index < ENTRIES);
+            self.frames[Self::idx(table)][index] = pte;
+        }
+    }
+
+    /// PTE encode/decode round-trip for any aligned 32-bit physical address.
+    #[kani::proof]
+    fn pte_roundtrip() {
+        let raw: u32 = kani::any();
+        let pa = (raw as usize) & !(PAGE_SIZE - 1);
+        let flags = PteFlags::kernel_rw();
+        let pte = pte_from_pa(pa, flags);
+        assert_eq!(pte_pa(pte), pa);
+        assert_eq!(pte_flags(pte).bits(), flags.bits());
+        assert!(pte_is_leaf(pte));
+    }
+
+    /// Map -> translate -> unmap with symbolic page indices (0..7) that
+    /// stay inside the small mock tables.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn map_translate_unmap() {
+        let mut mem = Mock::new();
+        let pt = PageTable::new(&mut mem).unwrap();
+
+        let v: u8 = kani::any();
+        let va = 0x4000_0000 + ((v as usize) & 0x7) * PAGE_SIZE;
+        let p: u8 = kani::any();
+        let pa = 0x2000_0000 + ((p as usize) & 0x7) * PAGE_SIZE;
+
+        pt.map(&mut mem, va, pa, PteFlags::kernel_rw()).unwrap();
+        assert_eq!(pt.translate(&mem, va), Some((pa, PteFlags::kernel_rw())));
+
+        let old = pt.unmap(&mut mem, va).unwrap();
+        assert_eq!(pte_pa(old), pa);
+        assert!(pt.translate(&mem, va).is_none());
+        assert_eq!(pt.unmap(&mut mem, va), Err(PagingError::NotMapped));
+    }
+
+    /// Two pages in different 2 MiB regions force separate L0 tables.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn cross_2mib_boundary() {
+        let mut mem = Mock::new();
+        let pt = PageTable::new(&mut mem).unwrap();
+        let va1 = 0x4000_0000;
+        let va2 = 0x4020_0000;
+        let pa1 = 0x2000_0000;
+        let pa2 = 0x2000_1000;
+        pt.map(&mut mem, va1, pa1, PteFlags::kernel_rw()).unwrap();
+        pt.map(&mut mem, va2, pa2, PteFlags::kernel_rw()).unwrap();
+        assert_eq!(pt.translate(&mem, va1), Some((pa1, PteFlags::kernel_rw())));
+        assert_eq!(pt.translate(&mem, va2), Some((pa2, PteFlags::kernel_rw())));
+        assert!(pt.unmap(&mut mem, va1).is_ok());
+        assert!(pt.unmap(&mut mem, va2).is_ok());
+    }
+
+    /// W^X is rejected before any tables are allocated.
+    #[kani::proof]
+    fn wxorx_rejected() {
+        let mut mem = Mock::new();
+        let pt = PageTable::new(&mut mem).unwrap();
+        let bad = PteFlags::new(PTE_V | PTE_R | PTE_W | PTE_X);
+        assert_eq!(
+            pt.map(&mut mem, 0x4000_0000, 0x2000_0000, bad),
+            Err(PagingError::InvalidFlags)
+        );
+    }
+
+    /// Changing permissions preserves the physical address.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn protect_preserves_pa() {
+        let mut mem = Mock::new();
+        let pt = PageTable::new(&mut mem).unwrap();
+        let va = 0x4000_0000;
+        let pa = 0x2000_0000;
+        pt.map(&mut mem, va, pa, PteFlags::kernel_rw()).unwrap();
+        pt.protect(&mut mem, va, PteFlags::user_rx()).unwrap();
+        let (got, flags) = pt.translate(&mem, va).unwrap();
+        assert_eq!(got, pa);
+        assert!(flags.user() && flags.executable() && !flags.writable());
+    }
+}

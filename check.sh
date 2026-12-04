@@ -22,6 +22,10 @@ echo "== TLC: physical frame allocator =="
 "$java" "${common[@]}" -config specs/FrameAlloc.cfg specs/FrameAlloc.tla
 
 echo
+echo "== TLC: Sv39 page-table structure =="
+"$java" "${common[@]}" -config specs/PageTable.cfg specs/PageTable.tla
+
+echo
 echo "== TLC: race witness (must be reachable) =="
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT

@@ -42,10 +42,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28087 allocated=4681 reserved=4681
+[frame] self-test ok: free=28083 allocated=4685 reserved=4685
+[paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=28079 allocated=4689 reserved=4681
+[test] frames: free=28004 allocated=4764 reserved=4685
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
 ALL TESTS PASSED
 ```
@@ -86,8 +87,29 @@ Five consecutive release runs passed, including the PI assertions.
   rejection, accounting and contiguous allocation/free.
 - Verified two ways: `specs/FrameAlloc.tla` (TLC) and the Kani proofs in
   `verify/` (`make kani`).
-- There is no MMU yet: this is the foundation for Sv39 page tables and
-  per-task address spaces, which come next.
+
+## Sv39 paging
+
+- `src/paging_core.rs` implements the Sv39 structure: PTE encode/decode,
+  canonical-address checks, the three-level walk, and
+  `map` / `unmap` / `protect` / `translate` for 4 KiB leaves. The page-table
+  memory is abstracted behind `PageTableMemory`, so the same source is used
+  by the kernel and by Kani.
+- `src/paging.rs` builds the kernel address space: all of RAM is identity
+  mapped, then `.text` is tightened to RX, `.rodata` to read-only, and
+  everything else (data/bss, heap, stacks, free RAM) is RW NX. The SiFive
+  test finisher and the UART are mapped as device pages. Huge pages are not
+  used yet.
+- `satp` is set to Sv39/ASID 0 on every hart after the shared root table is
+  built; `sfence.vma` is issued on enable and after map/unmap/protect.
+  Page-table frames come from the bitmap frame allocator.
+- The boot self-test translates known text/data/device ranges, then maps,
+  touches, protects and unmaps a scratch page, and rejects a W|X mapping.
+- Verified by 5 Kani harnesses (PTE round-trip, map/translate/unmap,
+  cross-2 MiB walk, W^X rejection, protect preserving the PA) and the
+  abstract `specs/PageTable.tla` model (no alias, W^X, valid flags).
+- Not yet: per-task/user address spaces, huge pages, ASIDs, TLB shootdown,
+  and freeing page-table frames.
 
 ## Context switching (Linux style)
 
@@ -191,7 +213,7 @@ Key points:
 ```sh
 make tlc     # scheduler/turnstile safety+liveness, frame allocator
 make race    # prove the critical race is reachable (expects a violation)
-make kani    # bounded proofs for src/frame_alloc.rs (requires Kani)
+make kani    # bounded proofs for the frame allocator and Sv39 (requires Kani)
 ```
 
 Verified invariants (3 tasks with priorities 1..3, 1 CPU, at most 2
@@ -216,11 +238,16 @@ The frame allocator has its own model, `specs/FrameAlloc.tla`: partition
 safety and accounting are checked under arbitrary alloc/free interleavings;
 TLC reports `144 distinct states` and `No error has been found`.
 
-`make kani` runs the bounded proofs in `verify/` against the exact
-`src/frame_alloc.rs` source: 5 harnesses (reserved frames never allocated,
+`specs/PageTable.tla` checks the abstract mapping structure under
+map/unmap/protect interleavings (`NoAlias`, `WxorX`, `ValidAll`); TLC
+reports `14800 distinct states` and `No error has been found`.
+
+`make kani` runs the bounded proofs in `verify/` against the exact kernel
+source: 5 frame-allocator harnesses (reserved frames never allocated,
 unique/aligned allocation, reserved/double-free rejection, invariants under
-arbitrary alloc/free sequences, contiguous allocation) all pass, with 0 of
-149 generated checks failing.
+arbitrary alloc/free sequences, contiguous allocation) and 5 Sv39 harnesses
+(PTE round-trip, map/translate/unmap, cross-2 MiB walk, W^X rejection,
+protect preserving the PA) — all 10 pass with 0 failures.
 
 TLC results: safety and liveness both finish with `468 distinct states` and
 `No error has been found` (the set-based encoding keeps the PI model small).
@@ -255,11 +282,14 @@ src/
   alloc.rs        bump allocator (small kernel objects)
   frame_alloc.rs  bitmap physical frame allocator (arch independent)
   frames.rs       RAM layout, reservations, task stacks
+  paging_core.rs  Sv39 PTE/walk/map/unmap/protect (arch independent)
+  paging.rs       kernel address space, W^X, satp, TLB flush
   console.rs      16550 UART
   main.rs         boot flow and self-tests
-verify/           Kani proofs for src/frame_alloc.rs
+verify/           Kani proofs for src/frame_alloc.rs and paging_core.rs
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
+  PageTable.tla   TLA+ model of the abstract Sv39 mapping
   Canq.tla        TLA+ model of the scheduler + turnstile
   Canq.cfg        safety checks
   CanqLive.cfg    liveness checks
@@ -274,8 +304,9 @@ specs/
   stealing or push/pull balancing.
 - Task stacks are freed on task exit, but kernel objects are still bump
   allocated and never freed; a slab/free-list allocator is future work.
-- No MMU/page tables yet; Sv39, per-task address spaces and TLB shootdown
-  are the next memory-management steps.
+- Sv39 is kernel-only with a single identity-mapped address space: no
+  per-task page tables, user-mode mappings, huge pages, ASIDs or TLB
+  shootdown yet; page-table frames are never freed.
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
 - Only a polled UART; next: PLIC external interrupts and block devices.

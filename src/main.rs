@@ -18,6 +18,8 @@ mod console;
 mod cpu;
 mod frame_alloc;
 mod frames;
+mod paging;
+mod paging_core;
 mod panic;
 mod sbi;
 mod sched;
@@ -94,6 +96,12 @@ pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
 
     trap::init_timer();
 
+    // Build and install the Sv39 kernel address space. All kernel accesses
+    // are identity mapped; text is RX, rodata R, everything else RW NX.
+    paging::init();
+    paging::enable();
+    paging::self_test();
+
     // The kernel is fully initialized. OpenSBI only entered us on the
     // boot hart, so start the others through SBI HSM; each one enters
     // secondary_entry() in boot.S, which installs its boot stack.
@@ -116,6 +124,7 @@ pub extern "C" fn rust_secondary(hartid: usize) -> ! {
     }
     cpu::set_this_cpu(hartid);
     trap::init_trap_vector();
+    paging::enable();
     trap::init_timer();
     sched::idle_loop()
 }

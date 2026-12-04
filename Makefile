@@ -14,6 +14,7 @@ tlc:
 	$(TLC) -config specs/Canq.cfg specs/Canq.tla
 	$(TLC) -config specs/CanqLive.cfg specs/Canq.tla
 	$(TLC) -config specs/FrameAlloc.cfg specs/FrameAlloc.tla
+	$(TLC) -config specs/PageTable.cfg specs/PageTable.tla
 
 kani:
 	cd verify && cargo kani
