@@ -42,7 +42,10 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
+[frame] self-test ok: free=28087 allocated=4681 reserved=4681
+...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
+[test] frames: free=28079 allocated=4689 reserved=4681
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
 ALL TESTS PASSED
 ```
@@ -65,6 +68,26 @@ The test (4 CPUs):
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed.
 
 Five consecutive release runs passed, including the PI assertions.
+
+## Physical memory
+
+- `src/frame_alloc.rs` is a bitmap frame allocator: 4 KiB frames, 128 MiB of
+  RAM (32768 frames, 512 words for the allocation bitmap and 512 for the
+  reservation bitmap), round-robin single-frame allocation and contiguous
+  allocation for stacks.
+- `src/frames.rs` reserves OpenSBI (the first 2 MiB) and the kernel image
+  (text/data/bss, boot stacks, the bump heap and the allocator's own
+  bitmaps), then manages the rest. `init()` must run on the boot hart
+  before any task is created.
+- Task stacks (8 contiguous frames) now come from the frame allocator;
+  `finish_task_switch()` frees a dead task's stack. Small kernel objects
+  still use the bump allocator in `alloc.rs`.
+- `frames::self_test()` runs at boot and checks double free, reserved-frame
+  rejection, accounting and contiguous allocation/free.
+- Verified two ways: `specs/FrameAlloc.tla` (TLC) and the Kani proofs in
+  `verify/` (`make kani`).
+- There is no MMU yet: this is the foundation for Sv39 page tables and
+  per-task address spaces, which come next.
 
 ## Context switching (Linux style)
 
@@ -166,8 +189,9 @@ Key points:
 `specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
 
 ```sh
-make tlc     # safety + liveness
+make tlc     # scheduler/turnstile safety+liveness, frame allocator
 make race    # prove the critical race is reachable (expects a violation)
+make kani    # bounded proofs for src/frame_alloc.rs (requires Kani)
 ```
 
 Verified invariants (3 tasks with priorities 1..3, 1 CPU, at most 2
@@ -186,6 +210,17 @@ contended enqueues; the race config uses 2 tasks on 2 CPUs):
 - `RestoredWhenIdle`: after a handoff with no waiters, the old owner is back
   at its base priority;
 - liveness: under fairness, `blocked => eventually in the critical section`.
+
+The frame allocator has its own model, `specs/FrameAlloc.tla`: partition
+(`free ∪ allocated = managed \ reserved`), disjointness, reserved-frame
+safety and accounting are checked under arbitrary alloc/free interleavings;
+TLC reports `144 distinct states` and `No error has been found`.
+
+`make kani` runs the bounded proofs in `verify/` against the exact
+`src/frame_alloc.rs` source: 5 harnesses (reserved frames never allocated,
+unique/aligned allocation, reserved/double-free rejection, invariants under
+arbitrary alloc/free sequences, contiguous allocation) all pass, with 0 of
+149 generated checks failing.
 
 TLC results: safety and liveness both finish with `468 distinct states` and
 `No error has been found` (the set-based encoding keeps the PI model small).
@@ -217,10 +252,14 @@ src/
   sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
   trap.rs         timer / SSIP (IPI) / exceptions
   sbi.rs          TIME / IPI / HSM
-  alloc.rs        bump allocator
+  alloc.rs        bump allocator (small kernel objects)
+  frame_alloc.rs  bitmap physical frame allocator (arch independent)
+  frames.rs       RAM layout, reservations, task stacks
   console.rs      16550 UART
   main.rs         boot flow and self-tests
+verify/           Kani proofs for src/frame_alloc.rs
 specs/
+  FrameAlloc.tla  TLA+ model of the physical frame allocator
   Canq.tla        TLA+ model of the scheduler + turnstile
   Canq.cfg        safety checks
   CanqLive.cfg    liveness checks
@@ -233,8 +272,10 @@ specs/
   system calls.
 - Tasks are pinned to CPUs with no load balancing or migration; next: work
   stealing or push/pull balancing.
-- The bump allocator never frees task stacks; `finish_task_switch` is the
-  place where reclamation will be added.
+- Task stacks are freed on task exit, but kernel objects are still bump
+  allocated and never freed; a slab/free-list allocator is future work.
+- No MMU/page tables yet; Sv39, per-task address spaces and TLB shootdown
+  are the next memory-management steps.
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
 - Only a polled UART; next: PLIC external interrupts and block devices.

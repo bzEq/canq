@@ -13,6 +13,10 @@ run: build
 tlc:
 	$(TLC) -config specs/Canq.cfg specs/Canq.tla
 	$(TLC) -config specs/CanqLive.cfg specs/Canq.tla
+	$(TLC) -config specs/FrameAlloc.cfg specs/FrameAlloc.tla
+
+kani:
+	cd verify && cargo kani
 
 race:
 	@if $(TLC) -config specs/CanqRace.cfg specs/Canq.tla >/tmp/canq-race.log 2>&1; then \

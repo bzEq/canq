@@ -16,6 +16,8 @@ mod alloc;
 mod asm;
 mod console;
 mod cpu;
+mod frame_alloc;
+mod frames;
 mod panic;
 mod sbi;
 mod sched;
@@ -78,6 +80,10 @@ pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
     assert!(hartid < MAX_CPUS, "hartid out of range");
     cpu::set_this_cpu(hartid);
     trap::init_trap_vector();
+
+    // Physical memory first: task stacks are allocated from here.
+    frames::init();
+    frames::self_test();
 
     // Idle contexts for every hart (their stacks are the boot stacks).
     for c in 0..MAX_CPUS {
@@ -196,7 +202,11 @@ extern "C" fn test_main(_arg: usize) {
 
     let value = *SHARED.lock();
     let blocked = SHARED.blocked_count();
+    let (free_frames, allocated_frames, reserved_frames) = frames::stats();
     crate::println!("[test] counter={value} expected={EXPECTED} turnstile_blocks={blocked}");
+    crate::println!(
+        "[test] frames: free={free_frames} allocated={allocated_frames} reserved={reserved_frames}"
+    );
 
     // ---- priority-inversion scenario (all tasks pinned to CPU 0) ----
     //

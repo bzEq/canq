@@ -1,0 +1,3 @@
+[build]
+# The kernel targets RISC-V; Kani verifies host code, so override it here.
+target = "x86_64-unknown-linux-gnu"

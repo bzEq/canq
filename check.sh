@@ -18,6 +18,10 @@ echo "== TLC: liveness under fairness =="
 "$java" "${common[@]}" -config specs/CanqLive.cfg specs/Canq.tla
 
 echo
+echo "== TLC: physical frame allocator =="
+"$java" "${common[@]}" -config specs/FrameAlloc.cfg specs/FrameAlloc.tla
+
+echo
 echo "== TLC: race witness (must be reachable) =="
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT

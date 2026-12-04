@@ -36,7 +36,6 @@ pub const PRIO_MED: u8 = 16;
 pub const PRIO_HIGH: u8 = 24;
 pub const PRIO_MAX: u8 = 31;
 
-pub const STACK_SIZE: usize = 32 * 1024;
 /// ra + sp + s0..s11, see asm/switch.S.
 const CTX_FRAME_SIZE: usize = 112;
 /// Bound for turnstile-chain walks (also breaks deadlock cycles).
@@ -161,10 +160,10 @@ pub fn spawn_on(
 ) -> *mut Task {
     assert!(prio > PRIO_IDLE && prio <= PRIO_MAX, "invalid task priority");
     let t = unsafe { alloc_task_struct(cpu, name, prio) };
-    let stack = alloc::alloc_bytes(STACK_SIZE, 16);
+    let stack = crate::frames::alloc_stack();
     unsafe {
         (*t).kstack = stack;
-        (*t).sp = init_context(stack as usize + STACK_SIZE, entry, arg);
+        (*t).sp = init_context(stack as usize + crate::frames::STACK_SIZE, entry, arg);
     }
 
     let flags = irq_save();
@@ -288,9 +287,13 @@ pub(crate) unsafe fn finish_task_switch(last: *mut Task) {
         return;
     }
     if (*last).state.load(Ordering::Relaxed) == TASK_DEAD {
-        // The task is off-CPU and will never run again. Its stack is
-        // leaked for now; this is where a future allocator would free it.
+        // The task is off-CPU and will never run again: release its stack.
         (*last).reaped.store(true, Ordering::Relaxed);
+        let kstack = (*last).kstack;
+        if !kstack.is_null() {
+            crate::frames::free_stack(kstack);
+            (*last).kstack = core::ptr::null();
+        }
     }
 }
 
