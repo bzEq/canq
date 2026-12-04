@@ -194,6 +194,9 @@ fn normal() -> ! {
     if mmap(0, PROT_READ) >= 0 {
         exit(16);
     }
+    if mmap(PAGE_SIZE, 0) >= 0 {
+        exit(18);
+    }
     if munmap(0, PAGE_SIZE) >= 0 {
         exit(17);
     }

@@ -59,7 +59,7 @@ canq: hart 1 start -> 0
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
-[user] normal program exited 0 after 14 syscalls
+[user] normal program exited 0 after 15 syscalls
 [user] fault test: writing kernel memory
 [user] fatal trap: scause=0xf sepc=0x1000003da stval=0x80000000 (task killed)
 [user] kernel-memory store from U-mode trapped and killed the task
@@ -199,8 +199,8 @@ Five consecutive release runs passed, including the PI and user-mode checks.
   table and copies with `sstatus.SUM=1`; bad pointers return `-EFAULT`,
   unknown calls return `-ENOSYS`.
 - Runtime `mmap` uses a per-process bump cursor at `USER_MMAP_BASE`
-  (64 MiB) and maps anonymous zeroed pages as RO NX, RW NX, or RX (W|X is
-  rejected), up to 1 MiB per call.  `munmap` validates the whole range,
+  (64 MiB) and maps anonymous zeroed pages as RO NX, RW NX, or RX (W|X and
+  PROT_NONE are rejected), up to 1 MiB per call.  `munmap` validates the whole range,
   unmaps each page through the per-mm shootdown (with IRQs temporarily
   enabled in the syscall), and frees the frames.  The VA range is not
   reclaimed yet, and empty page-table subtrees are kept until process exit.

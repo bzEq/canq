@@ -57,8 +57,9 @@ const PROT_WRITE: usize = 1 << 1;
 const PROT_EXEC: usize = 1 << 2;
 
 fn prot_flags(prot: usize) -> Result<PteFlags, MmapError> {
-    // PROT_READ (1) is implicit in every PTE we install.
-    if prot & !0x7 != 0 {
+    // PROT_READ (1) is implicit in every PTE we install.  PROT_NONE is not
+    // supported yet (Sv39 has no accessible leaf without R/W/X).
+    if prot == 0 || prot & !0x7 != 0 {
         return Err(MmapError::Invalid);
     }
     let write = prot & PROT_WRITE != 0;
@@ -168,8 +169,8 @@ impl AddressSpace {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Map a user page.  Call before the address space is loaded on any hart
-    /// (runtime mappings would need their own shootdown).
+    /// Map a fresh user page before it becomes visible to U-mode.  Replacing
+    /// an existing mapping must go through `unmap`/shootdown first.
     pub fn map(&self, va: usize, pa: usize, flags: PteFlags) -> Result<(), PagingError> {
         assert!(va >= USER_BASE && va < USER_LIMIT, "user VA outside window");
         assert!(flags.user(), "user mapping without PTE_U");
