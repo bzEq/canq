@@ -5,11 +5,12 @@
 //! Solaris turnstiles (FIFO/priority wait queue + direct ownership handoff
 //! + priority inheritance).
 //!
-//! v0.4.1 scope: kernel threads plus user processes/threads sharing refcounted
+//! v0.5.0 scope: kernel threads plus user processes/threads sharing refcounted
 //! Sv39 address spaces, U-mode, a minimal ecall ABI, batched concurrent
-//! per-mm TLB shootdown, a sleepable per-mm range lock, and runtime page-table
-//! reclamation.  Tasks are still pinned per CPU; there is no load balancing or
-//! file system yet.
+//! per-mm TLB shootdown, a sleepable per-mm range lock, runtime page-table
+//! reclamation, a timer queue with blocking sleep, and fork/wait/exit status.
+//! Tasks are still pinned per CPU; there is no load balancing or file system
+//! yet.
 
 #![no_std]
 #![no_main]
@@ -28,6 +29,7 @@ mod panic;
 mod sbi;
 mod sched;
 mod sync;
+mod timer;
 mod trap;
 mod user;
 
@@ -75,6 +77,12 @@ static PI_L_EPRIO_AFTER: AtomicU8 = AtomicU8::new(0);
 static PI_ORDER: AtomicU32 = AtomicU32::new(0);
 static PI_H_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI_M_SEQ: AtomicU32 = AtomicU32::new(0);
+
+// Timer sleep ordering test state.
+static SLEEP_DONE: AtomicUsize = AtomicUsize::new(0);
+static SLEEP_SEQ: AtomicUsize = AtomicUsize::new(0);
+static SLEEP_A_SEQ: AtomicUsize = AtomicUsize::new(0);
+static SLEEP_B_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 // TLB shootdown test state.
 const SHOOT_VA: usize = 0x5000_0000;
@@ -273,10 +281,9 @@ extern "C" fn test_main(_arg: usize) {
     let mut total_requests = 0;
     for _ in 0..SHOOT2_ROUNDS {
         let mut pages = [const { None }; MAX_CPUS];
-        for hart in 0..MAX_CPUS {
+        for (hart, &va) in SHOOT2_VA.iter().enumerate() {
             let frame = frames::alloc_frame().expect("shoot2: frame");
-            paging::map_page(SHOOT2_VA[hart], frame.address(), PteFlags::kernel_rw())
-                .expect("shoot2: map");
+            paging::map_page(va, frame.address(), PteFlags::kernel_rw()).expect("shoot2: map");
             pages[hart] = Some(frame);
         }
         paging::flush_tlb();
@@ -288,8 +295,8 @@ extern "C" fn test_main(_arg: usize) {
         // CPU must not win a timer preemption and spin at the barrier while
         // the remaining workers have not been spawned yet.
         let flags = cpu::irq_save();
-        for hart in 0..MAX_CPUS {
-            spawn_on(hart, "shoot", shoot_worker, SHOOT2_VA[hart], PRIO_HIGH);
+        for (hart, &va) in SHOOT2_VA.iter().enumerate() {
+            spawn_on(hart, "shoot", shoot_worker, va, PRIO_HIGH);
         }
         cpu::irq_restore(flags);
         while SHOOT2_DONE.load(Ordering::Acquire) & all_harts != all_harts {
@@ -337,6 +344,23 @@ extern "C" fn test_main(_arg: usize) {
     crate::println!(
         "[test] PI: eprio_before={pi_eprio} (want {PRIO_HIGH}), eprio_after={pi_eprio_after} (want {PRIO_LOW}), H_seq={h_seq}, M_seq={m_seq}"
     );
+
+    // ---- timer queue: shorter sleep wakes first ----
+    SLEEP_DONE.store(0, Ordering::Relaxed);
+    SLEEP_SEQ.store(0, Ordering::Relaxed);
+    SLEEP_A_SEQ.store(0, Ordering::Relaxed);
+    SLEEP_B_SEQ.store(0, Ordering::Relaxed);
+    spawn_on(1, "sleep-a", sleep_worker, 0, PRIO_HIGH);
+    spawn_on(2, "sleep-b", sleep_worker, 1, PRIO_HIGH);
+    while SLEEP_DONE.load(Ordering::Acquire) & 0b11 != 0b11 {
+        yield_now();
+    }
+    let a_seq = SLEEP_A_SEQ.load(Ordering::Acquire);
+    let b_seq = SLEEP_B_SEQ.load(Ordering::Acquire);
+    assert!(a_seq != 0 && b_seq != 0, "timer sleep lost a wakeup");
+    assert!(a_seq < b_seq, "short sleep did not wake first");
+    assert_eq!(timer::pending(), 0, "timer queue not empty after sleep");
+    crate::println!("[test] timer: short sleep woke first (seq {a_seq} < {b_seq})");
 
     // ---- user mode, address spaces, syscalls, per-mm shootdown ----
     user::run_tests();
@@ -418,6 +442,20 @@ extern "C" fn pi_high(_arg: usize) {
 
 /// Unmap one kernel page from a non-boot hart for the concurrent-shootdown
 /// test.
+/// Sleep for 20 ms (arg 0) or 100 ms (arg 1), then record wake order.
+extern "C" fn sleep_worker(arg: usize) {
+    let ms = if arg == 0 { 20 } else { 100 };
+    timer::sleep_ms(ms);
+    let seq = SLEEP_SEQ.fetch_add(1, Ordering::Release) + 1;
+    if arg == 0 {
+        SLEEP_A_SEQ.store(seq, Ordering::Release);
+    } else {
+        SLEEP_B_SEQ.store(seq, Ordering::Release);
+    }
+    SLEEP_DONE.fetch_or(1usize << arg, Ordering::Release);
+    task_exit();
+}
+
 extern "C" fn shoot_worker(va: usize) {
     let bit = 1usize << cpu::this_cpu().id;
     SHOOT2_READY.fetch_or(bit, Ordering::Release);

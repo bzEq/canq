@@ -12,6 +12,7 @@ pub const SSTATUS_SPP: usize = 1 << 8;
 pub const SSTATUS_SUM: usize = 1 << 18;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct TrapFrame {
     pub regs: [usize; 32],
     pub sepc: usize,
@@ -107,8 +108,10 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
             },
             // Supervisor timer interrupt.
             5 => {
-                sbi::set_timer(rdtime() + TICK_INTERVAL);
+                let now = rdtime();
+                sbi::set_timer(now + TICK_INTERVAL);
                 this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
+                crate::timer::handle_expired(now);
                 this_cpu().need_resched.store(true, Ordering::Relaxed);
             }
             other => panic!("unexpected interrupt: cause={other:#x}"),

@@ -1,12 +1,13 @@
 [package]
 name = "canq"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "GPL-2.0-only"
 build = "build.rs"
 
 [dependencies]
 intrusive-collections = { version = "0.10", default-features = false }
+intrusive-heap = { path = "intrusive_heap" }
 
 [profile.dev]
 panic = "abort"

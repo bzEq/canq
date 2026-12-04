@@ -15,14 +15,16 @@ A minimal, runnable SMP RISC-V 64 kernel:
   subtle "woken while still running" race, the page-table structure, and the
   per-address-space TLB shootdown protocol.
 
-The current v0.4.1 scope: kernel threads plus user-mode processes and threads
+The current v0.5.0 scope: kernel threads plus user-mode processes and threads
 sharing a reference-counted Sv39 address space, an `ecall` ABI (including
-`clone`, runtime `mmap`/`munmap`, and VA reuse), recycled ASIDs, and batched,
-concurrent per-mm TLB shootdown.  A sleepable per-mm range lock serializes
-whole mapping operations, and empty page-table subtrees are reclaimed at
-runtime.  Tasks are pinned to CPUs; there is no load balancing, demand paging,
-or file system yet.  Four harts run on QEMU `virt`, with a polled 16550 UART
-and timer + SBI IPI wakeups.
+`clone`, `fork`/`wait`, `sleep`, runtime `mmap`/`munmap`, and VA reuse),
+recycled ASIDs, and batched, concurrent per-mm TLB shootdown.  A sleepable
+per-mm range lock serializes whole mapping operations, and empty page-table
+subtrees are reclaimed at runtime.  The kernel also has a timer queue backed by
+`intrusive_heap` and blocking `sleep`/`fork`/`wait` semantics.  Tasks are still
+pinned to CPUs; there is no load balancing, demand paging, or file system yet.
+Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
+wakeups.
 
 ## Quick start
 
@@ -51,22 +53,23 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28066 allocated=4702 reserved=4702
+[frame] self-test ok: free=28063 allocated=4705 reserved=4705
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2236
-[test] frames: free=27987 allocated=4781 reserved=4702
+[test] frames: free=27984 allocated=4784 reserved=4705
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
+[test] timer: short sleep woke first (seq 1 < 2)
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 22320 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 22936 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
-[user] normal program exited 0 after 15 syscalls
+[user] normal program exited 0 after 16 syscalls
 [user] fault test: writing kernel memory
 [user] fatal trap: scause=0xf sepc=0x100000814 stval=0x80000000 (task killed)
 [user] kernel-memory store from U-mode trapped and killed the task
@@ -82,7 +85,12 @@ canq: hart 1 start -> 0
 [user] exit code=0
 [user] exit code=0
 [user] thread test: shared mm survived a thread exit; concurrent munmap shot down the remote helper at 0x10400a000
-[user] all user-mode tests passed; frames free=27986 allocated=4782 reserved=4702
+[user] fork test: private copy and exit status
+[user] exit code=42
+[user] fork test: child status 42, parent page unchanged
+[user] exit code=0
+[user] fork/wait test: child status 42, private address space
+[user] all user-mode tests passed; frames free=27983 allocated=4785 reserved=4705
 ALL TESTS PASSED
 ```
 
@@ -101,10 +109,12 @@ The test (4 CPUs):
   `pi-low` runs at 24, completes, and hands the lock to `pi-high` before
   `pi-med` finishes; the test asserts the pre-unlock effective priority is
   24, it drops back to 8 after unlock, and `H_seq < M_seq`;
+- two timer workers sleep 20 ms and 100 ms; the shorter sleep must wake first
+  and the timer queue must drain to empty;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
-- five user-mode scenarios:
-  1. a normal ELF that exercises `write/getpid/yield` syscalls, the user
-     stack, `.data`/`.bss`, bad-pointer rejection, unknown syscalls, and
+- six user-mode scenarios:
+  1. a normal ELF that exercises `write/getpid/yield/sleep` syscalls, the
+     user stack, `.data`/`.bss`, bad-pointer rejection, unknown syscalls, and
      `t0`/`tp` preservation across traps;
   2. a deliberate store to a kernel address from U-mode, which must be
      killed by a store page fault;
@@ -122,16 +132,18 @@ The test (4 CPUs):
      main thread's unmap must shoot down the remote helper's stale
      translation.  A second helper then exits first to verify that dropping
      one address-space reference does not destroy the mm while the main
-     thread keeps using it.
+     thread keeps using it;
+  6. a `fork`/`wait` test: the child gets a private copy of the address
+     space, writes to a mapped page, exits with status 42, and the parent's
+     `wait(pid)` returns 42 while the parent's copy of the page is unchanged.
 
-Before those scenarios, a kernel-side check pre-maps the second page of a
-two-page `mmap` request, forces `mmap` to fail after installing the first
-page, and verifies that the partial mapping is unmapped, shot down and
-freed.
+Before those scenarios, kernel-side checks force a partial `mmap` rollback,
+race two overlapping `munmap`s, and verify that empty L0/L1 page-table
+subtrees are reclaimed.
 
 Fifteen consecutive QEMU release runs passed, including the PI, four-hart
-concurrent-shootdown, page-table-reclaim, overlapping-munmap and shared-mm
-thread checks; `./check.sh` passed end to end.
+concurrent-shootdown, timer, page-table-reclaim, overlapping-munmap,
+shared-mm thread and fork/wait checks; `./check.sh` passed end to end.
 
 ## Physical memory
 
@@ -241,15 +253,14 @@ thread checks; `./check.sh` passed end to end.
 - Syscall ABI: `a7` selects the call, `a0..a5` are arguments, and the result
   is returned in `a0`.  Implemented calls are `write(ptr, len)`, `exit(code)`,
   `yield()`, `getpid()`, `mmap(len, prot)`, `munmap(addr, len)`,
-  `clone(entry, stack, arg, cpu)`, and the test-only `touched()`.  `write`
-  validates every page with the process page table and copies with
-  `sstatus.SUM=1`; bad pointers return `-EFAULT`, unknown calls return
-  `-ENOSYS`.
+  `clone(entry, stack, arg, cpu)`, `sleep(ms)`, `fork()`, `wait(pid)`, and
+  the test-only `touched()`.  `write` validates every page with the process
+  page table and copies with `sstatus.SUM=1`; bad pointers return `-EFAULT`,
+  unknown calls return `-ENOSYS`.
 - `clone` creates a U-mode thread sharing the caller's mm: it validates that
   `entry` is user-executable and that the top of `stack` is user-writable,
   retains the address-space reference, and spawns the child on the requested
-  online hart.  There is no process wait/exit-status ABI yet; the test
-  synchronizes through user-space atomics.
+  online hart.  `fork` is the separate process primitive described below.
 - Runtime `mmap` maps anonymous zeroed pages as RO NX, RW NX, or RX (W|X and
   PROT_NONE are rejected), up to 1 MiB per call.  Reclaimed VA extents from
   `munmap` are kept in a fixed per-mm first-fit free-list (64 extents) and
@@ -268,25 +279,49 @@ thread checks; `./check.sh` passed end to end.
   frame, and let `finish_task_switch()` release its mm reference and kernel
   stack.  The shared mm is destroyed only when the last thread exits, at
   which point every user page, page-table frame, and root frame is freed.
-  Frame accounting returns exactly to the pre-test baseline.
-- The test runs the same embedded ELF in five modes: normal, deliberate
-  kernel-memory write, per-mm TLB shootdown, runtime `mmap`/`munmap`, and
-  shared-mm threads.  The TLB test makes the user load a scratch page, unmaps
-  it from the kernel with a non-zero ASID, waits for the remote ack, frees
-  the frame, and verifies that the next user access faults rather than using
-  a stale translation.  The mmap test maps eight zeroed pages, frees them,
-  reuses the same VA with fresh frames, frees that range, and then faults;
-  the kernel verifies the fault address and request count.  The thread test
-  runs two harts in one mm with concurrent `munmap`s, has the remote helper
-  fault after the main thread's shootdown, then lets a second helper exit
-  first and verifies the main thread can still use the shared mm.  Two
-  additional kernel checks force a partial `mmap` rollback and race two
-  overlapping `munmap` calls.
-- Limitations: the 64-entry per-mm VA free-list can leak ranges when it
-  overflows (the physical frames are still freed), a fixed 1 GiB user window,
-  no demand paging, COW or `mprotect`, and no `fork`/wait ABI.  User
-  page-table frames are freed on exit and empty subtrees are reclaimed at
-  runtime when no remote hart is active; kernel page-table frames are not.
+  A parent waiting on a faulted child observes status 139.  Frame accounting
+  returns exactly to the pre-test baseline.
+- The test runs the same embedded ELF in six modes: normal, deliberate
+  kernel-memory write, per-mm TLB shootdown, runtime `mmap`/`munmap`,
+  shared-mm threads, and `fork`/`wait`.  The TLB test makes the user load a
+  scratch page, unmaps it from the kernel with a non-zero ASID, waits for the
+  remote ack, frees the frame, and verifies that the next user access faults
+  rather than using a stale translation.  The mmap test maps eight zeroed
+  pages, frees them, reuses the same VA with fresh frames, frees that range,
+  and then faults; the kernel verifies the fault address and request count.
+  The thread test runs two harts in one mm with concurrent `munmap`s, has the
+  remote helper fault after the main thread's shootdown, then lets a second
+  helper exit first and verifies the main thread can still use the shared mm.
+  The fork test verifies private page copies and that `wait(pid)` returns the
+  child's status.  Additional kernel checks force a partial `mmap` rollback,
+  race two overlapping `munmap` calls, and verify page-table reclamation.
+- Limitations: `fork` requires a single-threaded process, the 64-entry per-mm
+  VA free-list can leak ranges when it overflows (the physical frames are
+  still freed), a fixed 1 GiB user window, no demand paging, COW or
+  `mprotect`, no `exec`, and no signals/TLS.  User page-table frames are freed
+  on exit and empty subtrees are reclaimed at runtime when no remote hart is
+  active; kernel page-table frames are not.
+
+## Processes, threads and wait
+
+- `fork` is implemented for a single-threaded process (`mm.refs == 1`):
+  `AddressSpace::fork_copy()` allocates a new root, ASID and page tables,
+  copies every user leaf page, and duplicates the mmap cursor/free-list.
+  The parent returns the child task id; the child resumes after the `ecall`
+  with `a0 = 0`.  Forked children run on the parent's CPU.
+- Each `Task` records its parent, up to eight outstanding children, and an
+  exit status.  `wait(pid)` (`pid == -1` for any child) yields until a child
+  is `TASK_DEAD`, returns its status, and clears the child slot.  `exit`
+  stores the low 8 bits of the user status; a fatal user trap reports 139.
+  A missing child returns `-ECHILD`.
+- `clone` remains the thread primitive: it shares the address space and
+  does not create a parent/child wait relationship.  There is no `exec`,
+  no reparenting when a parent exits first, no signal delivery/TLS, and
+  multi-threaded processes cannot `fork` yet.
+- `AddressSpace::fork_copy()` is serialized by the per-mm range lock, so a
+  concurrent mapping operation cannot change the source page tables during
+  the copy.  The parent and child have private physical pages; a child write
+  is not visible to the parent.
 
 ## Intrusive timer heap
 
@@ -306,18 +341,23 @@ thread checks; `./check.sh` passed end to end.
   `pop_front`, `erase`, `clear`.  Insert/pop/erase are O(log n); front, len
   and is_empty are O(1).  A node may be in at most one heap, and its key must
   not change while linked (erase, update, reinsert to re-arm a timer).
-- Intended use: a timer queue keyed by deadline.  `front()` is the next
-  expiry, `pop_front()` fires it, and `erase()` cancels a queued timer.
-  The heap is not internally synchronized; the kernel will wrap it in an
-  `IrqSpinLock` when the timer queue is implemented.
+- Kernel use: `src/timer.rs` wraps the heap in an `IrqSpinLock`, keyed by
+  absolute `rdtime` deadlines.  A blocked task keeps its `Timer` node on its
+  own kernel stack; the 10 ms timer interrupt pops expired nodes and wakes
+  their tasks.  `sleep_ms` marks the task `TASK_BLOCKED` while holding the
+  timer lock, so a deadline that expires on another hart cannot lose the
+  wakeup.  The timer lock is released before taking the runqueue lock.
+- The timer interrupt test runs two tasks sleeping 20 ms and 100 ms,
+  verifies the shorter sleep wakes first and that the queue drains to empty.
+  User mode also implements `sleep(ms)`.
 - Verified by 9 host tests, including erasing every tree position, duplicate
   keys, `clear`/`Drop` link cleanup, and 12,000 randomized operations across
   three seeds checked against a `Vec` model.  `make heap-test` runs the host
   suite; `make heap-build` builds the crate for
   `riscv64gc-unknown-none-elf`.  Miri (`cargo +nightly miri test`) also
   passes all 9 tests under Stacked Borrows.
-- Not yet wired into the kernel: there is no timer queue or sleep/timeout
-  path using it yet.
+- Not yet: timer cancellation, per-process timers/alarms, timeouts on
+  blocking primitives, and a dynamic tick.
 
 ## Context switching (Linux style)
 
@@ -474,7 +514,8 @@ rejection, reuse, and arbitrary alloc/free invariants), and 9 Sv39 harnesses
 (PTE round-trip, map/translate/unmap, cross-2 MiB walk, W^X rejection,
 protect preserving the PA, user/kernel flag separation, user mapping,
 canonical user-window checks, and user W^X rejection) — all 19 pass with 0
-failures.
+failures.  The timer queue, `fork`/`wait` and the address-space copy are
+covered by QEMU runtime tests; they are not yet part of the Kani harnesses.
 
 TLC results: safety and liveness both finish with `468 distinct states` and
 `No error has been found` (the set-based encoding keeps the PI model small).
@@ -495,6 +536,8 @@ shootdown batches of at most two pages and at most two concurrent requests,
 a bounded `MaxOps`, and no weak-memory or assembly-level modelling (the
 latter is covered by the QEMU tests).  The model does not include the fixed
 eight-slot limit or the free-list capacity; those are implementation bounds.
+The timer queue and the `fork`/`wait` lifecycle are not modelled in TLA+ yet;
+they are covered by QEMU runtime tests.
 
 ## Layout
 
@@ -506,6 +549,7 @@ src/
   cpu.rs          per-hart state (tp register), IRQ primitives
   sched.rs        Task, runqueue, schedule, switch, exit, mm switch
   sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
+  timer.rs        intrusive timer queue and blocking sleep
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
   sbi.rs          TIME / IPI / HSM
   alloc.rs        bump allocator (small kernel objects)
@@ -515,7 +559,7 @@ src/
   paging_core.rs  Sv39 PTE/walk/map/unmap/protect (arch independent)
   paging.rs       kernel address space, W^X, satp, TLB shootdown
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, mmap
-  user.rs         ELF loader, syscalls (including clone), user-mode tests
+  user.rs         ELF loader, syscalls (clone/fork/wait/sleep), user tests
   console.rs      16550 UART
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
@@ -535,15 +579,18 @@ specs/
 
 ## Limitations and next steps
 
-- Threads share an address space through refcounted `AddressSpace` objects,
-  but there is no separate process abstraction, `fork`, or wait/exit-status
-  ABI.  `clone` starts a new user thread; there is no TLS setup, signal
-  handling, or per-thread exit status.
+- Threads share an address space through refcounted `AddressSpace` objects.
+  `fork`/`wait`/exit status exist, but only for single-threaded processes;
+  there is no `exec`, reparenting, signal handling, TLS, or per-thread exit
+  status.  `clone` remains the shared-mm thread primitive.
 - The user ABI is deliberately tiny (`write`, `exit`, `yield`, `getpid`,
-  `mmap`, `munmap`, `clone`).  There is no `read`, no demand paging, no COW,
-  no `mprotect`, and no signal delivery; the image, stack and anonymous
-  mappings are fully resident.  `munmap` reclaims VA through a fixed-size
-  free-list; a full table leaks the range (not the frames).
+  `mmap`, `munmap`, `clone`, `sleep`, `fork`, `wait`).  There is no `read`,
+  no demand paging, no COW, no `mprotect`, and no signal delivery; the image,
+  stack and anonymous mappings are fully resident.  `munmap` reclaims VA
+  through a fixed-size free-list; a full table leaks the range (not the
+  frames).
+- The timer queue supports blocking sleep, but not cancellation, per-process
+  alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the
   kernel remains identity-mapped in the low half.  A higher-half kernel or
   a larger user VA layout is future work.

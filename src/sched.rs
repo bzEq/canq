@@ -14,7 +14,7 @@
 //! the owner is itself blocked, `propagate_priority()` walks the turnstile
 //! chain through `waiting_on` (bounded, with cycle detection).
 
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, UnsafeRef};
 
@@ -24,6 +24,7 @@ use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
 use crate::mm::AddressSpace;
 use crate::sbi;
 use crate::sync::Turnstile;
+use crate::trap::TrapFrame;
 
 pub const TASK_RUNNING: u8 = 0;
 pub const TASK_RUNNABLE: u8 = 1;
@@ -41,6 +42,8 @@ pub const PRIO_MAX: u8 = 31;
 const CTX_FRAME_SIZE: usize = 112;
 /// Bound for turnstile-chain walks (also breaks deadlock cycles).
 const MAX_PI_CHAIN: usize = 8;
+/// Maximum children a process can have outstanding at once.
+pub const MAX_CHILDREN: usize = 8;
 
 #[repr(C)]
 pub struct Task {
@@ -60,6 +63,14 @@ pub struct Task {
     pub user_entry: usize,
     pub user_sp: usize,
     pub user_arg: usize,
+    /// Full initial trap frame used by `fork`; `None` builds one from the
+    /// fields above.
+    pub user_frame: Option<TrapFrame>,
+    /// Process parent and children.  Task structs are bump allocated and
+    /// never freed, so these pointers stay valid after a child is reaped.
+    pub parent: AtomicPtr<Task>,
+    pub exit_status: AtomicUsize,
+    pub children: [AtomicPtr<Task>; MAX_CHILDREN],
     pub rq_link: LinkedListLink,
     pub wait_link: LinkedListLink,
     /// Number of times this task blocked on a turnstile.
@@ -121,6 +132,10 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             user_entry: 0,
             user_sp: 0,
             user_arg: 0,
+            user_frame: None,
+            parent: AtomicPtr::new(core::ptr::null_mut()),
+            exit_status: AtomicUsize::new(0),
+            children: [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CHILDREN],
             rq_link: LinkedListLink::new(),
             wait_link: LinkedListLink::new(),
             blocks: AtomicU32::new(0),
@@ -203,6 +218,10 @@ pub struct UserContext {
     pub entry: usize,
     pub sp: usize,
     pub arg: usize,
+    /// Parent process for `fork`; null for the initial process/threads.
+    pub parent: *mut Task,
+    /// Exact trap frame to restore (used by `fork`).
+    pub frame: Option<TrapFrame>,
 }
 
 /// Spawn a U-mode task.  Takes ownership of one `mm` reference; the caller
@@ -225,7 +244,25 @@ pub fn spawn_user_task(
         (*t).user_entry = ctx.entry;
         (*t).user_sp = ctx.sp;
         (*t).user_arg = ctx.arg;
+        (*t).user_frame = ctx.frame;
         (*t).sp = init_context(stack as usize + crate::frames::STACK_SIZE, ctx.kentry, 0);
+    }
+    if !ctx.parent.is_null() {
+        unsafe {
+            (*t).parent.store(ctx.parent, Ordering::Release);
+            let parent = &*ctx.parent;
+            let mut slot = None;
+            let mut i = 0;
+            while i < MAX_CHILDREN {
+                if parent.children[i].load(Ordering::Relaxed).is_null() {
+                    slot = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let slot = slot.expect("parent child table full");
+            parent.children[slot].store(t, Ordering::Release);
+        }
     }
     unsafe { activate(t, cpu, prio) };
     t
@@ -405,11 +442,16 @@ pub fn yield_now() {
 }
 
 pub fn task_exit() -> ! {
+    task_exit_with_status(0)
+}
+
+pub fn task_exit_with_status(status: usize) -> ! {
     let _flags = irq_save();
     unsafe {
         let cur = current_task();
         debug_assert!((*cur).waiting_on.load(Ordering::Relaxed).is_null());
-        (*cur).state.store(TASK_DEAD, Ordering::Relaxed);
+        (*cur).exit_status.store(status, Ordering::Release);
+        (*cur).state.store(TASK_DEAD, Ordering::Release);
     }
     schedule();
     unreachable!("a TASK_DEAD task was scheduled again")

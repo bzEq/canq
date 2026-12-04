@@ -24,6 +24,9 @@ const SYS_TOUCHED: usize = 5;
 const SYS_MMAP: usize = 6;
 const SYS_MUNMAP: usize = 7;
 const SYS_CLONE: usize = 8;
+const SYS_SLEEP: usize = 9;
+const SYS_FORK: usize = 10;
+const SYS_WAIT: usize = 11;
 
 const PROT_READ: usize = 1;
 const PROT_WRITE: usize = 2;
@@ -149,6 +152,18 @@ fn clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
     syscall4(SYS_CLONE, entry, stack, arg, cpu)
 }
 
+fn sleep(ms: usize) -> isize {
+    syscall3(SYS_SLEEP, ms, 0, 0)
+}
+
+fn fork() -> isize {
+    syscall3(SYS_FORK, 0, 0, 0)
+}
+
+fn wait(pid: isize) -> isize {
+    syscall3(SYS_WAIT, pid as usize, 0, 0)
+}
+
 /// Exercise the user stack: fill it, checksum it, and return the checksum.
 fn stack_checksum() -> u64 {
     let mut buf = [0u8; 256];
@@ -232,6 +247,10 @@ fn normal() -> ! {
 
     for _ in 0..3 {
         yield_now();
+    }
+
+    if sleep(10) != 0 {
+        exit(19);
     }
 
     write(b"[user] syscalls, stack, .bss and usercopy checks passed\n");
@@ -431,6 +450,11 @@ fn thread_test() -> ! {
         }
     }
 
+    // fork() must reject a process that still has another thread.
+    if fork() >= 0 {
+        exit(47);
+    }
+
     if munmap(a as usize, PAGE_SIZE) != 0 {
         exit(40);
     }
@@ -468,6 +492,48 @@ fn thread_test() -> ! {
     exit(0);
 }
 
+fn fork_test() -> ! {
+    write(b"[user] fork test: private copy and exit status\n");
+    let page = mmap(PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if page <= 0 {
+        exit(50);
+    }
+    let page = page as usize;
+    const PARENT_VALUE: u64 = 0x5041_5245_4e54_5f31;
+    unsafe {
+        (page as *mut u64).write_volatile(PARENT_VALUE);
+    }
+    if wait(-2) >= 0 {
+        exit(54);
+    }
+    if wait(-1) >= 0 {
+        exit(55);
+    }
+
+    let pid = fork();
+    if pid < 0 {
+        exit(51);
+    }
+    if pid == 0 {
+        // Child: the page is a private copy; exit with a known status.
+        unsafe {
+            (page as *mut u64).write_volatile(0x4348_494c_445f_3031);
+        }
+        exit(42);
+    }
+
+    let status = wait(pid);
+    if status != 42 {
+        exit(52);
+    }
+    let value = unsafe { (page as *const u64).read_volatile() };
+    if value != PARENT_VALUE {
+        exit(53);
+    }
+    write(b"[user] fork test: child status 42, parent page unchanged\n");
+    exit(0);
+}
+
 #[no_mangle]
 pub extern "C" fn _start(mode: usize) -> ! {
     match mode {
@@ -476,6 +542,7 @@ pub extern "C" fn _start(mode: usize) -> ! {
         2 => tlb_test(),
         3 => mmap_test(),
         4 => thread_test(),
+        5 => fork_test(),
         _ => exit(10),
     }
 }

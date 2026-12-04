@@ -21,7 +21,8 @@ use crate::frame_alloc::PhysFrame;
 use crate::frames;
 use crate::paging::{self, KernelMem};
 use crate::paging_core::{
-    pte_is_leaf, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE, PTE_V,
+    pte_flags, pte_is_leaf, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE,
+    PTE_V,
 };
 use crate::sync::{IrqSpinLock, Mutex};
 
@@ -213,6 +214,89 @@ impl AddressSpace {
 
     pub fn active_mask(&self) -> usize {
         self.active.load(Ordering::Acquire)
+    }
+
+    pub fn refs(&self) -> usize {
+        self.refs.load(Ordering::Acquire)
+    }
+
+    /// Deep-copy this address space for `fork`.  Only valid for a
+    /// single-threaded process (`refs == 1`); the caller is the sole user.
+    /// Takes `mmap_lock` internally and returns a new, inactive address space
+    /// with its own ASID.
+    pub fn fork_copy(&self) -> Option<*mut AddressSpace> {
+        assert!(
+            crate::cpu::irqs_enabled(),
+            "fork_copy requires IRQs enabled"
+        );
+        let _range = self.mmap_lock.lock();
+        if self.refs() != 1 {
+            return None;
+        }
+
+        let dst = AddressSpace::new()?;
+        let src_mem = KernelMem;
+        let mut dst_mem = KernelMem;
+        let src_l1 = pte_pa(src_mem.read_pte(self.root, USER_ROOT_INDEX));
+        if src_l1 != 0 {
+            let dst_pt = PageTable::from_root(unsafe { (*dst).root });
+            let mut i = 0;
+            while i < 512 {
+                let pte = src_mem.read_pte(src_l1, i);
+                if pte & PTE_V != 0 {
+                    assert!(!pte_is_leaf(pte), "2 MiB user huge page");
+                    let src_l0 = pte_pa(pte);
+                    let mut j = 0;
+                    while j < 512 {
+                        let leaf = src_mem.read_pte(src_l0, j);
+                        if leaf & PTE_V != 0 {
+                            assert!(pte_is_leaf(leaf), "non-leaf in L0 table");
+                            let frame = match frames::alloc_frame() {
+                                Some(frame) => frame,
+                                None => {
+                                    unsafe { AddressSpace::destroy(dst) };
+                                    return None;
+                                }
+                            };
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    pte_pa(leaf) as *const u8,
+                                    frame.address() as *mut u8,
+                                    PAGE_SIZE,
+                                );
+                            }
+                            let va = USER_BASE + (i << 21) + (j << 12);
+                            if dst_pt
+                                .map(&mut dst_mem, va, frame.address(), pte_flags(leaf))
+                                .is_err()
+                            {
+                                let _ = frames::free_frame(frame);
+                                unsafe { AddressSpace::destroy(dst) };
+                                return None;
+                            }
+                        }
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        unsafe {
+            (*dst).entry = self.entry;
+            (*dst).stack_top = self.stack_top;
+            (*dst)
+                .mmap_next
+                .store(self.mmap_next.load(Ordering::Acquire), Ordering::Release);
+            let len = self.mmap_free_len.get();
+            let mut i = 0;
+            while i < len {
+                (*dst).mmap_free[i].set(self.mmap_free[i].get());
+                i += 1;
+            }
+            (*dst).mmap_free_len.set(len);
+        }
+        Some(dst)
     }
 
     /// Map a fresh user page before it becomes visible to U-mode.  Replacing

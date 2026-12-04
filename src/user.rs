@@ -12,7 +12,10 @@ use crate::cpu::{CPUS, MAX_CPUS};
 use crate::frames;
 use crate::mm::{self, AddressSpace, MmapError};
 use crate::paging_core::{pte_pa, PagingError, PteFlags, PAGE_SIZE};
-use crate::sched::{self, current_task, task_exit, Task, UserContext, PRIO_MED};
+use crate::sched::{
+    self, current_task, task_exit, task_exit_with_status, Task, UserContext, MAX_CHILDREN,
+    PRIO_MED, TASK_DEAD,
+};
 use crate::trap::{TrapFrame, SSTATUS_SPIE, SSTATUS_SUM};
 
 static USER_ELF: &[u8] = include_bytes!(env!("USER_ELF"));
@@ -22,6 +25,7 @@ const MODE_FAULT: usize = 1;
 const MODE_TLB: usize = 2;
 const MODE_MMAP: usize = 3;
 const MODE_THREAD: usize = 4;
+const MODE_FORK: usize = 5;
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -33,7 +37,12 @@ const SYS_TOUCHED: usize = 5;
 const SYS_MMAP: usize = 6;
 const SYS_MUNMAP: usize = 7;
 const SYS_CLONE: usize = 8;
+const SYS_SLEEP: usize = 9;
+const SYS_FORK: usize = 10;
+const SYS_WAIT: usize = 11;
 
+const ECHILD: isize = -10;
+const EAGAIN: isize = -11;
 const EFAULT: isize = -14;
 const EINVAL: isize = -22;
 const ENOMEM: isize = -12;
@@ -259,6 +268,8 @@ pub fn spawn_user_on(
             entry,
             sp,
             arg: mode,
+            parent: core::ptr::null_mut(),
+            frame: None,
         },
     )
 }
@@ -268,22 +279,27 @@ extern "C" fn user_entry(_kernel_arg: usize) {
     let mm = unsafe { (*t).mm };
     assert!(!mm.is_null(), "user task without address space");
 
-    // The per-task context is used for both the initial process and threads
-    // created by clone(); the AddressSpace itself only owns the page tables.
-    let entry = unsafe { (*t).user_entry };
-    let sp = unsafe { (*t).user_sp };
-    let arg = unsafe { (*t).user_arg };
-
-    let mut frame = TrapFrame {
-        regs: [0; 32],
-        sepc: entry,
-        // SPP = 0 (return to U), SPIE = 1 (enable interrupts in U).
-        sstatus: SSTATUS_SPIE,
-        scause: 0,
-        stval: 0,
+    // The per-task context is used for the initial process and clone()d
+    // threads; `fork` supplies a full copied trap frame instead.
+    let mut frame = match unsafe { (*t).user_frame } {
+        Some(frame) => frame,
+        None => {
+            let entry = unsafe { (*t).user_entry };
+            let sp = unsafe { (*t).user_sp };
+            let arg = unsafe { (*t).user_arg };
+            let mut frame = TrapFrame {
+                regs: [0; 32],
+                sepc: entry,
+                // SPP = 0 (return to U), SPIE = 1 (enable interrupts in U).
+                sstatus: SSTATUS_SPIE,
+                scause: 0,
+                stval: 0,
+            };
+            frame.regs[2] = sp;
+            frame.regs[10] = arg;
+            frame
+        }
     };
-    frame.regs[2] = sp;
-    frame.regs[10] = arg;
     unsafe { crate::trap::enter_user(&mut frame) }
 }
 
@@ -340,6 +356,19 @@ fn sys_write(ptr: usize, len: usize) -> isize {
         }
         Err(e) => e,
     }
+}
+
+fn sys_sleep(ms: usize) -> isize {
+    if ms > 60_000 {
+        return EINVAL;
+    }
+    // Trap entry disabled IRQs.  Re-enable them so this CPU can take the
+    // timer interrupt while another task runs, and so the wakeup path sees a
+    // normal trap-exit state.
+    crate::cpu::enable_irqs();
+    crate::timer::sleep_ms(ms as u64);
+    crate::cpu::disable_irqs();
+    0
 }
 
 fn mmap_errno(error: MmapError) -> isize {
@@ -428,9 +457,101 @@ fn sys_clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
             entry,
             sp: stack,
             arg,
+            parent: core::ptr::null_mut(),
+            frame: None,
         },
     );
     unsafe { (*child).id as isize }
+}
+
+/// Fork the current single-threaded process.  The child gets a deep copy of
+/// the address space and resumes after the `ecall` with `a0 = 0`.
+fn sys_fork(frame: &mut TrapFrame) -> isize {
+    let parent = current_task();
+    let as_ = unsafe { (*parent).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    if unsafe { (*as_).refs() } != 1 {
+        return EAGAIN; // fork is not supported for multi-threaded processes
+    }
+
+    let mut slot_free = false;
+    let mut i = 0;
+    while i < MAX_CHILDREN {
+        if unsafe { (*parent).children[i].load(Ordering::Relaxed) }.is_null() {
+            slot_free = true;
+            break;
+        }
+        i += 1;
+    }
+    if !slot_free {
+        return EAGAIN;
+    }
+
+    crate::cpu::enable_irqs();
+    let child_as = unsafe { (*as_).fork_copy() };
+    crate::cpu::disable_irqs();
+    let child_as = match child_as {
+        Some(child_as) => child_as,
+        None => return ENOMEM,
+    };
+
+    let mut child_frame = *frame;
+    child_frame.regs[10] = 0;
+    child_frame.sepc = frame.sepc + 4;
+
+    let child = sched::spawn_user_task(
+        unsafe { (*parent).cpu as usize },
+        "user-fork",
+        PRIO_MED,
+        child_as,
+        UserContext {
+            kentry: user_entry,
+            entry: 0,
+            sp: 0,
+            arg: 0,
+            parent,
+            frame: Some(child_frame),
+        },
+    );
+    unsafe { (*child).id as isize }
+}
+
+/// Wait for a child (`pid == -1` for any) and return its exit status.
+fn sys_wait(pid: isize) -> isize {
+    if pid < -1 {
+        return ECHILD;
+    }
+    let parent = current_task();
+    loop {
+        let mut running = false;
+        let mut i = 0;
+        while i < MAX_CHILDREN {
+            let child = unsafe { (*parent).children[i].load(Ordering::Acquire) };
+            if child.is_null() {
+                i += 1;
+                continue;
+            }
+            if pid >= 0 && unsafe { (*child).id as isize } != pid {
+                i += 1;
+                continue;
+            }
+            if unsafe { (*child).state.load(Ordering::Acquire) } == TASK_DEAD {
+                let status = unsafe { (*child).exit_status.load(Ordering::Acquire) };
+                unsafe {
+                    (*parent).children[i].store(core::ptr::null_mut(), Ordering::Release)
+                };
+                return status as isize;
+            }
+            running = true;
+            i += 1;
+        }
+        if !running {
+            return ECHILD;
+        }
+        sched::yield_now();
+    }
 }
 
 pub fn handle_ecall(frame: &mut TrapFrame) {
@@ -446,10 +567,11 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
     let ret = match nr {
         SYS_WRITE => sys_write(a0, a1),
         SYS_EXIT => {
-            USER_EXIT_CODE.store(a0, Ordering::Release);
+            let status = a0 & 0xff;
+            USER_EXIT_CODE.store(status, Ordering::Release);
             USER_DONE.fetch_add(1, Ordering::Release);
-            crate::println!("[user] exit code={a0}");
-            task_exit();
+            crate::println!("[user] exit code={status}");
+            task_exit_with_status(status);
         }
         SYS_YIELD => {
             sched::yield_now();
@@ -463,6 +585,9 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
         SYS_MMAP => sys_mmap(a0, a1),
         SYS_MUNMAP => sys_munmap(a0, a1),
         SYS_CLONE => sys_clone(a0, a1, a2, a3),
+        SYS_SLEEP => sys_sleep(a0),
+        SYS_FORK => sys_fork(frame),
+        SYS_WAIT => sys_wait(a0 as isize),
         _ => ENOSYS,
     };
 
@@ -480,7 +605,7 @@ pub fn handle_user_fault(frame: &TrapFrame) -> ! {
         frame.sepc,
         frame.stval
     );
-    task_exit()
+    task_exit_with_status(139)
 }
 
 // ---- self-tests -----------------------------------------------------------
@@ -773,6 +898,29 @@ pub fn run_tests() {
     crate::println!(
         "[user] thread test: shared mm survived a thread exit; concurrent munmap shot down the remote helper at {shared_va:#x}"
     );
+
+    // ---- fork/wait/exit status ----
+    let as6 = load_image(USER_ELF).expect("user: load fork image");
+    spawn_user_on(1, "user-fork", as6, MODE_FORK, PRIO_MED);
+    // The child and parent own separate address spaces, so this phase reaps
+    // two mms.
+    wait_for_user(7);
+    assert_eq!(
+        USER_DONE.load(Ordering::Acquire),
+        9,
+        "user: fork test did not finish both tasks"
+    );
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: fork test exited with a failure code"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        4,
+        "user: fork test faulted"
+    );
+    crate::println!("[user] fork/wait test: child status 42, private address space");
 
     let after = frames::stats();
     assert_eq!(after, baseline, "user: frame accounting drifted");
