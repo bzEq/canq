@@ -16,6 +16,9 @@ tlc:
 	$(TLC) -config specs/FrameAlloc.cfg specs/FrameAlloc.tla
 	$(TLC) -config specs/PageTable.cfg specs/PageTable.tla
 	$(TLC) -config specs/TlbShootdown.cfg specs/TlbShootdown.tla
+	$(TLC) -config specs/Timer.cfg specs/Timer.tla
+	$(TLC) -config specs/AddressSpaceCopy.cfg specs/AddressSpaceCopy.tla
+	$(TLC) -config specs/Fork.cfg specs/Fork.tla
 
 kani:
 	cd verify && cargo kani

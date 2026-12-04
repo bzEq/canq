@@ -15,14 +15,16 @@ A minimal, runnable SMP RISC-V 64 kernel:
   subtle "woken while still running" race, the page-table structure, and the
   per-address-space TLB shootdown protocol.
 
-The current v0.5.0 scope: kernel threads plus user-mode processes and threads
+The current v0.5.1 scope: kernel threads plus user-mode processes and threads
 sharing a reference-counted Sv39 address space, an `ecall` ABI (including
 `clone`, `fork`/`wait`, `sleep`, runtime `mmap`/`munmap`, and VA reuse),
 recycled ASIDs, and batched, concurrent per-mm TLB shootdown.  A sleepable
 per-mm range lock serializes whole mapping operations, and empty page-table
 subtrees are reclaimed at runtime.  The kernel also has a timer queue backed by
-`intrusive_heap` and blocking `sleep`/`fork`/`wait` semantics.  Tasks are still
-pinned to CPUs; there is no load balancing, demand paging, or file system yet.
+`intrusive_heap` and blocking `sleep`/`fork`/`wait` semantics; the timer
+handshake, fork/wait lifecycle and address-space copy are modelled in TLA+,
+and the copy-leaf primitive is Kani-proven.  Tasks are still pinned to CPUs;
+there is no load balancing, demand paging, or file system yet.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -65,7 +67,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 22936 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 22808 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -141,9 +143,10 @@ Before those scenarios, kernel-side checks force a partial `mmap` rollback,
 race two overlapping `munmap`s, and verify that empty L0/L1 page-table
 subtrees are reclaimed.
 
-Fifteen consecutive QEMU release runs passed, including the PI, four-hart
+Fifteen consecutive 0.5.0 QEMU runs passed, including the PI, four-hart
 concurrent-shootdown, timer, page-table-reclaim, overlapping-munmap,
-shared-mm thread and fork/wait checks; `./check.sh` passed end to end.
+shared-mm thread and fork/wait checks; the 0.5.1 verification build passed
+ten more.  `./check.sh` passed end to end.
 
 ## Physical memory
 
@@ -199,13 +202,14 @@ shared-mm thread and fork/wait checks; `./check.sh` passed end to end.
   in 8 rounds, max 4 in flight`).  The user-mode tests exercise the per-mm
   (non-zero ASID) path, a shared mm across two harts, a batched `munmap`, and
   an overlapping-`munmap` race.
-- Verified by 9 Kani harnesses (PTE round-trip, map/translate/unmap,
+- Verified by 11 Kani harnesses (PTE round-trip, map/translate/unmap,
   cross-2 MiB walk, W^X rejection, protect preserving the PA, user/kernel
-  flag separation, user mapping, and canonical user-window checks), the
-  abstract `specs/PageTable.tla` model (no alias, W^X, valid flags), and the
-  `specs/TlbShootdown.tla` model of batched concurrent shootdowns
-  (`FreedNotCached`, `CachedImpliesActive`, `RequestSound`, and
-  `PendingDrains`).  The companion witness configs prove that a two-page
+  flag separation, user mapping, canonical user-window checks, and two
+  `copy_leaf` proofs for fork), the abstract `specs/PageTable.tla` model (no
+  alias, W^X, valid flags), the `specs/TlbShootdown.tla` model of batched
+  concurrent shootdowns (`FreedNotCached`, `CachedImpliesActive`,
+  `RequestSound`, and `PendingDrains`), and the copy/lifecycle models
+  described above.  The companion witness configs prove that a two-page
   batch and two in-flight requests are reachable.
 - Empty user L0/L1 page-table frames are reclaimed after `munmap` when no
   other hart has the mm active; otherwise they are left for process exit.
@@ -463,7 +467,7 @@ Key points:
 `specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
 
 ```sh
-make tlc        # scheduler/turnstile, frame allocator, page table, batched shootdown
+make tlc        # scheduler, allocators, paging, timer, fork, address-space copy
 make race       # prove the critical race is reachable (expects a violation)
 make kani       # bounded proofs for the frame allocator, ASIDs and Sv39
 make heap-test  # host tests for the intrusive timer heap
@@ -505,17 +509,37 @@ CPUs, 2 in-flight requests, and 2-page batches).  The witness configs in
 `specs/TlbShootdownWitness.tla` independently prove that a two-page batch
 and two concurrent requests are reachable.
 
+`specs/Timer.tla` models blocking sleep over the global deadline queue:
+insert-and-block is atomic under the timer lock, the periodic interrupt
+advances time, expired timers wake their tasks, and waking is separate from
+resuming.  It checks `BlockedHasTimer` (no lost wakeup), `ReadyHasNoTimer`,
+`TimerUnique`, `WakeNotEarly`, plus `PendingDrains` and `SleepWakes` under
+fairness (2845 distinct states).
+
+`specs/AddressSpaceCopy.tla` models the fork copy loop: each source VA is
+copied into a fresh frame with the source value.  It checks `SourceStable`,
+`SourceContentStable`, `NoAliasing`, `UniqueDstFrames`, `CopiedSound`, and
+`EventuallyCopied` under fairness (34 distinct states).
+
+`specs/Fork.tla` checks the process lifecycle: `ParentSound`,
+`WaitOnlyDead`, `WaitParent`, `WaitOnce`, `StableExitStatus`, and the
+`WaitsConverge` liveness property under fairness; a parent may not exit
+while it still has an un-waited dead child (132098 distinct states).
+
 `make kani` runs the bounded proofs in `verify/` against the exact kernel
 source: 5 frame-allocator harnesses (reserved frames never allocated,
 unique/aligned allocation, reserved/double-free rejection, invariants under
 arbitrary alloc/free sequences, contiguous allocation), 5 ASID allocator
 harnesses (ASID 0 reserved, unique non-zero allocation, double/invalid-free
-rejection, reuse, and arbitrary alloc/free invariants), and 9 Sv39 harnesses
+rejection, reuse, and arbitrary alloc/free invariants), and 11 Sv39 harnesses
 (PTE round-trip, map/translate/unmap, cross-2 MiB walk, W^X rejection,
 protect preserving the PA, user/kernel flag separation, user mapping,
-canonical user-window checks, and user W^X rejection) — all 19 pass with 0
-failures.  The timer queue, `fork`/`wait` and the address-space copy are
-covered by QEMU runtime tests; they are not yet part of the Kani harnesses.
+canonical user-window checks, user W^X rejection, and two `copy_leaf`
+harnesses for fork's leaf-copy primitive) — all 21 pass with 0 failures.
+The timer handshake and fork/wait lifecycle are covered by the TLA+ models;
+the concrete copy-leaf primitive is also Kani-proven.  The full page-table
+traversal and timer-queue internals remain QEMU-tested rather than formally
+refined to the Rust implementation.
 
 TLC results: safety and liveness both finish with `468 distinct states` and
 `No error has been found` (the set-based encoding keeps the PI model small).
@@ -536,8 +560,9 @@ shootdown batches of at most two pages and at most two concurrent requests,
 a bounded `MaxOps`, and no weak-memory or assembly-level modelling (the
 latter is covered by the QEMU tests).  The model does not include the fixed
 eight-slot limit or the free-list capacity; those are implementation bounds.
-The timer queue and the `fork`/`wait` lifecycle are not modelled in TLA+ yet;
-they are covered by QEMU runtime tests.
+The Timer model abstracts the intrusive heap and timer-lock/IRQ interleaving;
+Fork abstracts page contents to AddressSpaceCopy.  None of these is yet a
+mechanized refinement proof against the Rust implementation.
 
 ## Layout
 
@@ -571,6 +596,9 @@ specs/
   TlbShootdown.tla TLA+ model of batched concurrent shootdowns
   TlbShootdownWitness.tla reachability witnesses for batching/concurrency
   TlbShootdown*.cfg main, concurrency and batching configurations
+  Timer.tla       TLA+ model of blocking sleep and timer wakeups
+  AddressSpaceCopy.tla TLA+ model of fork's deep copy
+  Fork.tla        TLA+ model of fork/wait/exit-status lifecycle
   Canq.tla        TLA+ model of the scheduler + turnstile
   Canq.cfg        safety checks
   CanqLive.cfg    liveness checks

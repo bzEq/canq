@@ -21,8 +21,7 @@ use crate::frame_alloc::PhysFrame;
 use crate::frames;
 use crate::paging::{self, KernelMem};
 use crate::paging_core::{
-    pte_flags, pte_is_leaf, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE,
-    PTE_V,
+    pte_is_leaf, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE, PTE_V,
 };
 use crate::sync::{IrqSpinLock, Mutex};
 
@@ -267,7 +266,7 @@ impl AddressSpace {
                             }
                             let va = USER_BASE + (i << 21) + (j << 12);
                             if dst_pt
-                                .map(&mut dst_mem, va, frame.address(), pte_flags(leaf))
+                                .copy_leaf(&mut dst_mem, va, leaf, frame.address())
                                 .is_err()
                             {
                                 let _ = frames::free_frame(frame);

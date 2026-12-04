@@ -167,6 +167,21 @@ impl PageTable {
         Ok(())
     }
 
+    /// Copy one source leaf mapping to this table at `va`, preserving the
+    /// source flags but using `new_pa` as the destination frame.
+    pub fn copy_leaf<M: PageTableMemory>(
+        &self,
+        mem: &mut M,
+        va: usize,
+        src_pte: u64,
+        new_pa: usize,
+    ) -> Result<(), PagingError> {
+        if !pte_is_leaf(src_pte) {
+            return Err(PagingError::NotMapped);
+        }
+        self.map(mem, va, new_pa, pte_flags(src_pte))
+    }
+
     /// Remove a leaf mapping, returning the old PTE.
     pub fn unmap<M: PageTableMemory>(
         &self,

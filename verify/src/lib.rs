@@ -382,4 +382,42 @@ mod paging_proofs {
         assert!(is_canonical(base + 0x0100_0000 - 1)); // user stack top
         assert!(is_canonical(base + 0x00a0_0000)); // shootdown scratch
     }
+
+    /// `fork`'s leaf-copy primitive preserves the source flags, maps the
+    /// destination to the new frame, and leaves the source mapping intact.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn copy_leaf_preserves_mapping() {
+        let mut mem = Mock::new();
+        let src = PageTable::new(&mut mem).unwrap();
+        let dst = PageTable::new(&mut mem).unwrap();
+
+        let v: u8 = kani::any();
+        let va = 0x4000_0000 + ((v as usize) & 0x7) * PAGE_SIZE;
+        let p: u8 = kani::any();
+        let src_pa = 0x2000_0000 + ((p as usize) & 0x7) * PAGE_SIZE;
+        let n: u8 = kani::any();
+        let new_pa = 0x3000_0000 + ((n as usize) & 0x7) * PAGE_SIZE;
+        kani::assume(new_pa != src_pa);
+
+        let flags = PteFlags::user_rx();
+        src.map(&mut mem, va, src_pa, flags).unwrap();
+        let live_pte = pte_from_pa(src_pa, flags);
+        dst.copy_leaf(&mut mem, va, live_pte, new_pa).unwrap();
+
+        assert_eq!(dst.translate(&mem, va), Some((new_pa, flags)));
+        assert_eq!(src.translate(&mem, va), Some((src_pa, flags)));
+    }
+
+    /// A non-leaf source PTE is rejected before any destination table is
+    /// touched.
+    #[kani::proof]
+    fn copy_leaf_rejects_non_leaf() {
+        let mut mem = Mock::new();
+        let dst = PageTable::new(&mut mem).unwrap();
+        assert_eq!(
+            dst.copy_leaf(&mut mem, 0x4000_0000, 0, 0x2000_0000),
+            Err(PagingError::NotMapped)
+        );
+    }
 }

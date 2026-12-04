@@ -5,7 +5,7 @@
 //! Solaris turnstiles (FIFO/priority wait queue + direct ownership handoff
 //! + priority inheritance).
 //!
-//! v0.5.0 scope: kernel threads plus user processes/threads sharing refcounted
+//! v0.5.1 scope: kernel threads plus user processes/threads sharing refcounted
 //! Sv39 address spaces, U-mode, a minimal ecall ABI, batched concurrent
 //! per-mm TLB shootdown, a sleepable per-mm range lock, runtime page-table
 //! reclamation, a timer queue with blocking sleep, and fork/wait/exit status.

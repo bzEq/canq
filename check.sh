@@ -37,6 +37,18 @@ echo
 echo "== TLC: TLB shootdown =="
 "$java" "${common[@]}" -config specs/TlbShootdown.cfg specs/TlbShootdown.tla
 
+echo
+echo "== TLC: timer sleep/wake =="
+"$java" "${common[@]}" -config specs/Timer.cfg specs/Timer.tla
+
+echo
+echo "== TLC: address-space copy =="
+"$java" "${common[@]}" -config specs/AddressSpaceCopy.cfg specs/AddressSpaceCopy.tla
+
+echo
+echo "== TLC: fork/wait lifecycle =="
+"$java" "${common[@]}" -config specs/Fork.cfg specs/Fork.tla
+
 # Run a check whose invariant is expected to be violated; finding the
 # violation proves that the modelled feature is reachable.
 expect_violation() {
