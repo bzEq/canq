@@ -33,9 +33,11 @@ const MODE_WAITPID: usize = 9;
 const MODE_ORPHAN: usize = 10;
 const MODE_EXEC: usize = 11;
 const MODE_FPU: usize = 12;
+const MODE_FS: usize = 13;
 
-const MODE_ARGS: [&[u8]; 13] = [
+const MODE_ARGS: [&[u8]; 14] = [
     b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12",
+    b"13",
 ];
 const MAX_USER_ARGS: usize = 8;
 
@@ -55,6 +57,10 @@ const SYS_WAIT: usize = 11;
 const SYS_MPROTECT: usize = 12;
 const SYS_WAITPID: usize = 13;
 const SYS_EXECVE: usize = 14;
+const SYS_READ: usize = 15;
+const SYS_OPENAT: usize = 16;
+const SYS_CLOSE: usize = 17;
+const SYS_LSEEK: usize = 18;
 
 const WNOHANG: usize = 1;
 
@@ -69,6 +75,7 @@ const ENAMETOOLONG: isize = -36;
 const E2BIG: isize = -7;
 
 const MAX_USER_WRITE: usize = 256;
+const MAX_USER_READ: usize = 4096;
 
 static USER_DONE: AtomicUsize = AtomicUsize::new(0);
 static USER_ECALLS: AtomicUsize = AtomicUsize::new(0);
@@ -756,6 +763,66 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     }
 }
 
+fn sys_openat(_dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> isize {
+    if flags != 0 {
+        return EINVAL;
+    }
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut path = [0u8; 64];
+    let len = match copy_path(path_ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    match unsafe { (*as_).open_file(&path[..len]) } {
+        Ok(fd) => fd as isize,
+        Err(error) => error,
+    }
+}
+
+fn sys_read(fd: usize, ptr: usize, len: usize) -> isize {
+    if len > MAX_USER_READ {
+        return EINVAL;
+    }
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut buf = [0u8; MAX_USER_READ];
+    let n = match unsafe { (*as_).read_fd(fd, &mut buf[..len]) } {
+        Ok(n) => n,
+        Err(error) => return error,
+    };
+    match copy_to_user(ptr, &buf[..n]) {
+        Ok(()) => n as isize,
+        Err(error) => error,
+    }
+}
+
+fn sys_close(fd: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    match unsafe { (*as_).close_fd(fd) } {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
+}
+
+fn sys_lseek(fd: usize, offset: isize, whence: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    match unsafe { (*as_).lseek_fd(fd, offset, whence) } {
+        Ok(pos) => pos as isize,
+        Err(error) => error,
+    }
+}
+
 /// Create a thread sharing the caller's address space.
 ///
 /// `entry` is the U-mode function, `stack` its initial sp, `arg` the value in
@@ -981,6 +1048,10 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
         SYS_FORK => sys_fork(frame),
         SYS_WAIT => sys_wait(a0 as isize),
         SYS_WAITPID => sys_waitpid(a0 as isize, a1, a2),
+        SYS_READ => sys_read(a0, a1, a2),
+        SYS_OPENAT => sys_openat(a0, a1, a2, a3),
+        SYS_CLOSE => sys_close(a0),
+        SYS_LSEEK => sys_lseek(a0, a1 as isize, a2),
         _ => ENOSYS,
     };
 
@@ -1709,6 +1780,28 @@ pub fn run_tests() {
         "user: FPU test faulted"
     );
     crate::println!("[user] FPU: state survived two tasks sharing CPU 1");
+
+    // ---- initramfs file descriptors: open/read/lseek/close ----
+    let reaped_before = mm::reaped_count();
+    let as_fs = load_image(USER_ELF).expect("user: load fs image");
+    spawn_user_on(2, "user-fs", as_fs, MODE_FS, PRIO_MED);
+    wait_for_user(reaped_before + 1);
+    assert_eq!(
+        USER_DONE.load(Ordering::Acquire),
+        25,
+        "user: fs test did not finish"
+    );
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: fs test exited with a failure code"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        5,
+        "user: fs test faulted"
+    );
+    crate::println!("[user] fs: initramfs open/read/lseek/close passed");
 
     let after = frames::stats();
     assert_eq!(after, baseline, "user: frame accounting drifted");

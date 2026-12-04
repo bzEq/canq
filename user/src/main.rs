@@ -30,6 +30,10 @@ const SYS_WAIT: usize = 11;
 const SYS_MPROTECT: usize = 12;
 const SYS_WAITPID: usize = 13;
 const SYS_EXECVE: usize = 14;
+const SYS_READ: usize = 15;
+const SYS_OPENAT: usize = 16;
+const SYS_CLOSE: usize = 17;
+const SYS_LSEEK: usize = 18;
 
 const MODE_FUZZ: usize = 6;
 const MODE_MPROTECT: usize = 7;
@@ -38,6 +42,7 @@ const MODE_WAITPID: usize = 9;
 const MODE_ORPHAN: usize = 10;
 const MODE_EXEC: usize = 11;
 const MODE_FPU: usize = 12;
+const MODE_FS: usize = 13;
 
 const WNOHANG: usize = 1;
 
@@ -184,6 +189,22 @@ fn wait(pid: isize) -> isize {
 
 fn waitpid(pid: isize, status: *mut u32, options: usize) -> isize {
     syscall3(SYS_WAITPID, pid as usize, status as usize, options)
+}
+
+fn openat(path: &[u8], flags: usize) -> isize {
+    syscall3(SYS_OPENAT, 0, path.as_ptr() as usize, flags)
+}
+
+fn read_fd(fd: isize, buf: &mut [u8]) -> isize {
+    syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len())
+}
+
+fn close_fd(fd: isize) -> isize {
+    syscall3(SYS_CLOSE, fd as usize, 0, 0)
+}
+
+fn lseek_fd(fd: isize, offset: usize, whence: usize) -> isize {
+    syscall3(SYS_LSEEK, fd as usize, offset, whence)
 }
 
 fn execve_args(path: &[u8], argv: &[*const u8], envp: &[*const u8]) -> isize {
@@ -865,6 +886,37 @@ fn fpu_test() -> ! {
     exit(0);
 }
 
+fn fs_test() -> ! {
+    write(b"[user] fs test: open/read/lseek/close\n");
+    let fd = openat(b"/hello.txt\0", 0);
+    if fd < 3 {
+        exit(140);
+    }
+    let mut buf = [0u8; 32];
+    let n = read_fd(fd, &mut buf);
+    if n != 21 || &buf[..21] != b"hello from initramfs\n" {
+        exit(141);
+    }
+    if lseek_fd(fd, 0, 0) != 0 {
+        exit(142);
+    }
+    let n = read_fd(fd, &mut buf[..5]);
+    if n != 5 || &buf[..5] != b"hello" {
+        exit(143);
+    }
+    if close_fd(fd) != 0 {
+        exit(144);
+    }
+    if close_fd(fd) >= 0 {
+        exit(145);
+    }
+    if openat(b"/missing\0", 0) >= 0 {
+        exit(146);
+    }
+    write(b"[user] fs test: initramfs file read\n");
+    exit(0);
+}
+
 fn mprotect_test() -> ! {
     write(b"[user] mprotect test: changing protections\n");
     let base = mmap(2 * PAGE_SIZE, PROT_READ | PROT_WRITE);
@@ -969,6 +1021,7 @@ pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
         MODE_ORPHAN => orphan_test(),
         MODE_EXEC => exec_test(),
         MODE_FPU => fpu_test(),
+        MODE_FS => fs_test(),
         _ => exit(10),
     }
 }

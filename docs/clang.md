@@ -47,12 +47,18 @@ Acceptance: a static musl `hello` runs from `execve` and exits cleanly.
 
 ## Stage 2: VFS and file descriptors
 
-- Back `/bin` and read-only data with an initramfs (cpio) instead of the
-  current small image table.
-- Per-process fd table with `0/1/2` on the UART.
-- `openat`, `read`, `write`, `close`, `lseek`, `fstat`, `stat`.
+**Read-only status: implemented.**  `build.rs` creates a newc cpio archive
+containing `/bin/canq-user` and `/hello.txt`; `src/fs.rs` parses it.  Each mm
+has a 32-entry fd table with `0/1/2` on the UART and `openat`/`read`/`close`/
+`lseek` for initramfs files.  The self-test opens, reads, seeks and closes
+`/hello.txt` and checks missing paths/bad fds.
+
+Still to do:
+
+- `write`, `fstat`, `stat`, `getdents` and directory traversal.
 - A writable in-memory filesystem for `/tmp` and compiler output.
-- Basic path lookup and directory traversal.
+- Preserve/close-on-exec fd semantics; the current `execve` resets the mm's
+  fd table.
 
 Acceptance: a user program can open, read and write a file; Clang can read its
 input and write an object file under `/tmp`.

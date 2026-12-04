@@ -68,11 +68,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=257409 allocated=4735 reserved=4735
+[frame] self-test ok: free=257401 allocated=4743 reserved=4743
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=256874 allocated=5270 reserved=4735
+[test] frames: free=256866 allocated=5278 reserved=4743
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -89,7 +89,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 30024 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 31312 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -135,7 +135,10 @@ canq: hart 1 start -> 0
 [user] FPU test: registers preserved across switches
 [user] FPU test: registers preserved across switches
 [user] FPU: state survived two tasks sharing CPU 1
-[user] all user-mode tests passed; frames free=256873 allocated=5271 reserved=4735
+[user] fs test: open/read/lseek/close
+[user] fs test: initramfs file read
+[user] fs: initramfs open/read/lseek/close passed
+[user] all user-mode tests passed; frames free=256865 allocated=5279 reserved=4743
 ALL TESTS PASSED
 ```
 
@@ -165,7 +168,7 @@ The test (4 CPUs):
 - two timer workers sleep 20 ms and 100 ms; the shorter sleep must wake first
   and the timer queue must drain to empty;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
-- thirteen user-mode scenarios:
+- fourteen user-mode scenarios:
   1. a normal ELF that exercises `write/getpid/yield/sleep` syscalls, the
      user stack, `.data`/`.bss`, bad-pointer rejection, unknown syscalls, and
      `t0`/`tp` preservation across traps;
@@ -205,7 +208,9 @@ The test (4 CPUs):
      read-only image backend, the old address space is destroyed, and the
      new image exits cleanly;
  13. an FPU test: two user tasks alternate on CPU 1 while carrying a 64-bit
-     floating-point accumulator across switches.
+     floating-point accumulator across switches;
+ 14. a file test: open `/hello.txt` from the newc initramfs, read, lseek,
+     re-read, close, and verify missing paths/bad fds fail.
 
 Before those scenarios, kernel-side checks force a partial `mmap` rollback,
 race two overlapping `munmap`s, verify that empty L0/L1 page-table subtrees
@@ -322,6 +327,9 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   publishes the next kernel stack top and restores the user registers before
   `sret`.  `tp` and `t0` preservation across syscalls is covered by the user
   test.
+- `build.rs` also packs the user ELF and `/hello.txt` into a newc cpio
+  initramfs.  `src/fs.rs` parses that archive; `/bin/canq-user` is used by
+  exec, and the file syscalls read `/hello.txt`.
 - `src/user.rs` loads the embedded user ELF: it validates the ELF64 program
   headers, maps each PT_LOAD segment with W^X user permissions (RX/R/RW),
   copies file bytes, zeroes BSS, and maps a 256-page (1 MiB) user stack with
@@ -332,7 +340,8 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   `yield()`, `getpid()`, `mmap(len, prot)`, `munmap(addr, len)`,
   `mprotect(addr, len, prot)`, `clone(entry, stack, arg, cpu)`, `sleep(ms)`,
   `fork()`, `wait(pid)`, `waitpid(pid, status, options)`,
-  `execve(path, argv, envp)`, and the test-only `touched()`.  `execve`
+  `execve(path, argv, envp)`, `openat`, `read`, `close`, `lseek`, and the
+  test-only `touched()`.  `execve`
   copies user `argv`/`envp` into the new stack and resolves a read-only
   image backend; TLS setup is still missing.  `write` validates every page
   with the process
@@ -728,8 +737,9 @@ not a proof of the full Rust implementation.
 The next milestone is running a static Clang binary on Canq and compiling a C
 file.  The staged plan is in [`docs/clang.md`](docs/clang.md).  Stage 0,
 process image replacement via `execve`, the read-only exec image backend,
-argv/envp stack setup, FPU context switching and a 1 GiB/1 MiB-stack memory
-layout are implemented; TLS and a real initramfs/VFS remain.
+argv/envp stack setup, FPU context switching, a 1 GiB/1 MiB-stack memory
+layout, and a read-only newc initramfs with file descriptors are implemented;
+TLS and a writable VFS/output path remain.
 
 ## Layout
 
@@ -754,7 +764,7 @@ src/
   refcount.rs     AtomicUsize refcount shared with Kani
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
   child_table.rs  fixed child-slot table and Kani-checked slot allocator
-  fs.rs           read-only exec image backend (VFS grows from here)
+  fs.rs           newc initramfs parser and read-only file lookup
   user.rs         ELF loader, syscalls (clone/fork/wait/execve/sleep), user tests
   console.rs      16550 UART
   main.rs         boot flow and self-tests

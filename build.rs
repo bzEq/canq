@@ -40,7 +40,57 @@ fn main() {
     let elf = target_dir.join(target).join("release").join("canq-user");
     assert!(elf.exists(), "user ELF not found at {}", elf.display());
     println!("cargo:rustc-env=USER_ELF={}", elf.display());
+
+    // Build a tiny newc cpio initramfs.  Keeping the archive external to the
+    // kernel makes it easy to replace this build-time image with a QEMU
+    // -initrd blob later.
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let cpio_path = out_dir.join("initramfs.cpio");
+    let elf_data = std::fs::read(&elf).unwrap();
+    let mut cpio = Vec::new();
+    add_cpio(&mut cpio, 1, b"bin/canq-user", 0o100644, &elf_data);
+    add_cpio(
+        &mut cpio,
+        2,
+        b"hello.txt",
+        0o100644,
+        b"hello from initramfs\n",
+    );
+    add_cpio(&mut cpio, 0, b"TRAILER!!!", 0, &[]);
+    std::fs::write(&cpio_path, cpio).unwrap();
+    println!("cargo:rustc-env=INITRAMFS={}", cpio_path.display());
+
     println!("cargo:rerun-if-changed={}", user_dir.join("src/main.rs").display());
     println!("cargo:rerun-if-changed={}", user_dir.join("Cargo.toml").display());
     println!("cargo:rerun-if-changed={}", user_dir.join("user.ld").display());
+}
+
+fn add_cpio(out: &mut Vec<u8>, ino: u32, name: &[u8], mode: u32, data: &[u8]) {
+    let header = format!(
+        "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        ino,
+        mode,
+        0,             // uid
+        0,             // gid
+        1,             // nlink
+        0,             // mtime
+        data.len(),
+        0,             // devmajor
+        0,             // devminor
+        0,             // rdevmajor
+        0,             // rdevminor
+        name.len() + 1,
+        0,             // check
+    );
+    assert_eq!(header.len(), 110, "newc header size");
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(name);
+    out.push(0);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(data);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
 }

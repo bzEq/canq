@@ -19,6 +19,7 @@ use crate::asid_alloc::{AsidAllocator, MAX_WORDS};
 use crate::cpu::this_cpu;
 use crate::frame_alloc::PhysFrame;
 use crate::frames;
+use crate::fs;
 use crate::paging::{self, KernelMem};
 use crate::paging_core::{
     pte_flags, pte_is_leaf, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE,
@@ -78,6 +79,36 @@ impl VmRegion {
     }
 }
 
+const MAX_FDS: usize = 32;
+const EBADF: isize = -9;
+const ENOENT: isize = -2;
+const EMFILE: isize = -24;
+const EINVAL: isize = -22;
+const ESPIPE: isize = -29;
+
+#[derive(Clone, Copy)]
+enum FdKind {
+    Empty,
+    ConsoleIn,
+    ConsoleOut,
+    File { data: &'static [u8], offset: usize },
+}
+
+#[derive(Clone, Copy)]
+struct FdTable {
+    entries: [FdKind; MAX_FDS],
+}
+
+const fn init_fd_table() -> FdTable {
+    let mut table = FdTable {
+        entries: [FdKind::Empty; MAX_FDS],
+    };
+    table.entries[0] = FdKind::ConsoleIn;
+    table.entries[1] = FdKind::ConsoleOut;
+    table.entries[2] = FdKind::ConsoleOut;
+    table
+}
+
 const PROT_WRITE: usize = 1 << 1;
 const PROT_EXEC: usize = 1 << 2;
 
@@ -134,6 +165,8 @@ pub struct AddressSpace {
     /// the shared `&self` mapping path update the table without an `&mut`.
     vmas: [Cell<VmRegion>; MAX_VMAS],
     vma_len: Cell<usize>,
+    /// Per-process file descriptors.  Threads sharing the mm share the table.
+    fds: IrqSpinLock<FdTable>,
     /// Harts that currently have this address space loaded (mm_cpumask).
     active: AtomicUsize,
     /// Empty page-table subtrees could not be freed while a remote hart was
@@ -254,6 +287,7 @@ impl AddressSpace {
                     stack_top: 0,
                     vmas: [const { Cell::new(VMA_EMPTY) }; MAX_VMAS],
                     vma_len: Cell::new(0),
+                    fds: IrqSpinLock::new(init_fd_table()),
                     active: AtomicUsize::new(0),
                     reclaim_pending: AtomicBool::new(false),
                 },
@@ -698,6 +732,10 @@ impl AddressSpace {
             (*dst).stack_top = self.stack_top;
         }
         self.copy_vmas_to(dst);
+        unsafe {
+            let fds = *self.fds.lock();
+            *(*dst).fds.lock() = fds;
+        }
         if VERIFY_FORK_COPY.load(Ordering::Acquire) {
             self.verify_copy(dst);
         }
@@ -794,6 +832,67 @@ impl AddressSpace {
             let b = unsafe { (*dst).vmas[i].get() };
             assert_eq!(a, b, "fork_copy: VMA mismatch");
             i += 1;
+        }
+    }
+
+    /// Open a read-only initramfs file and allocate the lowest free fd.
+    pub fn open_file(&self, path: &[u8]) -> Result<usize, isize> {
+        let data = fs::lookup(path).ok_or(ENOENT)?;
+        let mut table = self.fds.lock();
+        let fd = table
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, FdKind::Empty))
+            .ok_or(EMFILE)?;
+        table.entries[fd] = FdKind::File { data, offset: 0 };
+        Ok(fd)
+    }
+
+    pub fn read_fd(&self, fd: usize, dst: &mut [u8]) -> Result<usize, isize> {
+        let mut table = self.fds.lock();
+        match table.entries.get_mut(fd) {
+            Some(FdKind::File { data, offset }) => {
+                let n = core::cmp::min(dst.len(), data.len().saturating_sub(*offset));
+                dst[..n].copy_from_slice(&data[*offset..*offset + n]);
+                *offset += n;
+                Ok(n)
+            }
+            Some(FdKind::ConsoleIn) => Ok(0),
+            Some(FdKind::ConsoleOut) => Err(EINVAL),
+            _ => Err(EBADF),
+        }
+    }
+
+    pub fn close_fd(&self, fd: usize) -> Result<(), isize> {
+        let mut table = self.fds.lock();
+        match table.entries.get_mut(fd) {
+            Some(entry) if !matches!(entry, FdKind::Empty) => {
+                *entry = FdKind::Empty;
+                Ok(())
+            }
+            _ => Err(EBADF),
+        }
+    }
+
+    pub fn lseek_fd(&self, fd: usize, offset: isize, whence: usize) -> Result<usize, isize> {
+        let mut table = self.fds.lock();
+        match table.entries.get_mut(fd) {
+            Some(FdKind::File { data, offset: pos }) => {
+                let base = match whence {
+                    0 => 0isize,
+                    1 => *pos as isize,
+                    2 => data.len() as isize,
+                    _ => return Err(EINVAL),
+                };
+                let new = base.checked_add(offset).ok_or(EINVAL)?;
+                if new < 0 || new as usize > data.len() {
+                    return Err(EINVAL);
+                }
+                *pos = new as usize;
+                Ok(new as usize)
+            }
+            Some(FdKind::Empty) | None => Err(EBADF),
+            _ => Err(ESPIPE),
         }
     }
 
