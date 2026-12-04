@@ -5,10 +5,11 @@
 //! Solaris turnstiles (FIFO/priority wait queue + direct ownership handoff
 //! + priority inheritance).
 //!
-//! v0.4 scope: kernel threads plus user processes/threads sharing refcounted
-//! Sv39 address spaces, U-mode, a minimal ecall ABI, and batched concurrent
-//! per-mm TLB shootdown.  Tasks are still pinned per CPU; there is no load
-//! balancing or file system yet.
+//! v0.4.1 scope: kernel threads plus user processes/threads sharing refcounted
+//! Sv39 address spaces, U-mode, a minimal ecall ABI, batched concurrent
+//! per-mm TLB shootdown, a sleepable per-mm range lock, and runtime page-table
+//! reclamation.  Tasks are still pinned per CPU; there is no load balancing or
+//! file system yet.
 
 #![no_std]
 #![no_main]
@@ -77,8 +78,12 @@ static PI_M_SEQ: AtomicU32 = AtomicU32::new(0);
 
 // TLB shootdown test state.
 const SHOOT_VA: usize = 0x5000_0000;
-const SHOOT2_VA1: usize = 0x5000_1000;
-const SHOOT2_VA2: usize = 0x5000_2000;
+const SHOOT2_VA: [usize; MAX_CPUS] = [
+    0x5000_1000,
+    0x5000_2000,
+    0x5000_3000,
+    0x5000_4000,
+];
 const SHOOT2_ROUNDS: usize = 8;
 static SHOOT_GO: AtomicBool = AtomicBool::new(false);
 static SHOOT_DONE: AtomicBool = AtomicBool::new(false);
@@ -258,38 +263,55 @@ extern "C" fn test_main(_arg: usize) {
     SHOOT_DONE.store(true, Ordering::Release);
     crate::println!("[paging] TLB shootdown ok: {} acks", MAX_CPUS - 1);
 
-    // ---- two concurrent kernel shootdowns on different harts ----
+    // ---- four concurrent kernel shootdowns, one per hart ----
     paging::reset_max_concurrent_shootdowns();
+    let all_harts = if MAX_CPUS >= 4 {
+        0xf
+    } else {
+        (1usize << MAX_CPUS) - 1
+    };
     let mut total_requests = 0;
     for _ in 0..SHOOT2_ROUNDS {
-        let f1 = frames::alloc_frame().expect("shoot2: frame 1");
-        let f2 = frames::alloc_frame().expect("shoot2: frame 2");
-        paging::map_page(SHOOT2_VA1, f1.address(), PteFlags::kernel_rw()).expect("shoot2: map 1");
-        paging::map_page(SHOOT2_VA2, f2.address(), PteFlags::kernel_rw()).expect("shoot2: map 2");
+        let mut pages = [const { None }; MAX_CPUS];
+        for hart in 0..MAX_CPUS {
+            let frame = frames::alloc_frame().expect("shoot2: frame");
+            paging::map_page(SHOOT2_VA[hart], frame.address(), PteFlags::kernel_rw())
+                .expect("shoot2: map");
+            pages[hart] = Some(frame);
+        }
         paging::flush_tlb();
 
         SHOOT2_DONE.store(0, Ordering::Relaxed);
         SHOOT2_READY.store(0, Ordering::Relaxed);
         let requests_before = paging::shootdown_requests();
-        spawn_on(1, "shoot-a", shoot_worker, SHOOT2_VA1, PRIO_HIGH);
-        spawn_on(2, "shoot-b", shoot_worker, SHOOT2_VA2, PRIO_HIGH);
-        let expected_done = (1usize << 1) | (1usize << 2);
-        while SHOOT2_DONE.load(Ordering::Acquire) & expected_done != expected_done {
+        // Create every worker before any of them can run: a worker on this
+        // CPU must not win a timer preemption and spin at the barrier while
+        // the remaining workers have not been spawned yet.
+        let flags = cpu::irq_save();
+        for hart in 0..MAX_CPUS {
+            spawn_on(hart, "shoot", shoot_worker, SHOOT2_VA[hart], PRIO_HIGH);
+        }
+        cpu::irq_restore(flags);
+        while SHOOT2_DONE.load(Ordering::Acquire) & all_harts != all_harts {
             yield_now();
         }
         let requests = paging::shootdown_requests() - requests_before;
-        assert!(requests >= 2, "expected two concurrent shootdown requests");
+        assert!(
+            requests >= MAX_CPUS,
+            "expected one shootdown request per hart"
+        );
         total_requests += requests;
-        frames::free_frame(f1).expect("shoot2: free frame 1");
-        frames::free_frame(f2).expect("shoot2: free frame 2");
+        for frame in pages.iter().flatten() {
+            frames::free_frame(*frame).expect("shoot2: free frame");
+        }
     }
     assert!(
-        total_requests >= 2 * SHOOT2_ROUNDS,
+        total_requests >= MAX_CPUS * SHOOT2_ROUNDS,
         "not enough concurrent shootdown requests"
     );
     let max_active = paging::max_concurrent_shootdowns();
     assert!(
-        max_active >= 2,
+        max_active >= MAX_CPUS,
         "shootdown requests did not overlap (max {max_active})"
     );
     crate::println!(
@@ -399,8 +421,8 @@ extern "C" fn pi_high(_arg: usize) {
 extern "C" fn shoot_worker(va: usize) {
     let bit = 1usize << cpu::this_cpu().id;
     SHOOT2_READY.fetch_or(bit, Ordering::Release);
-    let both = (1usize << 1) | (1usize << 2);
-    while SHOOT2_READY.load(Ordering::Acquire) & both != both {
+    let all = (1usize << MAX_CPUS) - 1;
+    while SHOOT2_READY.load(Ordering::Acquire) & all != all {
         core::hint::spin_loop();
     }
     paging::unmap_page(va).expect("shoot2: unmap");

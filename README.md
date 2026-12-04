@@ -15,12 +15,14 @@ A minimal, runnable SMP RISC-V 64 kernel:
   subtle "woken while still running" race, the page-table structure, and the
   per-address-space TLB shootdown protocol.
 
-The current v0.4 scope: kernel threads plus user-mode processes and threads
+The current v0.4.1 scope: kernel threads plus user-mode processes and threads
 sharing a reference-counted Sv39 address space, an `ecall` ABI (including
 `clone`, runtime `mmap`/`munmap`, and VA reuse), recycled ASIDs, and batched,
-concurrent per-mm TLB shootdown.  Tasks are pinned to CPUs; there is no load
-balancing, demand paging, or file system yet.  Four harts run on QEMU `virt`,
-with a polled 16550 UART and timer + SBI IPI wakeups.
+concurrent per-mm TLB shootdown.  A sleepable per-mm range lock serializes
+whole mapping operations, and empty page-table subtrees are reclaimed at
+runtime.  Tasks are pinned to CPUs; there is no load balancing, demand paging,
+or file system yet.  Four harts run on QEMU `virt`, with a polled 16550 UART
+and timer + SBI IPI wakeups.
 
 ## Quick start
 
@@ -49,14 +51,16 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28067 allocated=4701 reserved=4701
+[frame] self-test ok: free=28066 allocated=4702 reserved=4702
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2236
-[test] frames: free=27988 allocated=4780 reserved=4701
+[test] frames: free=27987 allocated=4781 reserved=4702
 [paging] TLB shootdown ok: 3 acks
-[paging] concurrent shootdowns ok: 16 requests in 8 rounds, max 2 in flight
+[paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
+[user] page-table reclaim: empty L0/L1 subtree released
+[user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
 [user] embedded user ELF: 22320 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
@@ -78,7 +82,7 @@ canq: hart 1 start -> 0
 [user] exit code=0
 [user] exit code=0
 [user] thread test: shared mm survived a thread exit; concurrent munmap shot down the remote helper at 0x10400a000
-[user] all user-mode tests passed; frames free=27987 allocated=4781 reserved=4701
+[user] all user-mode tests passed; frames free=27986 allocated=4782 reserved=4702
 ALL TESTS PASSED
 ```
 
@@ -125,9 +129,9 @@ two-page `mmap` request, forces `mmap` to fail after installing the first
 page, and verifies that the partial mapping is unmapped, shot down and
 freed.
 
-Twenty consecutive QEMU release runs passed, including the PI, repeated
-concurrent-shootdown and shared-mm thread checks; `./check.sh` passed end to
-end.
+Fifteen consecutive QEMU release runs passed, including the PI, four-hart
+concurrent-shootdown, page-table-reclaim, overlapping-munmap and shared-mm
+thread checks; `./check.sh` passed end to end.
 
 ## Physical memory
 
@@ -177,12 +181,12 @@ end.
   a busy slot is only waited for with IRQs enabled.
 - The runtime kernel test maps a page, has CPUs 1..3 load it, unmaps it and
   waits for the three shootdown acks (`[paging] TLB shootdown ok: 3 acks`).
-  Eight rounds of two synchronized workers unmap different kernel pages at
-  the same time; the test asserts that at least two requests were in flight
-  simultaneously (`[paging] concurrent shootdowns ok: 16 requests in 8
-  rounds, max 2 in flight`).  The user-mode tests exercise the per-mm
-  (non-zero ASID) path, a shared mm across two harts, and a batched
-  `munmap`.
+  Eight rounds of four synchronized workers, one per hart, unmap different
+  kernel pages at the same time; the test asserts that all four requests were
+  in flight simultaneously (`[paging] concurrent shootdowns ok: 32 requests
+  in 8 rounds, max 4 in flight`).  The user-mode tests exercise the per-mm
+  (non-zero ASID) path, a shared mm across two harts, a batched `munmap`, and
+  an overlapping-`munmap` race.
 - Verified by 9 Kani harnesses (PTE round-trip, map/translate/unmap,
   cross-2 MiB walk, W^X rejection, protect preserving the PA, user/kernel
   flag separation, user mapping, and canonical user-window checks), the
@@ -191,7 +195,9 @@ end.
   (`FreedNotCached`, `CachedImpliesActive`, `RequestSound`, and
   `PendingDrains`).  The companion witness configs prove that a two-page
   batch and two in-flight requests are reachable.
-- Not yet: huge pages and reclaiming kernel page-table frames.  ASIDs are
+- Empty user L0/L1 page-table frames are reclaimed after `munmap` when no
+  other hart has the mm active; otherwise they are left for process exit.
+  Not yet: huge pages and reclaiming kernel page-table frames.  ASIDs are
   recycled (see below).
 
 ## User mode and address spaces
@@ -215,6 +221,11 @@ end.
   active-mask snapshot in `AddressSpace::unmap()`, so a hart switching in
   after an unmap either sees the new PTE or is included in the shootdown
   mask.  The lock is released before waiting for acks.
+- Each mm also has a sleepable `mmap_lock` (a turnstile mutex with priority
+  inheritance) held for the whole of `mmap`, `munmap`, and single-page
+  `unmap`.  Unlike `MM_LOCK`, it may block, so overlapping range operations
+  from threads sharing the mm are serialized without spinning with IRQs
+  disabled.
 - `src/asm/trap.S` uses `sscratch` for user traps: while U-mode runs it
   points at a per-hart `TrapState` holding the kernel stack top and kernel
   `tp`.  Trap entry switches to the kernel stack, restores `tp` before any
@@ -241,13 +252,17 @@ end.
   synchronizes through user-space atomics.
 - Runtime `mmap` maps anonymous zeroed pages as RO NX, RW NX, or RX (W|X and
   PROT_NONE are rejected), up to 1 MiB per call.  Reclaimed VA extents from
-  `munmap` are kept in a fixed per-mm first-fit free-list (32 extents) and
+  `munmap` are kept in a fixed per-mm first-fit free-list (64 extents) and
   coalesced; new mappings otherwise advance `USER_MMAP_BASE` upward.
   `munmap` validates the whole range, then for each 64-page batch unmaps the
   PTEs under `MM_LOCK`, performs one per-mm shootdown with IRQs enabled,
   frees the frames, and finally returns the range to the free-list.  A failed
   `mmap` follows the same unmap/shootdown/free order for the pages it had
-  already installed.  Empty page-table subtrees are kept until process exit.
+  already installed.  After either path, empty L0/L1 subtrees are reclaimed
+  when no other hart has the mm loaded.  The per-mm `mmap_lock` makes
+  overlapping `mmap`/`munmap` calls from multiple threads execute one at a
+  time; the regression test asserts that exactly one of two racing
+  `munmap`s removes the range and the VA is returned once.
 - User faults (page faults, access faults, illegal instructions, breakpoints,
   misaligned accesses) from SPP=0 kill only the faulting task, print the trap
   frame, and let `finish_task_switch()` release its mm reference and kernel
@@ -264,11 +279,14 @@ end.
   the kernel verifies the fault address and request count.  The thread test
   runs two harts in one mm with concurrent `munmap`s, has the remote helper
   fault after the main thread's shootdown, then lets a second helper exit
-  first and verifies the main thread can still use the shared mm.
-- Limitations: the 32-entry per-mm VA free-list can leak ranges when it
+  first and verifies the main thread can still use the shared mm.  Two
+  additional kernel checks force a partial `mmap` rollback and race two
+  overlapping `munmap` calls.
+- Limitations: the 64-entry per-mm VA free-list can leak ranges when it
   overflows (the physical frames are still freed), a fixed 1 GiB user window,
   no demand paging, COW or `mprotect`, and no `fork`/wait ABI.  User
-  page-table frames are freed on exit; kernel page-table frames are not.
+  page-table frames are freed on exit and empty subtrees are reclaimed at
+  runtime when no remote hart is active; kernel page-table frames are not.
 
 ## Intrusive timer heap
 
@@ -532,8 +550,9 @@ specs/
 - ASIDs are recycled through an 8 KiB bitmap allocator: at most 65535
   address spaces can coexist, but completed processes return their ASID.
   Reuse is safe because switch-out flushes the ASID before clearing the
-  active bit.  Page-table frames for user processes are freed on exit, but
-  kernel page-table frames are not.
+  active bit.  User page-table frames are freed on exit, and empty L0/L1
+  subtrees are reclaimed at runtime when no remote hart is active; kernel
+  page-table frames are not.
 - Tasks are pinned to CPUs with no load balancing or migration; next: work
   stealing or push/pull balancing.
 - Task stacks and user pages are freed on task exit, but kernel objects are

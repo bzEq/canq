@@ -496,6 +496,93 @@ fn wait_for_user(n: usize) {
     }
 }
 
+// Overlapping-munmap regression state.
+static RACE_MM: AtomicUsize = AtomicUsize::new(0);
+static RACE_BASE: AtomicUsize = AtomicUsize::new(0);
+static RACE_DONE: AtomicUsize = AtomicUsize::new(0);
+static RACE_OK: AtomicUsize = AtomicUsize::new(0);
+static RACE_ERR: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn overlap_munmap_worker(_arg: usize) {
+    let as_ = RACE_MM.load(Ordering::Acquire) as *mut AddressSpace;
+    let base = RACE_BASE.load(Ordering::Acquire);
+    match unsafe { (*as_).munmap(base, 8 * PAGE_SIZE) } {
+        Ok(()) => RACE_OK.fetch_add(1, Ordering::Release),
+        Err(_) => RACE_ERR.fetch_add(1, Ordering::Release),
+    };
+    RACE_DONE.fetch_or(1usize << crate::cpu::this_cpu().id, Ordering::Release);
+    task_exit();
+}
+
+/// Two harts race to unmap the same eight-page range.  The per-mm range lock
+/// must serialize them so exactly one succeeds and the VA extent is returned
+/// exactly once.
+fn overlapping_munmap_test() {
+    let before = frames::stats();
+    let as_ = AddressSpace::new().expect("user: load overlap address space");
+    let base = unsafe { (*as_).mmap(16 * PAGE_SIZE, 1 << 1) }.expect("user: overlap mmap");
+    RACE_MM.store(as_ as usize, Ordering::Release);
+    RACE_BASE.store(base, Ordering::Release);
+    RACE_DONE.store(0, Ordering::Relaxed);
+    RACE_OK.store(0, Ordering::Relaxed);
+    RACE_ERR.store(0, Ordering::Relaxed);
+
+    sched::spawn_on(1, "munmap-a", overlap_munmap_worker, 0, PRIO_MED);
+    sched::spawn_on(2, "munmap-b", overlap_munmap_worker, 0, PRIO_MED);
+    let both = (1usize << 1) | (1usize << 2);
+    while RACE_DONE.load(Ordering::Acquire) & both != both {
+        sched::yield_now();
+    }
+    assert_eq!(
+        RACE_OK.load(Ordering::Acquire),
+        1,
+        "user: overlapping munmap did not have exactly one winner"
+    );
+    assert_eq!(
+        RACE_ERR.load(Ordering::Acquire),
+        1,
+        "user: overlapping munmap did not reject the loser"
+    );
+    assert!(
+        unsafe { (*as_).translate(base) }.is_none(),
+        "user: overlapping munmap left the winning range mapped"
+    );
+    let reuse = unsafe { (*as_).mmap(8 * PAGE_SIZE, 1 << 1) }.expect("user: overlap reuse");
+    assert_eq!(reuse, base, "user: overlapping munmap leaked the VA range");
+
+    unsafe { AddressSpace::destroy(as_) };
+    assert_eq!(
+        frames::stats(),
+        before,
+        "user: overlapping munmap leaked frames"
+    );
+    crate::println!("[user] overlapping munmap: serialized, one winner");
+}
+
+/// Check that unmapping the last page of a subtree releases its L0/L1 tables.
+fn page_table_reclaim_test() {
+    let before = frames::stats();
+    let as_ = AddressSpace::new().expect("user: load reclaim address space");
+    let after_new = frames::stats();
+
+    let va = unsafe { (*as_).mmap(PAGE_SIZE, 1 << 1) }.expect("user: reclaim mmap");
+    assert_eq!(va, mm::USER_MMAP_BASE);
+    unsafe { (*as_).munmap(va, PAGE_SIZE) }.expect("user: reclaim munmap");
+    assert_eq!(
+        frames::stats(),
+        after_new,
+        "user: empty page-table subtree was not reclaimed"
+    );
+
+    unsafe { AddressSpace::destroy(as_) };
+    assert_eq!(
+        frames::stats(),
+        before,
+        "user: reclaim test leaked frames"
+    );
+    crate::println!("[user] page-table reclaim: empty L0/L1 subtree released");
+}
+
 /// Force a partial `mmap` failure and check that the pages installed before
 /// the error are unmapped, shot down and freed.
 fn mmap_rollback_test() {
@@ -544,6 +631,8 @@ fn mmap_rollback_test() {
 
 pub fn run_tests() {
     assert!(MAX_CPUS >= 3, "user tests need at least three harts");
+    page_table_reclaim_test();
+    overlapping_munmap_test();
     mmap_rollback_test();
     let baseline = frames::stats();
     crate::println!(
@@ -580,6 +669,9 @@ pub fn run_tests() {
 
     // ---- per-mm TLB shootdown ----
     let as3 = load_image(USER_ELF).expect("user: load TLB image");
+    // The task owns one reference; keep another while test-main probes the
+    // address space, so it cannot be destroyed under us when the task faults.
+    unsafe { (*as3).retain() };
     let scratch = frames::alloc_frame().expect("user: scratch frame");
     unsafe {
         (scratch.address() as *mut u64).write_volatile(SCRATCH_MAGIC);
@@ -602,6 +694,10 @@ pub fn run_tests() {
     crate::println!("[paging] per-mm TLB shootdown ok (ASID {})", unsafe {
         (*as3).asid()
     });
+    if unsafe { AddressSpace::release(as3) } {
+        unsafe { AddressSpace::destroy(as3) };
+        mm::note_reaped();
+    }
 
     wait_for_user(3);
     assert_eq!(

@@ -23,7 +23,7 @@ use crate::paging::{self, KernelMem};
 use crate::paging_core::{
     pte_is_leaf, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE, PTE_V,
 };
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, Mutex};
 
 /// User mappings live in this 1 GiB window (root entry 4).
 pub const USER_BASE: usize = 0x1_0000_0000;
@@ -41,7 +41,7 @@ pub const USER_MMAP_LIMIT: usize = USER_BASE + 0x3f00_0000;
 /// one syscall.
 pub const MAX_MMAP_PAGES: usize = 256;
 /// Fixed free-list capacity for reclaimed mmap VA ranges.
-const MAX_MMAP_EXTENTS: usize = 32;
+const MAX_MMAP_EXTENTS: usize = 64;
 
 const _: () = assert!(USER_BASE == (USER_ROOT_INDEX << 30));
 const _: () = assert!(USER_LIMIT <= ((USER_ROOT_INDEX + 1) << 30));
@@ -102,6 +102,10 @@ pub struct AddressSpace {
     /// Task references.  Threads sharing an mm each hold one; the last
     /// release frees the root, user pages and ASID.
     refs: AtomicUsize,
+    /// Serializes whole `mmap`/`munmap`/`unmap` operations.  Unlike
+    /// `MM_LOCK`, this can sleep, so a thread waiting for an overlapping
+    /// range operation does not spin with IRQs disabled.
+    mmap_lock: Mutex<()>,
     pub entry: usize,
     pub stack_top: usize,
     /// Next never-used VA for runtime `mmap`; freed ranges are additionally
@@ -163,6 +167,7 @@ impl AddressSpace {
                     root,
                     asid,
                     refs: AtomicUsize::new(1),
+                    mmap_lock: Mutex::new(()),
                     entry: 0,
                     stack_top: 0,
                     mmap_next: AtomicUsize::new(USER_MMAP_BASE),
@@ -226,6 +231,11 @@ impl AddressSpace {
     /// Must be called in task context with IRQs enabled.  The caller may
     /// free the frame only after this returns.
     pub fn unmap(&self, va: usize) -> Result<u64, PagingError> {
+        assert!(
+            crate::cpu::irqs_enabled(),
+            "unmap requires IRQs enabled"
+        );
+        let _range = self.mmap_lock.lock();
         let pt = PageTable::from_root(self.root);
         let mut mem = KernelMem;
         let me = this_cpu().id as usize;
@@ -320,6 +330,7 @@ impl AddressSpace {
             crate::cpu::irqs_enabled(),
             "mmap requires IRQs enabled for rollback"
         );
+        let _range = self.mmap_lock.lock();
         let flags = prot_flags(prot)?;
         if len == 0 || len > MAX_MMAP_PAGES * PAGE_SIZE {
             return Err(MmapError::Invalid);
@@ -413,6 +424,11 @@ impl AddressSpace {
     /// unmapped under `MM_LOCK`, shot down once, and only then are its frames
     /// freed.  Must be called with IRQs enabled in task context.
     pub fn munmap(&self, addr: usize, len: usize) -> Result<(), MmapError> {
+        assert!(
+            crate::cpu::irqs_enabled(),
+            "munmap requires IRQs enabled"
+        );
+        let _range = self.mmap_lock.lock();
         if len == 0 || len > USER_MMAP_LIMIT - USER_MMAP_BASE || addr % PAGE_SIZE != 0 {
             return Err(MmapError::Invalid);
         }
@@ -489,6 +505,7 @@ impl AddressSpace {
         {
             let _guard = MM_LOCK.lock();
             self.return_extent(addr, pages);
+            self.reclaim_empty_tables(addr, pages);
         }
         Ok(())
     }
@@ -540,6 +557,76 @@ impl AddressSpace {
                 }
             }
             done += n;
+        }
+
+        let _guard = MM_LOCK.lock();
+        self.reclaim_empty_tables(start, pages);
+    }
+
+    /// Release empty L0/L1 page-table frames covering a just-unmapped range.
+    /// The caller holds `mmap_lock` and `MM_LOCK`.  If another hart still has
+    /// this mm loaded, leave the empty tables for `destroy`; a remote page
+    /// walk may still be reading them.
+    fn reclaim_empty_tables(&self, start: usize, pages: usize) {
+        let me = this_cpu().id as usize;
+        if self.active_mask() & !(1usize << me) != 0 {
+            return;
+        }
+
+        let mut mem = KernelMem;
+        let l1 = pte_pa(mem.read_pte(self.root, USER_ROOT_INDEX));
+        if l1 == 0 {
+            return;
+        }
+
+        let first = start >> 21;
+        let last = (start + pages * PAGE_SIZE - 1) >> 21;
+        let mut l1_index = first;
+        while l1_index <= last {
+            let idx = l1_index & 0x1ff;
+            let pte = mem.read_pte(l1, idx);
+            if pte & PTE_V != 0 {
+                assert!(!pte_is_leaf(pte), "2 MiB user huge page");
+                let l0 = pte_pa(pte);
+                let mut empty = true;
+                let mut j = 0;
+                while j < 512 {
+                    if mem.read_pte(l0, j) & PTE_V != 0 {
+                        empty = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if empty {
+                    mem.write_pte(l1, idx, 0);
+                    let table = PhysFrame::from_address(l0);
+                    assert!(
+                        frames::free_frame(table).is_ok(),
+                        "user L0 table double free: {:#x}",
+                        table.address()
+                    );
+                }
+            }
+            l1_index += 1;
+        }
+
+        let mut l1_empty = true;
+        let mut i = 0;
+        while i < 512 {
+            if mem.read_pte(l1, i) & PTE_V != 0 {
+                l1_empty = false;
+                break;
+            }
+            i += 1;
+        }
+        if l1_empty {
+            mem.write_pte(self.root, USER_ROOT_INDEX, 0);
+            let table = PhysFrame::from_address(l1);
+            assert!(
+                frames::free_frame(table).is_ok(),
+                "user L1 table double free: {:#x}",
+                table.address()
+            );
         }
     }
 
