@@ -1,0 +1,96 @@
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+
+use crate::sched::{RunQueue, Task};
+use crate::sync::IrqSpinLock;
+
+/// Keep in sync with MAX_CPUS in asm/boot.S.
+pub const MAX_CPUS: usize = 4;
+
+/// Per-hart state. Pointed to by the `tp` register, like Linux/RISC-V
+/// uses `tp` for `current`.
+#[repr(C, align(64))]
+pub struct Cpu {
+    pub id: u32,
+    pub online: AtomicBool,
+    pub need_resched: AtomicBool,
+    pub ticks: AtomicU64,
+    pub current: AtomicPtr<Task>,
+    pub idle: AtomicPtr<Task>,
+    pub rq: IrqSpinLock<RunQueue>,
+}
+
+impl Cpu {
+    const fn new(id: u32) -> Self {
+        Self {
+            id,
+            online: AtomicBool::new(false),
+            need_resched: AtomicBool::new(false),
+            ticks: AtomicU64::new(0),
+            current: AtomicPtr::new(core::ptr::null_mut()),
+            idle: AtomicPtr::new(core::ptr::null_mut()),
+            rq: IrqSpinLock::new(RunQueue::new()),
+        }
+    }
+}
+
+// All mutation is either per-hart or protected by the runqueue lock.
+unsafe impl Sync for Cpu {}
+
+pub static CPUS: [Cpu; MAX_CPUS] = [
+    Cpu::new(0),
+    Cpu::new(1),
+    Cpu::new(2),
+    Cpu::new(3),
+];
+
+#[inline(always)]
+pub fn this_cpu() -> &'static Cpu {
+    let tp: usize;
+    unsafe { asm!("mv {}, tp", out(reg) tp, options(nomem, nostack)) };
+    // SAFETY: rust_main()/rust_secondary() install a pointer to CPUS[id].
+    unsafe { &*(tp as *const Cpu) }
+}
+
+pub fn set_this_cpu(id: usize) {
+    let ptr = &CPUS[id] as *const Cpu as usize;
+    unsafe { asm!("mv tp, {}", in(reg) ptr, options(nomem, nostack)) };
+    CPUS[id].online.store(true, Ordering::Release);
+}
+
+/// Disable supervisor interrupts, returning the old SIE bit (0 or 2).
+#[inline(always)]
+pub fn irq_save() -> usize {
+    let old: usize;
+    unsafe { asm!("csrrci {}, sstatus, 2", out(reg) old, options(nomem, nostack)) };
+    old & 2
+}
+
+#[inline(always)]
+pub fn irq_restore(flags: usize) {
+    if flags & 2 != 0 {
+        unsafe { asm!("csrsi sstatus, 2", options(nomem, nostack)) };
+    }
+}
+
+#[inline(always)]
+pub fn irqs_enabled() -> bool {
+    let sstatus: usize;
+    unsafe { asm!("csrr {}, sstatus", out(reg) sstatus, options(nomem, nostack)) };
+    sstatus & 2 != 0
+}
+
+#[inline(always)]
+pub fn enable_irqs() {
+    unsafe { asm!("csrsi sstatus, 2", options(nomem, nostack)) };
+}
+
+#[inline(always)]
+pub fn disable_irqs() {
+    unsafe { asm!("csrci sstatus, 2", options(nomem, nostack)) };
+}
+
+#[inline(always)]
+pub fn wfi() {
+    unsafe { asm!("wfi", options(nomem, nostack)) };
+}

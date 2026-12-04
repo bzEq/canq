@@ -1,0 +1,90 @@
+use core::arch::asm;
+use core::sync::atomic::Ordering;
+
+use crate::cpu::this_cpu;
+use crate::sbi;
+
+/// 10 MHz timebase on QEMU virt -> 100_000 ticks = 10 ms.
+pub const TICK_INTERVAL: u64 = 100_000;
+
+#[repr(C)]
+pub struct TrapFrame {
+    pub regs: [usize; 32],
+    pub sepc: usize,
+    pub sstatus: usize,
+    pub scause: usize,
+    pub stval: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<TrapFrame>() == 288);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, sepc) == 256);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, sstatus) == 264);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, scause) == 272);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, stval) == 280);
+
+extern "C" {
+    fn trap_entry();
+}
+
+pub fn rdtime() -> u64 {
+    let t: u64;
+    unsafe { asm!("rdtime {}", out(reg) t, options(nomem, nostack)) };
+    t
+}
+
+pub fn init_trap_vector() {
+    unsafe {
+        asm!(
+            "csrw stvec, {}",
+            in(reg) trap_entry as usize,
+            options(nomem, nostack)
+        );
+    }
+}
+
+pub fn init_timer() {
+    sbi::set_timer(rdtime() + TICK_INTERVAL);
+    // Enable SSIE (IPI) and STIE (timer).
+    unsafe {
+        asm!(
+            "csrs sie, {}",
+            in(reg) (1usize << 1) | (1usize << 5),
+            options(nomem, nostack)
+        );
+    }
+}
+
+/// Called from asm/trap.S with a0 = pointer to the trap frame.
+#[no_mangle]
+pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
+    let scause = frame.scause;
+    let is_interrupt = (scause as isize) < 0;
+
+    if is_interrupt {
+        match scause & 0xff {
+            // Supervisor software interrupt: IPI (wakeup/preempt).
+            1 => unsafe {
+                asm!("csrci sip, 2", options(nomem, nostack));
+                this_cpu().need_resched.store(true, Ordering::Relaxed);
+            },
+            // Supervisor timer interrupt.
+            5 => {
+                sbi::set_timer(rdtime() + TICK_INTERVAL);
+                this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
+                this_cpu().need_resched.store(true, Ordering::Relaxed);
+            }
+            other => panic!("unexpected interrupt: cause={other:#x}"),
+        }
+    } else {
+        panic!(
+            "unexpected exception: scause={:#x} sepc={:#x} stval={:#x}",
+            scause, frame.sepc, frame.stval
+        );
+    }
+
+    // Linux-style: preempt at trap exit if needed. schedule() switches
+    // stacks, so the trap frame stays on this task's kernel stack.
+    if this_cpu().need_resched.load(Ordering::Relaxed) {
+        crate::sched::schedule();
+    }
+}

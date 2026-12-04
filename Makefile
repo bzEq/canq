@@ -1,0 +1,30 @@
+.PHONY: build run check tlc race clean
+
+TLA_TOOLS = tools/tla2tools.jar
+JAVA = tools/jdk/bin/java
+TLC = $(JAVA) -XX:+UseParallelGC -jar $(TLA_TOOLS) -deadlock -cleanup -workers 4
+
+build:
+	cargo build --release
+
+run: build
+	./run.sh
+
+tlc:
+	$(TLC) -config specs/Canq.cfg specs/Canq.tla
+	$(TLC) -config specs/CanqLive.cfg specs/Canq.tla
+
+race:
+	@if $(TLC) -config specs/CanqRace.cfg specs/Canq.tla >/tmp/canq-race.log 2>&1; then \
+		echo "ERROR: race state was not reachable"; exit 1; \
+	elif grep -q "Invariant NoRace is violated" /tmp/canq-race.log; then \
+		echo "OK: woken-while-running race is reachable (expected violation)"; \
+	else \
+		echo "ERROR: TLC failed unexpectedly"; tail -20 /tmp/canq-race.log; exit 1; \
+	fi
+
+check:
+	./check.sh
+
+clean:
+	cargo clean

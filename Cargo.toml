@@ -1,0 +1,17 @@
+[package]
+name = "canq"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+intrusive-collections = { version = "0.10", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1

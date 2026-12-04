@@ -1,0 +1,7 @@
+[build]
+target = "riscv64gc-unknown-none-elf"
+
+[target.riscv64gc-unknown-none-elf]
+# Keep code in the low 2 GiB so the identity-mapped kernel can use
+# medany addressing, and never emit TLS/thread-pointer accesses.
+rustflags = ["-C", "relocation-model=static"]
