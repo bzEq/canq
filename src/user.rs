@@ -18,7 +18,7 @@ use crate::sched::{
 };
 use crate::trap::{TrapFrame, SSTATUS_SPIE, SSTATUS_SUM};
 
-static USER_ELF: &[u8] = include_bytes!(env!("USER_ELF"));
+static USER_ELF: &[u8] = crate::fs::USER_ELF;
 
 const MODE_NORMAL: usize = 0;
 const MODE_FAULT: usize = 1;
@@ -31,6 +31,7 @@ const MODE_MPROTECT: usize = 7;
 const MODE_MPROTECT_FAULT: usize = 8;
 const MODE_WAITPID: usize = 9;
 const MODE_ORPHAN: usize = 10;
+const MODE_EXEC: usize = 11;
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -47,6 +48,7 @@ const SYS_FORK: usize = 10;
 const SYS_WAIT: usize = 11;
 const SYS_MPROTECT: usize = 12;
 const SYS_WAITPID: usize = 13;
+const SYS_EXECVE: usize = 14;
 
 const WNOHANG: usize = 1;
 
@@ -56,6 +58,8 @@ const EFAULT: isize = -14;
 const EINVAL: isize = -22;
 const ENOMEM: isize = -12;
 const ENOSYS: isize = -38;
+const ENOENT: isize = -2;
+const ENAMETOOLONG: isize = -36;
 
 const MAX_USER_WRITE: usize = 256;
 
@@ -399,6 +403,77 @@ fn copy_to_user(ptr: usize, src: &[u8]) -> Result<(), isize> {
     Ok(())
 }
 
+fn copy_path(ptr: usize, dst: &mut [u8]) -> Result<usize, isize> {
+    let mut i = 0;
+    while i < dst.len() {
+        let mut byte = [0u8; 1];
+        copy_from_user(ptr + i, &mut byte)?;
+        if byte[0] == 0 {
+            return Ok(i);
+        }
+        dst[i] = byte[0];
+        i += 1;
+    }
+    Err(ENAMETOOLONG)
+}
+
+/// Replace the current process with an ELF from the read-only image backend.
+/// `argv`/`envp` are not interpreted yet; the embedded test program still
+/// receives its mode in `a0`.
+fn sys_execve(
+    frame: &mut TrapFrame,
+    path_ptr: usize,
+    _argv: usize,
+    _envp: usize,
+) -> isize {
+    let task = current_task();
+    let old = unsafe { (*task).mm };
+    if old.is_null() {
+        return EFAULT;
+    }
+    if unsafe { (*old).refs() } != 1 {
+        return EAGAIN;
+    }
+
+    let mut path = [0u8; 64];
+    let len = match copy_path(path_ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    let data = match crate::fs::lookup(&path[..len]) {
+        Some(data) => data,
+        None => return ENOENT,
+    };
+    let new_as = match load_image(data) {
+        Ok(as_) => as_,
+        Err(_) => return ENOMEM,
+    };
+    let entry = unsafe { (*new_as).entry };
+    let stack = unsafe { (*new_as).stack_top };
+    unsafe {
+        (*task).mm = new_as;
+        (*task).user_entry = entry;
+        (*task).user_sp = stack;
+        (*task).user_arg = 0;
+        (*task).user_frame = None;
+    }
+
+    crate::mm::switch_to(old, new_as);
+    if unsafe { AddressSpace::release(old) } {
+        unsafe { AddressSpace::destroy(old) };
+        crate::mm::note_reaped();
+    }
+
+    frame.regs = [0; 32];
+    frame.regs[2] = stack;
+    frame.regs[10] = 0;
+    frame.sepc = entry;
+    frame.sstatus = SSTATUS_SPIE;
+    frame.scause = 0;
+    frame.stval = 0;
+    0
+}
+
 fn sys_write(ptr: usize, len: usize) -> isize {
     if len == 0 {
         return 0;
@@ -671,6 +746,16 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
     let a1 = frame.regs[11];
     let a2 = frame.regs[12];
     let a3 = frame.regs[13];
+
+    if nr == SYS_EXECVE {
+        let ret = sys_execve(frame, a0, a1, a2);
+        if ret == 0 {
+            return;
+        }
+        frame.regs[10] = ret as usize;
+        frame.sepc += 4;
+        return;
+    }
 
     let ret = match nr {
         SYS_WRITE => sys_write(a0, a1),
@@ -1378,6 +1463,30 @@ pub fn run_tests() {
         crate::timer::sleep_ms(10);
     }
     crate::println!("[user] orphan reparenting: child ran and was reaped by the kernel");
+
+    // ---- execve: replace the current process image ----
+    let reaped_before = mm::reaped_count();
+    let as12 = load_image(USER_ELF).expect("user: load exec image");
+    spawn_user_on(1, "user-exec", as12, MODE_EXEC, PRIO_MED);
+    // The old mm is destroyed during exec and the new one when the replaced
+    // process exits.
+    wait_for_user(reaped_before + 2);
+    assert_eq!(
+        USER_DONE.load(Ordering::Acquire),
+        22,
+        "user: exec test did not finish the replaced process"
+    );
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: exec test exited with a failure code"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        5,
+        "user: exec test faulted"
+    );
+    crate::println!("[user] execve: process image replaced and reaped");
 
     let after = frames::stats();
     assert_eq!(after, baseline, "user: frame accounting drifted");

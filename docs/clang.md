@@ -1,0 +1,88 @@
+# Running Clang on Canq
+
+The next milestone is to run a real Clang binary in Canq user mode and compile
+a C file on the machine.  This is a much larger target than a single syscall;
+this document records the staged path so each kernel change has a concrete,
+testable purpose.
+
+## Target
+
+1. Boot a statically linked Clang for `riscv64` (musl first).
+2. Run `clang --version`.
+3. Run `clang -c hello.c -o hello.o` with `-fintegrated-as`.
+4. Later: link the object and grow towards a self-hosting toolchain.
+
+Dynamic linking, signals, threads and a full Linux `/proc` are not required
+for the first milestone.
+
+## Stage 0: process image replacement
+
+**Status: implemented.**
+
+- `execve` replaces the current process with an ELF from the read-only image
+  backend.
+- The old address space is destroyed and its VMA/page tables/frames reclaimed.
+- The new image starts at a fresh user stack.
+- A kernel test execs the embedded freestanding program and verifies frame
+  accounting.
+
+Still missing for Clang: `argv`/`envp`, TLS and a file-backed VFS.
+
+## Stage 1: user ABI foundation
+
+- Build `argv`/`envp` on the new user stack during `execve`.
+- Set up the static musl thread pointer (`tp`) and TLS block.
+- Enable the RISC-V FPU (`sstatus.FS`) and save/restore `f0..f31`/`fcsr`
+  across task switches.
+- Add a small static musl smoke-test program before attempting Clang.
+
+Acceptance: a static musl `hello` runs from `execve` and exits cleanly.
+
+## Stage 2: VFS and file descriptors
+
+- Back `/bin` and read-only data with an initramfs (cpio) instead of the
+  current small image table.
+- Per-process fd table with `0/1/2` on the UART.
+- `openat`, `read`, `write`, `close`, `lseek`, `fstat`, `stat`.
+- A writable in-memory filesystem for `/tmp` and compiler output.
+- Basic path lookup and directory traversal.
+
+Acceptance: a user program can open, read and write a file; Clang can read its
+input and write an object file under `/tmp`.
+
+## Stage 3: memory and syscall surface
+
+- Increase physical memory and the frame bitmap for a 1–2 GiB QEMU guest.
+- Raise the per-`mmap` limit and add `brk`/large anonymous mappings.
+- Add file-backed mappings if the static Clang build requires them.
+- Add musl startup stubs: `clock_gettime`, `getrandom`, `uname`,
+  `set_tid_address`, `set_robust_list`, `prlimit64`, `rt_sigaction`,
+  `ioctl(TIOCGWINSZ)`.
+- Add `futex`/threads only if the chosen Clang build needs them.
+
+Acceptance: static Clang starts its runtime and reaches `--version`.
+
+## Stage 4: Clang smoke test
+
+- Put a statically linked `riscv64` Clang and a minimal `hello.c` in the
+  initramfs.
+- Run `clang --version`.
+- Run `clang -c hello.c -o /tmp/hello.o -fintegrated-as`.
+- Verify the object header and, if possible, link a tiny executable with the
+  same toolchain.
+
+## Stage 5: verification
+
+- QEMU boots with the larger memory layout.
+- `execve` failure, malformed ELF, missing file and bad user pointer tests.
+- fd/VFS leak and frame-accounting tests.
+- A fixed-seed syscall fuzz extension for the file/exec paths.
+- `make verify` remains the gate.
+
+## Non-goals for the first Clang milestone
+
+- Full Linux ABI compatibility.
+- Dynamic loader and shared libraries.
+- Signals as a user-visible feature.
+- SMP load balancing and demand paging.
+- Self-hosting Clang.

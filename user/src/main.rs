@@ -29,12 +29,14 @@ const SYS_FORK: usize = 10;
 const SYS_WAIT: usize = 11;
 const SYS_MPROTECT: usize = 12;
 const SYS_WAITPID: usize = 13;
+const SYS_EXECVE: usize = 14;
 
 const MODE_FUZZ: usize = 6;
 const MODE_MPROTECT: usize = 7;
 const MODE_MPROTECT_FAULT: usize = 8;
 const MODE_WAITPID: usize = 9;
 const MODE_ORPHAN: usize = 10;
+const MODE_EXEC: usize = 11;
 
 const WNOHANG: usize = 1;
 
@@ -181,6 +183,10 @@ fn wait(pid: isize) -> isize {
 
 fn waitpid(pid: isize, status: *mut u32, options: usize) -> isize {
     syscall3(SYS_WAITPID, pid as usize, status as usize, options)
+}
+
+fn execve(path: &[u8]) -> isize {
+    syscall3(SYS_EXECVE, path.as_ptr() as usize, 0, 0)
 }
 
 /// Exercise the user stack: fill it, checksum it, and return the checksum.
@@ -824,6 +830,15 @@ fn orphan_test() -> ! {
     exit(0);
 }
 
+fn exec_test() -> ! {
+    write(b"[user] exec test: replacing the process image\n");
+    let result = execve(b"/bin/canq-user\0");
+    if result < 0 {
+        exit(120);
+    }
+    exit(121);
+}
+
 fn mprotect_test() -> ! {
     write(b"[user] mprotect test: changing protections\n");
     let base = mmap(2 * PAGE_SIZE, PROT_READ | PROT_WRITE);
@@ -900,6 +915,7 @@ pub extern "C" fn _start(mode: usize) -> ! {
         MODE_MPROTECT_FAULT => mprotect_fault_test(),
         MODE_WAITPID => waitpid_test(),
         MODE_ORPHAN => orphan_test(),
+        MODE_EXEC => exec_test(),
         _ => exit(10),
     }
 }

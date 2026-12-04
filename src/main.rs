@@ -25,6 +25,7 @@ mod console;
 mod cpu;
 mod frame_alloc;
 mod frames;
+mod fs;
 mod mm;
 mod paging;
 mod paging_core;

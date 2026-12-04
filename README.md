@@ -20,7 +20,7 @@ A minimal, runnable SMP RISC-V 64 kernel:
 
 The current development scope (towards v0.7.0): kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
-`ecall` ABI (including `clone`, `fork`/`wait`, `sleep`, runtime
+`ecall` ABI (including `clone`, `fork`/`wait`, `execve`, `sleep`, runtime
 `mmap`/`munmap`/`mprotect`, and VA reuse), a sorted per-mm VMA table, recycled
 ASIDs, and batched, concurrent per-mm TLB shootdown.  A sleepable
 per-mm range lock serializes whole mapping operations, and empty page-table
@@ -88,7 +88,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 29240 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 29336 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -125,6 +125,10 @@ canq: hart 1 start -> 0
 [user] waitpid: pid, status pointer, EFAULT and ECHILD passed
 [user] orphan test: parent exits before child
 [user] orphan reparenting: child ran and was reaped by the kernel
+[user] exec test: replacing the process image
+[user] hello from U-mode
+[user] syscalls, stack, .bss and usercopy checks passed
+[user] execve: process image replaced and reaped
 [user] all user-mode tests passed; frames free=27962 allocated=4806 reserved=4718
 ALL TESTS PASSED
 ```
@@ -155,7 +159,7 @@ The test (4 CPUs):
 - two timer workers sleep 20 ms and 100 ms; the shorter sleep must wake first
   and the timer queue must drain to empty;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
-- eleven user-mode scenarios:
+- twelve user-mode scenarios:
   1. a normal ELF that exercises `write/getpid/yield/sleep` syscalls, the
      user stack, `.data`/`.bss`, bad-pointer rejection, unknown syscalls, and
      `t0`/`tp` preservation across traps;
@@ -190,7 +194,10 @@ The test (4 CPUs):
  10. a `waitpid` test: a status pointer, `WNOHANG`, `ECHILD`, and an invalid
      status pointer returning `EFAULT` without reaping the child;
  11. an orphan test: the parent exits before its sleeping child; the child
-     must keep running and the kernel reaper must remove it.
+     must keep running and the kernel reaper must remove it;
+ 12. an `execve` test: the current image is replaced with an ELF from the
+     read-only image backend, the old address space is destroyed, and the
+     new image exits cleanly.
 
 Before those scenarios, kernel-side checks force a partial `mmap` rollback,
 race two overlapping `munmap`s, verify that empty L0/L1 page-table subtrees
@@ -316,8 +323,9 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   is returned in `a0`.  Implemented calls are `write(ptr, len)`, `exit(code)`,
   `yield()`, `getpid()`, `mmap(len, prot)`, `munmap(addr, len)`,
   `mprotect(addr, len, prot)`, `clone(entry, stack, arg, cpu)`, `sleep(ms)`,
-  `fork()`, `wait(pid)`, `waitpid(pid, status, options)`, and the test-only
-  `touched()`.  `write` validates every page with the process
+  `fork()`, `wait(pid)`, `waitpid(pid, status, options)`,
+  `execve(path, argv, envp)`, and the test-only `touched()`.  `execve`
+  currently ignores `argv`/`envp` and resolves a read-only image backend.  `write` validates every page with the process
   page table and copies with `sstatus.SUM=1`; bad pointers return `-EFAULT`,
   unknown calls return `-ENOSYS`.
 - `clone` creates a U-mode thread sharing the caller's mm: it validates that
@@ -393,8 +401,9 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   waits for the queue to drain.  `exit` stores the low 8 bits of the user
   status; a fatal user trap reports 139.
 - `clone` remains the thread primitive: it shares the address space and
-  does not create a parent/child wait relationship.  There is no `exec`,
-  no signal delivery/TLS, and multi-threaded processes cannot `fork` yet.
+  does not create a parent/child wait relationship.  `execve` replaces the
+  current image but does not set up argv/envp or TLS yet.  There is no
+  signal delivery, and multi-threaded processes cannot `fork`/`exec` yet.
 - `AddressSpace::fork_copy()` is serialized by the per-mm range lock, so a
   concurrent mapping operation cannot change the source page tables during
   the copy.  The parent and child have private physical pages; a child write
@@ -703,6 +712,14 @@ copying, and orphan reaping.
 `make verify` is the single gate.  It is bounded/evidence-based verification,
 not a proof of the full Rust implementation.
 
+## Clang milestone
+
+The next milestone is running a static Clang binary on Canq and compiling a C
+file.  The staged plan is in [`docs/clang.md`](docs/clang.md).  Stage 0,
+process image replacement via `execve` and the read-only exec image backend,
+is implemented; argv/envp, TLS, FPU state, a real initramfs/VFS and the larger
+memory layout remain.
+
 ## Layout
 
 ```
@@ -725,7 +742,8 @@ src/
   refcount.rs     AtomicUsize refcount shared with Kani
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
   child_table.rs  fixed child-slot table and Kani-checked slot allocator
-  user.rs         ELF loader, syscalls (clone/fork/wait/waitpid/sleep), user tests
+  fs.rs           read-only exec image backend (VFS grows from here)
+  user.rs         ELF loader, syscalls (clone/fork/wait/execve/sleep), user tests
   console.rs      16550 UART
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
