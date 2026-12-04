@@ -102,8 +102,86 @@ mod proofs {
     }
 }
 
+#[path = "../../src/asid_alloc.rs"]
+mod asid_alloc;
+
 #[path = "../../src/paging_core.rs"]
 mod paging_core;
+
+#[cfg(kani)]
+mod asid_proofs {
+    use super::asid_alloc::{AsidAllocator, AsidError};
+
+    /// ASID 0 is the kernel's; allocation never returns it.
+    #[kani::proof]
+    #[kani::unwind(70)]
+    fn zero_is_reserved() {
+        let mut a = AsidAllocator::<1>::new();
+        let x = a.alloc().unwrap();
+        assert_ne!(x, 0);
+        assert_eq!(a.free(0), Err(AsidError::Reserved));
+    }
+
+    /// Concurrent allocations get distinct, non-zero ASIDs.
+    #[kani::proof]
+    #[kani::unwind(70)]
+    fn alloc_is_unique() {
+        let mut a = AsidAllocator::<1>::new();
+        let x = a.alloc().unwrap();
+        let y = a.alloc().unwrap();
+        let z = a.alloc().unwrap();
+        assert!(x != 0 && y != 0 && z != 0);
+        assert!(x != y && x != z && y != z);
+        assert!(a.is_allocated(x) && a.is_allocated(y) && a.is_allocated(z));
+    }
+
+    /// Reserved, out-of-range and double frees are rejected.
+    #[kani::proof]
+    #[kani::unwind(70)]
+    fn free_rejects_reserved_double_and_invalid() {
+        let mut a = AsidAllocator::<1>::new();
+        let x = a.alloc().unwrap();
+        assert_eq!(a.free(x), Ok(()));
+        assert_eq!(a.free(x), Err(AsidError::NotAllocated));
+        assert_eq!(a.free(0), Err(AsidError::Reserved));
+        assert_eq!(a.free(1000), Err(AsidError::Invalid));
+    }
+
+    /// A freed ASID is reusable immediately.
+    #[kani::proof]
+    #[kani::unwind(70)]
+    fn free_then_alloc_reuses() {
+        let mut a = AsidAllocator::<1>::new();
+        let x = a.alloc().unwrap();
+        assert_eq!(a.free(x), Ok(()));
+        assert_eq!(a.alloc(), Some(x));
+        assert!(a.is_allocated(x));
+    }
+
+    /// Arbitrary alloc/free interleavings never allocate ASID 0 and keep the
+    /// bitmap within its capacity.
+    #[kani::proof]
+    #[kani::unwind(70)]
+    fn random_ops_preserve_invariants() {
+        let mut a = AsidAllocator::<1>::new();
+        let mut i = 0;
+        while i < 4 {
+            let op: u8 = kani::any();
+            if op & 1 == 0 {
+                if let Some(x) = a.alloc() {
+                    assert_ne!(x, 0);
+                    let _ = a.free(x);
+                }
+            } else {
+                let x: u16 = kani::any();
+                let _ = a.free(x);
+            }
+            assert!(a.is_allocated(0));
+            assert!(a.allocated_count() <= a.n_asids() - 1);
+            i += 1;
+        }
+    }
+}
 
 #[cfg(kani)]
 mod paging_proofs {

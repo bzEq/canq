@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::console;
 use crate::cpu::MAX_CPUS;
 use crate::frames;
-use crate::mm::{self, AddressSpace};
+use crate::mm::{self, AddressSpace, MmapError};
 use crate::paging_core::{pte_pa, PagingError, PteFlags, PAGE_SIZE};
 use crate::sched::{self, current_task, task_exit, Task, PRIO_MED};
 use crate::trap::{TrapFrame, SSTATUS_SPIE, SSTATUS_SUM};
@@ -20,6 +20,7 @@ static USER_ELF: &[u8] = include_bytes!(env!("USER_ELF"));
 const MODE_NORMAL: usize = 0;
 const MODE_FAULT: usize = 1;
 const MODE_TLB: usize = 2;
+const MODE_MMAP: usize = 3;
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -28,9 +29,12 @@ const SYS_EXIT: usize = 2;
 const SYS_YIELD: usize = 3;
 const SYS_GETPID: usize = 4;
 const SYS_TOUCHED: usize = 5;
+const SYS_MMAP: usize = 6;
+const SYS_MUNMAP: usize = 7;
 
 const EFAULT: isize = -14;
 const EINVAL: isize = -22;
+const ENOMEM: isize = -12;
 const ENOSYS: isize = -38;
 
 const MAX_USER_WRITE: usize = 256;
@@ -40,6 +44,7 @@ static USER_ECALLS: AtomicUsize = AtomicUsize::new(0);
 static USER_FAULTS: AtomicUsize = AtomicUsize::new(0);
 static USER_EXIT_CODE: AtomicUsize = AtomicUsize::new(usize::MAX);
 static LAST_FAULT_STVAL: AtomicUsize = AtomicUsize::new(0);
+static LAST_MMAP_VA: AtomicUsize = AtomicUsize::new(0);
 static TLB_TOUCHED: AtomicBool = AtomicBool::new(false);
 
 // ---- ELF loader -----------------------------------------------------------
@@ -315,6 +320,44 @@ fn sys_write(ptr: usize, len: usize) -> isize {
     }
 }
 
+fn mmap_errno(error: MmapError) -> isize {
+    match error {
+        MmapError::NoSpace => ENOMEM,
+        MmapError::Invalid | MmapError::AddressInUse | MmapError::NotMapped => EINVAL,
+    }
+}
+
+fn sys_mmap(len: usize, prot: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    match unsafe { (*as_).mmap(len, prot) } {
+        Ok(va) => {
+            LAST_MMAP_VA.store(va, Ordering::Release);
+            va as isize
+        }
+        Err(e) => mmap_errno(e),
+    }
+}
+
+fn sys_munmap(addr: usize, len: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    // Trap entry clears SIE.  munmap frees pages and therefore needs the
+    // per-mm shootdown, which requires IRQs enabled.  The task may be
+    // preempted inside this section like any other syscall.
+    crate::cpu::enable_irqs();
+    let result = unsafe { (*as_).munmap(addr, len) };
+    crate::cpu::disable_irqs();
+    match result {
+        Ok(()) => 0,
+        Err(e) => mmap_errno(e),
+    }
+}
+
 pub fn handle_ecall(frame: &mut TrapFrame) {
     debug_assert_eq!(frame.scause, 8);
     USER_ECALLS.fetch_add(1, Ordering::Relaxed);
@@ -340,6 +383,8 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
             TLB_TOUCHED.store(true, Ordering::Release);
             0
         }
+        SYS_MMAP => sys_mmap(a0, a1),
+        SYS_MUNMAP => sys_munmap(a0, a1),
         _ => ENOSYS,
     };
 
@@ -446,6 +491,29 @@ pub fn run_tests() {
         "user: TLB test faulted at the wrong address"
     );
     crate::println!("[user] TLB test faulted only after the shootdown");
+
+    // ---- runtime mmap/munmap ----
+    let as4 = load_image(USER_ELF).expect("user: load mmap image");
+    spawn_user_on(2, "user-mmap", as4, MODE_MMAP, PRIO_MED);
+    wait_for_user(4);
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        3,
+        "user: mmap test did not fault after munmap"
+    );
+    let mmap_va = LAST_MMAP_VA.load(Ordering::Acquire);
+    assert!(
+        mmap_va >= mm::USER_MMAP_BASE,
+        "user: mmap returned {mmap_va:#x}, below the mmap window"
+    );
+    assert_eq!(
+        LAST_FAULT_STVAL.load(Ordering::Acquire),
+        mmap_va,
+        "user: mmap test faulted at the wrong address"
+    );
+    crate::println!(
+        "[user] mmap/munmap test: mapped 2 pages, unmapped the first, faulted at {mmap_va:#x}"
+    );
 
     let after = frames::stats();
     assert_eq!(after, baseline, "user: frame accounting drifted");

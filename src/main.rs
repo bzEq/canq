@@ -13,6 +13,7 @@
 #![no_main]
 
 mod alloc;
+mod asid_alloc;
 mod asm;
 mod console;
 mod cpu;

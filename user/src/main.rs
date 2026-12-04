@@ -21,6 +21,12 @@ const SYS_EXIT: usize = 2;
 const SYS_YIELD: usize = 3;
 const SYS_GETPID: usize = 4;
 const SYS_TOUCHED: usize = 5;
+const SYS_MMAP: usize = 6;
+const SYS_MUNMAP: usize = 7;
+
+const PROT_READ: usize = 1;
+const PROT_WRITE: usize = 2;
+const PAGE_SIZE: usize = 4096;
 
 /// Must match `mm::USER_SCRATCH_VA` in the kernel.
 const SCRATCH_VA: usize = 0x1_00a0_0000;
@@ -106,6 +112,14 @@ fn touched() {
     let _ = syscall3(SYS_TOUCHED, 0, 0, 0);
 }
 
+fn mmap(len: usize, prot: usize) -> isize {
+    syscall3(SYS_MMAP, len, prot, 0)
+}
+
+fn munmap(addr: usize, len: usize) -> isize {
+    syscall3(SYS_MUNMAP, addr, len, 0)
+}
+
 /// Exercise the user stack: fill it, checksum it, and return the checksum.
 fn stack_checksum() -> u64 {
     let mut buf = [0u8; 256];
@@ -172,6 +186,18 @@ fn normal() -> ! {
         exit(6);
     }
 
+    // mmap rejects W|X and zero length; munmap rejects addresses outside the
+    // mmap window.
+    if mmap(PAGE_SIZE, PROT_READ | PROT_WRITE | 4) >= 0 {
+        exit(15);
+    }
+    if mmap(0, PROT_READ) >= 0 {
+        exit(16);
+    }
+    if munmap(0, PAGE_SIZE) >= 0 {
+        exit(17);
+    }
+
     for _ in 0..3 {
         yield_now();
     }
@@ -212,12 +238,47 @@ fn tlb_test() -> ! {
     }
 }
 
+fn mmap_test() -> ! {
+    write(b"[user] mmap test: mapping two pages\n");
+    let base = mmap(2 * PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if base <= 0 {
+        exit(20);
+    }
+    let base = base as usize;
+
+    unsafe {
+        let p = base as *mut u64;
+        p.write_volatile(0x4d4d_4150_5f54_4553);
+        if p.read_volatile() != 0x4d4d_4150_5f54_4553 {
+            exit(21);
+        }
+    }
+
+    // Unmap the first page; the second page (zero-filled by mmap) must
+    // remain accessible.
+    if munmap(base, PAGE_SIZE) != 0 {
+        exit(22);
+    }
+    let second = unsafe { ((base + PAGE_SIZE) as *const u64).read_volatile() };
+    if second != 0 {
+        exit(23);
+    }
+
+    // This access must now fault; the kernel records stval == base.
+    unsafe {
+        core::ptr::read_volatile(base as *const u64);
+    }
+    // If the unmap did not take effect, report failure instead of looping.
+    exit(24);
+}
+
 #[no_mangle]
 pub extern "C" fn _start(mode: usize) -> ! {
     match mode {
         0 => normal(),
         1 => fault_test(),
         2 => tlb_test(),
+        3 => mmap_test(),
         _ => exit(10),
     }
 }
