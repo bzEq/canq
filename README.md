@@ -16,9 +16,13 @@ A minimal, runnable SMP RISC-V 64 kernel:
   per-address-space TLB shootdown protocol;
 - **Bounded engineering evidence**: Kani proofs for the real allocator/page
   primitives, Loom permutations for the lock-free handshakes, runtime
-  invariants, allocation/IPI fault injection, and a fixed-seed syscall fuzzer.
+  invariants, allocation/IPI fault injection, and a fixed-seed syscall fuzzer;
+- **A real Clang 23.1.6** running as a dynamically linked riscv64 musl
+  process: the kernel loads `ET_DYN` binaries and `PT_INTERP`, maps shared
+  libraries with file-backed `mmap`, and Clang compiles a C file to an ELF
+  object in a writable tmpfs.
 
-The current development scope (towards v0.7.0): kernel threads plus user-mode
+The v0.7.0 release scope: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
 `ecall` ABI (including `clone`, `fork`/`wait`, `execve`, `sleep`, runtime
 `mmap`/`munmap`/`mprotect`, and VA reuse), a sorted per-mm VMA table, recycled
@@ -35,7 +39,10 @@ models cover the refcount, shootdown slot, timer and turnstile handshakes;
 IPI loss/duplication is injected with a bounded retry path; and a fixed-seed
 10,000-operation syscall fuzzer exercises mmap/munmap/mprotect, fork/wait and
 sleep.  Tasks are still pinned to CPUs; there is no load balancing or demand
-paging, and the file system is a read-only initramfs plus a small fd table.
+paging.  The initial file system is a read-only newc initramfs, with a small
+writable tmpfs for compiler output; the dynamic loader, per-process fd table,
+auxiliary vector and Linux generic syscall surface are enough to run Alpine's
+musl Clang and produce an object file.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -68,11 +75,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=257384 allocated=4760 reserved=4760
+[frame] self-test ok: free=256591 allocated=5553 reserved=5553
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=256849 allocated=5295 reserved=4760
+[test] frames: free=256056 allocated=6088 reserved=5553
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -89,7 +96,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 31704 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 33728 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -146,7 +153,18 @@ lazy mmap ok
 musl dprintf: 42
 musl printf: 42
 [user] musl: static hello exited cleanly
-[user] all user-mode tests passed; frames free=256848 allocated=5296 reserved=4760
+[user] musl-dyn test: exec a PIE with ld-musl
+hello from static musl
+tls ok
+malloc ok
+lazy mmap ok
+musl dprintf: 42
+musl printf: 42
+[user] musl-dyn: ET_DYN interpreter exited cleanly
+[user] musl-shared test: exec a PIE with libfoo.so
+shared lib value: 42
+[user] musl-shared: libfoo.so mapped and called
+[user] all user-mode tests passed; frames free=256055 allocated=6089 reserved=5553
 ALL TESTS PASSED
 ```
 
@@ -176,7 +194,7 @@ The test (4 CPUs):
 - two timer workers sleep 20 ms and 100 ms; the shorter sleep must wake first
   and the timer queue must drain to empty;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
-- fifteen user-mode scenarios:
+- seventeen user-mode scenarios (plus an optional Clang smoke test):
   1. a normal ELF that exercises `write/getpid/yield/sleep` syscalls, the
      user stack, `.data`/`.bss`, bad-pointer rejection, unknown syscalls, and
      `t0`/`tp` preservation across traps;
@@ -223,7 +241,16 @@ The test (4 CPUs):
      4 GiB, let musl parse the auxv, initialize TLS and run `main`; `main`
      uses `malloc`/`free`, `printf`/`dprintf`, a `PROT_NONE` anonymous
      mapping with a lazily protected page, and `munmap`.  The kernel checks
-     its exit status and frame accounting.
+     its exit status and frame accounting;
+ 16. a dynamically linked musl hello: the same `main` in a PIE with
+     `PT_INTERP=/lib/ld-musl-riscv64.so.1`, verifying the kernel's ET_DYN
+     loader and `AT_BASE`/`AT_ENTRY` handoff;
+ 17. a shared-library test: `libfoo.so` is opened, file-backed mapped,
+     relocated and called by the dynamic loader.
+
+If the external initramfs contains `/bin/clang`, the same test also runs
+`clang --version` and `clang -c /hello.c -o /tmp/hello.o` and verifies the
+object's ELF magic.
 
 Before those scenarios, kernel-side checks force a partial `mmap` rollback,
 race two overlapping `munmap`s, verify that empty L0/L1 page-table subtrees
@@ -236,7 +263,7 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.6.1 gates on `make verify`,
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.7.0 gates on `make verify`,
 which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
 
 ## Physical memory
@@ -340,12 +367,16 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   publishes the next kernel stack top and restores the user registers before
   `sret`.  `tp` and `t0` preservation across syscalls is covered by the user
   test.
-- `build.rs` also packs the user ELF, the checked-in static musl hello and
-  `/hello.txt` into a newc cpio initramfs.  `src/fs.rs` parses that archive;
-  `/bin/canq-user` is used by exec, `/bin/hello` is the real musl smoke test,
-  and the file syscalls read `/hello.txt`.  `user/musl/build.sh` documents how
-  to rebuild the fixture; normal builds use the committed binary so no C
-  toolchain is required.
+- `build.rs` also packs the user ELF, the static/dynamic musl hello
+  fixtures, `libfoo.so`, the dynamic loader and `/hello.txt` into a newc cpio
+  initramfs.  `src/fs.rs` parses that archive (or a larger QEMU `-initrd`
+  located through the DTB); `/bin/canq-user` is used by exec, `/bin/hello*`
+  are the musl smoke tests, and the file syscalls read `/hello.txt`.
+  `src/tmpfs.rs` adds a small writable filesystem for `/tmp`; compiler output
+  is written there and produced with `write`/`lseek`/`renameat2`.
+  `user/musl/build.sh` and `build-dyn.sh` document how to rebuild the
+  fixtures; normal builds use the committed binaries so no C toolchain is
+  required.
 - `src/user.rs` loads the embedded user ELF: it validates the ELF64 program
   headers, maps each PT_LOAD segment with W^X user permissions (RX/R/RW),
   copies file bytes, zeroes BSS, and maps a 256-page (1 MiB) user stack with
@@ -361,7 +392,13 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   test-only `touched()`.  The same trap also dispatches the Linux generic
   syscall numbers used by static musl: `openat`, `close`, `lseek`, `read`,
   `write`, `writev`, `exit`/`exit_group`, `getpid`, `brk`, `mmap`, `munmap`,
-  `mprotect`, `execve`, `wait4`, `set_tid_address` and `set_robust_list`.  `execve` copies
+  `mprotect`, `execve`, `wait4`, `set_tid_address` and `set_robust_list`,
+  plus the loader/runtime calls `pread64`, `fstat`, `newfstatat`,
+  `faccessat`, `readlinkat`, `getcwd`, `fcntl`, `ioctl`, `renameat2`,
+  `unlinkat`, `clock_gettime`, `gettimeofday`, `nanosleep`, `getrandom`,
+  `uname`, `sysinfo`, `getrusage`, `getuid`/`geteuid`/`getgid`/`getegid`,
+  `gettid`, `prlimit64`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`,
+  `sched_getaffinity`, `madvise` and `prctl`.  `execve` copies
   user `argv`/`envp` into the new stack and resolves a read-only image
   backend.  The initial stack also carries the standard auxiliary vector
   (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_ENTRY`, `AT_RANDOM`,
@@ -376,12 +413,13 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
 - Runtime mappings are tracked in a sorted, non-overlapping per-mm VMA table
   (64 entries): `{start, end, flags}`.  The image, stack and anonymous
   `mmap` ranges are all registered, and the table is copied by `fork`.
-  `mmap` takes the first VMA gap and maps zeroed pages as RO NX, RW NX or RX
-  (W|X is rejected; PROT_NONE reserves the range without a leaf PTE), up to
-  64 MiB per call.  `MAP_FIXED` is supported for a PROT_NONE reservation over
-  untracked `brk` pages, which is what musl's mallocng guard page uses.
-  `mprotect` can turn a PROT_NONE VMA into accessible pages by allocating
-  frames, and can turn accessible pages back into a PROT_NONE reservation.
+  `mmap` takes the first VMA gap and maps zeroed or file-backed pages as RO
+  NX, RW NX or RX (W|X is rejected; PROT_NONE reserves the range without a
+  leaf PTE), up to 256 MiB per call.  `MAP_FIXED` replaces a previous
+  reservation/mapping; this supports mallocng's guard page and the dynamic
+  loader's segment remapping.  `mprotect` can turn a PROT_NONE VMA into
+  accessible pages by allocating frames, and can turn accessible pages back
+  into a PROT_NONE reservation.
   `brk` owns the top 256 MiB of the user window (above the mmap window) and
   maps pages without VMA entries; `check_vmas` exempts that fixed window.  `munmap` splits
   and coalesces VMAs, then for each 64-page batch unmaps the PTEs under
@@ -405,11 +443,12 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   which point every user page, page-table frame, and root frame is freed.
   A parent waiting on a faulted child observes status 139.  Frame accounting
   returns exactly to the pre-test baseline.
-- The test runs the same embedded ELF in fifteen modes: normal, deliberate
+- The test runs the same embedded ELF in seventeen modes: normal, deliberate
   kernel-memory write, per-mm TLB shootdown, runtime `mmap`/`munmap`,
   shared-mm threads, `fork`/`wait`, seeded syscall fuzz, `mprotect`, a
   read-only write fault, `waitpid`, orphan reaping, `execve`, FPU switching,
-  initramfs file I/O, and a static musl hello.  The TLB test makes the user load a
+  initramfs file I/O, a static musl hello, a dynamically linked musl hello,
+  and a shared-library load; an external initramfs additionally runs Clang.  The TLB test makes the user load a
   scratch page, unmaps it from the kernel with a non-zero ASID, waits for the
   remote ack, frees the frame, and verifies that the next user access faults
   rather than using a stale translation.  The mmap test maps eight zeroed
@@ -424,9 +463,10 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
 - Limitations: `fork` requires a single-threaded process, the fixed 64-entry
   VMA table returns ENOMEM when full (mapping rollback is tested), a fixed
   1 GiB user window, no demand paging or COW, minimal `execve`, and no
-  signals.  Static musl TLS is initialized from the auxv, but dynamic
-  linking and a file-backed loader are not supported.  `munmap` is
-  restricted to the anonymous mmap window;
+  signals.  Static and dynamic musl TLS is initialized from the auxv, and
+  ET_DYN executables, `PT_INTERP` and file-backed shared libraries are
+  supported; there is no writable persistent filesystem.  `munmap` is
+  restricted to the mmap window;
   `mprotect` can change any registered user VMA.  User page-table frames are
   freed on exit and empty subtrees are reclaimed at runtime when no remote
   hart is active; kernel page-table frames are not.
@@ -766,13 +806,26 @@ not a proof of the full Rust implementation.
 
 ## Clang milestone
 
-The next milestone is running a static Clang binary on Canq and compiling a C
-file.  The staged plan is in [`docs/clang.md`](docs/clang.md).  Stage 0,
-process image replacement via `execve`, the read-only exec image backend,
-argv/envp stack setup, auxv/TLS handoff, FPU context switching, a
-1 GiB/1 MiB-stack memory layout, a read-only newc initramfs with file
-descriptors, and a static musl hello are implemented; a writable VFS/output
-path and the larger syscall surface needed by Clang remain.
+**Implemented.**  The kernel runs Alpine's riscv64 musl Clang 23.1.6 as a
+dynamically linked process:
+
+```text
+[user] clang test: exec /bin/clang --version
+Alpine clang version 23.1.6
+Target: riscv64-alpine-linux-musl
+Thread model: posix
+[user] clang: --version exited cleanly
+[user] clang compile test: -c /hello.c -o /tmp/hello.o
+[user] clang: -c wrote a 1352-byte ELF object
+```
+
+`scripts/clang-smoke.sh` extracts the pinned Alpine packages fetched by
+`scripts/fetch-clang.sh`, builds a ~236 MiB external newc archive with
+`scripts/mkinitramfs.py`, and boots QEMU with `-initrd` (the kernel reads the
+range from the DTB and reserves it).  The normal `make verify` gate uses the
+small embedded initramfs and skips the optional Clang phase, so it needs no
+compiler packages.  The staged design and the remaining self-hosting work are
+in [`docs/clang.md`](docs/clang.md).
 
 ## Layout
 
@@ -797,13 +850,15 @@ src/
   refcount.rs     AtomicUsize refcount shared with Kani
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
   child_table.rs  fixed child-slot table and Kani-checked slot allocator
-  fs.rs           newc initramfs parser and read-only file lookup
+  fs.rs           newc initramfs parser, DTB initrd and file lookup
+  tmpfs.rs        small writable pool for /tmp and compiler output
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
   console.rs      16550 UART
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
-user/musl/        static musl hello fixture and rebuild script
-                  (needs a riscv64 musl sysroot and compiler-rt builtins)
+user/musl/        static/dynamic musl fixtures and rebuild scripts
+                  (need riscv64 musl sysroots and compiler-rt builtins)
+scripts/          mkinitramfs.py, fetch-clang.sh, clang-smoke.sh
 intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
 loom_models/      Loom/permutation models (host-only, not linked into kernel)
 verify/           Kani proofs for frame_alloc, asid_alloc, paging_core, refcount and child_table
@@ -826,17 +881,20 @@ specs/
 
 - Threads share an address space through refcounted `AddressSpace` objects.
   `fork`/`wait`/`waitpid`/exit status exist, but only for single-threaded
-  processes.  `execve` is minimal; static musl initializes TLS from the
-  auxv, but there is no dynamic TLS or signal handling and no per-thread
-  exit status.  Orphaned children are reaped by a kernel task, not
-  reparented to a user-space init.  `clone` remains the shared-mm thread
-  primitive.
+  processes.  `execve` is minimal; static and dynamic musl initialize TLS
+  from the auxv, and ET_DYN/PT_INTERP plus file-backed shared libraries are
+  supported.  There is no signal delivery and no per-thread exit status.
+  Orphaned children are reaped by a kernel task, not reparented to a
+  user-space init.  `clone` remains the shared-mm thread primitive.
 - The user ABI is deliberately small (`write`, `exit`, `yield`, `getpid`,
   `mmap`, `munmap`, `mprotect`, `clone`, `sleep`, `fork`, `wait`,
-  `waitpid`, the read-only `openat`/`read`/`close`/`lseek` set, `brk`,
-  PROT_NONE reservations and the Linux numbers listed above).  There is no
-  demand paging, no COW, no writable filesystem, and no signal delivery; the
-  image, stack, heap and anonymous mappings are fully resident.
+  `waitpid`, the read-only initramfs `openat`/`read`/`close`/`lseek` set,
+  writable tmpfs files, `brk`, PROT_NONE reservations, file-backed `mmap`
+  and the Linux numbers listed above).  There is no demand paging, no COW,
+  no persistent writable filesystem, and no signal delivery; the image,
+  stack, heap, tmpfs and anonymous mappings are fully resident.  The tmpfs
+  pool is 1 MiB total (four 256 KiB files), which is enough for the Clang
+  smoke-test object but not for general linking.
   Empty page-table subtrees are reclaimed immediately when local, or on the
   last remote switch-out.  A fixed 64-entry VMA table bounds the number of
   distinct regions per process; a full table returns ENOMEM and `mmap`
@@ -848,10 +906,10 @@ specs/
   stack near the bottom, a runtime mmap window at 64 MiB .. 768 MiB, and a
   256 MiB `brk` heap at 768 MiB .. 1 GiB.  ELF `PT_LOAD` segments and the
   entry point must therefore lie inside that window.  Default statically
-  linked binaries put `.text` near 0x10000, so the musl hello is relinked
-  with `--image-base=0x100000000`; a prebuilt Clang binary will need the
-  same treatment or a runtime relocation loader.  A higher-half kernel or a
-  larger user VA layout is future work.
+  linked binaries put `.text` near 0x10000, so the static musl hello is
+  relinked with `--image-base=0x100000000`; dynamic Clang is loaded as a PIE
+  inside the window.  A higher-half kernel or a larger user VA layout is
+  future work.
 - ASIDs are recycled through an 8 KiB bitmap allocator: at most 65535
   address spaces can coexist, but completed processes return their ASID.
   Reuse is safe because switch-out flushes the ASID before clearing the

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Fetch the pinned Alpine riscv64 musl packages used by clang-smoke.sh.
+# Set CANQ_ALPINE_MIRROR to a closer mirror if the default is slow, e.g.
+#   CANQ_ALPINE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/alpine
+set -euo pipefail
+dest=${1:-/tmp/opencode/clang-apks}
+mirror=${CANQ_ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
+mkdir -p "$dest"
+
+packages=(
+    clang23-23.1.6-r0.apk
+    clang23-libs-23.1.6-r0.apk
+    llvm23-libs-23.1.6-r0.apk
+    libstdc++-15.2.0-r9.apk
+    libgcc-15.2.0-r9.apk
+    musl-1.2.6-r7.apk
+    libffi-3.8.2-r1.apk
+    zlib-1.4-r0.apk
+    zstd-libs-1.6.0-r1.apk
+    libxml2-2.13.9-r5.apk
+    xz-libs-5.8.4-r0.apk
+)
+
+for package in "${packages[@]}"; do
+    if [ ! -s "$dest/$package" ]; then
+        echo "fetching $package"
+        curl --http1.1 -fLsS --retry 3 --max-time 600 -o "$dest/$package" \
+            "$mirror/edge/main/riscv64/$package"
+    fi
+done
+echo "packages in $dest"

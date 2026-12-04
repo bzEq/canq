@@ -46,6 +46,18 @@ pub fn init() {
     a.reserve_range(start, end);
 }
 
+/// Reserve a physical range that was handed to the kernel outside the frame
+/// allocator (the DTB and a QEMU `-initrd` blob).
+pub fn reserve_phys(start: usize, end: usize) {
+    assert!(
+        start >= MEMORY_START && end <= MEMORY_END && start < end,
+        "reserve_phys range outside RAM"
+    );
+    let first = (start - MEMORY_START) / FRAME_SIZE;
+    let last = (end - MEMORY_START + FRAME_SIZE - 1) / FRAME_SIZE;
+    ALLOC.lock().reserve_range(first, last);
+}
+
 pub fn stats() -> (usize, usize, usize) {
     let a = ALLOC.lock();
     (a.free_frames(), a.allocated_frames(), a.reserved_frames())

@@ -50,9 +50,36 @@ fn main() {
     let musl_hello = dir.join("user/musl/hello");
     assert!(musl_hello.exists(), "musl hello fixture missing");
     let hello_data = std::fs::read(&musl_hello).unwrap();
+    let hello_dyn = dir.join("user/musl/hello-dyn");
+    let ld_musl = dir.join("user/musl/ld-musl-riscv64.so.1");
+    let hello_shared = dir.join("user/musl/hello-shared");
+    let libfoo = dir.join("user/musl/libfoo.so");
+    let hello_dyn_data = std::fs::read(&hello_dyn).unwrap();
+    let ld_musl_data = std::fs::read(&ld_musl).unwrap();
+    let hello_shared_data = std::fs::read(&hello_shared).unwrap();
+    let libfoo_data = std::fs::read(&libfoo).unwrap();
     let mut cpio = Vec::new();
     add_cpio(&mut cpio, 1, b"bin/canq-user", 0o100644, &elf_data);
     add_cpio(&mut cpio, 3, b"bin/hello", 0o100644, &hello_data);
+    add_cpio(&mut cpio, 4, b"bin/hello-dyn", 0o100644, &hello_dyn_data);
+    // The interpreter and the NEEDED `libc.so` are the same file in a real
+    // root; sharing the cpio inode lets the loader skip the second mapping.
+    add_cpio(
+        &mut cpio,
+        5,
+        b"lib/ld-musl-riscv64.so.1",
+        0o100644,
+        &ld_musl_data,
+    );
+    add_cpio(&mut cpio, 5, b"lib/libc.so", 0o100644, &ld_musl_data);
+    add_cpio(
+        &mut cpio,
+        7,
+        b"bin/hello-shared",
+        0o100644,
+        &hello_shared_data,
+    );
+    add_cpio(&mut cpio, 8, b"lib/libfoo.so", 0o100644, &libfoo_data);
     add_cpio(
         &mut cpio,
         2,
@@ -68,6 +95,10 @@ fn main() {
     println!("cargo:rerun-if-changed={}", user_dir.join("Cargo.toml").display());
     println!("cargo:rerun-if-changed={}", user_dir.join("user.ld").display());
     println!("cargo:rerun-if-changed={}", musl_hello.display());
+    println!("cargo:rerun-if-changed={}", hello_dyn.display());
+    println!("cargo:rerun-if-changed={}", ld_musl.display());
+    println!("cargo:rerun-if-changed={}", hello_shared.display());
+    println!("cargo:rerun-if-changed={}", libfoo.display());
 }
 
 fn add_cpio(out: &mut Vec<u8>, ino: u32, name: &[u8], mode: u32, data: &[u8]) {

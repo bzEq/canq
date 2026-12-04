@@ -43,9 +43,10 @@ pub const USER_MMAP_LIMIT: usize = USER_BASE + 0x3000_0000;
 /// `brk` heap: the top 256 MiB of the user window, above the mmap window.
 pub const USER_HEAP_BASE: usize = USER_MMAP_LIMIT;
 pub const USER_HEAP_LIMIT: usize = USER_LIMIT;
-/// Bound one `mmap` call to 64 MiB so a bad length cannot exhaust frames in
-/// one syscall.
-pub const MAX_MMAP_PAGES: usize = 16384;
+/// Bound one `mmap` call to 256 MiB.  Shared libraries can be large, so the
+/// old 64 MiB cap is too small for the dynamic loader; the user window and
+/// physical memory still bound the final allocation.
+pub const MAX_MMAP_PAGES: usize = 65536;
 /// Fixed per-mm VMA capacity.  A full table fails the operation instead of
 /// allocating from the bump heap, which cannot reclaim entries.
 pub(crate) const MAX_VMAS: usize = 64;
@@ -90,12 +91,28 @@ const EMFILE: isize = -24;
 const EINVAL: isize = -22;
 const ESPIPE: isize = -29;
 
+pub struct FdStat {
+    pub is_file: bool,
+    pub size: usize,
+    pub ino: u64,
+    pub dev: u64,
+}
+
 #[derive(Clone, Copy)]
 enum FdKind {
     Empty,
     ConsoleIn,
     ConsoleOut,
-    File { data: &'static [u8], offset: usize },
+    File {
+        data: &'static [u8],
+        offset: usize,
+        ino: u64,
+    },
+    Tmp {
+        index: usize,
+        offset: usize,
+        append: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +190,14 @@ pub struct AddressSpace {
     pub phdr: usize,
     pub phnum: usize,
     pub phentsize: usize,
+    /// Entry point of the program image, for `AT_ENTRY`.  For a dynamically
+    /// linked image this differs from `entry`, which starts the interpreter.
+    pub image_entry: usize,
+    /// Load bias of the ELF interpreter, for `AT_BASE` (0 when static).
+    pub interp_base: usize,
+    /// Path of the current executable, reported by `/proc/self/exe`.
+    exec_path: [u8; 64],
+    exec_path_len: usize,
     /// Current `brk` break.  Pages up to `ceil(brk)` are mapped RW but are
     /// not registered in the VMA table; `brk` is a separate fixed window.
     brk: Cell<usize>,
@@ -303,6 +328,10 @@ impl AddressSpace {
                     phdr: 0,
                     phnum: 0,
                     phentsize: 0,
+                    image_entry: 0,
+                    interp_base: 0,
+                    exec_path: [0; 64],
+                    exec_path_len: 0,
                     brk: Cell::new(USER_HEAP_BASE),
                     vmas: [const { Cell::new(VMA_EMPTY) }; MAX_VMAS],
                     vma_len: Cell::new(0),
@@ -318,6 +347,17 @@ impl AddressSpace {
     #[allow(dead_code)]
     pub fn root(&self) -> usize {
         self.root
+    }
+
+    /// Record the path of the current executable for `/proc/self/exe`.
+    pub fn set_exec_path(&mut self, path: &[u8]) {
+        let len = core::cmp::min(path.len(), self.exec_path.len());
+        self.exec_path[..len].copy_from_slice(&path[..len]);
+        self.exec_path_len = len;
+    }
+
+    pub fn exec_path(&self) -> &[u8] {
+        &self.exec_path[..self.exec_path_len]
     }
 
     pub fn asid(&self) -> u16 {
@@ -767,6 +807,10 @@ impl AddressSpace {
             (*dst).phdr = self.phdr;
             (*dst).phnum = self.phnum;
             (*dst).phentsize = self.phentsize;
+            (*dst).image_entry = self.image_entry;
+            (*dst).interp_base = self.interp_base;
+            (*dst).exec_path = self.exec_path;
+            (*dst).exec_path_len = self.exec_path_len;
             (*dst).brk.set(self.brk.get());
         }
         self.copy_vmas_to(dst);
@@ -873,28 +917,148 @@ impl AddressSpace {
         }
     }
 
-    /// Open a read-only initramfs file and allocate the lowest free fd.
-    pub fn open_file(&self, path: &[u8]) -> Result<usize, isize> {
-        let data = fs::lookup(path).ok_or(ENOENT)?;
+    /// Open an initramfs file or a tmpfs output file.
+    pub fn open_path(&self, path: &[u8], flags: u32) -> Result<usize, isize> {
+        const O_WRONLY: u32 = 1;
+        const O_RDWR: u32 = 2;
+        const O_CREAT: u32 = 0x40;
+        let writable = flags & (O_WRONLY | O_RDWR) != 0;
+        let wants_create = flags & O_CREAT != 0;
+        let entry = if !writable && !wants_create {
+            match fs::lookup_with_ino(path) {
+                Some((data, ino)) => FdKind::File {
+                    data,
+                    offset: 0,
+                    ino,
+                },
+                None if crate::tmpfs::exists(path) => {
+                    let index = crate::tmpfs::open(path, flags)?;
+                    FdKind::Tmp {
+                        index,
+                        offset: 0,
+                        append: flags & 0x400 != 0,
+                    }
+                }
+                None => return Err(ENOENT),
+            }
+        } else {
+            let index = crate::tmpfs::open(path, flags)?;
+            FdKind::Tmp {
+                index,
+                offset: 0,
+                append: flags & 0x400 != 0,
+            }
+        };
         let mut table = self.fds.lock();
         let fd = table
             .entries
             .iter()
             .position(|entry| matches!(entry, FdKind::Empty))
             .ok_or(EMFILE)?;
-        table.entries[fd] = FdKind::File { data, offset: 0 };
+        table.entries[fd] = entry;
         Ok(fd)
+    }
+
+    /// Write to an open tmpfs fd.  The source is a kernel buffer already
+    /// copied from user space by the syscall layer.
+    pub fn write_fd(&self, fd: usize, src: &[u8]) -> Result<usize, isize> {
+        let mut table = self.fds.lock();
+        match table.entries.get_mut(fd) {
+            Some(FdKind::Tmp {
+                index,
+                offset,
+                append,
+            }) => {
+                let n = crate::tmpfs::write(*index, *offset, src, *append)?;
+                if !*append {
+                    *offset += n;
+                } else {
+                    *offset = crate::tmpfs::len(*index).ok_or(ENOENT)?;
+                }
+                Ok(n)
+            }
+            Some(FdKind::File { .. }) => Err(EBADF),
+            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Err(EINVAL),
+            _ => Err(EBADF),
+        }
     }
 
     pub fn read_fd(&self, fd: usize, dst: &mut [u8]) -> Result<usize, isize> {
         let mut table = self.fds.lock();
         match table.entries.get_mut(fd) {
-            Some(FdKind::File { data, offset }) => {
+            Some(FdKind::File { data, offset, .. }) => {
                 let n = core::cmp::min(dst.len(), data.len().saturating_sub(*offset));
                 dst[..n].copy_from_slice(&data[*offset..*offset + n]);
                 *offset += n;
                 Ok(n)
             }
+            Some(FdKind::Tmp { index, offset, .. }) => crate::tmpfs::read(*index, *offset, dst)
+                .map(|n| {
+                    *offset += n;
+                    n
+                }),
+            Some(FdKind::ConsoleIn) => Ok(0),
+            Some(FdKind::ConsoleOut) => Err(EINVAL),
+            _ => Err(EBADF),
+        }
+    }
+
+    pub fn stat_fd(&self, fd: usize) -> Result<FdStat, isize> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::File { data, ino, .. }) => Ok(FdStat {
+                is_file: true,
+                size: data.len(),
+                ino: *ino,
+                dev: 1,
+            }),
+            Some(FdKind::Tmp { index, .. }) => Ok(FdStat {
+                is_file: true,
+                size: crate::tmpfs::len(*index).ok_or(ENOENT)?,
+                ino: crate::tmpfs::inode(*index),
+                dev: 2,
+            }),
+            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Ok(FdStat {
+                is_file: false,
+                size: 0,
+                ino: 0,
+                dev: 0,
+            }),
+            _ => Err(EBADF),
+        }
+    }
+
+    /// Borrow a file's bytes for a page mapping.  The slice is limited to
+    /// the bytes actually present; the caller zero-fills the rest.
+    fn file_bytes(&self, fd: usize, offset: usize, len: usize) -> Result<&'static [u8], isize> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::File { data, .. }) => {
+                if offset >= data.len() {
+                    return Ok(&[]);
+                }
+                let end = core::cmp::min(data.len(), offset.saturating_add(len));
+                Ok(&data[offset..end])
+            }
+            Some(FdKind::Tmp { .. }) => Err(EINVAL),
+            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Err(EINVAL),
+            _ => Err(EBADF),
+        }
+    }
+
+    /// Read at an explicit offset without changing the file position.
+    pub fn pread_fd(&self, fd: usize, offset: usize, dst: &mut [u8]) -> Result<usize, isize> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::File { data, .. }) => {
+                if offset >= data.len() {
+                    return Ok(0);
+                }
+                let n = core::cmp::min(dst.len(), data.len() - offset);
+                dst[..n].copy_from_slice(&data[offset..offset + n]);
+                Ok(n)
+            }
+            Some(FdKind::Tmp { index, .. }) => crate::tmpfs::read(*index, offset, dst),
             Some(FdKind::ConsoleIn) => Ok(0),
             Some(FdKind::ConsoleOut) => Err(EINVAL),
             _ => Err(EBADF),
@@ -915,7 +1079,9 @@ impl AddressSpace {
     pub fn lseek_fd(&self, fd: usize, offset: isize, whence: usize) -> Result<usize, isize> {
         let mut table = self.fds.lock();
         match table.entries.get_mut(fd) {
-            Some(FdKind::File { data, offset: pos }) => {
+            Some(FdKind::File {
+                data, offset: pos, ..
+            }) => {
                 let base = match whence {
                     0 => 0isize,
                     1 => *pos as isize,
@@ -927,6 +1093,26 @@ impl AddressSpace {
                     return Err(EINVAL);
                 }
                 *pos = new as usize;
+                Ok(new as usize)
+            }
+            Some(FdKind::Tmp {
+                index,
+                offset: pos,
+                append,
+            }) => {
+                let len = crate::tmpfs::len(*index).ok_or(ENOENT)?;
+                let base = match whence {
+                    0 => 0isize,
+                    1 => *pos as isize,
+                    2 => len as isize,
+                    _ => return Err(EINVAL),
+                };
+                let new = base.checked_add(offset).ok_or(EINVAL)?;
+                if new < 0 || new as usize > len {
+                    return Err(EINVAL);
+                }
+                *pos = new as usize;
+                *append = false;
                 Ok(new as usize)
             }
             Some(FdKind::Empty) | None => Err(EBADF),
@@ -1074,6 +1260,190 @@ impl AddressSpace {
         }
         assert!(start + size == end);
         Ok(start)
+    }
+
+    /// Map file-backed pages into the first free gap.
+    pub fn mmap_file(
+        &self,
+        len: usize,
+        prot: usize,
+        fd: usize,
+        offset: usize,
+    ) -> Result<usize, MmapError> {
+        assert!(
+            crate::cpu::irqs_enabled(),
+            "mmap_file requires IRQs enabled"
+        );
+        let _range = self.mmap_lock.lock();
+        let flags = prot_flags(prot)?;
+        if len == 0 || len > MAX_MMAP_PAGES * PAGE_SIZE || !offset.is_multiple_of(PAGE_SIZE) {
+            return Err(MmapError::Invalid);
+        }
+        let pages = len.div_ceil(PAGE_SIZE);
+        let size = pages * PAGE_SIZE;
+        let data = self
+            .file_bytes(fd, offset, size)
+            .map_err(|_| MmapError::Invalid)?;
+
+        let _guard = MM_LOCK.lock();
+        let start = match self.vma_find_gap_locked(pages) {
+            Some(start) => start,
+            None => return Err(MmapError::NoSpace),
+        };
+        if flags.is_none() {
+            return self
+                .vma_insert_locked(VmRegion {
+                    start,
+                    pages,
+                    flags,
+                })
+                .map(|_| start);
+        }
+
+        let pt = PageTable::from_root(self.root);
+        let mut mem = KernelMem;
+        let mut mapped = 0;
+        while mapped < pages {
+            let va = start + mapped * PAGE_SIZE;
+            let frame = match frames::alloc_frame() {
+                Some(frame) => frame,
+                None => {
+                    drop(_guard);
+                    if mapped != 0 {
+                        self.rollback_mmap(start, mapped);
+                    }
+                    return Err(MmapError::NoSpace);
+                }
+            };
+            let pa = frame.address();
+            unsafe {
+                core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
+            }
+            let off = mapped * PAGE_SIZE;
+            let n = core::cmp::min(PAGE_SIZE, data.len().saturating_sub(off));
+            if n != 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr().add(off), pa as *mut u8, n);
+                }
+            }
+            if pt.map(&mut mem, va, pa, flags).is_err() {
+                let _ = frames::free_frame(frame);
+                drop(_guard);
+                if mapped != 0 {
+                    self.rollback_mmap(start, mapped);
+                }
+                return Err(MmapError::NoSpace);
+            }
+            mapped += 1;
+        }
+        if let Err(error) = self.vma_insert_locked(VmRegion {
+            start,
+            pages,
+            flags,
+        }) {
+            drop(_guard);
+            self.rollback_mmap(start, pages);
+            return Err(error);
+        }
+        Ok(start)
+    }
+
+    /// Map a range at a fixed address.  The caller must have removed any
+    /// previous mapping; this function refuses to overwrite a live VMA.
+    pub fn mmap_at(
+        &self,
+        addr: usize,
+        len: usize,
+        prot: usize,
+        fd: Option<usize>,
+        offset: usize,
+    ) -> Result<usize, MmapError> {
+        assert!(crate::cpu::irqs_enabled(), "mmap_at requires IRQs enabled");
+        let _range = self.mmap_lock.lock();
+        let flags = prot_flags(prot)?;
+        if len == 0
+            || len > MAX_MMAP_PAGES * PAGE_SIZE
+            || !addr.is_multiple_of(PAGE_SIZE)
+            || !offset.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MmapError::Invalid);
+        }
+        let pages = len.div_ceil(PAGE_SIZE);
+        let size = pages * PAGE_SIZE;
+        let end = addr.checked_add(size).ok_or(MmapError::Invalid)?;
+        if addr < USER_BASE || end > USER_LIMIT {
+            return Err(MmapError::Invalid);
+        }
+        let data = if let Some(fd) = fd {
+            self.file_bytes(fd, offset, size)
+                .map_err(|_| MmapError::Invalid)?
+        } else {
+            &[]
+        };
+
+        let pt = PageTable::from_root(self.root);
+        let mut mem = KernelMem;
+        let mut i = 0;
+        while i < pages {
+            let va = addr + i * PAGE_SIZE;
+            let free = {
+                let _guard = MM_LOCK.lock();
+                self.vma_flags_at_locked(va).is_none() && pt.translate(&mem, va).is_none()
+            };
+            if !free {
+                return Err(MmapError::AddressInUse);
+            }
+            i += 1;
+        }
+
+        if flags.is_none() {
+            let _guard = MM_LOCK.lock();
+            self.vma_insert_locked(VmRegion {
+                start: addr,
+                pages,
+                flags,
+            })?;
+            return Ok(addr);
+        }
+
+        let mut mapped = 0;
+        while mapped < pages {
+            let frame = match frames::alloc_frame() {
+                Some(frame) => frame,
+                None => {
+                    self.rollback_lazy(addr, mapped);
+                    return Err(MmapError::NoSpace);
+                }
+            };
+            let pa = frame.address();
+            unsafe {
+                core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
+            }
+            let off = mapped * PAGE_SIZE;
+            let n = core::cmp::min(PAGE_SIZE, data.len().saturating_sub(off));
+            if n != 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr().add(off), pa as *mut u8, n);
+                }
+            }
+            let result = {
+                let _guard = MM_LOCK.lock();
+                pt.map(&mut mem, addr + mapped * PAGE_SIZE, pa, flags)
+            };
+            if result.is_err() {
+                let _ = frames::free_frame(frame);
+                self.rollback_lazy(addr, mapped);
+                return Err(MmapError::NoSpace);
+            }
+            mapped += 1;
+        }
+        let _guard = MM_LOCK.lock();
+        self.vma_insert_locked(VmRegion {
+            start: addr,
+            pages,
+            flags,
+        })?;
+        Ok(addr)
     }
 
     /// Map a PROT_NONE reservation at a fixed address.  This is the subset

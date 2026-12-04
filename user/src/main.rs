@@ -32,8 +32,8 @@ const SYS_WAITPID: usize = 13;
 const SYS_EXECVE: usize = 14;
 const SYS_READ: usize = 15;
 const SYS_OPENAT: usize = 16;
-const SYS_CLOSE: usize = 17;
-const SYS_LSEEK: usize = 18;
+const SYS_CLOSE: usize = 19;
+const SYS_LSEEK: usize = 20;
 
 const MODE_FUZZ: usize = 6;
 const MODE_MPROTECT: usize = 7;
@@ -44,6 +44,10 @@ const MODE_EXEC: usize = 11;
 const MODE_FPU: usize = 12;
 const MODE_FS: usize = 13;
 const MODE_MUSL: usize = 14;
+const MODE_MUSL_DYN: usize = 15;
+const MODE_MUSL_SHARED: usize = 16;
+const MODE_CLANG: usize = 17;
+const MODE_CLANG_COMPILE: usize = 18;
 
 const WNOHANG: usize = 1;
 
@@ -888,6 +892,73 @@ fn musl_test() -> ! {
     exit(151);
 }
 
+fn musl_dyn_test() -> ! {
+    write(b"[user] musl-dyn test: exec a PIE with ld-musl\n");
+    let path = b"/bin/hello-dyn\0";
+    let argv = [b"hello-dyn\0".as_ptr(), core::ptr::null()];
+    let envp = [b"LD_LIBRARY_PATH=/lib\0".as_ptr(), core::ptr::null()];
+    let result = execve_args(path, &argv, &envp);
+    if result < 0 {
+        exit(152);
+    }
+    exit(153);
+}
+
+fn musl_shared_test() -> ! {
+    write(b"[user] musl-shared test: exec a PIE with libfoo.so\n");
+    let path = b"/bin/hello-shared\0";
+    let argv = [b"hello-shared\0".as_ptr(), core::ptr::null()];
+    let envp = [b"LD_LIBRARY_PATH=/lib\0".as_ptr(), core::ptr::null()];
+    let result = execve_args(path, &argv, &envp);
+    if result < 0 {
+        exit(154);
+    }
+    exit(155);
+}
+
+fn clang_test() -> ! {
+    write(b"[user] clang test: exec /bin/clang --version\n");
+    let path = b"/bin/clang\0";
+    let argv = [b"clang\0".as_ptr(), b"--version\0".as_ptr(), core::ptr::null()];
+    let envp = [
+        b"LD_LIBRARY_PATH=/lib\0".as_ptr(),
+        b"PATH=/bin\0".as_ptr(),
+        core::ptr::null(),
+    ];
+    let result = execve_args(path, &argv, &envp);
+    if result < 0 {
+        exit(156);
+    }
+    exit(157);
+}
+
+fn clang_compile_test() -> ! {
+    write(b"[user] clang compile test: -c /hello.c -o /tmp/hello.o\n");
+    let path = b"/bin/clang\0";
+    let argv = [
+        b"clang\0".as_ptr(),
+        b"-c\0".as_ptr(),
+        b"/hello.c\0".as_ptr(),
+        b"-o\0".as_ptr(),
+        b"/tmp/hello.o\0".as_ptr(),
+        b"-fintegrated-as\0".as_ptr(),
+        b"-fintegrated-cc1\0".as_ptr(),
+        b"-resource-dir\0".as_ptr(),
+        b"/usr/lib/clang/23\0".as_ptr(),
+        core::ptr::null(),
+    ];
+    let envp = [
+        b"LD_LIBRARY_PATH=/lib\0".as_ptr(),
+        b"PATH=/bin\0".as_ptr(),
+        core::ptr::null(),
+    ];
+    let result = execve_args(path, &argv, &envp);
+    if result < 0 {
+        exit(158);
+    }
+    exit(159);
+}
+
 fn fpu_test() -> ! {
     write(b"[user] FPU test: alternating 64-bit floating point\n");
     let mut x = 1.5f64;
@@ -1041,6 +1112,10 @@ pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
         MODE_FPU => fpu_test(),
         MODE_FS => fs_test(),
         MODE_MUSL => musl_test(),
+        MODE_MUSL_DYN => musl_dyn_test(),
+        MODE_MUSL_SHARED => musl_shared_test(),
+        MODE_CLANG => clang_test(),
+        MODE_CLANG_COMPILE => clang_compile_test(),
         _ => exit(10),
     }
 }

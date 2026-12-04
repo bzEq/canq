@@ -35,6 +35,7 @@ mod sbi;
 mod sched;
 mod sync;
 mod timer;
+mod tmpfs;
 mod trap;
 mod user;
 
@@ -133,7 +134,7 @@ static SHOOT2_READY: AtomicUsize = AtomicUsize::new(0);
 static TOUCH_MASK: AtomicUsize = AtomicUsize::new(0);
 
 #[no_mangle]
-pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
+pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     console::init();
     crate::println!();
     crate::println!("canq: RISC-V64 multicore kernel");
@@ -146,8 +147,22 @@ pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
     cpu::enable_fpu();
     trap::init_trap_vector();
 
-    // Physical memory first: task stacks are allocated from here.
+    // Physical memory first: task stacks are allocated from here.  The DTB
+    // and an optional QEMU -initrd live in RAM; reserve both before any
+    // frame can be handed out.
     frames::init();
+    let initrd = crate::fs::init_from_dtb(dtb);
+    if let Some((start, end)) = initrd {
+        crate::println!(
+            "canq: initrd {start:#x}..{end:#x} ({} MiB)",
+            (end - start) / (1024 * 1024)
+        );
+        frames::reserve_phys(start, end);
+    }
+    let dtb_size = crate::fs::dtb_size();
+    if dtb_size != 0 {
+        frames::reserve_phys(dtb, dtb + dtb_size);
+    }
     frames::self_test();
 
     // Idle contexts for every hart (their stacks are the boot stacks).
