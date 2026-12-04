@@ -1,35 +1,39 @@
 # Canq
 
-一个最小可运行的多核 RISC-V 64 内核：
+A minimal, runnable SMP RISC-V 64 kernel:
 
-- **上下文切换借鉴 Linux**：`__schedule` / `context_switch` / `switch_to` /
-  `finish_task_switch`，每 CPU 一个 runqueue，只保存 callee-saved 寄存器并换栈；
-- **阻塞同步借鉴 Solaris turnstile**：FIFO 等待队列 + 直接所有权转交（handoff），
-  等待者在 `schedule()` 返回时发现 `owner == self` 即获得锁；
-- **数据结构使用 `intrusive-collections`**：runqueue 和 turnstile 等待队列都是
-  `LinkedList<UnsafeRef<Task>>`，任务本身内嵌链表节点；
-- **并发协议用 TLA+ 建模并用 TLC 模型检查**：调度器、turnstile、以及
-  “阻塞者尚未 schedule 就被 handoff” 的关键竞态。
+- **Linux-style context switching**: `__schedule` / `context_switch` /
+  `switch_to` / `finish_task_switch`, per-CPU runqueues, only callee-saved
+  registers are saved, and the kernel stack is switched;
+- **Solaris-style turnstile synchronization**: a FIFO wait queue with direct
+  ownership handoff, so a waiter observes `owner == self` when `schedule()`
+  returns;
+- **`intrusive-collections` building blocks**: both runqueues and turnstile
+  wait queues are `LinkedList<UnsafeRef<Task>>` with the list links embedded
+  in each task;
+- **TLA+ model checking with TLC**: the scheduler, the turnstile protocol, and
+  the subtle "woken while still running" race.
 
-当前 v0 范围：仅内核线程（无用户态/系统调用）、按 CPU 绑定任务、抢占式
-round-robin、4 hart QEMU virt、UART 轮询输出、timer + SBI IPI。
+The current v0 scope: kernel threads only (no user mode or syscalls),
+CPU-pinned tasks, preemptive round-robin, four harts on QEMU `virt`, polled
+16550 UART, and timer + SBI IPI wakeups.
 
-## 快速开始
+## Quick start
 
 ```sh
-./run.sh      # 构建并运行内核自测（QEMU，退出码 0 = 通过）
-./check.sh    # 内核自测 + TLC 安全性/活性检查 + 竞态可达性见证
+./run.sh      # build and run the kernel self-test on QEMU (exit code 0 = pass)
+./check.sh    # kernel self-test + TLC safety/liveness + race reachability witness
 ```
 
-依赖（本工作区 `tools/` 中已就绪）：
+Dependencies (already prepared under `tools/` in this workspace):
 
 - Rust target `riscv64gc-unknown-none-elf`
-- `qemu-system-riscv64` + OpenSBI（本地解包于 `tools/sysroot`）
-- JDK 21 + `tla2tools.jar`（`tools/jdk`, `tools/tla2tools.jar`）
+- `qemu-system-riscv64` + OpenSBI (locally unpacked in `tools/sysroot`)
+- JDK 21 and `tla2tools.jar` (`tools/jdk`, `tools/tla2tools.jar`)
 
-`scripts/setup-tools.sh` 记录了这些工具的获取方式。
+`scripts/setup-tools.sh` documents how these tools are fetched.
 
-## 内核自测
+## Kernel self-test
 
 ```
 canq: RISC-V64 multicore kernel
@@ -41,147 +45,169 @@ canq: hart 1 start -> 0
 ALL TESTS PASSED
 ```
 
-测试内容（4 CPU）：
+The test (4 CPUs):
 
-- 每 CPU 2 个 worker，各做 300 次 `mutex.lock(); counter += 1; unlock()`；
-- 每 CPU 2 个 spinner 纯计算、不主动让出，验证 10 ms 定时器抢占；
-- 1 个 hog 在持锁状态下连续 `yield` 50 次，强制其他 worker 进入 turnstile 阻塞；
-- 1 个 test-main 等待全部任务完成后校验计数器与阻塞次数；
-- 期望 `counter = 8*300 + 1000 = 3400`，并断言至少发生过 turnstile 阻塞。
+- 2 workers per CPU, each running 300
+  `mutex.lock(); counter += 1; unlock()` cycles;
+- 2 spinners per CPU that never yield, validating 10 ms timer preemption;
+- 1 hog that holds the mutex across 50 yields, forcing the other workers
+  into the turnstile blocking path;
+- 1 test-main that waits for every task and then checks the counter and the
+  number of turnstile blocks;
+- expected `counter = 8*300 + 1000 = 3400`, with at least one block observed.
 
-Release 构建连续 5 次运行均通过。
+Five consecutive release runs passed.
 
-## 上下文切换（Linux 风格）
+## Context switching (Linux style)
 
 | Linux | Canq |
 |---|---|
 | `__schedule()` | `sched::schedule()` |
-| `context_switch()` | `schedule()` 内的 `__switch_to()` 调用 |
+| `context_switch()` | the `__switch_to()` call inside `schedule()` |
 | `switch_to(prev, next, last)` | `asm/switch.S::__switch_to` |
 | `finish_task_switch(prev)` | `sched::finish_task_switch(last)` |
 | `TIF_NEED_RESCHED` | `Cpu::need_resched` |
-| 每 CPU `rq` | `Cpu::rq: IrqSpinLock<RunQueue>` |
+| per-CPU `rq` | `Cpu::rq: IrqSpinLock<RunQueue>` |
 | `ret_from_fork` | `asm/switch.S::first_switch` |
 
-`__switch_to` 只压栈 `ra + s0..s11`（112 字节），把 `sp` 写入
-`Task.sp`（offset 0），再从目标任务恢复。被恢复的任务从它自己的调用点
-“返回”，`a0` 中是切换它的任务——这正是 Linux `switch_to` 返回 `last` 的
-技巧，避免了额外的 bookkeeping。用户态寄存器不在切换时保存（v0 没有
-用户态；将来由 trap frame 承担）。
+`__switch_to` pushes only `ra + s0..s11` (112 bytes), stores `sp` into
+`Task.sp` (offset 0), and restores the target task's frame. The resumed task
+"returns" from its own call site with `a0` holding the task that switched it
+in. This is exactly Linux's `switch_to` return-value trick and avoids extra
+bookkeeping. User registers are not saved here (v0 has no user mode; a trap
+frame will cover them later).
 
-调度流程：
+Scheduler flow:
 
-1. 关中断，取当前 CPU 的 runqueue 锁；
-2. `prev` 若仍可运行则按 `on_rq` 幂等入队；`TASK_BLOCKED`/`TASK_DEAD` 不入队；
-3. 从队首取 `next`，空则选 idle；
-4. 设置 `current`、清 `need_resched`、放锁；
-5. `__switch_to(prev, next)`；
-6. 恢复后对 `last` 执行 `finish_task_switch`（当前仅回收 DEAD 标记）。
+1. disable IRQs and take the current CPU's runqueue lock;
+2. if `prev` is still runnable, enqueue it (idempotent via `on_rq`);
+   `TASK_BLOCKED` and `TASK_DEAD` tasks are not enqueued;
+3. pop `next` from the head, or use the idle task if the queue is empty;
+4. set `current`, clear `need_resched`, and release the lock;
+5. `__switch_to(prev, next)`;
+6. after resuming, run `finish_task_switch(last)` (currently it only marks
+   DEAD tasks as reaped).
 
-定时器/时钟中断里设置 `need_resched`，在 trap 返回前调用 `schedule()`，
-与 Linux 在中断返回路径抢占的方式一致。
+The timer interrupt sets `need_resched`, and `schedule()` runs before
+returning from the trap, mirroring Linux's preempt-at-IRQ-exit path.
 
-## Turnstile（Solaris 风格）
+## Turnstiles (Solaris style)
 
-`Mutex<T>` 内嵌一个 `Turnstile`：
+Each `Mutex<T>` embeds a `Turnstile`:
 
-- `owner`：当前持有者；
-- `waiters`：FIFO 等待队列（intrusive linked list）；
-- `blocked_total`：阻塞计数（测试用）。
+- `owner`: the current holder;
+- `waiters`: the FIFO wait queue (an intrusive linked list);
+- `blocked_total`: a block counter used by the tests.
 
-`lock()` 冲突路径：
+`lock()` contention path:
 
 ```
 irq_save
 turnstile.lock_raw()
-if owner == null       -> owner = self; 返回
+if owner == null       -> owner = self; return
 else                   -> state = BLOCKED; waiters.push_back(self)
-turnstile 解锁
-schedule()             // 关中断进入调度
+drop turnstile lock
+schedule()             // enter the scheduler with IRQs disabled
 ```
 
-`unlock()`：
+`unlock()`:
 
 ```
 irq_save
 turnstile.lock_raw()
 w = waiters.pop_front()
-if w: owner = w; woken[w] = true; 把 w 入队到它的 CPU runqueue
+if w: owner = w; woken[w] = true; enqueue w on its CPU runqueue
 else: owner = null
-turnstile 解锁
-if w 在别的 CPU: SBI IPI
+drop turnstile lock
+if w is on another CPU: SBI IPI
 irq_restore
 ```
 
-关键点：
+Key points:
 
-- **不会丢唤醒**：等待者在 turnstile 锁内完成 `state=BLOCKED` 和入队，
-  解锁者只能在之后弹出它；等待者调用 `schedule()` 时若已被唤醒并被
-  入队，`on_rq` 使入队幂等，调度器可能直接选中它继续运行。
-- **直接 handoff**：被唤醒者返回 `lock()` 循环后看到 `owner == self`，
-  无需重新竞争，FIFO 公平且无惊群。
-- **与 Solaris 的差异**（有意为之，见 `src/sync.rs`）：turnstile 内嵌在
-  互斥量中而非全局哈希表；wake-one + 所有权转交而非唤醒全部；暂未实现
-  turnstile chain 优先级继承（`owner` 指针就是后续 PI 的挂接点）。
+- **No lost wakeups**: a waiter marks itself `BLOCKED` and enqueues while
+  holding the turnstile lock, and an unlocker can only pop it afterwards.
+  If the waiter has already been woken and queued by the time it calls
+  `schedule()`, `on_rq` makes the enqueue idempotent and the scheduler may
+  simply pick it and continue.
+- **Direct handoff**: after waking, the waiter re-checks `owner == self` and
+  returns from `lock()` without contending again. This is FIFO and avoids a
+  thundering herd.
+- **Deliberate differences from Solaris** (see `src/sync.rs`): the turnstile
+  is embedded in the mutex instead of living in a global hash table; wake-one
+  plus ownership handoff instead of wake-all; priority inheritance via
+  turnstile chains is not implemented yet (the `owner` pointer is the hook
+  where PI will be added).
 
-## TLA+ 模型检查
+## TLA+ model checking
 
-`specs/Canq.tla` 对上述协议建模，`specs/Canq.cfg` 检查安全性：
+`specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
 
 ```sh
-make tlc     # 安全性 + 活性
-make race    # 证明关键竞态可达（预期“违反”某个安全性断言）
+make tlc     # safety + liveness
+make race    # prove the critical race is reachable (expects a violation)
 ```
 
-已验证的不变式（2 个任务 / 2 CPU / 最多 3 次竞争入队）：
+Verified invariants (2 tasks, 2 CPUs, at most 3 contended enqueues):
 
-- `MutualExclusion`：任意时刻至多一个任务在临界区；
-- `OwnerConsistent`：临界区任务即 owner；handoff 期间 owner 必有 `woken`；
-- `NoLostWaiter`：turnstile 队列非空 ⇒ 必有 owner（不会出现“队列里有人
-  却无人可唤醒”）；
-- `QueueMatchesInq` / `QueueUnique`：等待队列与 `inq` 一致且无重复；
-- `OnRqConsistent` / `RqUnique`：`on_rq` 与各 CPU runqueue 精确对应，
-  任务不会同时出现在两个队列；
-- `OnCpuState` / `BlockedState`：运行/阻塞/就绪/死亡与 CPU、runqueue 状态一致；
-- `Fifo`：直接 handoff 严格按 ticket FIFO 顺序；
-- 活性：公平性假设下，`blocked ⇒ 最终进入临界区`。
+- `MutualExclusion`: at most one task in the critical section at any time;
+- `OwnerConsistent`: the task in the critical section is the owner, and a
+  pending handoff owner always has `woken` set;
+- `NoLostWaiter`: a non-empty turnstile queue implies an owner exists (there
+  is never a waiter without someone able to wake it);
+- `QueueMatchesInq` / `QueueUnique`: the wait queue matches `inq` and has no
+  duplicates;
+- `OnRqConsistent` / `RqUnique`: `on_rq` exactly matches the per-CPU
+  runqueues, and a task never appears on two queues;
+- `OnCpuState` / `BlockedState`: running/blocked/ready/dead states agree with
+  the CPU and runqueue state;
+- `Fifo`: direct handoff strictly follows ticket FIFO order;
+- liveness: under fairness, `blocked => eventually in the critical section`.
 
-TLC 结果：安全性 `371 distinct states`，活性 `742 total distinct states`，
-均 `No error has been found`。`specs/CanqRace.cfg` 会找到一个状态
-`pc = <<S_BLOCKING, S_RUNNING>>, woken = <<TRUE, ...>>, onrq = <<TRUE, ...>>`，
-证明“等待者仍在本 CPU 上运行、却已被另一 CPU 的 unlock 转交锁”这一
-最微妙的交错确实被模型覆盖。
+TLC results: safety checks `371 distinct states`; liveness checks
+`742 total distinct states`; both report `No error has been found`.
+`specs/CanqRace.cfg` finds a state with
+`pc = <<S_BLOCKING, S_RUNNING>>, woken = <<TRUE, ...>>, onrq = <<TRUE, ...>>`,
+proving that the model covers the trickiest interleaving: a waiter that is
+still running on its CPU has already been handed the lock by an unlocker on
+another CPU.
 
-模型边界：任务 CPU 亲和、无优先级继承、`MaxTickets` 限界保证状态空间有限、
-不建模弱内存序与汇编切换本身（后者由 QEMU 测试覆盖）。
+Model boundaries: CPU-affine tasks, no priority inheritance, a `MaxTickets`
+bound to keep the state space finite, and no weak-memory or assembly-level
+modelling (the latter is covered by the QEMU tests).
 
-## 目录
+## Layout
 
 ```
 src/
-  asm/boot.S      启动、BSS 清零、HSM secondary 入口
-  asm/trap.S      完整 trap frame 保存/恢复
-  asm/switch.S    __switch_to 与 first_switch
-  cpu.rs          每 hart 状态（tp 寄存器）、IRQ 原语
-  sched.rs        Task、runqueue、schedule、switch、exit
-  sync.rs         IrqSpinLock、Turnstile、Mutex（handoff）
-  trap.rs         timer / SSIP(IPI) / 异常
+  asm/boot.S      boot, BSS clearing, HSM secondary entry
+  asm/trap.S      full trap frame save/restore
+  asm/switch.S    __switch_to and first_switch
+  cpu.rs          per-hart state (tp register), IRQ primitives
+  sched.rs        Task, runqueue, schedule, switch, exit
+  sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
+  trap.rs         timer / SSIP (IPI) / exceptions
   sbi.rs          TIME / IPI / HSM
   alloc.rs        bump allocator
   console.rs      16550 UART
-  main.rs         启动流程与自测
+  main.rs         boot flow and self-tests
 specs/
-  Canq.tla        调度器 + turnstile 的 TLA+ 模型
-  Canq.cfg        安全性检查
-  CanqLive.cfg    活性检查
-  CanqRace.cfg    竞态可达性见证（预期失败）
+  Canq.tla        TLA+ model of the scheduler + turnstile
+  Canq.cfg        safety checks
+  CanqLive.cfg    liveness checks
+  CanqRace.cfg    race reachability witness (expected to fail)
 ```
 
-## 限制与下一步
+## Limitations and next steps
 
-- 仅内核线程；下一步加用户态、trap frame 中的用户上下文、系统调用；
-- 任务按 CPU 绑定，无负载均衡/迁移；下一步实现 stealing 或 push/pull；
-- bump allocator 不释放任务栈；`finish_task_switch` 已留出回收点；
-- 无优先级与 PI；下一步在 `Turnstile` 上实现 Solaris turnstile chain；
-- 只有 UART 轮询；下一步接 PLIC 外部中断与块设备；
-- TLA+ 模型是协议级抽象，和 Rust 代码之间没有机械化 refinement 证明。
+- Kernel threads only; next: user mode, user context in the trap frame,
+  system calls.
+- Tasks are pinned to CPUs with no load balancing or migration; next: work
+  stealing or push/pull balancing.
+- The bump allocator never frees task stacks; `finish_task_switch` is the
+  place where reclamation will be added.
+- No priorities or PI yet; next: Solaris turnstile chains on top of
+  `Turnstile`.
+- Only a polled UART; next: PLIC external interrupts and block devices.
+- The TLA+ model is a protocol-level abstraction; there is no mechanized
+  refinement proof between the model and the Rust code.
