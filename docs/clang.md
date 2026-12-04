@@ -59,8 +59,13 @@ input and write an object file under `/tmp`.
 
 ## Stage 3: memory and syscall surface
 
-- Increase physical memory and the frame bitmap for a 1–2 GiB QEMU guest.
-- Raise the per-`mmap` limit and add `brk`/large anonymous mappings.
+**Memory status: partially implemented.**  QEMU now boots with 1 GiB of RAM,
+the frame bitmap covers 262144 frames, the per-process user stack is 1 MiB,
+and one anonymous `mmap` may request up to 64 MiB.
+
+Still to do:
+
+- Add `brk` and a larger/growable user stack if Clang needs it.
 - Add file-backed mappings if the static Clang build requires them.
 - Add musl startup stubs: `clock_gettime`, `getrandom`, `uname`,
   `set_tid_address`, `set_robust_list`, `prlimit64`, `rt_sigaction`,

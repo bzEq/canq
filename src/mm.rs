@@ -32,7 +32,7 @@ pub const USER_BASE: usize = 0x1_0000_0000;
 pub const USER_LIMIT: usize = USER_BASE + 0x4000_0000;
 pub const USER_ROOT_INDEX: usize = USER_BASE >> 30;
 pub const USER_STACK_TOP: usize = USER_BASE + 0x0100_0000;
-pub const USER_STACK_PAGES: usize = 4;
+pub const USER_STACK_PAGES: usize = 256;
 /// Scratch VA used by the per-mm shootdown test.
 pub const USER_SCRATCH_VA: usize = USER_BASE + 0x00a0_0000;
 
@@ -41,7 +41,7 @@ pub const USER_MMAP_BASE: usize = USER_BASE + 0x0400_0000;
 pub const USER_MMAP_LIMIT: usize = USER_BASE + 0x3f00_0000;
 /// Bound one `mmap` call to 1 MiB so a bad length cannot exhaust frames in
 /// one syscall.
-pub const MAX_MMAP_PAGES: usize = 256;
+pub const MAX_MMAP_PAGES: usize = 16384;
 /// Fixed per-mm VMA capacity.  A full table fails the operation instead of
 /// allocating from the bump heap, which cannot reclaim entries.
 pub(crate) const MAX_VMAS: usize = 64;
@@ -716,7 +716,7 @@ impl AddressSpace {
         let dst_mem = KernelMem;
         let src_l1 = pte_pa(src_mem.read_pte(self.root, USER_ROOT_INDEX));
         let dst_l1 = pte_pa(dst_mem.read_pte(unsafe { (*dst).root }, USER_ROOT_INDEX));
-        let mut dst_pas = [0usize; 256];
+        let mut dst_pas = [0usize; 1024];
         let mut count = 0usize;
 
         if src_l1 != 0 {

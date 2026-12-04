@@ -12,6 +12,6 @@ share=tools/sysroot/usr/share/qemu
 cargo build --release
 
 exec env LD_LIBRARY_PATH="$lib" timeout 120 "$qemu" \
-    -machine virt -smp 4 -m 128M -nographic \
+    -machine virt -smp 4 -m 1G -nographic \
     -bios "$bios" -L "$share" \
     -kernel "$kernel"

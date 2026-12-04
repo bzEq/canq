@@ -68,11 +68,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28047 allocated=4721 reserved=4721
+[frame] self-test ok: free=257409 allocated=4735 reserved=4735
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=27960 allocated=4808 reserved=4721
+[test] frames: free=256874 allocated=5270 reserved=4735
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -135,7 +135,7 @@ canq: hart 1 start -> 0
 [user] FPU test: registers preserved across switches
 [user] FPU test: registers preserved across switches
 [user] FPU: state survived two tasks sharing CPU 1
-[user] all user-mode tests passed; frames free=27959 allocated=4809 reserved=4721
+[user] all user-mode tests passed; frames free=256873 allocated=5271 reserved=4735
 ALL TESTS PASSED
 ```
 
@@ -223,8 +223,8 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
 
 ## Physical memory
 
-- `src/frame_alloc.rs` is a bitmap frame allocator: 4 KiB frames, 128 MiB of
-  RAM (32768 frames, 512 words for the allocation bitmap and 512 for the
+- `src/frame_alloc.rs` is a bitmap frame allocator: 4 KiB frames, 1 GiB of
+  RAM (262144 frames, 4096 words for the allocation bitmap and 4096 for the
   reservation bitmap), round-robin single-frame allocation and contiguous
   allocation for stacks.
 - `src/frames.rs` reserves OpenSBI (the first 2 MiB) and the kernel image
@@ -324,8 +324,8 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   test.
 - `src/user.rs` loads the embedded user ELF: it validates the ELF64 program
   headers, maps each PT_LOAD segment with W^X user permissions (RX/R/RW),
-  copies file bytes, zeroes BSS, and maps a four-page user stack with an
-  unmapped guard page.  The loader rejects overlapping segments, W+X
+  copies file bytes, zeroes BSS, and maps a 256-page (1 MiB) user stack with
+  an unmapped guard page.  The loader rejects overlapping segments, W+X
   segments, non-canonical addresses, and entries outside the user window.
 - Syscall ABI: `a7` selects the call, `a0..a5` are arguments, and the result
   is returned in `a0`.  Implemented calls are `write(ptr, len)`, `exit(code)`,
@@ -728,8 +728,8 @@ not a proof of the full Rust implementation.
 The next milestone is running a static Clang binary on Canq and compiling a C
 file.  The staged plan is in [`docs/clang.md`](docs/clang.md).  Stage 0,
 process image replacement via `execve`, the read-only exec image backend,
-argv/envp stack setup and FPU context switching are implemented; TLS, a real
-initramfs/VFS and the larger memory layout remain.
+argv/envp stack setup, FPU context switching and a 1 GiB/1 MiB-stack memory
+layout are implemented; TLS and a real initramfs/VFS remain.
 
 ## Layout
 
