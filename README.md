@@ -67,11 +67,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28051 allocated=4717 reserved=4717
+[frame] self-test ok: free=28050 allocated=4718 reserved=4718
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=27964 allocated=4804 reserved=4717
+[test] frames: free=27963 allocated=4805 reserved=4718
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -84,10 +84,11 @@ canq: hart 1 start -> 0
 [user] fork-copy fault injection: all allocation points clean
 [user] fork-copy stress: 32 verified copies, parent isolated
 [user] VMA: mprotect split/merge, fork, reuse and full-table rollback
+[user] delayed reclaim: last remote switch-out freed L0/L1
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 29112 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 29240 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -124,7 +125,7 @@ canq: hart 1 start -> 0
 [user] waitpid: pid, status pointer, EFAULT and ECHILD passed
 [user] orphan test: parent exits before child
 [user] orphan reparenting: child ran and was reaped by the kernel
-[user] all user-mode tests passed; frames free=27963 allocated=4805 reserved=4717
+[user] all user-mode tests passed; frames free=27962 allocated=4806 reserved=4718
 ALL TESTS PASSED
 ```
 
@@ -194,9 +195,10 @@ The test (4 CPUs):
 Before those scenarios, kernel-side checks force a partial `mmap` rollback,
 race two overlapping `munmap`s, verify that empty L0/L1 page-table subtrees
 are reclaimed, fill the 64-entry VMA table and check rollback on exhaustion,
-exercise mprotect split/merge/fork/reuse, inject a fork-copy allocation
-failure at every allocation point, and run 32 randomized
-copy/verify/isolation rounds.  The timer test
+exercise mprotect split/merge/fork/reuse, verify deferred L0/L1 reclamation
+when a remote hart leaves the mm last, inject a fork-copy allocation failure
+at every allocation point, and run 32 randomized copy/verify/isolation
+rounds.  The timer test
 wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
@@ -334,7 +336,9 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   be fully mapped and W|X is rejected.  A failed `mmap` follows the same
   unmap/shootdown/free order for the pages it had already installed.  After
   either path, empty L0/L1 subtrees are reclaimed when no other hart has the
-  mm loaded.  `check_vmas` verifies ordering, coverage and PTE/VMA flag
+  mm loaded; `reclaim_pending` defers the empty L0/L1 scan until the last
+  remote hart switches out, where `switch_to` reclaims it after installing
+  the next root.  `check_vmas` verifies ordering, coverage and PTE/VMA flag
   agreement in tests.  The per-mm `mmap_lock` makes overlapping
   `mmap`/`munmap`/`mprotect` calls from multiple threads execute one at a
   time; the regression test asserts that exactly one of two racing
@@ -752,11 +756,12 @@ specs/
   a user-space init.  `clone` remains the shared-mm thread primitive.
 - The user ABI is deliberately tiny (`write`, `exit`, `yield`, `getpid`,
   `mmap`, `munmap`, `mprotect`, `clone`, `sleep`, `fork`, `wait`,
-  `waitpid`).  There is
-  no `read`, no demand paging, no COW, and no signal delivery; the image,
-  stack and anonymous mappings are fully resident.  A fixed 64-entry VMA
-  table bounds the number of distinct regions per process; a full table
-  returns ENOMEM and `mmap` rolls back its pages.
+  `waitpid`).  There is no `read`, no demand paging, no COW, and no signal
+  delivery; the image, stack and anonymous mappings are fully resident.
+  Empty page-table subtrees are reclaimed immediately when local, or on the
+  last remote switch-out.  A fixed 64-entry VMA table bounds the number of
+  distinct regions per process; a full table returns ENOMEM and `mmap`
+  rolls back its pages.
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the

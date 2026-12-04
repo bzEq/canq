@@ -136,6 +136,9 @@ pub struct AddressSpace {
     vma_len: Cell<usize>,
     /// Harts that currently have this address space loaded (mm_cpumask).
     active: AtomicUsize,
+    /// Empty page-table subtrees could not be freed while a remote hart was
+    /// active; the last switch-out reclaims them.
+    reclaim_pending: AtomicBool,
 }
 
 /// Page-table memory used by fork: every table/leaf allocation consumes one
@@ -252,6 +255,7 @@ impl AddressSpace {
                     vmas: [const { Cell::new(VMA_EMPTY) }; MAX_VMAS],
                     vma_len: Cell::new(0),
                     active: AtomicUsize::new(0),
+                    reclaim_pending: AtomicBool::new(false),
                 },
             );
         }
@@ -837,6 +841,7 @@ impl AddressSpace {
                 self.vma_remove_range_locked(va, va + PAGE_SIZE)
                     .expect("unmap VMA split");
             }
+            self.reclaim_empty_tables(va, 1);
         }
         Ok(old)
     }
@@ -1151,6 +1156,15 @@ impl AddressSpace {
     fn reclaim_empty_tables(&self, start: usize, pages: usize) {
         let me = this_cpu().id as usize;
         if self.active_mask() & !(1usize << me) != 0 {
+            // A remote hart may still be walking the user page table.  Mark
+            // it for the last switch-out, which has MM_LOCK and sees an
+            // empty active mask.
+            self.reclaim_pending.store(true, Ordering::Release);
+            return;
+        }
+
+        if self.reclaim_pending.swap(false, Ordering::AcqRel) {
+            self.reclaim_all_empty_locked();
             return;
         }
 
@@ -1201,6 +1215,64 @@ impl AddressSpace {
             i += 1;
         }
         if l1_empty {
+            mem.write_pte(self.root, USER_ROOT_INDEX, 0);
+            let table = PhysFrame::from_address(l1);
+            assert!(
+                frames::free_frame(table).is_ok(),
+                "user L1 table double free: {:#x}",
+                table.address()
+            );
+        }
+    }
+
+    /// Reclaim every empty user L0/L1 subtree.  Called on the last switch-out
+    /// while `MM_LOCK` is held, or by `reclaim_empty_tables` when a pending
+    /// range can be handled locally.
+    fn reclaim_all_empty_locked(&self) {
+        let mut mem = KernelMem;
+        let l1 = pte_pa(mem.read_pte(self.root, USER_ROOT_INDEX));
+        if l1 == 0 {
+            return;
+        }
+
+        let mut i = 0;
+        while i < 512 {
+            let pte = mem.read_pte(l1, i);
+            if pte & PTE_V != 0 {
+                assert!(!pte_is_leaf(pte), "2 MiB user huge page");
+                let l0 = pte_pa(pte);
+                let mut empty = true;
+                let mut j = 0;
+                while j < 512 {
+                    if mem.read_pte(l0, j) & PTE_V != 0 {
+                        empty = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if empty {
+                    mem.write_pte(l1, i, 0);
+                    let table = PhysFrame::from_address(l0);
+                    assert!(
+                        frames::free_frame(table).is_ok(),
+                        "user L0 table double free: {:#x}",
+                        table.address()
+                    );
+                }
+            }
+            i += 1;
+        }
+
+        let mut empty = true;
+        let mut i = 0;
+        while i < 512 {
+            if mem.read_pte(l1, i) & PTE_V != 0 {
+                empty = false;
+                break;
+            }
+            i += 1;
+        }
+        if empty {
             mem.write_pte(self.root, USER_ROOT_INDEX, 0);
             let table = PhysFrame::from_address(l1);
             assert!(
@@ -1310,6 +1382,7 @@ pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
     let bit = 1usize << me;
 
     let _guard = MM_LOCK.lock_raw();
+    let mut reclaim_prev = false;
 
     if !prev.is_null() {
         let old = unsafe { &*prev };
@@ -1317,6 +1390,10 @@ pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
         // global and must stay cached.
         paging::flush_asid(old.asid);
         old.active.fetch_and(!bit, Ordering::Release);
+        // The last hart leaving this mm can now free empty subtrees that
+        // could not be reclaimed while a remote page walk was possible.
+        reclaim_prev = old.active.load(Ordering::Acquire) == 0
+            && old.reclaim_pending.swap(false, Ordering::AcqRel);
     }
 
     if next.is_null() {
@@ -1325,5 +1402,11 @@ pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
         let new = unsafe { &*next };
         paging::load_as(new.root, new.asid);
         new.active.fetch_or(bit, Ordering::Release);
+    }
+
+    // The old page tables are no longer installed on this hart.  Freeing
+    // them after the satp switch keeps the freeing path off the old tree.
+    if reclaim_prev {
+        unsafe { (*prev).reclaim_all_empty_locked() };
     }
 }

@@ -66,6 +66,8 @@ static USER_EXIT_CODE: AtomicUsize = AtomicUsize::new(usize::MAX);
 static LAST_FAULT_STVAL: AtomicUsize = AtomicUsize::new(0);
 static LAST_MMAP_VA: AtomicUsize = AtomicUsize::new(0);
 static TLB_TOUCHED: AtomicBool = AtomicBool::new(false);
+static P2_READY: AtomicBool = AtomicBool::new(false);
+static P2_EXIT: AtomicBool = AtomicBool::new(false);
 
 // ---- ELF loader -----------------------------------------------------------
 
@@ -953,6 +955,69 @@ fn vma_test() {
     crate::println!("[user] VMA: mprotect split/merge, fork, reuse and full-table rollback");
 }
 
+/// Remote hart holding an mm while the local hart unmaps its last page.
+extern "C" fn delayed_reclaim_worker(_arg: usize) {
+    P2_READY.store(true, Ordering::Release);
+    while !P2_EXIT.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+    task_exit();
+}
+
+/// An empty L0/L1 subtree cannot be freed while a remote hart has the mm
+/// loaded; the last switch-out must reclaim it.
+fn delayed_reclaim_test() {
+    let before = frames::stats();
+    let as_ = AddressSpace::new().expect("user: delayed-reclaim address space");
+    let root_stats = frames::stats();
+    let page = unsafe { (*as_).mmap(PAGE_SIZE, 1 << 1) }.expect("user: delayed-reclaim mmap");
+    let mapped = frames::stats();
+    assert_eq!(
+        mapped.1,
+        root_stats.1 + 3,
+        "user: expected L1+L0+leaf allocation"
+    );
+
+    unsafe { (*as_).retain() };
+    P2_READY.store(false, Ordering::Relaxed);
+    P2_EXIT.store(false, Ordering::Relaxed);
+    let worker = sched::spawn_with_mm(
+        1,
+        "p2-reclaim",
+        delayed_reclaim_worker,
+        0,
+        PRIO_MED,
+        as_,
+    );
+    while !P2_READY.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+    let spawned = frames::stats();
+
+    unsafe { (*as_).munmap(page, PAGE_SIZE) }.expect("user: delayed-reclaim munmap");
+    let after_unmap = frames::stats();
+    assert_eq!(
+        after_unmap.1,
+        spawned.1 - 1,
+        "user: leaf frame was not freed while L0/L1 were retained"
+    );
+
+    P2_EXIT.store(true, Ordering::Release);
+    while !unsafe { (*worker).reaped.load(Ordering::Acquire) } {
+        sched::yield_now();
+    }
+    // `reaped` is published before finish_task_switch frees the worker
+    // stack, so wait for both the stack and the deferred page tables.
+    while frames::stats() != root_stats {
+        sched::yield_now();
+    }
+
+    assert!(unsafe { AddressSpace::release(as_) });
+    unsafe { AddressSpace::destroy(as_) };
+    assert_eq!(frames::stats(), before, "user: delayed-reclaim test leaked frames");
+    crate::println!("[user] delayed reclaim: last remote switch-out freed L0/L1");
+}
+
 /// Check that unmapping the last page of a subtree releases its L0/L1 tables.
 fn page_table_reclaim_test() {
     let before = frames::stats();
@@ -1028,6 +1093,7 @@ pub fn run_tests() {
     fork_copy_fault_test();
     fork_copy_stress_test();
     vma_test();
+    delayed_reclaim_test();
     page_table_reclaim_test();
     overlapping_munmap_test();
     mmap_rollback_test();
