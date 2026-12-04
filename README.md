@@ -202,6 +202,37 @@ Five consecutive release runs passed, including the PI and user-mode checks.
   address spaces), and user page-table frames are freed on exit but kernel
   page-table frames are not.
 
+## Intrusive timer heap
+
+- `intrusive_heap/` is a dependency-free `no_std` crate implementing an
+  intrusive binary **min-heap**, modeled after NVIDIA stdexec's
+  [`intrusive_heap.hpp`](https://github.com/NVIDIA/stdexec/blob/main/include/exec/detail/intrusive_heap.hpp).
+  It keeps the same `prev`/`left`/`right` node layout and the
+  `insert` / `front` / `pop_front` / `erase` API, but the Rust implementation
+  is independent and uses explicit parent/child swaps for sift-up and
+  sift-down rather than the fused rotation path.
+- A node embeds a `HeapLink<T>` (`Cell<*mut T>` links) and implements the
+  unsafe `HeapNode` trait (`type Key: Ord`, `key()`, `heap_link()`).  The heap
+  stores raw pointers and never allocates or owns nodes: the caller keeps
+  them pinned and alive, keeps one stable `NonNull` per linked node, and does
+  not create a new `&mut` reference while the node is in the heap.
+- API: `IntrusiveHeap::new`, `len`, `is_empty`, `front`, `insert`,
+  `pop_front`, `erase`, `clear`.  Insert/pop/erase are O(log n); front, len
+  and is_empty are O(1).  A node may be in at most one heap, and its key must
+  not change while linked (erase, update, reinsert to re-arm a timer).
+- Intended use: a timer queue keyed by deadline.  `front()` is the next
+  expiry, `pop_front()` fires it, and `erase()` cancels a queued timer.
+  The heap is not internally synchronized; the kernel will wrap it in an
+  `IrqSpinLock` when the timer queue is implemented.
+- Verified by 9 host tests, including erasing every tree position, duplicate
+  keys, `clear`/`Drop` link cleanup, and 12,000 randomized operations across
+  three seeds checked against a `Vec` model.  `make heap-test` runs the host
+  suite; `make heap-build` builds the crate for
+  `riscv64gc-unknown-none-elf`.  Miri (`cargo +nightly miri test`) also
+  passes all 9 tests under Stacked Borrows.
+- Not yet wired into the kernel: there is no timer queue or sleep/timeout
+  path using it yet.
+
 ## Context switching (Linux style)
 
 | Linux | Canq |
@@ -306,9 +337,11 @@ Key points:
 `specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
 
 ```sh
-make tlc     # scheduler/turnstile, frame allocator, page table, per-mm shootdown
-make race    # prove the critical race is reachable (expects a violation)
-make kani    # bounded proofs for the frame allocator and Sv39 (requires Kani)
+make tlc        # scheduler/turnstile, frame allocator, page table, per-mm shootdown
+make race       # prove the critical race is reachable (expects a violation)
+make kani       # bounded proofs for the frame allocator and Sv39 (requires Kani)
+make heap-test  # host tests for the intrusive timer heap
+make heap-build # no_std build of the heap for riscv64gc-unknown-none-elf
 ```
 
 Verified invariants (3 tasks with priorities 1..3, 1 CPU, at most 2
@@ -391,6 +424,7 @@ src/
   console.rs      16550 UART
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
+intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
 verify/           Kani proofs for src/frame_alloc.rs and paging_core.rs
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator

@@ -1,4 +1,4 @@
-.PHONY: build run check tlc race clean
+.PHONY: build run check tlc race clean heap-test heap-build
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -32,5 +32,14 @@ race:
 check:
 	./check.sh
 
+# Host tests for the standalone intrusive timer heap.
+heap-test:
+	cd intrusive_heap && cargo test --target x86_64-unknown-linux-gnu
+
+# Make sure the heap crate is no_std-clean for the kernel target.
+heap-build:
+	cd intrusive_heap && cargo build --release --target riscv64gc-unknown-none-elf
+
 clean:
 	cargo clean
+	cd intrusive_heap && cargo clean
