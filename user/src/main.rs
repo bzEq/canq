@@ -28,10 +28,15 @@ const SYS_SLEEP: usize = 9;
 const SYS_FORK: usize = 10;
 const SYS_WAIT: usize = 11;
 const SYS_MPROTECT: usize = 12;
+const SYS_WAITPID: usize = 13;
 
 const MODE_FUZZ: usize = 6;
 const MODE_MPROTECT: usize = 7;
 const MODE_MPROTECT_FAULT: usize = 8;
+const MODE_WAITPID: usize = 9;
+const MODE_ORPHAN: usize = 10;
+
+const WNOHANG: usize = 1;
 
 const PROT_READ: usize = 1;
 const PROT_WRITE: usize = 2;
@@ -172,6 +177,10 @@ fn fork() -> isize {
 
 fn wait(pid: isize) -> isize {
     syscall3(SYS_WAIT, pid as usize, 0, 0)
+}
+
+fn waitpid(pid: isize, status: *mut u32, options: usize) -> isize {
+    syscall3(SYS_WAITPID, pid as usize, status as usize, options)
 }
 
 /// Exercise the user stack: fill it, checksum it, and return the checksum.
@@ -748,6 +757,73 @@ fn fuzz_test() -> ! {
     exit(0)
 }
 
+fn waitpid_test() -> ! {
+    write(b"[user] waitpid test: status pointer and child reaping\n");
+
+    let pid = fork();
+    if pid < 0 {
+        exit(100);
+    }
+    if pid == 0 {
+        exit(42);
+    }
+    let mut status: u32 = 0;
+    let got = waitpid(pid, &mut status, 0);
+    if got != pid || status != 42 {
+        exit(101);
+    }
+    if waitpid(-1, &mut status, 0) >= 0 {
+        exit(102);
+    }
+    if waitpid(-2, &mut status, 0) >= 0 {
+        exit(103);
+    }
+
+    let pid = fork();
+    if pid < 0 {
+        exit(104);
+    }
+    if pid == 0 {
+        if sleep(20) != 0 {
+            exit(7);
+        }
+        exit(7);
+    }
+    // WNOHANG must report the running child without reaping it.
+    if waitpid(pid, &mut status, WNOHANG) != 0 {
+        exit(105);
+    }
+    // A bad status pointer must return EFAULT without reaping the child.
+    if waitpid(pid, 0x8000_0000 as *mut u32, 0) >= 0 {
+        exit(106);
+    }
+    let got = waitpid(pid, &mut status, 0);
+    if got != pid || status != 7 {
+        exit(107);
+    }
+    if waitpid(-1, &mut status, 0) >= 0 {
+        exit(108);
+    }
+    write(b"[user] waitpid test: pid, status, EFAULT and ECHILD passed\n");
+    exit(0);
+}
+
+fn orphan_test() -> ! {
+    write(b"[user] orphan test: parent exits before child\n");
+    let pid = fork();
+    if pid < 0 {
+        exit(110);
+    }
+    if pid == 0 {
+        if sleep(50) != 0 {
+            exit(111);
+        }
+        exit(42);
+    }
+    // Parent exits immediately; the kernel must reparent the sleeping child.
+    exit(0);
+}
+
 fn mprotect_test() -> ! {
     write(b"[user] mprotect test: changing protections\n");
     let base = mmap(2 * PAGE_SIZE, PROT_READ | PROT_WRITE);
@@ -822,6 +898,8 @@ pub extern "C" fn _start(mode: usize) -> ! {
         MODE_FUZZ => fuzz_test(),
         MODE_MPROTECT => mprotect_test(),
         MODE_MPROTECT_FAULT => mprotect_fault_test(),
+        MODE_WAITPID => waitpid_test(),
+        MODE_ORPHAN => orphan_test(),
         _ => exit(10),
     }
 }

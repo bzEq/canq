@@ -20,6 +20,7 @@
 mod alloc;
 mod asid_alloc;
 mod asm;
+mod child_table;
 mod console;
 mod cpu;
 mod frame_alloc;
@@ -41,7 +42,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering}
 use cpu::MAX_CPUS;
 use paging_core::{pte_pa, PteFlags};
 use sched::{
-    spawn_on, task_exit, yield_now, PRIO_HIGH, PRIO_LOW, PRIO_MED,
+    spawn_on, task_exit, yield_now, PRIO_HIGH, PRIO_IDLE, PRIO_LOW, PRIO_MED,
 };
 use sync::Mutex;
 
@@ -190,6 +191,9 @@ pub extern "C" fn rust_secondary(hartid: usize) -> ! {
 }
 
 fn spawn_tests() {
+    // The reaper owns children whose parent exited before reaping them.
+    spawn_on(0, "reaper", sched::reaper_main, 0, PRIO_IDLE + 1);
+
     // Grab the mutex early and hold it across yields, so the workers are
     // forced into the turnstile blocking path.
     spawn_on(0, "hog", hog, 0, PRIO_LOW);

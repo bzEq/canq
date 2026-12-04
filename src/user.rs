@@ -29,6 +29,8 @@ const MODE_FORK: usize = 5;
 const MODE_FUZZ: usize = 6;
 const MODE_MPROTECT: usize = 7;
 const MODE_MPROTECT_FAULT: usize = 8;
+const MODE_WAITPID: usize = 9;
+const MODE_ORPHAN: usize = 10;
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -44,6 +46,9 @@ const SYS_SLEEP: usize = 9;
 const SYS_FORK: usize = 10;
 const SYS_WAIT: usize = 11;
 const SYS_MPROTECT: usize = 12;
+const SYS_WAITPID: usize = 13;
+
+const WNOHANG: usize = 1;
 
 const ECHILD: isize = -10;
 const EAGAIN: isize = -11;
@@ -357,6 +362,41 @@ fn copy_from_user(ptr: usize, dst: &mut [u8]) -> Result<(), isize> {
     Ok(())
 }
 
+fn copy_to_user(ptr: usize, src: &[u8]) -> Result<(), isize> {
+    let len = src.len();
+    let end = ptr.checked_add(len).ok_or(EFAULT)?;
+    if ptr < mm::USER_BASE || end > mm::USER_LIMIT {
+        return Err(EFAULT);
+    }
+    if len == 0 {
+        return Ok(());
+    }
+
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return Err(EFAULT);
+    }
+    let mut page = ptr & !(PAGE_SIZE - 1);
+    while page < end {
+        match unsafe { (*as_).translate(page) } {
+            Some((_, flags)) if flags.user() && flags.writable() => {}
+            _ => return Err(EFAULT),
+        }
+        page += PAGE_SIZE;
+    }
+
+    unsafe {
+        asm!("csrs sstatus, {}", in(reg) SSTATUS_SUM, options(nostack));
+        let mut i = 0;
+        while i < len {
+            core::ptr::write_volatile((ptr + i) as *mut u8, src[i]);
+            i += 1;
+        }
+        asm!("csrc sstatus, {}", in(reg) SSTATUS_SUM, options(nostack));
+    }
+    Ok(())
+}
+
 fn sys_write(ptr: usize, len: usize) -> isize {
     if len == 0 {
         return 0;
@@ -506,16 +546,7 @@ fn sys_fork(frame: &mut TrapFrame) -> isize {
         return EAGAIN; // fork is not supported for multi-threaded processes
     }
 
-    let mut slot_free = false;
-    let mut i = 0;
-    while i < MAX_CHILDREN {
-        if unsafe { (*parent).children[i].load(Ordering::Relaxed) }.is_null() {
-            slot_free = true;
-            break;
-        }
-        i += 1;
-    }
-    if !slot_free {
+    if unsafe { (*parent).children.find_free() }.is_none() {
         return EAGAIN;
     }
 
@@ -559,7 +590,7 @@ fn sys_wait(pid: isize) -> isize {
         let mut running = false;
         let mut i = 0;
         while i < MAX_CHILDREN {
-            let child = unsafe { (*parent).children[i].load(Ordering::Acquire) };
+            let child = unsafe { (*parent).children.get(i) };
             if child.is_null() {
                 i += 1;
                 continue;
@@ -570,9 +601,7 @@ fn sys_wait(pid: isize) -> isize {
             }
             if unsafe { (*child).state.load(Ordering::Acquire) } == TASK_DEAD {
                 let status = unsafe { (*child).exit_status.load(Ordering::Acquire) };
-                unsafe {
-                    (*parent).children[i].store(core::ptr::null_mut(), Ordering::Release)
-                };
+                unsafe { (*parent).children.take(i) };
                 sched::check_children(parent);
                 return status as isize;
             }
@@ -581,6 +610,51 @@ fn sys_wait(pid: isize) -> isize {
         }
         if !running {
             return ECHILD;
+        }
+        sched::yield_now();
+    }
+}
+
+/// `waitpid(pid, &status, options)`.  This kernel reports the raw 8-bit exit
+/// status; `WNOHANG` returns 0 when a matching child is still running.
+fn sys_waitpid(pid: isize, status_ptr: usize, options: usize) -> isize {
+    if pid == 0 || pid < -1 || options & !WNOHANG != 0 {
+        return ECHILD;
+    }
+    let parent = current_task();
+    loop {
+        let mut running = false;
+        let mut i = 0;
+        while i < MAX_CHILDREN {
+            let child = unsafe { (*parent).children.get(i) };
+            if child.is_null() {
+                i += 1;
+                continue;
+            }
+            if pid >= 0 && unsafe { (*child).id as isize } != pid {
+                i += 1;
+                continue;
+            }
+            if unsafe { (*child).state.load(Ordering::Acquire) } == TASK_DEAD {
+                let status = unsafe { (*child).exit_status.load(Ordering::Acquire) } as u32;
+                if status_ptr != 0 {
+                    if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
+                        return error;
+                    }
+                }
+                let reaped = unsafe { (*parent).children.take(i) };
+                assert_eq!(reaped, child, "child table changed while waiting");
+                sched::check_children(parent);
+                return unsafe { (*child).id as isize };
+            }
+            running = true;
+            i += 1;
+        }
+        if !running {
+            return ECHILD;
+        }
+        if options & WNOHANG != 0 {
+            return 0;
         }
         sched::yield_now();
     }
@@ -621,6 +695,7 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
         SYS_SLEEP => sys_sleep(a0),
         SYS_FORK => sys_fork(frame),
         SYS_WAIT => sys_wait(a0 as isize),
+        SYS_WAITPID => sys_waitpid(a0 as isize, a1, a2),
         _ => ENOSYS,
     };
 
@@ -1190,6 +1265,53 @@ pub fn run_tests() {
         "user: mprotect faulted at the wrong address"
     );
     crate::println!("[user] mprotect: split/merge validated, read-only write trapped");
+
+    // ---- waitpid: status pointer, EFAULT, ECHILD ----
+    let reaped_before = mm::reaped_count();
+    let as10 = load_image(USER_ELF).expect("user: load waitpid image");
+    spawn_user_on(1, "user-waitpid", as10, MODE_WAITPID, PRIO_MED);
+    wait_for_user(reaped_before + 3);
+    assert_eq!(
+        USER_DONE.load(Ordering::Acquire),
+        19,
+        "user: waitpid test did not finish parent and two children"
+    );
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: waitpid test exited with a failure code"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        5,
+        "user: waitpid test faulted"
+    );
+    crate::println!("[user] waitpid: pid, status pointer, EFAULT and ECHILD passed");
+
+    // ---- orphan reparenting: parent exits before its sleeping child ----
+    let reaped_before = mm::reaped_count();
+    let as11 = load_image(USER_ELF).expect("user: load orphan image");
+    spawn_user_on(2, "user-orphan", as11, MODE_ORPHAN, PRIO_MED);
+    wait_for_user(reaped_before + 2);
+    assert_eq!(
+        USER_DONE.load(Ordering::Acquire),
+        21,
+        "user: orphan test did not finish parent and child"
+    );
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        42,
+        "user: orphan child exit status was lost"
+    );
+    assert_eq!(
+        USER_FAULTS.load(Ordering::Acquire),
+        5,
+        "user: orphan test faulted"
+    );
+    while sched::orphan_count() != 0 {
+        crate::timer::sleep_ms(10);
+    }
+    crate::println!("[user] orphan reparenting: child ran and was reaped by the kernel");
 
     let after = frames::stats();
     assert_eq!(after, baseline, "user: frame accounting drifted");

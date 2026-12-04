@@ -23,10 +23,11 @@ use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, Unsaf
 
 use crate::alloc;
 use crate::asm::{first_switch, __switch_to};
+use crate::child_table::ChildTable;
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
 use crate::mm::AddressSpace;
 use crate::sbi;
-use crate::sync::{OwnerAdapter, Turnstile};
+use crate::sync::{IrqSpinLock, OwnerAdapter, Turnstile};
 use crate::trap::TrapFrame;
 
 pub const TASK_RUNNING: u8 = 0;
@@ -45,8 +46,7 @@ pub const PRIO_MAX: u8 = 31;
 const CTX_FRAME_SIZE: usize = 112;
 /// Bound for turnstile-chain walks (also breaks deadlock cycles).
 const MAX_PI_CHAIN: usize = 8;
-/// Maximum children a process can have outstanding at once.
-pub const MAX_CHILDREN: usize = 8;
+pub use crate::child_table::MAX_CHILDREN;
 
 #[repr(C)]
 pub struct Task {
@@ -73,9 +73,10 @@ pub struct Task {
     /// never freed, so these pointers stay valid after a child is reaped.
     pub parent: AtomicPtr<Task>,
     pub exit_status: AtomicUsize,
-    pub children: [AtomicPtr<Task>; MAX_CHILDREN],
+    pub children: ChildTable<Task>,
     pub rq_link: LinkedListLink,
     pub wait_link: LinkedListLink,
+    pub orphan_link: LinkedListLink,
     /// Number of times this task blocked on a turnstile.
     pub blocks: AtomicU32,
     pub reaped: AtomicBool,
@@ -126,6 +127,12 @@ const _: () = assert!(core::mem::offset_of!(Task, sp) == 0);
 
 intrusive_adapter!(pub RqAdapter = UnsafeRef<Task>: Task { rq_link => LinkedListLink });
 intrusive_adapter!(pub WaitAdapter = UnsafeRef<Task>: Task { wait_link => LinkedListLink });
+intrusive_adapter!(pub OrphanAdapter = UnsafeRef<Task>: Task { orphan_link => LinkedListLink });
+
+/// Children whose parent exited before reaping them.  The reaper kernel task
+/// removes entries once the child is dead; live entries stay queued.
+static ORPHANS: IrqSpinLock<LinkedList<OrphanAdapter>> =
+    IrqSpinLock::new(LinkedList::new(OrphanAdapter::new()));
 
 pub struct RunQueue {
     pub tasks: LinkedList<RqAdapter>,
@@ -172,9 +179,10 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             user_frame: None,
             parent: AtomicPtr::new(core::ptr::null_mut()),
             exit_status: AtomicUsize::new(0),
-            children: [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CHILDREN],
+            children: ChildTable::new(),
             rq_link: LinkedListLink::new(),
             wait_link: LinkedListLink::new(),
+            orphan_link: LinkedListLink::new(),
             blocks: AtomicU32::new(0),
             reaped: AtomicBool::new(false),
             base_prio: prio,
@@ -289,17 +297,10 @@ pub fn spawn_user_task(
         unsafe {
             (*t).parent.store(ctx.parent, Ordering::Release);
             let parent = &*ctx.parent;
-            let mut slot = None;
-            let mut i = 0;
-            while i < MAX_CHILDREN {
-                if parent.children[i].load(Ordering::Relaxed).is_null() {
-                    slot = Some(i);
-                    break;
-                }
-                i += 1;
-            }
-            let slot = slot.expect("parent child table full");
-            parent.children[slot].store(t, Ordering::Release);
+            parent
+                .children
+                .add(t)
+                .expect("parent child table full");
             check_children(ctx.parent);
         }
     }
@@ -315,7 +316,7 @@ pub fn check_children(parent: *mut Task) {
     let mut n = 0;
     let mut i = 0;
     while i < MAX_CHILDREN {
-        let child = parent_ref.children[i].load(Ordering::Acquire);
+        let child = parent_ref.children.get(i);
         if !child.is_null() {
             assert!(!seen[..n].contains(&child), "duplicate child slot");
             assert_eq!(
@@ -336,6 +337,7 @@ pub fn check_children(parent: *mut Task) {
         }
         i += 1;
     }
+    assert_eq!(parent_ref.children.count(), n, "child slot count mismatch");
 }
 
 /// Make a fully initialized task visible to the scheduler.
@@ -511,6 +513,49 @@ pub fn yield_now() {
     irq_restore(flags);
 }
 
+/// Move every child of a dying task to the global orphan queue.  The child
+/// keeps running; a kernel reaper removes its entry after it dies.
+unsafe fn orphan_children(parent: *mut Task) {
+    let mut list = ORPHANS.lock_raw();
+    let mut i = 0;
+    while i < MAX_CHILDREN {
+        let child = (*parent).children.take(i);
+        if !child.is_null() {
+            (*child).parent.store(core::ptr::null_mut(), Ordering::Release);
+            list.push_back(UnsafeRef::from_raw(child));
+        }
+        i += 1;
+    }
+}
+
+/// Kernel reaper: drop dead orphan entries and leave live children queued.
+pub(crate) extern "C" fn reaper_main(_arg: usize) {
+    loop {
+        {
+            let mut list = ORPHANS.lock();
+            let n = list.iter().count();
+            let mut i = 0;
+            while i < n {
+                let task = UnsafeRef::into_raw(list.pop_front().expect("orphan vanished"));
+                unsafe {
+                    if (*task).state.load(Ordering::Acquire) == TASK_DEAD {
+                        (*task).parent.store(core::ptr::null_mut(), Ordering::Release);
+                    } else {
+                        list.push_back(UnsafeRef::from_raw(task));
+                    }
+                }
+                i += 1;
+            }
+        }
+        yield_now();
+        crate::cpu::wfi();
+    }
+}
+
+pub fn orphan_count() -> usize {
+    ORPHANS.lock().iter().count()
+}
+
 pub fn task_exit() -> ! {
     task_exit_with_status(0)
 }
@@ -521,6 +566,7 @@ pub fn task_exit_with_status(status: usize) -> ! {
         let cur = current_task();
         debug_assert!((*cur).waiting_on.load(Ordering::Relaxed).is_null());
         assert!((*cur).owned.is_empty(), "task exited while holding a turnstile");
+        orphan_children(cur);
         (*cur).exit_status.store(status, Ordering::Release);
         (*cur).state.store(TASK_DEAD, Ordering::Release);
     }

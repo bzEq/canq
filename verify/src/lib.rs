@@ -472,3 +472,26 @@ mod refcount_proofs {
         assert_eq!(r.get(), model);
     }
 }
+
+#[path = "../../src/child_table.rs"]
+mod child_table;
+
+#[cfg(kani)]
+mod child_table_proofs {
+    use super::child_table::{first_free_slot, MAX_CHILDREN};
+
+    /// The child-slot allocator only returns a free in-range index, and
+    /// reports full exactly when every slot is occupied.
+    #[kani::proof]
+    fn first_free_slot_is_sound() {
+        let occupied: u8 = kani::any();
+        match first_free_slot(occupied) {
+            Some(slot) => {
+                assert!(slot < MAX_CHILDREN);
+                assert_eq!(occupied & (1 << slot), 0);
+            }
+            None => assert_eq!(occupied, 0xff),
+        }
+        assert_eq!(first_free_slot(occupied).is_some(), occupied != 0xff);
+    }
+}

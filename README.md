@@ -67,11 +67,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28052 allocated=4716 reserved=4716
+[frame] self-test ok: free=28051 allocated=4717 reserved=4717
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=27973 allocated=4795 reserved=4716
+[test] frames: free=27964 allocated=4804 reserved=4717
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -87,7 +87,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 28528 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 29112 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -119,7 +119,12 @@ canq: hart 1 start -> 0
 [user] mprotect test: split/merge and validation passed
 [user] mprotect fault test: writing a read-only page
 [user] mprotect: split/merge validated, read-only write trapped
-[user] all user-mode tests passed; frames free=27972 allocated=4796 reserved=4716
+[user] waitpid test: status pointer and child reaping
+[user] waitpid test: pid, status, EFAULT and ECHILD passed
+[user] waitpid: pid, status pointer, EFAULT and ECHILD passed
+[user] orphan test: parent exits before child
+[user] orphan reparenting: child ran and was reaped by the kernel
+[user] all user-mode tests passed; frames free=27963 allocated=4805 reserved=4717
 ALL TESTS PASSED
 ```
 
@@ -149,7 +154,7 @@ The test (4 CPUs):
 - two timer workers sleep 20 ms and 100 ms; the shorter sleep must wake first
   and the timer queue must drain to empty;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
-- nine user-mode scenarios:
+- eleven user-mode scenarios:
   1. a normal ELF that exercises `write/getpid/yield/sleep` syscalls, the
      user stack, `.data`/`.bss`, bad-pointer rejection, unknown syscalls, and
      `t0`/`tp` preservation across traps;
@@ -180,7 +185,11 @@ The test (4 CPUs):
      read-only, merge it back, reject W|X/unaligned/unmapped ranges, and
      verify the VMA table;
   9. an `mprotect` enforcement test: writing a read-only page must trap and
-     kill only the faulting task.
+     kill only the faulting task;
+ 10. a `waitpid` test: a status pointer, `WNOHANG`, `ECHILD`, and an invalid
+     status pointer returning `EFAULT` without reaping the child;
+ 11. an orphan test: the parent exits before its sleeping child; the child
+     must keep running and the kernel reaper must remove it.
 
 Before those scenarios, kernel-side checks force a partial `mmap` rollback,
 race two overlapping `munmap`s, verify that empty L0/L1 page-table subtrees
@@ -305,7 +314,8 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   is returned in `a0`.  Implemented calls are `write(ptr, len)`, `exit(code)`,
   `yield()`, `getpid()`, `mmap(len, prot)`, `munmap(addr, len)`,
   `mprotect(addr, len, prot)`, `clone(entry, stack, arg, cpu)`, `sleep(ms)`,
-  `fork()`, `wait(pid)`, and the test-only `touched()`.  `write` validates every page with the process
+  `fork()`, `wait(pid)`, `waitpid(pid, status, options)`, and the test-only
+  `touched()`.  `write` validates every page with the process
   page table and copies with `sstatus.SUM=1`; bad pointers return `-EFAULT`,
   unknown calls return `-ENOSYS`.
 - `clone` creates a U-mode thread sharing the caller's mm: it validates that
@@ -336,7 +346,7 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   which point every user page, page-table frame, and root frame is freed.
   A parent waiting on a faulted child observes status 139.  Frame accounting
   returns exactly to the pre-test baseline.
-- The test runs the same embedded ELF in nine modes: normal, deliberate
+- The test runs the same embedded ELF in eleven modes: normal, deliberate
   kernel-memory write, per-mm TLB shootdown, runtime `mmap`/`munmap`,
   shared-mm threads, `fork`/`wait`, seeded syscall fuzz, `mprotect`, and a
   read-only write fault.  The TLB test makes the user load a
@@ -366,15 +376,21 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   copies every user leaf page, and duplicates the VMA table.
   The parent returns the child task id; the child resumes after the `ecall`
   with `a0 = 0`.  Forked children run on the parent's CPU.
-- Each `Task` records its parent, up to eight outstanding children, and an
-  exit status.  `wait(pid)` (`pid == -1` for any child) yields until a child
-  is `TASK_DEAD`, returns its status, and clears the child slot.  `exit`
-  stores the low 8 bits of the user status; a fatal user trap reports 139.
-  A missing child returns `-ECHILD`.
+- Each `Task` records its parent, a fixed eight-slot `ChildTable`, and an
+  exit status.  The pure first-free-slot allocator is Kani-checked.
+  `wait(pid)` (`pid == -1` for any child) is the legacy status-returning
+  call; `waitpid(pid, *status, options)` returns the reaped pid and copies
+  the raw 8-bit status to a validated user pointer.  `WNOHANG` returns 0
+  while a matching child is still running, an invalid status pointer returns
+  `-EFAULT` without reaping, and a missing child returns `-ECHILD`.
+- A parent that exits with live children moves them to a global orphan queue
+  and clears their parent link.  A low-priority kernel reaper leaves live
+  children queued and removes entries after `TASK_DEAD`; the orphan test
+  waits for the queue to drain.  `exit` stores the low 8 bits of the user
+  status; a fatal user trap reports 139.
 - `clone` remains the thread primitive: it shares the address space and
   does not create a parent/child wait relationship.  There is no `exec`,
-  no reparenting when a parent exits first, no signal delivery/TLS, and
-  multi-threaded processes cannot `fork` yet.
+  no signal delivery/TLS, and multi-threaded processes cannot `fork` yet.
 - `AddressSpace::fork_copy()` is serialized by the per-mm range lock, so a
   concurrent mapping operation cannot change the source page tables during
   the copy.  The parent and child have private physical pages; a child write
@@ -603,9 +619,11 @@ rejection, reuse, and arbitrary alloc/free invariants), and 11 Sv39 harnesses
 (PTE round-trip, map/translate/unmap, cross-2 MiB walk, W^X rejection,
 protect preserving the PA, user/kernel flag separation, user mapping,
 canonical user-window checks, user W^X rejection, and two `copy_leaf`
-harnesses for fork's leaf-copy primitive), and 2 reference-count harnesses
+harnesses for fork's leaf-copy primitive), 2 reference-count harnesses
 (last release is unique and arbitrary retain/release sequences match an
-integer model) — all 23 pass with 0 failures.  The timer handshake and
+integer model), and 1 child-slot allocator harness (the first free slot is
+in range, free and reports full exactly when the table is full) — all 24
+pass with 0 failures.  The timer handshake and
 fork/wait lifecycle are covered by the TLA+ models; the concrete copy-leaf
 and refcount primitives are also Kani-proven.  The full page-table traversal
 and timer-queue internals remain runtime-checked rather than formally refined
@@ -640,8 +658,9 @@ mechanized refinement proof against the Rust implementation.
 The project does **not** claim Rust ↔ TLA+ refinement.  Instead, the runtime
 paths are backed by five layers:
 
-- **Kani on real code**: `RefCount`, `PageTable::copy_leaf` and the existing
-  frame/ASID/Sv39 cores.  Bounds are explicit in each harness.
+- **Kani on real code**: `RefCount`, `ChildTable::first_free_slot`,
+  `PageTable::copy_leaf` and the existing frame/ASID/Sv39 cores.  Bounds are
+  explicit in each harness.
 - **Loom/permutation models**: `loom_models/` mirrors the refcount last-release
   handshake, the shootdown slot seqlock/generation/ack protocol, the timer
   insert/expire critical section, and turnstile direct handoff with
@@ -667,13 +686,15 @@ paths are backed by five layers:
 - **Fixed-seed syscall fuzz**: the user program runs 10,000 deterministic
   operations over `mmap`/`munmap`/`mprotect` (including split/merge,
   partial unmaps and VA reuse), page reads/writes, invalid arguments,
-  `sleep`, `yield` and four `fork`/`wait` rounds.  The kernel checks that all parent/child address
-  spaces are reaped and frame accounting returns to baseline.
+  `sleep`, `yield` and four `fork`/`wait` rounds.  The kernel checks that
+  all parent/child address spaces are reaped and frame accounting returns to
+  baseline.
 
 `make verify` runs `check.sh` (QEMU, heap, Loom, TLC), Kani, and ten further
 QEMU boots.  The kernel self-test also performs 32 randomized
 copy/verify/isolation rounds, eight concurrent timer sleepers, nested-lock
-priority restoration and a two-hop H -> A -> B donation chain.
+priority restoration, a two-hop H -> A -> B donation chain, `waitpid` status
+copying, and orphan reaping.
 
 `make verify` is the single gate.  It is bounded/evidence-based verification,
 not a proof of the full Rust implementation.
@@ -699,13 +720,14 @@ src/
   paging.rs       kernel address space, W^X, satp, TLB shootdown
   refcount.rs     AtomicUsize refcount shared with Kani
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
-  user.rs         ELF loader, syscalls (clone/fork/wait/sleep), user tests
+  child_table.rs  fixed child-slot table and Kani-checked slot allocator
+  user.rs         ELF loader, syscalls (clone/fork/wait/waitpid/sleep), user tests
   console.rs      16550 UART
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
 intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
 loom_models/      Loom/permutation models (host-only, not linked into kernel)
-verify/           Kani proofs for frame_alloc, asid_alloc, paging_core and refcount
+verify/           Kani proofs for frame_alloc, asid_alloc, paging_core, refcount and child_table
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
   PageTable.tla   TLA+ model of the abstract Sv39 mapping
@@ -724,11 +746,13 @@ specs/
 ## Limitations and next steps
 
 - Threads share an address space through refcounted `AddressSpace` objects.
-  `fork`/`wait`/exit status exist, but only for single-threaded processes;
-  there is no `exec`, reparenting, signal handling, TLS, or per-thread exit
-  status.  `clone` remains the shared-mm thread primitive.
+  `fork`/`wait`/`waitpid`/exit status exist, but only for single-threaded
+  processes; there is no `exec`, signal handling, TLS, or per-thread exit
+  status.  Orphaned children are reaped by a kernel task, not reparented to
+  a user-space init.  `clone` remains the shared-mm thread primitive.
 - The user ABI is deliberately tiny (`write`, `exit`, `yield`, `getpid`,
-  `mmap`, `munmap`, `mprotect`, `clone`, `sleep`, `fork`, `wait`).  There is
+  `mmap`, `munmap`, `mprotect`, `clone`, `sleep`, `fork`, `wait`,
+  `waitpid`).  There is
   no `read`, no demand paging, no COW, and no signal delivery; the image,
   stack and anonymous mappings are fully resident.  A fixed 64-entry VMA
   table bounds the number of distinct regions per process; a full table
