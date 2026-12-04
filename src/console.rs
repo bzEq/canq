@@ -51,6 +51,17 @@ pub fn _print(args: fmt::Arguments) {
     let _ = w.write_fmt(args);
 }
 
+/// Write raw user bytes; newlines are still translated to CRLF.
+pub fn write_bytes(bytes: &[u8]) {
+    let _guard = CONSOLE_LOCK.lock();
+    for &b in bytes {
+        if b == b'\n' {
+            putc(b'\r');
+        }
+        putc(b);
+    }
+}
+
 /// Best-effort output for the panic path (no locking).
 pub fn _panic_print(args: fmt::Arguments) {
     let mut w = Writer;

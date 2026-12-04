@@ -20,6 +20,9 @@ pub struct Cpu {
     pub rq: IrqSpinLock<RunQueue>,
 }
 
+// asm/trap.S reads Cpu.id at offset 0 to index TRAP_STATE.
+const _: () = assert!(core::mem::offset_of!(Cpu, id) == 0);
+
 impl Cpu {
     const fn new(id: u32) -> Self {
         Self {

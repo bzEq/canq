@@ -34,6 +34,7 @@ static SD_BUSY: AtomicBool = AtomicBool::new(false);
 static SD_SEQ: AtomicU64 = AtomicU64::new(0);
 static SD_GEN: AtomicU64 = AtomicU64::new(0);
 static SD_VA: AtomicUsize = AtomicUsize::new(0);
+static SD_ASID: AtomicUsize = AtomicUsize::new(0);
 static SD_MASK: AtomicUsize = AtomicUsize::new(0);
 static SD_PENDING: AtomicUsize = AtomicUsize::new(0);
 static SD_ACKED: [AtomicU64; MAX_CPUS] = [
@@ -43,7 +44,7 @@ static SD_ACKED: [AtomicU64; MAX_CPUS] = [
     AtomicU64::new(0),
 ];
 
-struct KernelMem;
+pub(crate) struct KernelMem;
 
 impl PageTableMemory for KernelMem {
     fn alloc_table(&mut self) -> Option<usize> {
@@ -146,15 +147,27 @@ pub fn init() {
     ROOT.store(pt.root(), Ordering::Release);
 }
 
+pub fn kernel_root() -> usize {
+    ROOT.load(Ordering::Acquire)
+}
+
+/// Load a page table into `satp` (Sv39).  ASID 0 is reserved for the kernel;
+/// per-process address spaces use a non-zero ASID so a switch does not need a
+/// global TLB flush.
+pub fn load_as(root: usize, asid: u16) {
+    assert!(root != 0 && root % PAGE_SIZE == 0, "invalid root page table");
+    let satp = (8usize << 60) | ((asid as usize) << 44) | (root >> 12);
+    unsafe {
+        asm!("csrw satp, {}", in(reg) satp, options(nostack));
+    }
+}
+
 /// Install the shared kernel page table on the current hart.
 pub fn enable() {
     let root = ROOT.load(Ordering::Acquire);
     assert!(root != 0, "paging::enable called before init");
-    let satp = (8usize << 60) | (root >> 12); // Sv39, ASID 0
-    unsafe {
-        asm!("csrw satp, {}", in(reg) satp, options(nostack));
-        asm!("sfence.vma", options(nostack));
-    }
+    load_as(root, 0);
+    flush_tlb();
 }
 
 pub fn flush_tlb() {
@@ -163,9 +176,26 @@ pub fn flush_tlb() {
     }
 }
 
-fn flush_page(va: usize) {
+/// Flush every non-global entry of one ASID on the current hart.  Global
+/// mappings (the shared kernel) are intentionally left alone.
+pub fn flush_asid(asid: u16) {
+    assert!(asid != 0, "ASID 0 is the kernel address space");
     unsafe {
-        asm!("sfence.vma {}, zero", in(reg) va, options(nostack));
+        asm!("sfence.vma zero, {}", in(reg) (asid as usize), options(nostack));
+    }
+}
+
+fn flush_page_asid(va: usize, asid: u16) {
+    if asid == 0 {
+        // The kernel address space also has global mappings; rs2 = x0 is the
+        // only form that flushes those.
+        unsafe {
+            asm!("sfence.vma {}, zero", in(reg) va, options(nostack));
+        }
+    } else {
+        unsafe {
+            asm!("sfence.vma {}, {}", in(reg) va, in(reg) (asid as usize), options(nostack));
+        }
     }
 }
 
@@ -176,23 +206,39 @@ pub fn map_page(va: usize, pa: usize, flags: PteFlags) -> Result<(), PagingError
     pt.map(&mut mem, va, pa, flags)
 }
 
-/// Unmap a page and synchronize TLB state across all online harts.  The
-/// caller must have IRQs enabled (task context) and must not free the
+pub(crate) fn online_mask() -> usize {
+    let mut mask = 0usize;
+    for h in 0..MAX_CPUS {
+        if CPUS[h].online.load(Ordering::Acquire) {
+            mask |= 1usize << h;
+        }
+    }
+    mask
+}
+
+/// Unmap a kernel page and synchronize TLB state across all online harts.
+/// The caller must have IRQs enabled (task context) and must not free the
 /// underlying frame until this returns.
 pub fn unmap_page(va: usize) -> Result<u64, PagingError> {
     let root = ROOT.load(Ordering::Acquire);
     let pt = PageTable::from_root(root);
     let mut mem = KernelMem;
     let old = pt.unmap(&mut mem, va)?;
-    shootdown_page(va);
+    shootdown(va, 0, online_mask());
     Ok(old)
 }
 
-/// Ask every online hart (including this one) to invalidate `va`, and
-/// wait for all acknowledgements.
-fn shootdown_page(va: usize) {
+/// Invalidate `va` for `asid` on every hart in `mask`, including the
+/// initiator, and wait for all acknowledgements.
+///
+/// ASID 0 means the kernel address space and flushes all ASIDs (including
+/// global mappings); a non-zero ASID only flushes that process's entries.
+pub(crate) fn shootdown(va: usize, asid: u16, mask: usize) {
     assert!(va % PAGE_SIZE == 0);
-    assert!(irqs_enabled(), "shootdown_page requires IRQs enabled");
+    assert!(irqs_enabled(), "shootdown requires IRQs enabled");
+    let me = this_cpu().id as usize;
+    assert!(mask & (1usize << me) != 0, "shootdown mask must include self");
+
     while SD_BUSY
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -200,13 +246,6 @@ fn shootdown_page(va: usize) {
         core::hint::spin_loop();
     }
 
-    let me = this_cpu().id as usize;
-    let mut mask = 0usize;
-    for h in 0..MAX_CPUS {
-        if CPUS[h].online.load(Ordering::Acquire) {
-            mask |= 1usize << h;
-        }
-    }
     let pending = mask.count_ones() as usize;
 
     // Make the caller's PTE update visible before any hart is asked to
@@ -221,6 +260,7 @@ fn shootdown_page(va: usize) {
     let seq = SD_SEQ.load(Ordering::Relaxed);
     SD_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed); // odd: writing
     SD_VA.store(va, Ordering::Relaxed);
+    SD_ASID.store(asid as usize, Ordering::Relaxed);
     SD_MASK.store(mask, Ordering::Relaxed);
     SD_PENDING.store(pending, Ordering::Relaxed);
     let gen = SD_GEN.load(Ordering::Relaxed).wrapping_add(1);
@@ -234,7 +274,6 @@ fn shootdown_page(va: usize) {
     }
 
     // Local flush and self-ack (included in `pending`).
-    flush_page(va);
     handle_shootdown_ipi();
 
     while SD_PENDING.load(Ordering::Acquire) != 0 {
@@ -260,13 +299,14 @@ pub fn handle_shootdown_ipi() {
         }
         let mask = SD_MASK.load(Ordering::Relaxed);
         if (mask >> me) & 1 == 0 {
-            return; // this hart was not online for this request
+            return; // this hart was not targeted by this request
         }
         let va = SD_VA.load(Ordering::Relaxed);
+        let asid = SD_ASID.load(Ordering::Relaxed) as u16;
         if SD_SEQ.load(Ordering::Acquire) != s1 {
             continue; // snapshot torn by a new request
         }
-        flush_page(va);
+        flush_page_asid(va, asid);
         SD_ACKED[me].store(gen, Ordering::Relaxed);
         SD_PENDING.fetch_sub(1, Ordering::Release);
         return;

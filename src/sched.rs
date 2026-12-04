@@ -21,6 +21,7 @@ use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, Unsaf
 use crate::alloc;
 use crate::asm::{first_switch, __switch_to};
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
+use crate::mm::AddressSpace;
 use crate::sbi;
 use crate::sync::Turnstile;
 
@@ -52,6 +53,8 @@ pub struct Task {
     pub id: u32,
     pub name: &'static str,
     pub kstack: *const u8,
+    /// Per-process address space; null for kernel threads and idle.
+    pub mm: *mut AddressSpace,
     pub rq_link: LinkedListLink,
     pub wait_link: LinkedListLink,
     /// Number of times this task blocked on a turnstile.
@@ -109,6 +112,7 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name,
             kstack: core::ptr::null(),
+            mm: core::ptr::null_mut(),
             rq_link: LinkedListLink::new(),
             wait_link: LinkedListLink::new(),
             blocks: AtomicU32::new(0),
@@ -158,11 +162,25 @@ pub fn spawn_on(
     arg: usize,
     prio: u8,
 ) -> *mut Task {
+    spawn_with_mm(cpu, name, entry, arg, prio, core::ptr::null_mut())
+}
+
+/// Spawn a task with an address space.  `mm` is installed before the task is
+/// made visible to the scheduler, so it can never run with the wrong satp.
+pub fn spawn_with_mm(
+    cpu: usize,
+    name: &'static str,
+    entry: extern "C" fn(usize),
+    arg: usize,
+    prio: u8,
+    mm: *mut AddressSpace,
+) -> *mut Task {
     assert!(prio > PRIO_IDLE && prio <= PRIO_MAX, "invalid task priority");
     let t = unsafe { alloc_task_struct(cpu, name, prio) };
     let stack = crate::frames::alloc_stack();
     unsafe {
         (*t).kstack = stack;
+        (*t).mm = mm;
         (*t).sp = init_context(stack as usize + crate::frames::STACK_SIZE, entry, arg);
     }
 
@@ -275,6 +293,13 @@ pub fn schedule() {
         }
     }
 
+    // Switch the address space before the stack.  Kernel mappings are
+    // shared by every AS, so the current kernel stack stays mapped while
+    // satp changes.
+    unsafe {
+        crate::mm::switch_to((*prev).mm, (*next).mm);
+    }
+
     // Here we switch the register state and the stack. On resume, the
     // return value is the task that switched us in (Linux's `last`).
     let last = unsafe { __switch_to(prev, next) };
@@ -287,12 +312,23 @@ pub(crate) unsafe fn finish_task_switch(last: *mut Task) {
         return;
     }
     if (*last).state.load(Ordering::Relaxed) == TASK_DEAD {
-        // The task is off-CPU and will never run again: release its stack.
+        // The task is off-CPU and will never run again: release its address
+        // space and stack.  We are running on `next`'s satp, so freeing the
+        // dead root and user pages is safe.
         (*last).reaped.store(true, Ordering::Relaxed);
+        let mm = (*last).mm;
+        let had_mm = !mm.is_null();
+        if had_mm {
+            (*last).mm = core::ptr::null_mut();
+            crate::mm::AddressSpace::destroy(mm);
+        }
         let kstack = (*last).kstack;
         if !kstack.is_null() {
             crate::frames::free_stack(kstack);
             (*last).kstack = core::ptr::null();
+        }
+        if had_mm {
+            crate::mm::note_reaped();
         }
     }
 }

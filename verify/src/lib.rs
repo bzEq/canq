@@ -242,4 +242,66 @@ mod paging_proofs {
         assert_eq!(got, pa);
         assert!(flags.user() && flags.executable() && !flags.writable());
     }
+
+    /// User mappings are U=1, not global, and obey W^X.
+    #[kani::proof]
+    fn user_flags_are_unprivileged() {
+        let rw = PteFlags::user_rw();
+        let rx = PteFlags::user_rx();
+        let ro = PteFlags::user_ro();
+        assert!(rw.user() && rw.readable() && rw.writable() && !rw.executable());
+        assert!(rx.user() && rx.readable() && rx.executable() && !rx.writable());
+        assert!(ro.user() && ro.readable() && !ro.writable() && !ro.executable());
+        assert!(rw.valid() && rx.valid() && ro.valid());
+        assert_eq!(rw.bits() & PTE_G, 0);
+        assert_eq!(rx.bits() & PTE_G, 0);
+        assert_eq!(ro.bits() & PTE_G, 0);
+    }
+
+    /// Kernel mappings are global (shared by every AS) and supervisor-only.
+    #[kani::proof]
+    fn kernel_flags_are_global_and_supervisor() {
+        let rw = PteFlags::kernel_rw();
+        let rx = PteFlags::kernel_rx();
+        let ro = PteFlags::kernel_ro();
+        assert!(rw.bits() & PTE_G != 0 && rw.bits() & PTE_U == 0);
+        assert!(rx.bits() & PTE_G != 0 && rx.bits() & PTE_U == 0);
+        assert!(ro.bits() & PTE_G != 0 && ro.bits() & PTE_U == 0);
+        assert!(rw.writable() && !rw.executable());
+        assert!(rx.executable() && !rx.writable());
+    }
+
+    /// A user mapping translates with the expected privileges, and W|X is
+    /// rejected for user PTEs just as it is for kernel PTEs.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn user_mapping_translates() {
+        let mut mem = Mock::new();
+        let pt = PageTable::new(&mut mem).unwrap();
+        let va = 0x1_0000_0000; // root entry 4, VPN2=4 (< 8)
+        let pa = 0x2000_0000;
+        pt.map(&mut mem, va, pa, PteFlags::user_rx()).unwrap();
+        let (got, flags) = pt.translate(&mem, va).unwrap();
+        assert_eq!(got, pa);
+        assert!(flags.user() && flags.readable() && flags.executable());
+        assert!(!flags.writable());
+
+        let bad = PteFlags::new(PTE_V | PTE_R | PTE_W | PTE_X | PTE_U);
+        assert_eq!(
+            pt.map(&mut mem, va + PAGE_SIZE, pa + PAGE_SIZE, bad),
+            Err(PagingError::InvalidFlags)
+        );
+    }
+
+    /// The user window (4 GiB .. 5 GiB) and the stack/scratch addresses are
+    /// canonical Sv39 addresses.
+    #[kani::proof]
+    fn user_window_is_canonical() {
+        let base = 0x1_0000_0000usize;
+        let top = 0x1_4000_0000usize;
+        assert!(is_canonical(base));
+        assert!(is_canonical(top - 1));
+        assert!(is_canonical(base + 0x0100_0000 - 1)); // user stack top
+        assert!(is_canonical(base + 0x00a0_0000)); // shootdown scratch
+    }
 }

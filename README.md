@@ -11,12 +11,15 @@ A minimal, runnable SMP RISC-V 64 kernel:
 - **`intrusive-collections` building blocks**: both runqueues and turnstile
   wait queues are `LinkedList<UnsafeRef<Task>>` with the list links embedded
   in each task;
-- **TLA+ model checking with TLC**: the scheduler, the turnstile protocol, and
-  the subtle "woken while still running" race.
+- **TLA+ model checking with TLC**: the scheduler, the turnstile protocol, the
+  subtle "woken while still running" race, the page-table structure, and the
+  per-address-space TLB shootdown protocol.
 
-The current v0 scope: kernel threads only (no user mode or syscalls),
-CPU-pinned tasks, preemptive priority scheduling, four harts on QEMU `virt`,
-polled 16550 UART, and timer + SBI IPI wakeups.
+The current v0.3 scope: kernel threads plus user-mode processes with private
+Sv39 address spaces, an `ecall` ABI, and per-mm TLB shootdown.  Tasks are
+pinned to CPUs; there is no load balancing, demand paging, or file system yet.
+Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
+wakeups.
 
 ## Quick start
 
@@ -31,7 +34,10 @@ Dependencies (already prepared under `tools/` in this workspace):
 - `qemu-system-riscv64` + OpenSBI (locally unpacked in `tools/sysroot`)
 - JDK 21 and `tla2tools.jar` (`tools/jdk`, `tools/tla2tools.jar`)
 
-`scripts/setup-tools.sh` documents how these tools are fetched.
+`build.rs` also builds the embedded user program from `user/` into a separate
+freestanding ELF (target directory `user/target/`), so a normal `cargo build`
+produces both the kernel and the init process.  `scripts/setup-tools.sh`
+documents how the QEMU/JDK/TLA+ tools are fetched.
 
 ## Kernel self-test
 
@@ -42,13 +48,26 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=28083 allocated=4685 reserved=4685
+[frame] self-test ok: free=28072 allocated=4696 reserved=4696
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=28004 allocated=4764 reserved=4685
+[test] frames: free=27993 allocated=4775 reserved=4696
 [paging] TLB shootdown ok: 3 acks
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
+[user] embedded user ELF: 20496 bytes; testing U-mode on CPUs 1 and 2
+[user] hello from U-mode
+[user] syscalls, stack, .bss and usercopy checks passed
+[user] exit code=0
+[user] normal program exited 0 after 11 syscalls
+[user] fault test: writing kernel memory
+[user] fatal trap: scause=0xf sepc=0x1000002e0 stval=0x80000000 (task killed)
+[user] kernel-memory store from U-mode trapped and killed the task
+[user] TLB test: touching scratch page
+[user] fatal trap: scause=0xd sepc=0x100000274 stval=0x100a00000 (task killed)
+[paging] per-mm TLB shootdown ok (ASID 3)
+[user] TLB test faulted only after the shootdown
+[user] all user-mode tests passed; frames free=27992 allocated=4776 reserved=4696
 ALL TESTS PASSED
 ```
 
@@ -67,9 +86,18 @@ The test (4 CPUs):
   `pi-low` runs at 24, completes, and hands the lock to `pi-high` before
   `pi-med` finishes; the test asserts the pre-unlock effective priority is
   24, it drops back to 8 after unlock, and `H_seq < M_seq`;
-- expected `counter = 8*300 + 1000 = 3400`, with at least one block observed.
+- expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
+- three user-mode scenarios, each with its own address space:
+  1. a normal ELF that exercises `write/getpid/yield` syscalls, the user
+     stack, `.data`/`.bss`, bad-pointer rejection, unknown syscalls, and
+     `t0`/`tp` preservation across traps;
+  2. a deliberate store to a kernel address from U-mode, which must be
+     killed by a store page fault;
+  3. a per-mm shootdown test: the user loads a scratch page, the kernel
+     unmaps it and waits for the shootdown ack, and the next user access must
+     fault instead of reusing a stale TLB entry.
 
-Five consecutive release runs passed, including the PI assertions.
+Five consecutive release runs passed, including the PI and user-mode checks.
 
 ## Physical memory
 
@@ -81,9 +109,10 @@ Five consecutive release runs passed, including the PI assertions.
   (text/data/bss, boot stacks, the bump heap and the allocator's own
   bitmaps), then manages the rest. `init()` must run on the boot hart
   before any task is created.
-- Task stacks (8 contiguous frames) now come from the frame allocator;
-  `finish_task_switch()` frees a dead task's stack. Small kernel objects
-  still use the bump allocator in `alloc.rs`.
+- Task stacks (8 contiguous frames) and per-process address spaces come from
+  the frame allocator; `finish_task_switch()` frees a dead task's address
+  space and stack. Small kernel objects still use the bump allocator in
+  `alloc.rs`.
 - `frames::self_test()` runs at boot and checks double free, reserved-frame
   rejection, accounting and contiguous allocation/free.
 - Verified two ways: `specs/FrameAlloc.tla` (TLC) and the Kani proofs in
@@ -99,28 +128,79 @@ Five consecutive release runs passed, including the PI assertions.
 - `src/paging.rs` builds the kernel address space: all of RAM is identity
   mapped, then `.text` is tightened to RX, `.rodata` to read-only, and
   everything else (data/bss, heap, stacks, free RAM) is RW NX. The SiFive
-  test finisher and the UART are mapped as device pages. Huge pages are not
-  used yet.
-- `satp` is set to Sv39/ASID 0 on every hart after the shared root table is
-  built; `sfence.vma` is issued on enable and after map/unmap/protect.
-  Page-table frames come from the bitmap frame allocator.
-- The boot self-test translates known text/data/device ranges, then maps,
-  touches, protects and unmaps a scratch page, and rejects a W|X mapping.
+  test finisher and the UART are mapped as device pages. Kernel mappings
+  carry PTE_G so an ASID-scoped user flush does not evict them. Huge pages
+  are not used yet.
+- `satp` is set to Sv39/ASID 0 on the kernel root on every hart.  The boot
+  self-test translates known text/data/device ranges, then maps, touches,
+  protects and unmaps a scratch page, and rejects a W|X mapping.
 - Runtime unmapping uses a TLB shootdown: update the PTE, `fence`, publish
-  `{gen, va, online mask}` under a seqlock, IPI every online hart, and wait
-  for all acks (the initiator also self-acks) before the frame is freed.
-  The IPI path flushes the page and decrements the pending count. One
-  request is outstanding at a time, and callers must be in task context
-  with IRQs enabled.
-- The runtime self-test maps a page, has CPUs 1..3 load it, unmaps it and
+  `{gen, va, asid, target mask}` under a seqlock, IPI every target hart, and
+  wait for all acks (the initiator also self-acks) before the frame is freed.
+  The IPI path issues `sfence.vma va, asid` and decrements the pending count.
+  Kernel unmaps use ASID 0 and `sfence.vma va, zero`, which also flushes
+  global mappings.  One request is outstanding at a time; callers must be in
+  task context with IRQs enabled.
+- The runtime kernel test maps a page, has CPUs 1..3 load it, unmaps it and
   waits for the three shootdown acks (`[paging] TLB shootdown ok: 3 acks`).
-- Verified by 5 Kani harnesses (PTE round-trip, map/translate/unmap,
-  cross-2 MiB walk, W^X rejection, protect preserving the PA), the abstract
-  `specs/PageTable.tla` model (no alias, W^X, valid flags), and the
-  `specs/TlbShootdown.tla` protocol model (`FreedNotCached` safety and
-  `PendingDrains` liveness).
-- Not yet: per-task/user address spaces, huge pages, ASIDs, per-address-space
-  active masks, concurrent shootdown requests, and freeing page-table frames.
+  The user-mode test additionally exercises the per-mm (non-zero ASID) path.
+- Verified by 9 Kani harnesses (PTE round-trip, map/translate/unmap,
+  cross-2 MiB walk, W^X rejection, protect preserving the PA, user/kernel
+  flag separation, user mapping, and canonical user-window checks), the
+  abstract `specs/PageTable.tla` model (no alias, W^X, valid flags), and the
+  `specs/TlbShootdown.tla` per-mm protocol model (`FreedNotCached`,
+  `CachedImpliesActive`, and `PendingDrains`).
+- Not yet: huge pages, reclaiming kernel page-table frames, ASID reuse, and
+  concurrent shootdown requests.
+
+## User mode and address spaces
+
+- `src/mm.rs` owns `AddressSpace`: a private Sv39 root whose kernel root
+  entries (devices and RAM) are copied from the shared kernel root, with the
+  user window left empty.  User mappings live in root entry 4
+  (4 GiB .. 5 GiB); user PTEs have U=1, kernel PTEs do not, so U-mode cannot
+  touch kernel memory or page tables.  Each address space gets a unique
+  non-zero ASID (0 is the kernel) and tracks an `mm_cpumask` of harts that
+  currently have it loaded.
+- `mm::switch_to()` is called from `schedule()` before `__switch_to`.  On a
+  switch away it executes `sfence.vma zero, asid`, clears the hart's active
+  bit, then loads the next root; on a switch in it sets `satp` and the active
+  bit.  A global `MM_LOCK` serializes activation with the PTE-clear +
+  active-mask snapshot in `AddressSpace::unmap()`, so a hart switching in
+  after an unmap either sees the new PTE or is included in the shootdown
+  mask.  The lock is released before waiting for acks.
+- `src/asm/trap.S` uses `sscratch` for user traps: while U-mode runs it
+  points at a per-hart `TrapState` holding the kernel stack top and kernel
+  `tp`.  Trap entry switches to the kernel stack, restores `tp` before any
+  Rust code, and saves the user `tp`/`sp` in the trap frame; trap return
+  publishes the next kernel stack top and restores the user registers before
+  `sret`.  `tp` and `t0` preservation across syscalls is covered by the user
+  test.
+- `src/user.rs` loads the embedded user ELF: it validates the ELF64 program
+  headers, maps each PT_LOAD segment with W^X user permissions (RX/R/RW),
+  copies file bytes, zeroes BSS, and maps a four-page user stack with an
+  unmapped guard page.  The loader rejects overlapping segments, W+X
+  segments, non-canonical addresses, and entries outside the user window.
+- Syscall ABI: `a7` selects the call, `a0..a5` are arguments, and the result
+  is returned in `a0`.  Implemented calls are `write(ptr, len)`, `exit(code)`,
+  `yield()`, `getpid()`, and the test-only `touched()`.  `write` validates
+  every page with the process page table and copies with `sstatus.SUM=1`;
+  bad pointers return `-EFAULT`, unknown calls return `-ENOSYS`.
+- User faults (page faults, access faults, illegal instructions, breakpoints,
+  misaligned accesses) from SPP=0 kill the task, print the trap frame, and
+  let `finish_task_switch()` destroy the address space and free every user
+  page, page-table frame, root frame, and kernel stack.  Frame accounting
+  returns exactly to the pre-test baseline.
+- The test runs the same embedded ELF in three modes: normal, deliberate
+  kernel-memory write, and per-mm TLB shootdown.  The TLB test makes the user
+  load a scratch page, unmaps it from the kernel with a non-zero ASID, waits
+  for the remote ack, frees the frame, and verifies that the next user access
+  faults rather than using a stale translation.
+- Limitations: one task per address space (no threads/shared mm refcounts),
+  no dynamic `mmap`/`munmap` syscall, a fixed 1 GiB user window, no demand
+  paging or COW, ASIDs are never reused (the allocator panics after 65534
+  address spaces), and user page-table frames are freed on exit but kernel
+  page-table frames are not.
 
 ## Context switching (Linux style)
 
@@ -128,6 +208,7 @@ Five consecutive release runs passed, including the PI assertions.
 |---|---|
 | `__schedule()` | `sched::schedule()` |
 | `context_switch()` | the `__switch_to()` call inside `schedule()` |
+| `switch_mm()` | `mm::switch_to()` (`satp` + `mm_cpumask`) |
 | `switch_to(prev, next, last)` | `asm/switch.S::__switch_to` |
 | `finish_task_switch(prev)` | `sched::finish_task_switch(last)` |
 | `TIF_NEED_RESCHED` | `Cpu::need_resched` |
@@ -138,8 +219,9 @@ Five consecutive release runs passed, including the PI assertions.
 `Task.sp` (offset 0), and restores the target task's frame. The resumed task
 "returns" from its own call site with `a0` holding the task that switched it
 in. This is exactly Linux's `switch_to` return-value trick and avoids extra
-bookkeeping. User registers are not saved here (v0 has no user mode; a trap
-frame will cover them later).
+bookkeeping.  `__switch_to` only switches the kernel context; user registers
+live in the trap frame on the task's kernel stack and are restored by
+`trap_return` / `enter_user`.
 
 Scheduler flow:
 
@@ -148,9 +230,11 @@ Scheduler flow:
    `TASK_BLOCKED` and `TASK_DEAD` tasks are not enqueued;
 3. pop `next` from the head, or use the idle task if the queue is empty;
 4. set `current`, clear `need_resched`, and release the lock;
-5. `__switch_to(prev, next)`;
-6. after resuming, run `finish_task_switch(last)` (currently it only marks
-   DEAD tasks as reaped).
+5. `mm::switch_to(prev->mm, next->mm)` (no-op for kernel threads);
+6. `__switch_to(prev, next)`;
+7. after resuming, run `finish_task_switch(last)`, which destroys a dead
+   task's address space, frees its kernel stack, and then publishes it as
+   reaped.
 
 The timer interrupt sets `need_resched`, and `schedule()` runs before
 returning from the trap, mirroring Linux's preempt-at-IRQ-exit path.
@@ -222,7 +306,7 @@ Key points:
 `specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
 
 ```sh
-make tlc     # scheduler/turnstile safety+liveness, frame allocator
+make tlc     # scheduler/turnstile, frame allocator, page table, per-mm shootdown
 make race    # prove the critical race is reachable (expects a violation)
 make kani    # bounded proofs for the frame allocator and Sv39 (requires Kani)
 ```
@@ -252,16 +336,20 @@ TLC reports `144 distinct states` and `No error has been found`.
 `specs/PageTable.tla` checks the abstract mapping structure under
 map/unmap/protect interleavings (`NoAlias`, `WxorX`, `ValidAll`); TLC
 reports `14800 distinct states` and `No error has been found`.
-`specs/TlbShootdown.tla` checks the shootdown protocol: `FreedNotCached`
-(no CPU holds a translation for a freed page), `MappedNotFreed` and the
-`PendingDrains` liveness property under fairness (6594 total states).
+`specs/TlbShootdown.tla` checks the per-address-space shootdown protocol:
+`FreedNotCached` (no CPU holds a translation for a freed page),
+`CachedImpliesActive` (a cached page always belongs to the mm currently
+loaded on that CPU), `MappedNotFreed`, and the `PendingDrains` liveness
+property under fairness (17096 total states, 2 MMs, 3 pages, 3 CPUs).
 
 `make kani` runs the bounded proofs in `verify/` against the exact kernel
 source: 5 frame-allocator harnesses (reserved frames never allocated,
 unique/aligned allocation, reserved/double-free rejection, invariants under
-arbitrary alloc/free sequences, contiguous allocation) and 5 Sv39 harnesses
+arbitrary alloc/free sequences, contiguous allocation) and 9 Sv39 harnesses
 (PTE round-trip, map/translate/unmap, cross-2 MiB walk, W^X rejection,
-protect preserving the PA) — all 10 pass with 0 failures.
+protect preserving the PA, user/kernel flag separation, user mapping,
+canonical user-window checks, and user W^X rejection) — all 14 pass with 0
+failures.
 
 TLC results: safety and liveness both finish with `468 distinct states` and
 `No error has been found` (the set-based encoding keeps the PI model small).
@@ -277,9 +365,9 @@ PI property is actually exercised.
 Model boundaries: one turnstile, one-hop inheritance in the model (the
 kernel's bounded multi-hop chain walk is not modelled yet), CPU-affine tasks,
 a `MaxTickets` bound to keep the state space finite, set-based run/wait
-queues (FIFO within equal priority is encoded by ticket tie-breaks), and no
-weak-memory or assembly-level modelling (the latter is covered by the QEMU
-tests).
+queues (FIFO within equal priority is encoded by ticket tie-breaks), one
+shootdown request at a time, a bounded `MaxOps`, and no weak-memory or
+assembly-level modelling (the latter is covered by the QEMU tests).
 
 ## Layout
 
@@ -289,22 +377,25 @@ src/
   asm/trap.S      full trap frame save/restore
   asm/switch.S    __switch_to and first_switch
   cpu.rs          per-hart state (tp register), IRQ primitives
-  sched.rs        Task, runqueue, schedule, switch, exit
+  sched.rs        Task, runqueue, schedule, switch, exit, mm switch
   sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
-  trap.rs         timer / SSIP (IPI) / exceptions
+  trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
   sbi.rs          TIME / IPI / HSM
   alloc.rs        bump allocator (small kernel objects)
   frame_alloc.rs  bitmap physical frame allocator (arch independent)
   frames.rs       RAM layout, reservations, task stacks
   paging_core.rs  Sv39 PTE/walk/map/unmap/protect (arch independent)
-  paging.rs       kernel address space, W^X, satp, TLB flush
+  paging.rs       kernel address space, W^X, satp, TLB shootdown
+  mm.rs           per-process AddressSpace, ASIDs, switch/destroy
+  user.rs         ELF loader, syscalls, user-mode self-tests
   console.rs      16550 UART
   main.rs         boot flow and self-tests
+user/             freestanding init program (built by build.rs)
 verify/           Kani proofs for src/frame_alloc.rs and paging_core.rs
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
   PageTable.tla   TLA+ model of the abstract Sv39 mapping
-  TlbShootdown.tla TLA+ model of the shootdown protocol
+  TlbShootdown.tla TLA+ model of the per-mm shootdown protocol
   Canq.tla        TLA+ model of the scheduler + turnstile
   Canq.cfg        safety checks
   CanqLive.cfg    liveness checks
@@ -313,17 +404,26 @@ specs/
 
 ## Limitations and next steps
 
-- Kernel threads only; next: user mode, user context in the trap frame,
-  system calls.
+- User processes are single-threaded: one task owns one address space.  There
+  are no threads, `clone`, shared-mm refcounts, or `fork`; next: a process
+  abstraction with reference-counted address spaces and a wait/exit ABI.
+- The user ABI is deliberately tiny (`write`, `exit`, `yield`, `getpid`).
+  There is no `mmap`/`munmap`, no `read`, no demand paging, no COW, and no
+  signal delivery; the user image and stack are fully resident.
+- The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the
+  kernel remains identity-mapped in the low half.  A higher-half kernel or
+  a larger user VA layout is future work.
+- ASIDs are allocated monotonically and never reused; 65535 address spaces
+  exhaust the allocator.  Page-table frames for user processes are freed on
+  exit, but kernel page-table frames are not.
 - Tasks are pinned to CPUs with no load balancing or migration; next: work
   stealing or push/pull balancing.
-- Task stacks are freed on task exit, but kernel objects are still bump
-  allocated and never freed; a slab/free-list allocator is future work.
-- Sv39 is kernel-only with a single identity-mapped address space: no
-  per-task page tables, user-mode mappings, huge pages or ASIDs yet.
-  TLB shootdown covers this single address space with one outstanding
-  request; per-address-space masks and concurrent requests are future
-  work, and page-table frames are never freed.
+- Task stacks and user pages are freed on task exit, but kernel objects are
+  still bump allocated and never freed; a slab/free-list allocator is future
+  work.
+- TLB shootdown handles one request at a time and waits for every ack; there
+  is no batching, timeout, or concurrent request queue.  Per-mm active masks
+  and ASIDs are implemented, but ASID reuse and lazy TLB are not.
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
 - Only a polled UART; next: PLIC external interrupts and block devices.

@@ -1,11 +1,15 @@
 use core::arch::asm;
 use core::sync::atomic::Ordering;
 
-use crate::cpu::this_cpu;
+use crate::cpu::{this_cpu, MAX_CPUS};
 use crate::sbi;
 
 /// 10 MHz timebase on QEMU virt -> 100_000 ticks = 10 ms.
 pub const TICK_INTERVAL: u64 = 100_000;
+
+pub const SSTATUS_SPIE: usize = 1 << 5;
+pub const SSTATUS_SPP: usize = 1 << 8;
+pub const SSTATUS_SUM: usize = 1 << 18;
 
 #[repr(C)]
 pub struct TrapFrame {
@@ -22,8 +26,38 @@ const _: () = assert!(core::mem::offset_of!(TrapFrame, sstatus) == 264);
 const _: () = assert!(core::mem::offset_of!(TrapFrame, scause) == 272);
 const _: () = assert!(core::mem::offset_of!(TrapFrame, stval) == 280);
 
+/// Per-hart trap-entry state, pointed to by sscratch while user code runs.
+/// The layout and 32-byte size are hard-coded in asm/trap.S.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TrapState {
+    pub ksp: usize,
+    pub ktp: usize,
+    pub tmp: usize,
+    pub user_sp: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<TrapState>() == 32);
+const _: () =
+    assert!(core::mem::offset_of!(TrapState, ksp) == 0 && core::mem::offset_of!(TrapState, ktp) == 8);
+const _: () = assert!(
+    core::mem::offset_of!(TrapState, tmp) == 16 && core::mem::offset_of!(TrapState, user_sp) == 24
+);
+
+#[no_mangle]
+pub static mut TRAP_STATE: [TrapState; MAX_CPUS] = [
+    TrapState {
+        ksp: 0,
+        ktp: 0,
+        tmp: 0,
+        user_sp: 0,
+    };
+    MAX_CPUS
+];
+
 extern "C" {
     fn trap_entry();
+    pub(crate) fn enter_user(frame: *mut TrapFrame) -> !;
 }
 
 pub fn rdtime() -> u64 {
@@ -39,6 +73,9 @@ pub fn init_trap_vector() {
             in(reg) trap_entry as usize,
             options(nomem, nostack)
         );
+        // sscratch is zero in S-mode; while user code runs it points at
+        // this hart's TrapState.  OpenSBI may leave it non-zero.
+        asm!("csrw sscratch, zero", options(nomem, nostack));
     }
 }
 
@@ -77,10 +114,28 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
             other => panic!("unexpected interrupt: cause={other:#x}"),
         }
     } else {
-        panic!(
-            "unexpected exception: scause={:#x} sepc={:#x} stval={:#x}",
-            scause, frame.sepc, frame.stval
-        );
+        let cause = scause & 0xff;
+        let from_user = frame.sstatus & SSTATUS_SPP == 0;
+        if from_user {
+            match cause {
+                // Environment call from U-mode.
+                8 => crate::user::handle_ecall(frame),
+                // Instruction/load/store faults, illegal instruction,
+                // misaligned fetch/load, breakpoint: user tasks are killed.
+                0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 12 | 13 | 15 => {
+                    crate::user::handle_user_fault(frame)
+                }
+                _ => panic!(
+                    "unexpected user exception: scause={:#x} sepc={:#x} stval={:#x}",
+                    scause, frame.sepc, frame.stval
+                ),
+            }
+        } else {
+            panic!(
+                "unexpected kernel exception: scause={:#x} sepc={:#x} stval={:#x}",
+                scause, frame.sepc, frame.stval
+            );
+        }
     }
 
     // Linux-style: preempt at trap exit if needed. schedule() switches

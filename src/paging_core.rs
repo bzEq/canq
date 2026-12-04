@@ -55,16 +55,18 @@ impl PteFlags {
         self.0 & PTE_U != 0
     }
 
+    /// Kernel mappings are global: they are shared by every address space
+    /// and survive an ASID-scoped `sfence.vma`.
     pub const fn kernel_rw() -> Self {
-        Self(PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+        Self(PTE_V | PTE_R | PTE_W | PTE_G | PTE_A | PTE_D)
     }
 
     pub const fn kernel_rx() -> Self {
-        Self(PTE_V | PTE_R | PTE_X | PTE_A | PTE_D)
+        Self(PTE_V | PTE_R | PTE_X | PTE_G | PTE_A | PTE_D)
     }
 
     pub const fn kernel_ro() -> Self {
-        Self(PTE_V | PTE_R | PTE_A | PTE_D)
+        Self(PTE_V | PTE_R | PTE_G | PTE_A | PTE_D)
     }
 
     pub const fn user_rw() -> Self {

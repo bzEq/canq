@@ -1,30 +1,73 @@
-/* Trap entry.
- *
- * Frame layout (must match TrapFrame in trap.rs):
- *   regs[0..32]  at 0..255    (x0 unused, x2 = interrupted sp)
- *   sepc         at 256
- *   sstatus      at 264
- *   scause       at 272
- *   stval        at 280
- * Total 288 bytes, 16-byte aligned.
- */
+# Trap entry and return.
+#
+# Frame layout (must match TrapFrame in trap.rs):
+#   regs[0..32]  at 0..255    (x0 unused, x2 = interrupted sp, x4 = tp)
+#   sepc         at 256
+#   sstatus      at 264
+#   scause       at 272
+#   stval        at 280
+# Total 288 bytes, 16-byte aligned.
+#
+# While user code runs, sscratch points at the per-hart TrapState:
+#   +0  ksp       kernel stack top for the next U-mode trap
+#   +8  ktp       kernel tp (address of CPUS[id])
+#   +16 tmp       scratch used to preserve x5 during U trap entry
+#   +24 user_sp   user stack pointer during U trap entry
+# In S-mode sscratch is zero, so a trap entry can tell the two cases apart.
+# The kernel's tp is restored before any Rust code runs; user tp is saved in
+# the trap frame and restored for the return to U-mode.
 
 .equ TF_SIZE,   288
 .equ TF_SEPC,   256
 .equ TF_SSTATUS,264
 .equ TF_SCAUSE, 272
 .equ TF_STVAL,  280
+.equ SSTATUS_SPP, 0x100
+
+.equ TS_KSP,    0
+.equ TS_KTP,    8
+.equ TS_TMP,    16
+.equ TS_USP,    24
 
 .section .text
 .align 4
 .global trap_entry
 trap_entry:
+    csrrw sp, sscratch, sp
+    bnez sp, .Lfrom_user
+
+    # From S-mode: sscratch was zero; take back the interrupted sp.
+    csrrw sp, sscratch, sp
+    j .Lhave_stack
+
+.Lfrom_user:
+    # sp = &TrapState, sscratch = user sp.  Preserve x5 in TrapState while
+    # using it as a scratch register, save the user sp, then switch to the
+    # task's kernel stack.
+    sd t0, TS_TMP(sp)
+    csrr t0, sscratch          # user sp
+    sd t0, TS_USP(sp)
+    csrw sscratch, sp          # keep &TrapState for the save path
+    ld sp, TS_KSP(sp)
+
+.Lhave_stack:
     addi sp, sp, -TF_SIZE
 
     sd x1,   8(sp)
     sd x3,  24(sp)
-    sd x4,  32(sp)
+    sd x4,  32(sp)             # user tp (or kernel tp for an S trap)
+
+    # x5 was either preserved in TrapState (U trap) or is still live
+    # (S trap).  ra is already saved and is used as scratch.
+    csrr ra, sscratch
+    bnez ra, .Lrestore_x5
     sd x5,  40(sp)
+    j .Lx5_saved
+.Lrestore_x5:
+    ld ra, TS_TMP(ra)
+    sd ra,  40(sp)
+.Lx5_saved:
+
     sd x6,  48(sp)
     sd x7,  56(sp)
     sd x8,  64(sp)
@@ -52,9 +95,25 @@ trap_entry:
     sd x30,240(sp)
     sd x31,248(sp)
 
-    addi t0, sp, TF_SIZE
-    sd t0, 16(sp)              /* interrupted sp */
+    csrr t0, sstatus
+    andi t0, t0, SSTATUS_SPP
+    bnez t0, .Lsave_kernel_sp
 
+    # U-mode trap: x2 comes from TrapState.user_sp, and tp must be switched
+    # back to the kernel value.  t0/t1 are already saved above.
+    csrr t0, sscratch          # &TrapState
+    ld t1, TS_USP(t0)
+    sd t1, 16(sp)
+    ld t1, TS_KTP(t0)
+    mv tp, t1
+    csrw sscratch, zero
+    j .Lsave_csrs
+
+.Lsave_kernel_sp:
+    addi t0, sp, TF_SIZE
+    sd t0, 16(sp)
+
+.Lsave_csrs:
     csrr t0, sepc
     sd t0, TF_SEPC(sp)
     csrr t0, sstatus
@@ -66,12 +125,39 @@ trap_entry:
 
     mv a0, sp
     call trap_handler
+    mv a0, sp
+    j trap_return
 
+# a0 = *TrapFrame.  Used both by trap_entry and by the first U-mode entry.
+.global trap_return
+.global enter_user
+trap_return:
+enter_user:
+    mv sp, a0
     ld t0, TF_SEPC(sp)
     csrw sepc, t0
     ld t0, TF_SSTATUS(sp)
     csrw sstatus, t0
 
+    andi t1, t0, SSTATUS_SPP
+    bnez t1, .Lret_kernel
+
+    # Returning to U-mode: publish this task's kernel stack top and kernel
+    # tp for the next trap.  t0/t1/t2 will be restored from the frame.
+    lw t0, 0(tp)               # Cpu.id
+    la t1, TRAP_STATE
+    slli t0, t0, 5             # sizeof(TrapState) == 32
+    add t1, t1, t0
+    addi t0, sp, TF_SIZE
+    sd t0, TS_KSP(t1)
+    sd tp, TS_KTP(t1)
+    csrw sscratch, t1
+    j .Lrestore
+
+.Lret_kernel:
+    csrw sscratch, zero
+
+.Lrestore:
     ld x1,   8(sp)
     ld x3,  24(sp)
     ld x4,  32(sp)
@@ -102,6 +188,5 @@ trap_entry:
     ld x29,232(sp)
     ld x30,240(sp)
     ld x31,248(sp)
-
-    addi sp, sp, TF_SIZE
+    ld sp, 16(sp)
     sret

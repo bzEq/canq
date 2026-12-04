@@ -5,9 +5,9 @@
 //! Solaris turnstiles (FIFO/priority wait queue + direct ownership handoff
 //! + priority inheritance).
 //!
-//! v0 scope: kernel threads only, pinned per CPU, preemptive priority
-//! scheduling, per-CPU runqueues, turnstile mutex, timer + IPI wakeups.
-//! No user mode, no VM, no load balancing yet.
+//! v0.3 scope: kernel threads plus per-process Sv39 address spaces, U-mode,
+//! a minimal ecall ABI, and per-mm TLB shootdown.  Tasks are still pinned per
+//! CPU; there is no load balancing or file system yet.
 
 #![no_std]
 #![no_main]
@@ -18,6 +18,7 @@ mod console;
 mod cpu;
 mod frame_alloc;
 mod frames;
+mod mm;
 mod paging;
 mod paging_core;
 mod panic;
@@ -25,6 +26,7 @@ mod sbi;
 mod sched;
 mod sync;
 mod trap;
+mod user;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
@@ -268,6 +270,9 @@ extern "C" fn test_main(_arg: usize) {
     crate::println!(
         "[test] PI: eprio_before={pi_eprio} (want {PRIO_HIGH}), eprio_after={pi_eprio_after} (want {PRIO_LOW}), H_seq={h_seq}, M_seq={m_seq}"
     );
+
+    // ---- user mode, address spaces, syscalls, per-mm shootdown ----
+    user::run_tests();
 
     if value == EXPECTED && blocked > 0 && pi_ok {
         crate::println!("ALL TESTS PASSED");
