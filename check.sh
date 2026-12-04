@@ -26,6 +26,10 @@ echo "== TLC: Sv39 page-table structure =="
 "$java" "${common[@]}" -config specs/PageTable.cfg specs/PageTable.tla
 
 echo
+echo "== TLC: TLB shootdown =="
+"$java" "${common[@]}" -config specs/TlbShootdown.cfg specs/TlbShootdown.tla
+
+echo
 echo "== TLC: race witness (must be reachable) =="
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT

@@ -29,6 +29,7 @@ mod trap;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use cpu::MAX_CPUS;
+use paging_core::{pte_pa, PteFlags};
 use sched::{
     spawn_on, task_exit, yield_now, PRIO_HIGH, PRIO_LOW, PRIO_MED,
 };
@@ -69,6 +70,12 @@ static PI_L_EPRIO_AFTER: AtomicU8 = AtomicU8::new(0);
 static PI_ORDER: AtomicU32 = AtomicU32::new(0);
 static PI_H_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI_M_SEQ: AtomicU32 = AtomicU32::new(0);
+
+// TLB shootdown test state.
+const SHOOT_VA: usize = 0x5000_0000;
+static SHOOT_GO: AtomicBool = AtomicBool::new(false);
+static SHOOT_DONE: AtomicBool = AtomicBool::new(false);
+static TOUCH_MASK: AtomicUsize = AtomicUsize::new(0);
 
 #[no_mangle]
 pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
@@ -217,6 +224,31 @@ extern "C" fn test_main(_arg: usize) {
         "[test] frames: free={free_frames} allocated={allocated_frames} reserved={reserved_frames}"
     );
 
+    // ---- TLB shootdown scenario (all online harts) ----
+    let frame = frames::alloc_frame().expect("shootdown: frame");
+    paging::map_page(SHOOT_VA, frame.address(), PteFlags::kernel_rw())
+        .expect("shootdown: map");
+    paging::flush_tlb();
+
+    TOUCH_MASK.store(0, Ordering::Relaxed);
+    SHOOT_DONE.store(false, Ordering::Relaxed);
+    SHOOT_GO.store(false, Ordering::Relaxed);
+    for h in 1..MAX_CPUS {
+        spawn_on(h, "tlb-touch", touch_task, h, PRIO_HIGH);
+    }
+    SHOOT_GO.store(true, Ordering::Release);
+
+    let expected = ((1usize << MAX_CPUS) - 1) & !1usize;
+    while TOUCH_MASK.load(Ordering::Acquire) != expected {
+        yield_now();
+    }
+
+    let old = paging::unmap_page(SHOOT_VA).expect("shootdown: unmap");
+    assert_eq!(pte_pa(old), frame.address());
+    frames::free_frame(frame).expect("shootdown: free frame");
+    SHOOT_DONE.store(true, Ordering::Release);
+    crate::println!("[paging] TLB shootdown ok: {} acks", MAX_CPUS - 1);
+
     // ---- priority-inversion scenario (all tasks pinned to CPU 0) ----
     //
     // L (low) holds PI_MUTEX. H (high) blocks on it, donating its
@@ -309,6 +341,21 @@ extern "C" fn pi_high(_arg: usize) {
         PI_H_SEQ.store(seq, Ordering::Relaxed);
     }
     PI_H_DONE.store(true, Ordering::Release);
+    task_exit();
+}
+
+/// Touch a mapping on a remote CPU, then wait for the shootdown test.
+extern "C" fn touch_task(arg: usize) {
+    while !SHOOT_GO.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    unsafe {
+        core::ptr::read_volatile(SHOOT_VA as *const u64);
+    }
+    TOUCH_MASK.fetch_or(1usize << arg, Ordering::Release);
+    while !SHOOT_DONE.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
     task_exit();
 }
 

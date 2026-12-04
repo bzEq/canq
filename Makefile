@@ -15,6 +15,7 @@ tlc:
 	$(TLC) -config specs/CanqLive.cfg specs/Canq.tla
 	$(TLC) -config specs/FrameAlloc.cfg specs/FrameAlloc.tla
 	$(TLC) -config specs/PageTable.cfg specs/PageTable.tla
+	$(TLC) -config specs/TlbShootdown.cfg specs/TlbShootdown.tla
 
 kani:
 	cd verify && cargo kani

@@ -47,6 +47,7 @@ canq: hart 1 start -> 0
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
 [test] frames: free=28004 allocated=4764 reserved=4685
+[paging] TLB shootdown ok: 3 acks
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
 ALL TESTS PASSED
 ```
@@ -105,11 +106,21 @@ Five consecutive release runs passed, including the PI assertions.
   Page-table frames come from the bitmap frame allocator.
 - The boot self-test translates known text/data/device ranges, then maps,
   touches, protects and unmaps a scratch page, and rejects a W|X mapping.
+- Runtime unmapping uses a TLB shootdown: update the PTE, `fence`, publish
+  `{gen, va, online mask}` under a seqlock, IPI every online hart, and wait
+  for all acks (the initiator also self-acks) before the frame is freed.
+  The IPI path flushes the page and decrements the pending count. One
+  request is outstanding at a time, and callers must be in task context
+  with IRQs enabled.
+- The runtime self-test maps a page, has CPUs 1..3 load it, unmaps it and
+  waits for the three shootdown acks (`[paging] TLB shootdown ok: 3 acks`).
 - Verified by 5 Kani harnesses (PTE round-trip, map/translate/unmap,
-  cross-2 MiB walk, W^X rejection, protect preserving the PA) and the
-  abstract `specs/PageTable.tla` model (no alias, W^X, valid flags).
-- Not yet: per-task/user address spaces, huge pages, ASIDs, TLB shootdown,
-  and freeing page-table frames.
+  cross-2 MiB walk, W^X rejection, protect preserving the PA), the abstract
+  `specs/PageTable.tla` model (no alias, W^X, valid flags), and the
+  `specs/TlbShootdown.tla` protocol model (`FreedNotCached` safety and
+  `PendingDrains` liveness).
+- Not yet: per-task/user address spaces, huge pages, ASIDs, per-address-space
+  active masks, concurrent shootdown requests, and freeing page-table frames.
 
 ## Context switching (Linux style)
 
@@ -241,6 +252,9 @@ TLC reports `144 distinct states` and `No error has been found`.
 `specs/PageTable.tla` checks the abstract mapping structure under
 map/unmap/protect interleavings (`NoAlias`, `WxorX`, `ValidAll`); TLC
 reports `14800 distinct states` and `No error has been found`.
+`specs/TlbShootdown.tla` checks the shootdown protocol: `FreedNotCached`
+(no CPU holds a translation for a freed page), `MappedNotFreed` and the
+`PendingDrains` liveness property under fairness (6594 total states).
 
 `make kani` runs the bounded proofs in `verify/` against the exact kernel
 source: 5 frame-allocator harnesses (reserved frames never allocated,
@@ -290,6 +304,7 @@ verify/           Kani proofs for src/frame_alloc.rs and paging_core.rs
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
   PageTable.tla   TLA+ model of the abstract Sv39 mapping
+  TlbShootdown.tla TLA+ model of the shootdown protocol
   Canq.tla        TLA+ model of the scheduler + turnstile
   Canq.cfg        safety checks
   CanqLive.cfg    liveness checks
@@ -305,8 +320,10 @@ specs/
 - Task stacks are freed on task exit, but kernel objects are still bump
   allocated and never freed; a slab/free-list allocator is future work.
 - Sv39 is kernel-only with a single identity-mapped address space: no
-  per-task page tables, user-mode mappings, huge pages, ASIDs or TLB
-  shootdown yet; page-table frames are never freed.
+  per-task page tables, user-mode mappings, huge pages or ASIDs yet.
+  TLB shootdown covers this single address space with one outstanding
+  request; per-address-space masks and concurrent requests are future
+  work, and page-table frames are never freed.
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
 - Only a polled UART; next: PLIC external interrupts and block devices.

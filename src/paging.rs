@@ -3,9 +3,11 @@
 
 use core::arch::asm;
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::cpu::{irq_restore, irq_save, irqs_enabled, this_cpu, CPUS, MAX_CPUS};
 use crate::frames;
+use crate::sbi;
 use crate::paging_core::{
     is_canonical, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE, PTE_R,
     PTE_V, PTE_W, PTE_X,
@@ -24,6 +26,22 @@ extern "C" {
 }
 
 static ROOT: AtomicUsize = AtomicUsize::new(0);
+
+// TLB shootdown state.  One request at a time (SD_BUSY); the request is
+// published with a seqlock (SD_SEQ odd while being written) so an IPI
+// handler never observes a torn {gen, mask, va} snapshot.
+static SD_BUSY: AtomicBool = AtomicBool::new(false);
+static SD_SEQ: AtomicU64 = AtomicU64::new(0);
+static SD_GEN: AtomicU64 = AtomicU64::new(0);
+static SD_VA: AtomicUsize = AtomicUsize::new(0);
+static SD_MASK: AtomicUsize = AtomicUsize::new(0);
+static SD_PENDING: AtomicUsize = AtomicUsize::new(0);
+static SD_ACKED: [AtomicU64; MAX_CPUS] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 struct KernelMem;
 
@@ -142,6 +160,116 @@ pub fn enable() {
 pub fn flush_tlb() {
     unsafe {
         asm!("sfence.vma", options(nostack));
+    }
+}
+
+fn flush_page(va: usize) {
+    unsafe {
+        asm!("sfence.vma {}, zero", in(reg) va, options(nostack));
+    }
+}
+
+pub fn map_page(va: usize, pa: usize, flags: PteFlags) -> Result<(), PagingError> {
+    let root = ROOT.load(Ordering::Acquire);
+    let pt = PageTable::from_root(root);
+    let mut mem = KernelMem;
+    pt.map(&mut mem, va, pa, flags)
+}
+
+/// Unmap a page and synchronize TLB state across all online harts.  The
+/// caller must have IRQs enabled (task context) and must not free the
+/// underlying frame until this returns.
+pub fn unmap_page(va: usize) -> Result<u64, PagingError> {
+    let root = ROOT.load(Ordering::Acquire);
+    let pt = PageTable::from_root(root);
+    let mut mem = KernelMem;
+    let old = pt.unmap(&mut mem, va)?;
+    shootdown_page(va);
+    Ok(old)
+}
+
+/// Ask every online hart (including this one) to invalidate `va`, and
+/// wait for all acknowledgements.
+fn shootdown_page(va: usize) {
+    assert!(va % PAGE_SIZE == 0);
+    assert!(irqs_enabled(), "shootdown_page requires IRQs enabled");
+    while SD_BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+
+    let me = this_cpu().id as usize;
+    let mut mask = 0usize;
+    for h in 0..MAX_CPUS {
+        if CPUS[h].online.load(Ordering::Acquire) {
+            mask |= 1usize << h;
+        }
+    }
+    let pending = mask.count_ones() as usize;
+
+    // Make the caller's PTE update visible before any hart is asked to
+    // flush (the target may rewalk the table immediately afterwards).
+    unsafe {
+        asm!("fence rw, rw", options(nostack));
+    }
+
+    // Publish the request atomically with respect to local preemption;
+    // remote handlers are still protected by the seqlock.
+    let flags = irq_save();
+    let seq = SD_SEQ.load(Ordering::Relaxed);
+    SD_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed); // odd: writing
+    SD_VA.store(va, Ordering::Relaxed);
+    SD_MASK.store(mask, Ordering::Relaxed);
+    SD_PENDING.store(pending, Ordering::Relaxed);
+    let gen = SD_GEN.load(Ordering::Relaxed).wrapping_add(1);
+    SD_GEN.store(gen, Ordering::Release);
+    SD_SEQ.store(seq.wrapping_add(2), Ordering::Release); // even: published
+    irq_restore(flags);
+
+    let ipi_mask = mask & !(1usize << me);
+    if ipi_mask != 0 {
+        sbi::send_ipi(ipi_mask);
+    }
+
+    // Local flush and self-ack (included in `pending`).
+    flush_page(va);
+    handle_shootdown_ipi();
+
+    while SD_PENDING.load(Ordering::Acquire) != 0 {
+        core::hint::spin_loop();
+    }
+    SD_BUSY.store(false, Ordering::Release);
+}
+
+/// Called from the supervisor-software-interrupt (IPI) trap path.
+pub fn handle_shootdown_ipi() {
+    let me = this_cpu().id as usize;
+    loop {
+        let s1 = SD_SEQ.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            continue; // writer in progress
+        }
+        let gen = SD_GEN.load(Ordering::Acquire);
+        if gen == 0 {
+            return;
+        }
+        if SD_ACKED[me].load(Ordering::Relaxed) == gen {
+            return;
+        }
+        let mask = SD_MASK.load(Ordering::Relaxed);
+        if (mask >> me) & 1 == 0 {
+            return; // this hart was not online for this request
+        }
+        let va = SD_VA.load(Ordering::Relaxed);
+        if SD_SEQ.load(Ordering::Acquire) != s1 {
+            continue; // snapshot torn by a new request
+        }
+        flush_page(va);
+        SD_ACKED[me].store(gen, Ordering::Relaxed);
+        SD_PENDING.fetch_sub(1, Ordering::Release);
+        return;
     }
 }
 

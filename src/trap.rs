@@ -65,6 +65,7 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
             // Supervisor software interrupt: IPI (wakeup/preempt).
             1 => unsafe {
                 asm!("csrci sip, 2", options(nomem, nostack));
+                crate::paging::handle_shootdown_ipi();
                 this_cpu().need_resched.store(true, Ordering::Relaxed);
             },
             // Supervisor timer interrupt.
