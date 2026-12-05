@@ -1,0 +1,323 @@
+//! Minimal pseudo-terminal pairs used by terminal emulators.
+//!
+//! The pool is sized for terminal-emulator clients: bytes written to one
+//! side are queued for the other side, and termios/window-size state is
+//! shared per pair.  There is no line discipline beyond byte queues.
+
+use crate::sync::IrqSpinLock;
+use crate::tty::{self, Termios};
+
+pub const MAX_PTYS: usize = 4;
+const BUF_SIZE: usize = 4096;
+const EAGAIN: isize = -11;
+const EIO: isize = -5;
+const ENOENT: isize = -2;
+const EMFILE: isize = -24;
+
+#[derive(Clone, Copy)]
+struct Ring {
+    data: [u8; BUF_SIZE],
+    head: usize,
+    len: usize,
+}
+
+const EMPTY_RING: Ring = Ring {
+    data: [0; BUF_SIZE],
+    head: 0,
+    len: 0,
+};
+
+impl Ring {
+    fn ready(&self) -> bool {
+        self.len != 0
+    }
+
+    fn free(&self) -> usize {
+        BUF_SIZE - self.len
+    }
+
+    fn write(&mut self, src: &[u8]) -> usize {
+        let n = core::cmp::min(src.len(), self.free());
+        let mut done = 0;
+        while done < n {
+            let tail = (self.head + self.len) % BUF_SIZE;
+            self.data[tail] = src[done];
+            self.len += 1;
+            done += 1;
+        }
+        n
+    }
+
+    fn read(&mut self, dst: &mut [u8]) -> usize {
+        let n = core::cmp::min(dst.len(), self.len);
+        let mut done = 0;
+        while done < n {
+            dst[done] = self.data[self.head];
+            self.head = (self.head + 1) % BUF_SIZE;
+            self.len -= 1;
+            done += 1;
+        }
+        n
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pty {
+    used: bool,
+    master_refs: usize,
+    slave_refs: usize,
+    to_slave: Ring,
+    to_master: Ring,
+    termios: Termios,
+    rows: u16,
+    cols: u16,
+    xpix: u16,
+    ypix: u16,
+    fg_pgrp: u32,
+}
+
+const EMPTY_PTY: Pty = Pty {
+    used: false,
+    master_refs: 0,
+    slave_refs: 0,
+    to_slave: EMPTY_RING,
+    to_master: EMPTY_RING,
+    termios: tty::DEFAULT,
+    rows: 24,
+    cols: 80,
+    xpix: 0,
+    ypix: 0,
+    fg_pgrp: 0,
+};
+
+static PTYS: IrqSpinLock<[Pty; MAX_PTYS]> = IrqSpinLock::new([EMPTY_PTY; MAX_PTYS]);
+
+fn with(index: usize, f: impl FnOnce(&mut Pty) -> Result<usize, isize>) -> Result<usize, isize> {
+    let mut table = PTYS.lock();
+    let pty = table.get_mut(index).ok_or(EIO)?;
+    if !pty.used {
+        return Err(EIO);
+    }
+    f(pty)
+}
+
+pub fn create_master() -> Result<usize, isize> {
+    let mut table = PTYS.lock();
+    let mut i = 0;
+    while i < MAX_PTYS {
+        if !table[i].used {
+            table[i] = EMPTY_PTY;
+            table[i].used = true;
+            table[i].master_refs = 1;
+            return Ok(i);
+        }
+        i += 1;
+    }
+    Err(EMFILE)
+}
+
+pub fn open_slave(index: usize) -> Result<(), isize> {
+    let mut table = PTYS.lock();
+    let pty = table.get_mut(index).ok_or(ENOENT)?;
+    if !pty.used || pty.master_refs == 0 {
+        return Err(ENOENT);
+    }
+    pty.slave_refs += 1;
+    let task = crate::sched::current_task();
+    if !task.is_null() {
+        pty.fg_pgrp = unsafe { (*task).pgid.load(core::sync::atomic::Ordering::Acquire) };
+    }
+    Ok(())
+}
+
+pub fn retain_master(index: usize) {
+    let mut table = PTYS.lock();
+    if let Some(pty) = table.get_mut(index) {
+        if pty.used {
+            pty.master_refs += 1;
+        }
+    }
+}
+
+pub fn retain_slave(index: usize) {
+    let mut table = PTYS.lock();
+    if let Some(pty) = table.get_mut(index) {
+        if pty.used {
+            pty.slave_refs += 1;
+        }
+    }
+}
+
+pub fn close_master(index: usize) {
+    let mut table = PTYS.lock();
+    if let Some(pty) = table.get_mut(index) {
+        pty.master_refs = pty.master_refs.saturating_sub(1);
+        if pty.master_refs == 0 && pty.slave_refs == 0 {
+            *pty = EMPTY_PTY;
+        }
+    }
+}
+
+pub fn close_slave(index: usize) {
+    let mut table = PTYS.lock();
+    if let Some(pty) = table.get_mut(index) {
+        pty.slave_refs = pty.slave_refs.saturating_sub(1);
+        if pty.master_refs == 0 && pty.slave_refs == 0 {
+            *pty = EMPTY_PTY;
+        }
+    }
+}
+
+pub fn exists(index: usize) -> bool {
+    let table = PTYS.lock();
+    table.get(index).is_some_and(|pty| pty.used)
+}
+
+pub fn read_master(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
+    with(index, |pty| {
+        if pty.to_master.ready() {
+            return Ok(pty.to_master.read(dst));
+        }
+        if pty.slave_refs == 0 {
+            return Ok(0);
+        }
+        Err(EAGAIN)
+    })
+}
+
+pub fn read_slave(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
+    with(index, |pty| {
+        if pty.to_slave.ready() {
+            return Ok(pty.to_slave.read(dst));
+        }
+        if pty.master_refs == 0 {
+            return Ok(0);
+        }
+        Err(EAGAIN)
+    })
+}
+
+pub fn write_master(index: usize, src: &[u8]) -> Result<usize, isize> {
+    with(index, |pty| {
+        if pty.slave_refs == 0 {
+            return Err(EIO);
+        }
+        let n = pty.to_slave.write(src);
+        if n == 0 {
+            Err(EAGAIN)
+        } else {
+            Ok(n)
+        }
+    })
+}
+
+pub fn write_slave(index: usize, src: &[u8]) -> Result<usize, isize> {
+    with(index, |pty| {
+        if pty.master_refs == 0 {
+            return Err(EIO);
+        }
+        let n = pty.to_master.write(src);
+        if n == 0 {
+            Err(EAGAIN)
+        } else {
+            Ok(n)
+        }
+    })
+}
+
+pub fn poll_master(index: usize, events: u16) -> u16 {
+    const POLLIN: u16 = 0x1;
+    const POLLOUT: u16 = 0x4;
+    const POLLERR: u16 = 0x8;
+    const POLLHUP: u16 = 0x10;
+    let table = PTYS.lock();
+    let Some(pty) = table.get(index) else {
+        return POLLERR;
+    };
+    if !pty.used {
+        return POLLERR;
+    }
+    let mut revents = 0;
+    if pty.to_master.ready() || pty.slave_refs == 0 {
+        revents |= POLLIN | POLLHUP;
+    }
+    if pty.to_slave.free() != 0 && pty.slave_refs != 0 {
+        revents |= POLLOUT;
+    }
+    if pty.master_refs == 0 {
+        revents |= POLLHUP;
+    }
+    revents & (events | POLLERR | POLLHUP)
+}
+
+pub fn poll_slave(index: usize, events: u16) -> u16 {
+    const POLLIN: u16 = 0x1;
+    const POLLOUT: u16 = 0x4;
+    const POLLERR: u16 = 0x8;
+    const POLLHUP: u16 = 0x10;
+    let table = PTYS.lock();
+    let Some(pty) = table.get(index) else {
+        return POLLERR;
+    };
+    if !pty.used {
+        return POLLERR;
+    }
+    let mut revents = 0;
+    if pty.to_slave.ready() || pty.master_refs == 0 {
+        revents |= POLLIN | POLLHUP;
+    }
+    if pty.to_master.free() != 0 && pty.master_refs != 0 {
+        revents |= POLLOUT;
+    }
+    if pty.slave_refs == 0 {
+        revents |= POLLHUP;
+    }
+    revents & (events | POLLERR | POLLHUP)
+}
+
+pub fn termios(index: usize) -> Termios {
+    let table = PTYS.lock();
+    table.get(index).map_or(tty::DEFAULT, |pty| pty.termios)
+}
+
+pub fn set_termios(index: usize, term: Termios) {
+    let mut table = PTYS.lock();
+    if let Some(pty) = table.get_mut(index) {
+        if pty.used {
+            pty.termios = term;
+        }
+    }
+}
+
+pub fn winsize(index: usize) -> (u16, u16, u16, u16) {
+    let table = PTYS.lock();
+    table
+        .get(index)
+        .map_or((24, 80, 0, 0), |pty| (pty.rows, pty.cols, pty.xpix, pty.ypix))
+}
+
+pub fn set_winsize(index: usize, rows: u16, cols: u16, xpix: u16, ypix: u16) {
+    let mut table = PTYS.lock();
+    if let Some(pty) = table.get_mut(index) {
+        if pty.used {
+            pty.rows = rows;
+            pty.cols = cols;
+            pty.xpix = xpix;
+            pty.ypix = ypix;
+        }
+    }
+}
+
+pub fn fg_pgrp(index: usize) -> u32 {
+    let table = PTYS.lock();
+    table.get(index).map_or(0, |pty| pty.fg_pgrp)
+}
+
+pub fn set_fg_pgrp(index: usize, pgid: u32) {
+    let mut table = PTYS.lock();
+    if let Some(pty) = table.get_mut(index) {
+        if pty.used {
+            pty.fg_pgrp = pgid;
+        }
+    }
+}

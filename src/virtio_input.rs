@@ -207,6 +207,8 @@ fn poll_one(index: usize, device: &mut DeviceState) {
             unsafe {
                 (avail.add(4 + (avail_idx as usize % QUEUE_SIZE) * 2) as *mut u16)
                     .write_volatile(id as u16);
+                fence(Ordering::SeqCst);
+                (avail.add(2) as *mut u16).write_volatile(avail_idx.wrapping_add(1));
             }
             device.avail_idx = avail_idx.wrapping_add(1);
             need_notify = true;

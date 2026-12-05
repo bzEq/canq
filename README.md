@@ -82,7 +82,9 @@ write-through `/persist` store, and a `/sbin/init` that runs `/etc/init.conf`
 and an interactive shell.  The v0.13.0 release adds QEMU ramfb, `/dev/fb0`,
 virtio input and an automated screenshot/key-injection smoke test.  The
 v0.14.0 release adds the POSIX IPC/event layer, larger tmpfs mounts and
-priority-inheriting PI futexes.
+priority-inheriting PI futexes.  The v0.15.0 release adds a working Xorg
+fbdev/evdev stack, XKB, fonts, pseudo-terminals and a visible xterm/xeyes
+smoke test.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -96,6 +98,7 @@ make verify   # check.sh + Kani + ten repeated QEMU stress runs
 CANQ_INITRD=/path/to/initramfs.cpio CANQ_DISK=/tmp/canq.img CANQ_INIT=1 ./run.sh
 CANQ_GFX=1 ./run.sh                    # VNC desktop on 127.0.0.1:1
 python3 scripts/display-smoke.py       # headless screenshot + key test
+make xorg-smoke                        # Xorg + xterm + xeyes (external initramfs)
 make loom     # Loom permutations for refcount, shootdown, timer and turnstile
 CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh   # interactive BusyBox /bin/sh
 ```
@@ -299,7 +302,7 @@ object's ELF magic.
 
 Before those scenarios, kernel-side checks force a partial `mmap` rollback,
 race two overlapping `munmap`s, verify that empty L0/L1 page-table subtrees
-are reclaimed, fill the 64-entry VMA table and check rollback on exhaustion,
+are reclaimed, fill the 256-entry VMA table and check rollback on exhaustion,
 exercise mprotect split/merge/fork/reuse, verify deferred L0/L1 reclamation
 when a remote hart leaves the mm last, inject a fork-copy allocation failure
 at every allocation point, and run 32 randomized copy/verify/isolation
@@ -308,11 +311,12 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.14.0 gates on `make verify`
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.15.0 gates on `make verify`
 (which runs `./check.sh`, the ramfb/input smoke, Kani, Loom and ten further
-QEMU boots) and on the external-initramfs smoke tests for tty signals, job
+QEMU boots), on the external-initramfs smoke tests for tty signals, job
 control, VFS behaviour, musl pthreads, `/persist`, and two `/sbin/init`
-boots sharing one disk.
+boots sharing one disk, and on `make xorg-smoke` for the visible Xorg,
+xterm and keyboard path.
 
 ## Physical memory
 
@@ -1088,7 +1092,7 @@ specs/
   volatile.  These pools are enough for the Clang smoke-test object and
   executable but not for general linking.
   Empty page-table subtrees are reclaimed immediately when local, or on the
-  last remote switch-out.  A fixed 64-entry VMA table bounds the number of
+  last remote switch-out.  A fixed 256-entry VMA table bounds the number of
   distinct regions per process; a full table returns ENOMEM and `mmap`
   rolls back its pages.
 - The interactive shell is BusyBox from the external initramfs; the embedded
@@ -1107,12 +1111,16 @@ specs/
   but it is not a special PID 1 and does not reparent or reap orphans (the
   kernel reaper still owns them).  `/etc` is read-only initramfs content;
   only `/persist` survives a reboot.
-- The 0.14.0 display is a 1024x768 software framebuffer with QEMU ramfb;
-  there is no DRM/KMS, GPU acceleration, display hotplug or input hotplug.
-  `/tmp` and `/dev/shm` provide 8 MiB each (32 x 256 KiB slots), `/run`
-  provides 1 MiB, and `/persist` keeps the compatible 1 MiB on-disk layout.
-  Epoll is level-triggered only; `EPOLLET`/`EPOLLONESHOT` and PI-futex
-  requeue (`FUTEX_WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`) are not implemented.
+- The 0.15.0 display is a 1024x768 software framebuffer with QEMU ramfb and
+  a working Xorg fbdev/evdev stack; there is no DRM/KMS, GPU acceleration,
+  display hotplug, input hotplug or compositor.  Xorg, XKB data, fonts and
+  xterm live in an optional external initramfs built by
+  `scripts/xorg-initramfs.py`.  `/tmp` and `/dev/shm` provide 8 MiB each
+  (32 x 256 KiB slots), `/run` provides 1 MiB, and `/persist` keeps the
+  compatible 1 MiB on-disk layout.  Epoll is level-triggered only;
+  `EPOLLET`/`EPOLLONESHOT`, PI-futex requeue
+  (`FUTEX_WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`) and general pty line
+  discipline semantics are not implemented.
   See [`docs/desktop.md`](docs/desktop.md) and [`docs/ipc.md`](docs/ipc.md).
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.

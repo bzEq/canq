@@ -22,9 +22,12 @@ pub enum Dev {
     Urandom,
     Fb,
     Input(usize),
+    Ptmx,
+    PtyMaster(usize),
+    PtySlave(usize),
 }
 
-pub const ENTRIES: [(&[u8], Dev); 10] = [
+pub const ENTRIES: [(&[u8], Dev); 11] = [
     (b"null", Dev::Null),
     (b"zero", Dev::Zero),
     (b"full", Dev::Full),
@@ -35,6 +38,7 @@ pub const ENTRIES: [(&[u8], Dev); 10] = [
     (b"fb0", Dev::Fb),
     (b"event0", Dev::Input(0)),
     (b"event1", Dev::Input(1)),
+    (b"ptmx", Dev::Ptmx),
 ];
 
 pub fn lookup(name: &[u8]) -> Option<Dev> {
@@ -44,6 +48,20 @@ pub fn lookup(name: &[u8]) -> Option<Dev> {
             return Some(ENTRIES[i].1);
         }
         i += 1;
+    }
+    if let Some(rest) = name.strip_prefix(b"pts/") {
+        let mut value = 0usize;
+        let mut digits = 0;
+        for &byte in rest {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            value = value.checked_mul(10)?.checked_add((byte - b'0') as usize)?;
+            digits += 1;
+        }
+        if digits != 0 && value < crate::pty::MAX_PTYS {
+            return Some(Dev::PtySlave(value));
+        }
     }
     None
 }
@@ -56,7 +74,10 @@ pub fn name(dev: Dev) -> &'static [u8] {
         }
         i += 1;
     }
-    b"?"
+    match dev {
+        Dev::PtyMaster(_) | Dev::PtySlave(_) => b"pts",
+        _ => b"?",
+    }
 }
 
 pub fn entry(index: usize) -> Option<(&'static [u8], Dev)> {
@@ -65,13 +86,19 @@ pub fn entry(index: usize) -> Option<(&'static [u8], Dev)> {
 
 pub fn mode(dev: Dev) -> u32 {
     match dev {
-        Dev::Console | Dev::Tty => 0o020600,
-        Dev::Fb | Dev::Input(_) => 0o060600,
+        Dev::Console | Dev::Tty | Dev::Ptmx | Dev::PtyMaster(_) | Dev::PtySlave(_) => 0o020620,
+        Dev::Fb | Dev::Input(_) => 0o020600,
         _ => 0o020666,
     }
 }
 
 pub fn inode(dev: Dev) -> u64 {
+    if let Dev::PtyMaster(index) = dev {
+        return 0x600 + index as u64;
+    }
+    if let Dev::PtySlave(index) = dev {
+        return 0x700 + index as u64;
+    }
     let mut i = 0;
     while i < ENTRIES.len() {
         if ENTRIES[i].1 == dev {
@@ -110,8 +137,10 @@ pub fn read(dev: Dev, _offset: usize, dst: &mut [u8]) -> Result<usize, isize> {
             }
             Ok(dst.len())
         }
-        Dev::Console | Dev::Tty => Err(EACCES),
+        Dev::Console | Dev::Tty | Dev::Ptmx => Err(EACCES),
         Dev::Fb => Err(EINVAL),
+        Dev::PtyMaster(index) => crate::pty::read_master(index, dst),
+        Dev::PtySlave(index) => crate::pty::read_slave(index, dst),
         Dev::Input(index) => {
             if dst.len() < 24 {
                 return Err(EINVAL);
@@ -139,7 +168,9 @@ pub fn write(dev: Dev, src: &[u8]) -> Result<usize, isize> {
     match dev {
         Dev::Null | Dev::Zero | Dev::Random | Dev::Urandom => Ok(src.len()),
         Dev::Full => Err(ENOSPC),
-        Dev::Console | Dev::Tty => Err(EACCES),
+        Dev::Console | Dev::Tty | Dev::Ptmx => Err(EACCES),
+        Dev::PtyMaster(index) => crate::pty::write_master(index, src),
+        Dev::PtySlave(index) => crate::pty::write_slave(index, src),
         Dev::Fb | Dev::Input(_) => Err(EINVAL),
     }
 }

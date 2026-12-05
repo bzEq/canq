@@ -1,4 +1,4 @@
-.PHONY: build run check tlc race clean heap-test heap-build kani loom verify stress gfx-smoke
+.PHONY: build run check tlc race clean heap-test heap-build kani loom verify stress gfx-smoke xorg-initramfs xorg-smoke
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -55,6 +55,12 @@ verify: check kani
 
 gfx-smoke:
 	python3 scripts/display-smoke.py
+
+xorg-initramfs:
+	scripts/xorg-initramfs.py
+
+xorg-smoke: xorg-initramfs
+	python3 scripts/xorg-smoke.py
 
 stress:
 	@for i in $$(seq 1 10); do \

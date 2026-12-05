@@ -50,7 +50,10 @@ pub const USER_HEAP_LIMIT: usize = USER_LIMIT;
 pub const MAX_MMAP_PAGES: usize = 65536;
 /// Fixed per-mm VMA capacity.  A full table fails the operation instead of
 /// allocating from the bump heap, which cannot reclaim entries.
-pub(crate) const MAX_VMAS: usize = 64;
+// Each dynamic shared object contributes several regions once its RELRO
+// segment is protected.  Xorg with its modules and X libraries needs well
+// over 64, so keep enough headroom for a full desktop client.
+pub(crate) const MAX_VMAS: usize = 256;
 
 const _: () = assert!(USER_BASE == (USER_ROOT_INDEX << 30));
 const _: () = assert!(USER_LIMIT <= ((USER_ROOT_INDEX + 1) << 30));
@@ -134,6 +137,7 @@ enum FdKind {
     Dev {
         node: crate::devfs::Dev,
         offset: usize,
+        nonblock: bool,
     },
     Proc {
         file: crate::procfs::File,
@@ -169,6 +173,14 @@ fn retain_entry(entry: &FdKind) {
         FdKind::Signal(index) => crate::signalfd::retain(index),
         FdKind::Epoll(index) => crate::epoll::retain(index),
         FdKind::Socket(index) => crate::unix_socket::retain(index),
+        FdKind::Dev {
+            node: crate::devfs::Dev::PtyMaster(index),
+            ..
+        } => crate::pty::retain_master(index),
+        FdKind::Dev {
+            node: crate::devfs::Dev::PtySlave(index),
+            ..
+        } => crate::pty::retain_slave(index),
         FdKind::Mem {
             store,
             index,
@@ -187,6 +199,14 @@ fn release_entry(entry: &FdKind) {
         FdKind::Signal(index) => crate::signalfd::release(index),
         FdKind::Epoll(index) => crate::epoll::release(index),
         FdKind::Socket(index) => crate::unix_socket::release(index),
+        FdKind::Dev {
+            node: crate::devfs::Dev::PtyMaster(index),
+            ..
+        } => crate::pty::close_master(index),
+        FdKind::Dev {
+            node: crate::devfs::Dev::PtySlave(index),
+            ..
+        } => crate::pty::close_slave(index),
         FdKind::Mem {
             store,
             index,
@@ -1093,7 +1113,20 @@ impl AddressSpace {
     /// Open a path through the VFS and install a descriptor.
     pub fn open_path(&self, path: &[u8], flags: u32) -> Result<usize, isize> {
         let opened = crate::vfs::open(path, flags)?;
-        let node = opened.node;
+        let mut node = opened.node;
+        if let crate::vfs::Node::Dev(crate::devfs::Dev::Tty) = node {
+            if let Some(crate::devfs::Dev::PtySlave(index)) = self.dev_fd(0) {
+                crate::pty::open_slave(index)?;
+                node = crate::vfs::Node::Dev(crate::devfs::Dev::PtySlave(index));
+            }
+        }
+        if let crate::vfs::Node::Dev(crate::devfs::Dev::Ptmx) = node {
+            let index = crate::pty::create_master()?;
+            node = crate::vfs::Node::Dev(crate::devfs::Dev::PtyMaster(index));
+        }
+        if let crate::vfs::Node::Dev(crate::devfs::Dev::PtySlave(index)) = node {
+            crate::pty::open_slave(index)?;
+        }
         let entry = match node {
             crate::vfs::Node::InitFile { data, ino, mode } => FdKind::File {
                 data,
@@ -1120,10 +1153,15 @@ impl AddressSpace {
                     0x1 => FdKind::ConsoleOut,
                     _ => FdKind::ConsoleRw,
                 },
-                _ => FdKind::Dev { node, offset: 0 },
+                _ => FdKind::Dev {
+                    node,
+                    offset: 0,
+                    nonblock: flags & 0x800 != 0,
+                },
             },
             crate::vfs::Node::ProcFile(file) => FdKind::Proc { file, offset: 0 },
-            crate::vfs::Node::MemLink { .. } | crate::vfs::Node::ProcLink(_) => return Err(ELOOP),
+            crate::vfs::Node::MemLink { .. } | crate::vfs::Node::ProcLink(_)
+            | crate::vfs::Node::SysLink(_) => return Err(ELOOP),
             crate::vfs::Node::UnixSocket => return Err(EACCES),
         };
         let mut table = self.fds.lock();
@@ -1322,13 +1360,14 @@ impl AddressSpace {
             Some(FdKind::Signal(index)) => crate::signalfd::nonblock(*index),
             Some(FdKind::Socket(index)) => crate::unix_socket::nonblock(*index),
             Some(FdKind::Pipe { index, .. }) => crate::pipe::nonblock(*index),
+            Some(FdKind::Dev { nonblock, .. }) => *nonblock,
             _ => false,
         }
     }
 
     pub fn set_nonblock(&self, fd: usize, nonblock: bool) -> Result<(), isize> {
-        let table = self.fds.lock();
-        match table.entries.get(fd) {
+        let mut table = self.fds.lock();
+        match table.entries.get_mut(fd) {
             Some(FdKind::Event(index)) => {
                 crate::eventfd::set_nonblock(*index, nonblock);
                 Ok(())
@@ -1355,11 +1394,14 @@ impl AddressSpace {
             Some(FdKind::File { .. })
             | Some(FdKind::Mem { .. })
             | Some(FdKind::Dir { .. })
-            | Some(FdKind::Dev { .. })
             | Some(FdKind::Proc { .. })
             | Some(FdKind::ConsoleIn)
             | Some(FdKind::ConsoleOut)
             | Some(FdKind::ConsoleRw) => Ok(()),
+            Some(FdKind::Dev { nonblock: nb, .. }) => {
+                *nb = nonblock;
+                Ok(())
+            }
             _ => Err(EBADF),
         }
     }
@@ -1374,6 +1416,8 @@ impl AddressSpace {
                 | Some(FdKind::Timer(_))
                 | Some(FdKind::Signal(_))
                 | Some(FdKind::Socket(_))
+                | Some(FdKind::Pipe { .. })
+                | Some(FdKind::Dev { .. })
         )
     }
 
@@ -1389,7 +1433,7 @@ impl AddressSpace {
             Some(entry) => entry,
             None => return POLLNVAL,
         };
-        match entry {
+        let revents = match entry {
             FdKind::Empty => POLLNVAL,
             FdKind::Pipe { index, read } => {
                 let (ready, gone) = crate::pipe::poll(*index, *read);
@@ -1463,6 +1507,12 @@ impl AddressSpace {
                     }
                 }
                 crate::devfs::Dev::Fb => events & (POLLIN | POLLOUT),
+                crate::devfs::Dev::PtyMaster(index) => {
+                    crate::pty::poll_master(*index, events)
+                }
+                crate::devfs::Dev::PtySlave(index) => {
+                    crate::pty::poll_slave(*index, events)
+                }
                 _ => events & (POLLIN | POLLOUT),
             },
             FdKind::File { .. }
@@ -1470,7 +1520,10 @@ impl AddressSpace {
             | FdKind::Dir { .. }
             | FdKind::Proc { .. } => events & (POLLIN | POLLOUT),
             FdKind::Socket(index) => crate::unix_socket::poll(*index, events),
-        }
+        };
+        // POLLERR/POLLHUP/POLLNVAL are always reported; readiness bits
+        // (POLLIN/POLLOUT) only when the caller asked for them.
+        revents & (events | POLLERR | POLLHUP | POLLNVAL)
     }
 
     pub fn is_console_in(&self, fd: usize) -> bool {
@@ -1598,12 +1651,36 @@ impl AddressSpace {
                 n += digits;
                 n
             }
-            FdKind::Dev { node, .. } => {
-                buf[..5].copy_from_slice(b"/dev/");
-                let name = crate::devfs::name(*node);
-                buf[5..5 + name.len()].copy_from_slice(name);
-                5 + name.len()
-            }
+            FdKind::Dev { node, .. } => match node {
+                crate::devfs::Dev::PtyMaster(_) => {
+                    buf[..9].copy_from_slice(b"/dev/ptmx");
+                    9
+                }
+                crate::devfs::Dev::PtySlave(index) => {
+                    buf[..9].copy_from_slice(b"/dev/pts/");
+                    let mut value = *index;
+                    let mut digits = [0u8; 20];
+                    let mut i = digits.len();
+                    if value == 0 {
+                        i -= 1;
+                        digits[i] = b'0';
+                    }
+                    while value != 0 {
+                        i -= 1;
+                        digits[i] = b'0' + (value % 10) as u8;
+                        value /= 10;
+                    }
+                    let n = digits.len() - i;
+                    buf[9..9 + n].copy_from_slice(&digits[i..]);
+                    9 + n
+                }
+                _ => {
+                    buf[..5].copy_from_slice(b"/dev/");
+                    let name = crate::devfs::name(*node);
+                    buf[5..5 + name.len()].copy_from_slice(name);
+                    5 + name.len()
+                }
+            },
             FdKind::Proc { .. } => {
                 buf[..5].copy_from_slice(b"proc:");
                 5
@@ -1736,11 +1813,19 @@ impl AddressSpace {
                     crate::vfs::MemStore::Shm => 7,
                 },
             }),
-            Some(FdKind::Dir { .. }) => Ok(FdStat {
-                mode: 0o040755,
-                size: 4096,
-                ino: 1,
-                dev: 0,
+            Some(FdKind::Dir { path, path_len, .. }) => Ok(match crate::vfs::stat(&path[..*path_len], true) {
+                Ok(stat) => FdStat {
+                    mode: stat.mode,
+                    size: stat.size,
+                    ino: stat.ino,
+                    dev: stat.dev as u64,
+                },
+                Err(_) => FdStat {
+                    mode: 0o040755,
+                    size: 4096,
+                    ino: 1,
+                    dev: 0,
+                },
             }),
             Some(FdKind::Pipe { index, .. }) => Ok(FdStat {
                 mode: 0o010600,
@@ -2780,7 +2865,10 @@ impl AddressSpace {
             if (any_none || flags.is_none()) && !uniform {
                 return Err(MmapError::Invalid);
             }
-            if self.vma_remove_len_locked(addr, end) > MAX_VMAS {
+            // A successful vma_set_flags_locked removes the covered range and
+            // inserts exactly one replacement region, so the post-remove count
+            // must leave room for that insert.
+            if self.vma_remove_len_locked(addr, end) >= MAX_VMAS {
                 return Err(MmapError::NoSpace);
             }
         }

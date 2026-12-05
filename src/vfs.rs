@@ -39,6 +39,9 @@ const O_TRUNC: u32 = 0x200;
 const O_DIRECTORY: u32 = 0x0001_0000;
 const O_NOFOLLOW: u32 = 0x0002_0000;
 
+const SYS_FB_TARGET: &[u8] = b"../../devices/platform/ramfb/graphics/fb0";
+const SYS_FB_SUBSYSTEM_TARGET: &[u8] = b"../../../../bus/platform";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DirKind {
     Init,
@@ -46,8 +49,10 @@ pub enum DirKind {
     Run,
     Shm,
     Dev,
+    Pts,
     Proc,
     Persist,
+    Sys,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,6 +93,7 @@ pub enum Node {
     Dev(devfs::Dev),
     ProcFile(procfs::File),
     ProcLink(procfs::Link),
+    SysLink(&'static [u8]),
     Dir(DirKind),
 }
 
@@ -186,6 +192,8 @@ fn dev_of(kind: DirKind) -> u32 {
         DirKind::Persist => 5,
         DirKind::Run => 6,
         DirKind::Shm => 7,
+        DirKind::Sys => 8,
+        DirKind::Pts => 9,
     }
 }
 
@@ -242,6 +250,9 @@ fn resolve_exact(path: &[u8]) -> Option<Node> {
     if rel == b"dev" {
         return Some(Node::Dir(DirKind::Dev));
     }
+    if rel == b"dev/pts" {
+        return Some(Node::Dir(DirKind::Pts));
+    }
     if let Some(rest) = rel.strip_prefix(b"dev/") {
         if let Some(dev) = devfs::lookup(rest) {
             return Some(Node::Dev(dev));
@@ -252,6 +263,20 @@ fn resolve_exact(path: &[u8]) -> Option<Node> {
     }
     if let Some(rest) = rel.strip_prefix(b"proc/") {
         return resolve_proc(rest);
+    }
+    // Minimal sysfs shape needed by Xorg's fbdev driver: it verifies that
+    // /sys/class/graphics/fb0 exists and readlinks to a non-PCI device.
+    if rel == b"sys" || rel == b"sys/class" || rel == b"sys/class/graphics" {
+        return Some(Node::Dir(DirKind::Sys));
+    }
+    if rel == b"sys/class/graphics/fb0/device" {
+        return Some(Node::Dir(DirKind::Sys));
+    }
+    if rel == b"sys/class/graphics/fb0" {
+        return Some(Node::SysLink(SYS_FB_TARGET));
+    }
+    if rel == b"sys/class/graphics/fb0/device/subsystem" {
+        return Some(Node::SysLink(SYS_FB_SUBSYSTEM_TARGET));
     }
     if rel == b"persist" {
         return Some(Node::Dir(DirKind::Persist));
@@ -275,6 +300,10 @@ fn readlink_node(node: Node, out: &mut [u8; 128]) -> Result<usize, isize> {
     match node {
         Node::MemLink { store, index } => store.store().readlink_index(index, out),
         Node::ProcLink(link) => procfs::readlink(link, out),
+        Node::SysLink(target) => {
+            out[..target.len()].copy_from_slice(target);
+            Ok(target.len())
+        }
         _ => Err(EISDIR),
     }
 }
@@ -290,6 +319,11 @@ fn copy_path(out: &mut [u8; 64], path: &[u8]) {
 pub fn resolve_into(path: &[u8], follow: bool, out: &mut [u8; 64]) -> Result<Node, isize> {
     let mut buf = [0u8; 128];
     let mut len = normalize(b"", path, &mut buf)?;
+    // The synthetic sysfs tree is lexical; following its fabricated fb0 link
+    // would require the device tree behind it to exist.
+    if buf[..len].starts_with(b"/sys/") || buf[..len] == *b"/sys" {
+        return resolve_exact(&buf[..len]).ok_or(ENOENT);
+    }
     let mut depth = 0;
     'restart: loop {
         let mut i = 1usize;
@@ -311,7 +345,7 @@ pub fn resolve_into(path: &[u8], follow: bool, out: &mut [u8; 64]) -> Result<Nod
             let node = resolve_exact(&buf[..end]).ok_or(ENOENT)?;
             if matches!(
                 node,
-                Node::MemLink { .. } | Node::ProcLink(_)
+                Node::MemLink { .. } | Node::ProcLink(_) | Node::SysLink(_)
             ) {
                 if end == len && !follow {
                     copy_path(out, &buf[..len]);
@@ -432,6 +466,12 @@ fn stat_node(node: Node, path: &[u8]) -> Stat {
                 dev: 4,
             }
         }
+        Node::SysLink(target) => Stat {
+            mode: 0o120777,
+            size: target.len(),
+            ino: inode_of(path),
+            dev: 8,
+        },
         Node::Dir(kind) => Stat {
             mode: 0o040755,
             size: 4096,
@@ -509,7 +549,7 @@ pub fn open(path: &[u8], flags: u32) -> Result<Opened, isize> {
             let index = store.store().open_index(index, flags)?;
             Ok(opened(Node::MemFile { store, index }, &resolved))
         }
-        Node::MemLink { .. } | Node::ProcLink(_) => Err(ELOOP),
+        Node::MemLink { .. } | Node::ProcLink(_) | Node::SysLink(_) => Err(ELOOP),
         Node::UnixSocket => Err(EACCES),
         Node::Dev(dev) => Ok(opened(Node::Dev(dev), &resolved)),
         Node::ProcFile(file) => Ok(opened(Node::ProcFile(file), &resolved)),
@@ -553,6 +593,16 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
                 entry.name[..3].copy_from_slice(b"shm");
                 return Some(entry);
             }
+            if index == devfs::ENTRIES.len() + 1 {
+                let mut entry = fs::DirEntry {
+                    name: [0; 64],
+                    name_len: 3,
+                    ino: inode_of(b"pts"),
+                    mode: 0o040755,
+                };
+                entry.name[..3].copy_from_slice(b"pts");
+                return Some(entry);
+            }
             let (name, dev) = devfs::entry(index)?;
             let mut entry = fs::DirEntry {
                 name: [0; 64],
@@ -563,6 +613,32 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
             entry.name[..name.len()].copy_from_slice(name);
             Some(entry)
         }
+        DirKind::Pts => {
+            if !crate::pty::exists(index) {
+                return None;
+            }
+            let mut digits = [0u8; 20];
+            let mut value = index;
+            let mut i = digits.len();
+            if value == 0 {
+                i -= 1;
+                digits[i] = b'0';
+            }
+            while value != 0 {
+                i -= 1;
+                digits[i] = b'0' + (value % 10) as u8;
+                value /= 10;
+            }
+            let n = digits.len() - i;
+            let mut entry = fs::DirEntry {
+                name: [0; 64],
+                name_len: n,
+                ino: crate::devfs::inode(crate::devfs::Dev::PtySlave(index)),
+                mode: 0o020620,
+            };
+            entry.name[..n].copy_from_slice(&digits[i..]);
+            Some(entry)
+        }
         DirKind::Proc => {
             let rel = path
                 .strip_prefix(b"/proc")
@@ -571,6 +647,24 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
                 .unwrap_or(b"");
             procfs::dir_entry(rel, index)
         }
+        DirKind::Sys => {
+            let (name, mode) = match path {
+                b"/sys" | b"sys" if index == 0 => (b"class".as_slice(), 0o040755),
+                b"/sys/class" | b"sys/class" if index == 0 => (b"graphics".as_slice(), 0o040755),
+                b"/sys/class/graphics" | b"sys/class/graphics" if index == 0 => {
+                    (b"fb0".as_slice(), 0o120777)
+                }
+                _ => return None,
+            };
+            let mut entry = fs::DirEntry {
+                name: [0; 64],
+                name_len: name.len(),
+                ino: inode_of(name),
+                mode,
+            };
+            entry.name[..name.len()].copy_from_slice(name);
+            Some(entry)
+        }
     }
 }
 
@@ -578,6 +672,10 @@ pub fn readlink(path: &[u8], out: &mut [u8]) -> Result<usize, isize> {
     match resolve(path, false)? {
         Node::MemLink { store, index } => store.store().readlink_index(index, out),
         Node::ProcLink(link) => procfs::readlink(link, out),
+        Node::SysLink(target) => {
+            out[..target.len()].copy_from_slice(target);
+            Ok(target.len())
+        }
         _ => Err(EINVAL),
     }
 }

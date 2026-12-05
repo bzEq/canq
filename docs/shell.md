@@ -199,7 +199,7 @@ ALL TESTS PASSED
   only 16 entries of 64 KiB in a fixed image and has no journal.  Hard links
   and directory renames are not implemented.  `/proc/<pid>/cwd` and `fd`
   links are readable only for the current process.
-- The 64-entry VMA table and 1 GiB user window are unchanged limits.
+- The 256-entry VMA table and 1 GiB user window are the current limits.
 
 ## Next steps
 

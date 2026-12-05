@@ -41,7 +41,7 @@ fi
 display=(-nographic)
 gfx=()
 qmp=()
-if [ -n "${CANQ_GFX:-}" ]; then
+if [ -n "${CANQ_GFX:-}" ] || [ -n "${CANQ_RAMFB:-}" ]; then
     mode=${CANQ_DISPLAY:-vnc}
     case "$mode" in
         none) display=(-display none -serial mon:stdio) ;;

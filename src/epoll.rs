@@ -4,7 +4,7 @@ use crate::mm::AddressSpace;
 use crate::sync::IrqSpinLock;
 
 const MAX_EPOLLS: usize = 8;
-const MAX_INTERESTS: usize = 64;
+const MAX_INTERESTS: usize = 256;
 const EBADF: isize = -9;
 const EEXIST: isize = -17;
 const ENOENT: isize = -2;
@@ -135,7 +135,7 @@ pub fn ctl(index: usize, op: u32, fd: usize, events: u32, data: u64) -> isize {
     }
 }
 
-/// Collect ready events into `out` as packed 12-byte `epoll_event` records.
+/// Collect ready events into `out` as 16-byte native `epoll_event` records.
 /// Returns the number written.  The epoll lock is dropped before polling so
 /// a socket/pipe callback cannot deadlock against `epoll_ctl`.
 pub fn scan(
@@ -144,7 +144,7 @@ pub fn scan(
     out: &mut [u8],
     maxevents: usize,
 ) -> Result<usize, isize> {
-    if maxevents == 0 || out.len() < maxevents * 12 {
+    if maxevents == 0 || out.len() < maxevents * 16 {
         return Err(EINVAL);
     }
     let list;
@@ -162,9 +162,10 @@ pub fn scan(
         if list[i].used {
             let revents = unsafe { (*mm).poll_fd(list[i].fd, list[i].events as u16) } as u32;
             if revents != 0 {
-                let off = n * 12;
+                let off = n * 16;
                 out[off..off + 4].copy_from_slice(&revents.to_ne_bytes());
-                out[off + 4..off + 12].copy_from_slice(&list[i].data.to_ne_bytes());
+                out[off + 4..off + 8].fill(0);
+                out[off + 8..off + 16].copy_from_slice(&list[i].data.to_ne_bytes());
                 n += 1;
             }
         }
@@ -174,6 +175,6 @@ pub fn scan(
 }
 
 pub fn any_ready(mm: *mut AddressSpace, index: usize) -> bool {
-    let mut out = [0u8; 12];
+    let mut out = [0u8; 16];
     matches!(scan(mm, index, &mut out, 1), Ok(n) if n != 0)
 }

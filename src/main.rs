@@ -37,6 +37,7 @@ mod ramfb;
 mod pipe;
 mod panic;
 mod procfs;
+mod pty;
 mod refcount;
 mod sbi;
 mod sched;

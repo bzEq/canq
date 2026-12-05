@@ -209,7 +209,10 @@ pub fn create(kind: u32, flags: u32) -> Result<usize, isize> {
     }
     let mut table = SOCKETS.lock();
     let index = alloc_locked(&mut table, kind).ok_or(EMFILE)?;
+    let pid = current_pid();
     table[index].nonblock = flags & SOCK_NONBLOCK != 0;
+    table[index].creator_pid = pid;
+    table[index].peer_pid = pid;
     Ok(index)
 }
 

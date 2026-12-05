@@ -1,7 +1,59 @@
 # Desktop roadmap: from ramfb to XFCE
 
-**Status:** 0.14.0 provides the display/input foundation plus the POSIX
-IPC, event and shared-memory layer.  X11, D-Bus and XFCE are next.
+**Status:** 0.15.0 runs a visible Xorg server on the ramfb framebuffer with
+evdev keyboard/tablet input, an interactive xterm and xeyes.  D-Bus, GTK and
+XFCE are next.
+
+## 0.15.0: Xorg on fbdev + evdev
+
+Xorg 21.1.26 from Alpine riscv64 starts against `/dev/fb0` with the `fbdev`
+driver and reads QEMU's legacy virtio input devices through `evdev`.  The
+server is configured without udev, GLX, DRI or MIT-SHM; XKB and the core
+fonts are loaded from the external initramfs.
+
+Kernel support added for this milestone:
+
+- `fbdev` needs the synthetic `/sys/class/graphics/fb0` shape and char-device
+  fb/input nodes.
+- `epoll_event` is the native 16-byte RISC-V layout, the interest table holds
+  256 descriptors, and readiness is masked to the requested `POLLIN`/
+  `POLLOUT` bits.
+- `readv`/`writev`, `prlimit64(RLIMIT_NOFILE)`, `TIOCGPTN`/`TIOCSPTLCK`,
+  `pselect6`, and a minimal pseudo-terminal pair let xterm and its shell run.
+- The per-process VMA table is 256 entries; `read`/`readv` use a 16 KiB
+  buffer and return partial reads for devices, pipes and sockets.
+- The legacy virtio input queue now republishes `avail.idx` after re-arming
+  descriptors, so key events continue after the first few keys.
+- `/dev/tty` follows the caller's pty slave, and opening a pty slave sets the
+  foreground process group so the shell does not stop itself with SIGTTIN.
+
+Automated smoke test:
+
+```sh
+scripts/fetch-xorg.sh                 # pin the Alpine package cache
+make xorg-smoke                       # build initramfs + run QMP smoke
+```
+
+`scripts/xorg-smoke.py` boots headless with `CANQ_DISPLAY=none`, waits for
+the serial shell, starts Xorg/xsetroot/xeyes/xterm/xev, takes two QMP
+screenshots (red then blue root), focuses xterm through a small Xlib helper,
+types `mkdir /tmp/xok` with `sendkey`, verifies a focused `xkey-test` gets a
+`KeyPress`, and checks `xev` receives keysym `0x62`.
+
+Visible session:
+
+```sh
+CANQ_XORG_INITRAMFS=/tmp/opencode/canq-xorg/initramfs.cpio \
+    CANQ_DISPLAY=vnc CANQ_RAMFB=1 ./run.sh
+vncviewer 127.0.0.1:5901
+```
+
+The Xorg initramfs is intentionally external: it contains Xorg, X libraries,
+XKB data and fonts (about 55 MiB).  `scripts/xorg-initramfs.py` extracts the
+embedded initramfs, merges the pinned Alpine APKs into a sysroot, copies the
+Xorg binaries/modules/fonts, and compiles the two small Xlib test helpers.
+The host needs `clang` with `ld.lld`, `cpio`, `readelf`, `tar` and
+`mkfontdir`.
 
 ## 0.14.0: IPC and events
 
@@ -54,12 +106,10 @@ destruction deliberately do not return them to the frame allocator.
 
 | Version | Goal | Gate |
 |---------|------|------|
-| 0.14.0 | AF_UNIX sockets, socketpair, `SCM_RIGHTS`/`SO_PEERCRED`, poll/epoll, eventfd/timerfd/signalfd, memfd/MAP_SHARED, `SA_SIGINFO`/`SA_RESTART`, PI futexes | `MODE_IPC` socket/event/PI regression test |
-| 0.15.0 | Xorg fbdev + evdev, xkb, fonts; disable udev, GLX, MIT-SHM and compositing | `xeyes`/`xterm` visible over VNC and interactive |
+| 0.15.0 | Xorg fbdev + evdev, xkb, fonts, pty, xterm/xeyes/xev | `make xorg-smoke` passes |
 | 0.16.0 | D-Bus, GLib, GTK3, fontconfig, a GTK demo | GTK window visible |
 | 0.17.0 | XFCE session, xfwm4, panel, xfdesktop, xfconf, Thunar | visible, interactive XFCE desktop and automated screenshot |
 
-0.14.0 provides the larger `/tmp` pool, `/run` and `/dev/shm`.  The final
-desktop still uses software rendering only (no DRM/KMS, GPU acceleration or
-compositor).  PI condvar requeue and edge-triggered epoll remain future
-work.
+The final desktop still uses software rendering only (no DRM/KMS, GPU
+acceleration or compositor).  PI condvar requeue and edge-triggered epoll
+remain future work.

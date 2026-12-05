@@ -53,6 +53,9 @@ const MODE_ARGS: [&[u8]; 28] = [
     b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22", b"23", b"24", b"25", b"26", b"27",
 ];
 const MAX_USER_ARGS: usize = 16;
+// argv/envp entries are copied through this kernel stack buffer.  Xorg's
+// popen() of xkbcomp passes the whole command line as one argument.
+const MAX_ARG_LEN: usize = 512;
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -106,6 +109,24 @@ const LINUX_RENAMEAT: usize = 38;
 const LINUX_RENAMEAT2: usize = 276;
 const LINUX_IOCTL: usize = 29;
 const LINUX_MKDIRAT: usize = 34;
+const LINUX_LINKAT: usize = 37;
+const LINUX_FCHMOD: usize = 52;
+const LINUX_FCHMODAT: usize = 53;
+const LINUX_FCHOWNAT: usize = 54;
+const LINUX_FCHOWN: usize = 55;
+const LINUX_SETREGID: usize = 143;
+const LINUX_SETGID: usize = 144;
+const LINUX_SETREUID: usize = 145;
+const LINUX_SETUID: usize = 146;
+const LINUX_SETRESUID: usize = 147;
+const LINUX_GETRESUID: usize = 148;
+const LINUX_SETRESGID: usize = 149;
+const LINUX_GETRESGID: usize = 150;
+const LINUX_SETFSUID: usize = 151;
+const LINUX_SETFSGID: usize = 152;
+const LINUX_GETGROUPS: usize = 158;
+const LINUX_SETGROUPS: usize = 159;
+const LINUX_UMASK: usize = 166;
 const LINUX_SYMLINKAT: usize = 36;
 const LINUX_FACCESSAT: usize = 48;
 const LINUX_READLINKAT: usize = 78;
@@ -124,6 +145,7 @@ const LINUX_GETPGID: usize = 155;
 const LINUX_GETSID: usize = 156;
 const LINUX_SETSID: usize = 157;
 const LINUX_GETPPID: usize = 173;
+const LINUX_PSELECT6: usize = 72;
 const LINUX_PPOLL: usize = 73;
 const LINUX_UNAME: usize = 160;
 const LINUX_GETRUSAGE: usize = 165;
@@ -201,9 +223,9 @@ const EOPNOTSUPP: isize = -95;
 const EEXIST: isize = -17;
 
 const MAX_USER_WRITE: usize = 4096;
-const MAX_USER_READ: usize = 4096;
+const MAX_USER_READ: usize = 16384;
 /// Bound one read/write syscall while still allowing large file I/O; the
-/// actual copy is chunked through the small stack buffers above.
+/// actual copy is chunked through `MAX_USER_READ`/`MAX_USER_WRITE` buffers.
 const MAX_USER_IO: usize = 16 * 1024 * 1024;
 
 static USER_DONE: AtomicUsize = AtomicUsize::new(0);
@@ -223,7 +245,10 @@ const PT_INTERP: u32 = 3;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const MAIN_PIE_BASE: usize = mm::USER_BASE + 0x0010_0000;
-const INTERP_BASE: usize = mm::USER_BASE + 0x0020_0000;
+// The interpreter base sits above the stack and below the mmap window.  It
+// must not be adjacent to MAIN_PIE_BASE: PIE images larger than the gap (Xorg
+// is 1.7 MiB) would otherwise overlap their own loader.
+const INTERP_BASE: usize = mm::USER_BASE + 0x0200_0000;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 
@@ -948,7 +973,7 @@ fn copy_path(ptr: usize, dst: &mut [u8]) -> Result<usize, isize> {
 
 fn copy_user_argv(
     ptr: usize,
-    bufs: &mut [[u8; 64]; MAX_USER_ARGS],
+    bufs: &mut [[u8; MAX_ARG_LEN]; MAX_USER_ARGS],
     lens: &mut [usize; MAX_USER_ARGS],
 ) -> Result<usize, isize> {
     if ptr == 0 {
@@ -1001,14 +1026,13 @@ fn sys_execve(
         Ok(result) => result,
         Err(error) => return error,
     };
-
-    let mut arg_bufs = [[0u8; 64]; MAX_USER_ARGS];
+    let mut arg_bufs = [[0u8; MAX_ARG_LEN]; MAX_USER_ARGS];
     let mut arg_lens = [0usize; MAX_USER_ARGS];
     let mut argc = match copy_user_argv(argv_ptr, &mut arg_bufs, &mut arg_lens) {
         Ok(n) => n,
         Err(error) => return error,
     };
-    let mut env_bufs = [[0u8; 64]; MAX_USER_ARGS];
+    let mut env_bufs = [[0u8; MAX_ARG_LEN]; MAX_USER_ARGS];
     let mut env_lens = [0usize; MAX_USER_ARGS];
     let envc = match copy_user_argv(envp_ptr, &mut env_bufs, &mut env_lens) {
         Ok(n) => n,
@@ -1161,10 +1185,72 @@ fn sys_write_fd(fd: usize, ptr: usize, len: usize) -> isize {
     done as isize
 }
 
-fn sys_writev(fd: usize, iov_ptr: usize, count: usize) -> isize {
-    if fd == 0 {
+fn sys_readv(fd: usize, iov_ptr: usize, count: usize) -> isize {
+    if count > 8 || (iov_ptr == 0 && count != 0) {
         return EINVAL;
     }
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut vecs = [(0usize, 0usize); 8];
+    let mut total = 0usize;
+    let mut i = 0;
+    while i < count {
+        let mut raw = [0u8; 16];
+        if let Err(error) = copy_from_user(iov_ptr + i * 16, &mut raw) {
+            return error;
+        }
+        let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
+        let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
+        if len > MAX_USER_IO || total.saturating_add(len) > MAX_USER_IO {
+            return EINVAL;
+        }
+        vecs[i] = (base, len);
+        total += len;
+        i += 1;
+    }
+    if total == 0 {
+        return 0;
+    }
+    // musl's stdio uses readv to fill its internal buffer and the caller's
+    // buffer in one call.  Read once into a kernel buffer, then scatter.
+    let mut buf = [0u8; MAX_USER_READ];
+    let want = core::cmp::min(total, buf.len());
+    let n = loop {
+        match unsafe { (*as_).read_fd(fd, &mut buf[..want]) } {
+            Ok(n) => break n,
+            Err(error) if error == EAGAIN => {
+                if unsafe { (*as_).is_nonblock(fd) } {
+                    return EAGAIN;
+                }
+                if crate::signal::pending_unblocked(current_task()) {
+                    return EINTR;
+                }
+                crate::cpu::enable_irqs();
+                sched::yield_now();
+                crate::cpu::disable_irqs();
+            }
+            Err(error) => return error,
+        }
+    };
+    let mut off = 0usize;
+    let mut i = 0;
+    while i < count && off < n {
+        let (base, len) = vecs[i];
+        let chunk = core::cmp::min(len, n - off);
+        if chunk != 0 {
+            if let Err(error) = copy_to_user(base, &buf[off..off + chunk]) {
+                return error;
+            }
+            off += chunk;
+        }
+        i += 1;
+    }
+    n as isize
+}
+
+fn sys_writev(fd: usize, iov_ptr: usize, count: usize) -> isize {
     if count > 8 || iov_ptr == 0 && count != 0 {
         return EINVAL;
     }
@@ -1213,6 +1299,24 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_DUP
             | LINUX_DUP3
             | LINUX_MKDIRAT
+            | LINUX_LINKAT
+            | LINUX_FCHMOD
+            | LINUX_FCHMODAT
+            | LINUX_FCHOWNAT
+            | LINUX_FCHOWN
+            | LINUX_SETREGID
+            | LINUX_SETGID
+            | LINUX_SETREUID
+            | LINUX_SETUID
+            | LINUX_SETRESUID
+            | LINUX_GETRESUID
+            | LINUX_SETRESGID
+            | LINUX_GETRESGID
+            | LINUX_SETFSUID
+            | LINUX_SETFSGID
+            | LINUX_GETGROUPS
+            | LINUX_SETGROUPS
+            | LINUX_UMASK
             | LINUX_SYMLINKAT
             | LINUX_CLONE
             | LINUX_RISCV_HWPROBE
@@ -1265,6 +1369,7 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_GETSID
             | LINUX_SETSID
             | LINUX_GETPPID
+            | LINUX_PSELECT6
             | LINUX_PPOLL
             | LINUX_UNAME
             | LINUX_GETRUSAGE
@@ -1327,6 +1432,14 @@ fn linux_ecall(
         LINUX_FCNTL => sys_fcntl(a0, a1, a2),
         LINUX_UNLINKAT => sys_unlinkat(a0, a1, a2),
         LINUX_MKDIRAT => sys_mkdirat(a0, a1),
+        LINUX_LINKAT => ENOSYS,
+        LINUX_FCHMOD | LINUX_FCHMODAT | LINUX_FCHOWNAT | LINUX_FCHOWN => 0,
+        LINUX_SETREGID | LINUX_SETGID | LINUX_SETREUID | LINUX_SETUID
+        | LINUX_SETRESUID | LINUX_SETRESGID | LINUX_SETFSUID | LINUX_SETFSGID
+        | LINUX_SETGROUPS => 0,
+        LINUX_GETRESUID | LINUX_GETRESGID => sys_getresid(a0, a1, a2),
+        LINUX_GETGROUPS => 0,
+        LINUX_UMASK => 0o022,
         LINUX_SYMLINKAT => sys_symlinkat(a0, a1, a2),
         LINUX_RENAMEAT => sys_renameat2(a0, a1, a2, a3, 0),
         LINUX_RENAMEAT2 => sys_renameat2(a0, a1, a2, a3, a4),
@@ -1347,6 +1460,7 @@ fn linux_ecall(
         LINUX_GETSID => sys_getsid(a0 as isize),
         LINUX_SETSID => sys_setsid(),
         LINUX_GETPPID => sys_getppid(),
+        LINUX_PSELECT6 => sys_pselect6(a0, a1, a2, a3, a4, a5),
         LINUX_PPOLL => sys_ppoll(a0, a1, a2),
         LINUX_EVENTFD2 => sys_eventfd2(a0, a1),
         LINUX_EPOLL_CREATE1 => sys_epoll_create1(a0),
@@ -1382,9 +1496,9 @@ fn linux_ecall(
         LINUX_GETTID => unsafe { (*current_task()).id as isize },
         LINUX_SYSINFO => sys_sysinfo(a0),
         LINUX_MADVISE => 0,
-        LINUX_PRLIMIT64 => sys_prlimit64(a3),
+        LINUX_PRLIMIT64 => sys_prlimit64(a1, a2, a3),
         LINUX_GETRANDOM => sys_getrandom(a0, a1),
-        LINUX_READV => ENOSYS,
+        LINUX_READV => sys_readv(a0, a1, a2),
         LINUX_EXIT => {
             let status = a0 & 0xff;
             if unsafe { (*current_task()).tgid.load(Ordering::Acquire) }
@@ -1476,6 +1590,7 @@ fn restartable_syscall(nr: usize) -> bool {
         LINUX_READ
             | LINUX_WRITE
             | LINUX_WAIT4
+            | LINUX_PSELECT6
             | LINUX_PPOLL
             | LINUX_EPOLL_PWAIT
             | LINUX_EPOLL_PWAIT2
@@ -1941,12 +2056,13 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     let mut events = 0u32;
     let mut data = 0u64;
     if op != crate::epoll::EPOLL_CTL_DEL as usize {
-        let mut raw = [0u8; 12];
+        // Native RISC-V epoll_event is 16 bytes: events at 0, data at 8.
+        let mut raw = [0u8; 16];
         if let Err(error) = copy_from_user(event_ptr, &mut raw) {
             return error;
         }
         events = u32::from_ne_bytes(raw[0..4].try_into().unwrap());
-        data = u64::from_ne_bytes(raw[4..12].try_into().unwrap());
+        data = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
     }
     crate::epoll::ctl(index, op as u32, fd, events, data)
 }
@@ -1958,7 +2074,7 @@ fn sys_epoll_pwait(
     timeout_arg: usize,
     timespec_timeout: bool,
 ) -> isize {
-    if maxevents == 0 || maxevents > 64 {
+    if maxevents == 0 || maxevents > 256 {
         return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
@@ -1984,12 +2100,12 @@ fn sys_epoll_pwait(
         (timeout_arg as u64).saturating_mul(1_000_000)
     };
     let start = crate::trap::rdtime().saturating_mul(100);
-    let mut out = [0u8; 12 * 64];
+    let mut out = [0u8; 16 * 256];
     loop {
         match crate::epoll::scan(as_, index, &mut out, maxevents) {
             Ok(0) => {}
             Ok(n) => {
-                if let Err(error) = copy_to_user(events_ptr, &out[..n * 12]) {
+                if let Err(error) = copy_to_user(events_ptr, &out[..n * 16]) {
                     return error;
                 }
                 return n as isize;
@@ -3185,8 +3301,8 @@ fn fb_ioctl(request: usize, arg: usize) -> isize {
 }
 
 fn input_ioctl(index: usize, request: usize, arg: usize) -> isize {
-    const EVIOCGVERSION: usize = 0x8004_4501;
-    const EVIOCGID: usize = 0x8008_4502;
+    const EVIOCGVERSION: usize = 1;
+    const EVIOCGID: usize = 2;
     let size = (request >> 16) & 0x3fff;
     let nr = request & 0xff;
     if arg == 0 && size != 0 {
@@ -3216,6 +3332,15 @@ fn input_ioctl(index: usize, request: usize, arg: usize) -> isize {
                 Err(error) => error,
             }
         }
+        0x07 | 0x08 => 0,
+        0x09 => {
+            let bitmap = [0u8; 256];
+            let n = core::cmp::min(size, bitmap.len());
+            match copy_to_user(arg, &bitmap[..n]) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
         0x18 | 0x19 | 0x1a | 0x1b => {
             let bitmap = [0u8; 256];
             let n = core::cmp::min(size, bitmap.len());
@@ -3224,7 +3349,7 @@ fn input_ioctl(index: usize, request: usize, arg: usize) -> isize {
                 Err(error) => error,
             }
         }
-        0x20..=0x2f => {
+        0x20..=0x3f => {
             let ev = nr - 0x20;
             let mut bitmap = [0u8; 256];
             let n = core::cmp::min(size, bitmap.len());
@@ -3264,7 +3389,122 @@ fn input_ioctl(index: usize, request: usize, arg: usize) -> isize {
     }
 }
 
+fn pty_ioctl(index: usize, request: usize, arg: usize) -> isize {
+    const TCGETS: usize = 0x5401;
+    const TCSETS: usize = 0x5402;
+    const TCSETSW: usize = 0x5403;
+    const TCSETSF: usize = 0x5404;
+    const TCFLSH: usize = 0x540b;
+    const TIOCSCTTY: usize = 0x540e;
+    const TIOCGPGRP: usize = 0x540f;
+    const TIOCSPGRP: usize = 0x5410;
+    const TIOCGWINSZ: usize = 0x5413;
+    const TIOCSWINSZ: usize = 0x5414;
+    const TIOCNOTTY: usize = 0x5422;
+    const TIOCGPTN: usize = 0x8004_5430;
+    const TIOCSPTLCK: usize = 0x4004_5431;
+
+    match request {
+        TCGETS => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let raw = termios_bytes(&crate::pty::termios(index));
+            match copy_to_user(arg, &raw) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        TCSETS | TCSETSW | TCSETSF => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let mut raw = [0u8; 36];
+            if let Err(error) = copy_from_user(arg, &mut raw) {
+                return error;
+            }
+            crate::pty::set_termios(index, termios_from_bytes(&raw));
+            0
+        }
+        TIOCGPGRP => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let pgid = crate::pty::fg_pgrp(index) as u32;
+            match copy_to_user(arg, &pgid.to_ne_bytes()) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        TIOCSPGRP => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let mut raw = [0u8; 4];
+            if let Err(error) = copy_from_user(arg, &mut raw) {
+                return error;
+            }
+            crate::pty::set_fg_pgrp(index, u32::from_ne_bytes(raw));
+            0
+        }
+        TIOCGWINSZ => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let (rows, cols, xpix, ypix) = crate::pty::winsize(index);
+            let mut raw = [0u8; 8];
+            raw[0..2].copy_from_slice(&rows.to_ne_bytes());
+            raw[2..4].copy_from_slice(&cols.to_ne_bytes());
+            raw[4..6].copy_from_slice(&xpix.to_ne_bytes());
+            raw[6..8].copy_from_slice(&ypix.to_ne_bytes());
+            match copy_to_user(arg, &raw) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        TIOCSWINSZ => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let mut raw = [0u8; 8];
+            if let Err(error) = copy_from_user(arg, &mut raw) {
+                return error;
+            }
+            crate::pty::set_winsize(
+                index,
+                u16::from_ne_bytes(raw[0..2].try_into().unwrap()),
+                u16::from_ne_bytes(raw[2..4].try_into().unwrap()),
+                u16::from_ne_bytes(raw[4..6].try_into().unwrap()),
+                u16::from_ne_bytes(raw[6..8].try_into().unwrap()),
+            );
+            0
+        }
+        TIOCGPTN => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            match copy_to_user(arg, &(index as u32).to_ne_bytes()) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        TIOCSCTTY => {
+            let task = current_task();
+            if !task.is_null() {
+                let pgid = unsafe { (*task).pgid.load(Ordering::Acquire) };
+                crate::pty::set_fg_pgrp(index, pgid);
+            }
+            0
+        }
+        TIOCSPTLCK | TIOCNOTTY | TCFLSH => 0,
+        _ => ENOTTY,
+    }
+}
+
 fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
+    // Some callers pass ioctl numbers through a signed int, which
+    // sign-extends to XLEN.  Linux compares the low 32 bits.
+    let request = request & 0xffff_ffff;
     const TCGETS: usize = 0x5401;
     const TCSETS: usize = 0x5402;
     const TCSETSW: usize = 0x5403;
@@ -3280,6 +3520,9 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
     if let Some(device) = unsafe { (*as_).dev_fd(fd) } {
         return match device {
             crate::devfs::Dev::Fb => fb_ioctl(request, arg),
+            crate::devfs::Dev::PtyMaster(index) | crate::devfs::Dev::PtySlave(index) => {
+                pty_ioctl(index, request, arg)
+            }
             crate::devfs::Dev::Input(index) => input_ioctl(index, request, arg),
             _ => ENOTTY,
         };
@@ -3481,6 +3724,17 @@ fn sys_linux_clone(
         let _ = copy_to_user(child_tid, &tid.to_ne_bytes());
     }
     tid as isize
+}
+
+fn sys_getresid(ruid: usize, euid: usize, suid: usize) -> isize {
+    for ptr in [ruid, euid, suid] {
+        if ptr != 0 {
+            if let Err(error) = copy_to_user(ptr, &0u32.to_ne_bytes()) {
+                return error;
+            }
+        }
+    }
+    0
 }
 
 fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> isize {
@@ -3958,6 +4212,154 @@ fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> isize {
     }
 }
 
+fn read_fd_set(ptr: usize, words: usize, out: &mut [u64; 16]) -> Result<(), isize> {
+    if ptr == 0 || words == 0 {
+        return Ok(());
+    }
+    let mut raw = [0u8; 16 * 8];
+    copy_from_user(ptr, &mut raw[..words * 8])?;
+    let mut i = 0;
+    while i < words {
+        out[i] = u64::from_ne_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+        i += 1;
+    }
+    Ok(())
+}
+
+fn write_fd_set(ptr: usize, words: usize, set: &[u64; 16]) -> Result<(), isize> {
+    if ptr == 0 || words == 0 {
+        return Ok(());
+    }
+    let mut raw = [0u8; 16 * 8];
+    let mut i = 0;
+    while i < words {
+        raw[i * 8..i * 8 + 8].copy_from_slice(&set[i].to_ne_bytes());
+        i += 1;
+    }
+    copy_to_user(ptr, &raw[..words * 8])
+}
+
+fn sys_pselect6(
+    nfds: usize,
+    read_ptr: usize,
+    write_ptr: usize,
+    except_ptr: usize,
+    timeout_ptr: usize,
+    _sigmask: usize,
+) -> isize {
+    const POLLIN: u16 = 0x1;
+    const POLLPRI: u16 = 0x2;
+    const POLLOUT: u16 = 0x4;
+    const POLLERR: u16 = 0x8;
+    const POLLHUP: u16 = 0x10;
+    const POLLNVAL: u16 = 0x20;
+    if nfds > 1024 {
+        return EINVAL;
+    }
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let words = (nfds + 63) / 64;
+    let mut read_set = [0u64; 16];
+    let mut write_set = [0u64; 16];
+    let mut except_set = [0u64; 16];
+    if let Err(error) = read_fd_set(read_ptr, words, &mut read_set) {
+        return error;
+    }
+    if let Err(error) = read_fd_set(write_ptr, words, &mut write_set) {
+        return error;
+    }
+    if let Err(error) = read_fd_set(except_ptr, words, &mut except_set) {
+        return error;
+    }
+    let infinite = timeout_ptr == 0;
+    let timeout_ns = if infinite {
+        u64::MAX
+    } else {
+        match read_timespec(timeout_ptr) {
+            Ok(ns) => ns,
+            Err(error) => return error,
+        }
+    };
+    let start = crate::trap::rdtime().saturating_mul(100);
+    let scan = || -> Result<usize, isize> {
+        let mut read_out = [0u64; 16];
+        let mut write_out = [0u64; 16];
+        let mut except_out = [0u64; 16];
+        let mut ready = 0usize;
+        let mut fd = 0;
+        while fd < nfds {
+            let word = fd / 64;
+            let bit = 1u64 << (fd % 64);
+            let mut events = 0u16;
+            if read_set[word] & bit != 0 {
+                events |= POLLIN;
+            }
+            if write_set[word] & bit != 0 {
+                events |= POLLOUT;
+            }
+            if except_set[word] & bit != 0 {
+                events |= POLLPRI;
+            }
+            if events != 0 {
+                let revents = unsafe { (*as_).poll_fd(fd, events) };
+                if revents & POLLNVAL != 0 {
+                    return Err(EBADF);
+                }
+                let mut counted = false;
+                if revents & (POLLIN | POLLHUP | POLLERR) != 0 && events & POLLIN != 0 {
+                    read_out[word] |= bit;
+                    counted = true;
+                }
+                if revents & (POLLOUT | POLLERR) != 0 && events & POLLOUT != 0 {
+                    write_out[word] |= bit;
+                    counted = true;
+                }
+                if revents & POLLPRI != 0 && events & POLLPRI != 0 {
+                    except_out[word] |= bit;
+                    counted = true;
+                }
+                if counted {
+                    ready += 1;
+                }
+            }
+            fd += 1;
+        }
+        write_fd_set(read_ptr, words, &read_out)?;
+        write_fd_set(write_ptr, words, &write_out)?;
+        write_fd_set(except_ptr, words, &except_out)?;
+        Ok(ready)
+    };
+    loop {
+        match scan() {
+            Ok(0) => {}
+            Ok(ready) => {
+                if !infinite {
+                    let elapsed = crate::trap::rdtime().saturating_mul(100).saturating_sub(start);
+                    let remaining = timeout_ns.saturating_sub(elapsed);
+                    let _ = write_timespec(timeout_ptr, remaining);
+                }
+                return ready as isize;
+            }
+            Err(error) => return error,
+        }
+        let elapsed = crate::trap::rdtime().saturating_mul(100).saturating_sub(start);
+        if !infinite && elapsed >= timeout_ns {
+            if timeout_ptr != 0 {
+                let _ = write_timespec(timeout_ptr, 0);
+            }
+            return 0;
+        }
+        if crate::signal::pending_unblocked(current_task()) {
+            return EINTR;
+        }
+        crate::cpu::enable_irqs();
+        sched::yield_now();
+        crate::cpu::disable_irqs();
+    }
+}
+
 fn sys_getppid() -> isize {
     let task = current_task();
     let tgid = unsafe { (*task).tgid.load(Ordering::Acquire) };
@@ -4052,17 +4454,30 @@ fn sys_futex(
     }
 }
 
-fn sys_prlimit64(ptr: usize) -> isize {
-    if ptr == 0 {
-        return 0;
+fn sys_prlimit64(resource: usize, _new: usize, old: usize) -> isize {
+    const RLIMIT_STACK: usize = 3;
+    const RLIMIT_CORE: usize = 4;
+    const RLIMIT_NOFILE: usize = 7;
+    const RLIMIT_MEMLOCK: usize = 8;
+
+    if old != 0 {
+        let value = match resource {
+            RLIMIT_STACK => 8 * 1024 * 1024,
+            RLIMIT_CORE => 0,
+            // Must be finite: Xtrans treats a negative sysconf(_SC_OPEN_MAX)
+            // as "every descriptor is too large" and refuses to open sockets.
+            RLIMIT_NOFILE => 1024,
+            RLIMIT_MEMLOCK => 64 * 1024 * 1024,
+            _ => u64::MAX,
+        };
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&value.to_ne_bytes());
+        out[8..16].copy_from_slice(&value.to_ne_bytes());
+        if let Err(error) = copy_to_user(old, &out) {
+            return error;
+        }
     }
-    let mut out = [0u8; 16];
-    out[0..8].copy_from_slice(&u64::MAX.to_ne_bytes());
-    out[8..16].copy_from_slice(&u64::MAX.to_ne_bytes());
-    match copy_to_user(ptr, &out) {
-        Ok(()) => 0,
-        Err(error) => error,
-    }
+    0
 }
 
 fn sys_sysinfo(ptr: usize) -> isize {

@@ -2218,13 +2218,13 @@ fn ipc_test() -> ! {
     if ev < 3 {
         exit(253);
     }
-    let mut event = [0u8; 12];
+    let mut event = [0u8; 16];
     event[0..4].copy_from_slice(&1u32.to_ne_bytes());
-    event[4..12].copy_from_slice(&0x1234_5678u64.to_ne_bytes());
+    event[8..16].copy_from_slice(&0x1234_5678u64.to_ne_bytes());
     if syscall4(21, ep as usize, 1, ev as usize, event.as_ptr() as usize) != 0 {
         exit(254);
     }
-    let mut events = [0u8; 12];
+    let mut events = [0u8; 16];
     if epoll_pwait(ep, &mut events, 1, 0) != 0 {
         exit(255);
     }
@@ -2235,7 +2235,7 @@ fn ipc_test() -> ! {
     if epoll_pwait(ep, &mut events, 1, 100) != 1 {
         exit(257);
     }
-    if u64::from_ne_bytes(events[4..12].try_into().unwrap()) != 0x1234_5678 {
+    if u64::from_ne_bytes(events[8..16].try_into().unwrap()) != 0x1234_5678 {
         exit(258);
     }
     let _ = close_fd(ev);
