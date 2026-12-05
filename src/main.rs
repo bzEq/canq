@@ -27,6 +27,7 @@ mod devfs;
 mod frame_alloc;
 mod frames;
 mod fs;
+mod futex;
 mod mm;
 mod paging;
 mod paging_core;

@@ -104,6 +104,9 @@ pub fn pending_unblocked(t: *mut Task) -> bool {
     if t.is_null() {
         return false;
     }
+    if crate::sched::group_exit_pending(t) {
+        return true;
+    }
     unsafe {
         // SIGCONT is delivered at trap exit but must not make blocking
         // syscalls return EINTR (otherwise `bg` would make `sleep` exit).
@@ -151,7 +154,13 @@ pub fn send_current(sig: u32) -> bool {
 }
 
 pub fn terminate(t: *mut Task, sig: u32) -> ! {
+    let tgid = unsafe { (*t).tgid.load(Ordering::Acquire) };
+    let leader = sched::tgid_leader(tgid);
+    if !leader.is_null() {
+        unsafe { (*leader).term_signal.store(sig, Ordering::Release) };
+    }
     unsafe { (*t).term_signal.store(sig, Ordering::Release) };
+    sched::mark_group_exit(tgid, 128 + sig as usize);
     sched::task_exit_with_status(128 + sig as usize)
 }
 

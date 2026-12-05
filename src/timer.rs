@@ -11,13 +11,15 @@ use core::sync::atomic::Ordering;
 use intrusive_heap::{HeapLink, HeapNode, IntrusiveHeap};
 
 use crate::cpu::{irq_restore, irq_save};
-use crate::sched::{self, current_task, Task, TASK_BLOCKED, TASK_DEAD};
+use crate::sched::{self, current_task, Task, TASK_BLOCKED};
 use crate::sync::IrqSpinLock;
 use crate::trap::{rdtime, TICK_INTERVAL};
 
 struct Timer {
     deadline: u64,
     task: *mut Task,
+    /// True while the node is linked in `TIMERS`; only touched under that lock.
+    queued: bool,
     link: HeapLink<Timer>,
 }
 
@@ -50,6 +52,7 @@ pub fn sleep_ticks(ticks: u64) {
     let mut timer = Timer {
         deadline,
         task: cur,
+        queued: true,
         link: HeapLink::new(),
     };
     {
@@ -63,6 +66,15 @@ pub fn sleep_ticks(ticks: u64) {
         }
     }
     sched::schedule();
+    // An early wakeup (exit_group, SIGCONT, a turnstile handoff) can beat the
+    // deadline.  The timer node lives on this task's kernel stack, so it must
+    // leave the heap before the stack becomes reusable.
+    {
+        let mut queue = TIMERS.lock_raw();
+        if timer.queued {
+            unsafe { queue.erase(NonNull::from(&mut timer)) };
+        }
+    }
     irq_restore(flags);
     assert!(
         unsafe { (*cur).state.load(Ordering::Acquire) } != TASK_BLOCKED,
@@ -96,15 +108,17 @@ pub fn handle_expired(now: u64) {
             match queue.front() {
                 Some(timer) if unsafe { timer.as_ref().deadline } <= now => {
                     let timer = queue.pop_front().expect("timer queue front vanished");
-                    unsafe { timer.as_ref().task }
+                    unsafe {
+                        (*timer.as_ptr()).queued = false;
+                        (*timer.as_ref()).task
+                    }
                 }
                 _ => break,
             }
         };
-        assert!(
-            unsafe { (*task).state.load(Ordering::Acquire) } != TASK_DEAD,
-            "timer fired for a dead task"
-        );
+        // The node is already unlinked, so the stack is free to disappear.
+        // Another wakeup may have run the task to completion in the meantime;
+        // wake_after_handoff() ignores anything that is not blocked.
         unsafe { sched::wake_after_handoff(task) };
     }
 }

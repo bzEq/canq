@@ -43,10 +43,11 @@ const MODE_CLANG_LINK: usize = 19;
 const MODE_CLANG_RUN: usize = 20;
 const MODE_SHELL: usize = 21;
 const MODE_SHELL_INTERACTIVE: usize = 22;
+const MODE_LINUX_THREAD: usize = 23;
 
-const MODE_ARGS: [&[u8]; 23] = [
+const MODE_ARGS: [&[u8]; 24] = [
     b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12", b"13", b"14",
-    b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22",
+    b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22", b"23",
 ];
 const MAX_USER_ARGS: usize = 16;
 
@@ -72,6 +73,7 @@ const SYS_CLOSE: usize = 19;
 const SYS_LSEEK: usize = 20;
 
 const LINUX_SET_TID_ADDRESS: usize = 96;
+const LINUX_FUTEX: usize = 98;
 const LINUX_SET_ROBUST_LIST: usize = 99;
 const LINUX_OPENAT: usize = 56;
 const LINUX_CLOSE: usize = 57;
@@ -724,6 +726,9 @@ pub fn spawn_user_on(
             arg: 0,
             parent: core::ptr::null_mut(),
             frame: Some(frame),
+            tgid: 0,
+            clear_child_tid: 0,
+            signal_parent: core::ptr::null_mut(),
         },
     )
 }
@@ -1158,6 +1163,7 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_WAIT4
             | LINUX_SET_TID_ADDRESS
             | LINUX_SET_ROBUST_LIST
+            | LINUX_FUTEX
             | LINUX_BRK
     )
 }
@@ -1188,7 +1194,7 @@ fn linux_ecall(
         LINUX_FTRUNCATE => sys_ftruncate(a0, a1),
         LINUX_DUP => sys_dup(a0),
         LINUX_DUP3 => sys_dup3(a0, a1),
-        LINUX_CLONE => sys_linux_clone(frame, a0, a1),
+        LINUX_CLONE => sys_linux_clone(frame, a0, a1, a2, a3, a4),
         LINUX_RISCV_HWPROBE | LINUX_RISCV_FLUSH_ICACHE => 0,
         LINUX_NEWFSTATAT => sys_fstatat(a0, a1, a2, a3),
         LINUX_GETCWD => sys_getcwd(a0, a1),
@@ -1227,13 +1233,23 @@ fn linux_ecall(
         LINUX_PRLIMIT64 => sys_prlimit64(a3),
         LINUX_GETRANDOM => sys_getrandom(a0, a1),
         LINUX_READV => ENOSYS,
-        LINUX_EXIT | LINUX_EXIT_GROUP => {
+        LINUX_EXIT => {
+            let status = a0 & 0xff;
+            if unsafe { (*current_task()).tgid.load(Ordering::Acquire) }
+                == unsafe { (*current_task()).id }
+            {
+                USER_EXIT_CODE.store(status, Ordering::Release);
+                USER_DONE.fetch_add(1, Ordering::Release);
+            }
+            task_exit_with_status(status);
+        }
+        LINUX_EXIT_GROUP => {
             let status = a0 & 0xff;
             USER_EXIT_CODE.store(status, Ordering::Release);
             USER_DONE.fetch_add(1, Ordering::Release);
-            task_exit_with_status(status);
+            sched::exit_group(status);
         }
-        LINUX_GETPID => unsafe { (*current_task()).id as isize },
+        LINUX_GETPID => unsafe { (*current_task()).tgid.load(Ordering::Acquire) as isize },
         LINUX_MMAP => {
             let fixed = a3 & MAP_FIXED != 0;
             if a3 & MAP_ANONYMOUS != 0 {
@@ -1265,8 +1281,9 @@ fn linux_ecall(
             result
         }
         LINUX_WAIT4 => sys_waitpid_linux(a0 as isize, a1, a2),
-        LINUX_SET_TID_ADDRESS => unsafe { (*current_task()).id as isize },
+        LINUX_SET_TID_ADDRESS => sys_set_tid_address(a0),
         LINUX_SET_ROBUST_LIST => 0,
+        LINUX_FUTEX => sys_futex(a0, a1, a2, a3, a4, a5),
         _ => ENOSYS,
     };
     frame.regs[10] = ret as usize;
@@ -1973,15 +1990,90 @@ fn sys_dup3(old: usize, new: usize) -> isize {
     }
 }
 
-fn sys_linux_clone(frame: &mut TrapFrame, flags: usize, _stack: usize) -> isize {
+fn sys_linux_clone(
+    frame: &mut TrapFrame,
+    flags: usize,
+    stack: usize,
+    parent_tid: usize,
+    tls: usize,
+    child_tid: usize,
+) -> isize {
+    const CLONE_VM: usize = 0x0000_0100;
     const CLONE_THREAD: usize = 0x0001_0000;
-    if flags & CLONE_THREAD != 0 {
-        return ENOSYS;
+    const CLONE_SETTLS: usize = 0x0008_0000;
+    const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+    const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+
+    if flags & CLONE_THREAD == 0 {
+        // BusyBox uses vfork (CLONE_VM|CLONE_VFORK|SIGCHLD) even though it
+        // only needs a child that immediately execs.  A private copy gives it
+        // the same file descriptors and memory snapshot.
+        return sys_fork(frame);
     }
-    // BusyBox uses vfork (CLONE_VM|CLONE_VFORK|SIGCHLD) even though it only
-    // needs a child that immediately execs.  A private copy gives it the same
-    // file descriptors and memory snapshot without sharing the address space.
-    sys_fork(frame)
+    if flags & CLONE_VM == 0 {
+        return EINVAL;
+    }
+    let parent = current_task();
+    let as_ = unsafe { (*parent).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    if stack == 0 || !stack.is_multiple_of(16) {
+        return EINVAL;
+    }
+    let as_ref = unsafe { &*as_ };
+    let stack_ok = stack > mm::USER_BASE
+        && stack <= mm::USER_LIMIT
+        && as_ref
+            .translate(stack - 8)
+            .is_some_and(|(_, f)| f.user() && f.writable());
+    if !stack_ok {
+        return EFAULT;
+    }
+
+    // A thread shares the address space and resumes after the ecall with
+    // a0 = 0, on the stack supplied by musl's __clone.
+    as_ref.retain();
+    let mut child_frame = *frame;
+    child_frame.regs[2] = stack;
+    child_frame.regs[10] = 0;
+    if flags & CLONE_SETTLS != 0 {
+        child_frame.regs[4] = tls;
+    }
+    child_frame.sepc = frame.sepc + 4;
+
+    let child = sched::spawn_user_task(
+        unsafe { (*parent).cpu as usize },
+        "user-thread",
+        PRIO_MED,
+        as_,
+        UserContext {
+            kentry: user_entry,
+            entry: 0,
+            sp: 0,
+            arg: 0,
+            parent: core::ptr::null_mut(),
+            frame: Some(child_frame),
+            tgid: unsafe { (*parent).tgid.load(Ordering::Acquire) },
+            clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+                child_tid
+            } else {
+                0
+            },
+            signal_parent: parent,
+        },
+    );
+    unsafe { (*child).fpu = (*parent).fpu };
+
+    let tid = unsafe { (*child).id as u32 };
+    if flags & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
+        let _ = copy_to_user(parent_tid, &tid.to_ne_bytes());
+    }
+    if flags & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
+        let _ = copy_to_user(child_tid, &tid.to_ne_bytes());
+    }
+    tid as isize
 }
 
 fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> isize {
@@ -2274,7 +2366,8 @@ fn sys_kill(pid: isize, sig: usize) -> isize {
             -3
         };
     }
-    let target = sched::find_task(pid as u32);
+    // A positive pid names a process (thread-group id), not a Linux tid.
+    let target = sched::tgid_leader(pid as u32);
     if target.is_null() {
         return -3;
     }
@@ -2285,14 +2378,33 @@ fn sys_kill(pid: isize, sig: usize) -> isize {
 }
 
 fn sys_tkill(tid: usize, sig: usize) -> isize {
-    sys_kill(tid as isize, sig)
+    if sig >= 32 {
+        return EINVAL;
+    }
+    let target = sched::find_task(tid as u32);
+    if target.is_null() {
+        return -3;
+    }
+    if sig != 0 && !crate::signal::send(target, sig as u32) {
+        return -3;
+    }
+    0
 }
 
 fn sys_tgkill(tgid: usize, tid: usize, sig: usize) -> isize {
-    if tgid != tid && tgid != unsafe { (*current_task()).id as usize } {
+    if sig >= 32 {
         return EINVAL;
     }
-    sys_kill(tid as isize, sig)
+    let target = sched::find_task(tid as u32);
+    if target.is_null()
+        || unsafe { (*target).tgid.load(Ordering::Acquire) } as usize != tgid
+    {
+        return -3;
+    }
+    if sig != 0 && !crate::signal::send(target, sig as u32) {
+        return -3;
+    }
+    0
 }
 
 fn sys_setpgid(pid: isize, pgid: isize) -> isize {
@@ -2473,11 +2585,81 @@ fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> isize {
 }
 
 fn sys_getppid() -> isize {
-    let parent = unsafe { (*current_task()).parent.load(Ordering::Acquire) };
+    let task = current_task();
+    let tgid = unsafe { (*task).tgid.load(Ordering::Acquire) };
+    let leader = sched::tgid_leader(tgid);
+    let parent = if leader.is_null() {
+        unsafe { (*task).parent.load(Ordering::Acquire) }
+    } else {
+        unsafe { (*leader).parent.load(Ordering::Acquire) }
+    };
     if parent.is_null() {
         0
     } else {
         unsafe { (*parent).id as isize }
+    }
+}
+
+fn sys_set_tid_address(ptr: usize) -> isize {
+    let task = current_task();
+    unsafe { (*task).clear_child_tid.store(ptr, Ordering::Release) };
+    unsafe { (*task).id as isize }
+}
+
+fn sys_futex(
+    uaddr: usize,
+    op: usize,
+    val: usize,
+    timeout: usize,
+    uaddr2: usize,
+    val3: usize,
+) -> isize {
+    const FUTEX_WAIT: usize = 0;
+    const FUTEX_WAKE: usize = 1;
+    const FUTEX_REQUEUE: usize = 3;
+    const FUTEX_CMP_REQUEUE: usize = 4;
+    const FUTEX_WAKE_BITSET: usize = 10;
+    let cmd = op & 0x7f;
+    let task = current_task();
+    let mm = unsafe { (*task).mm };
+    if mm.is_null() {
+        return EFAULT;
+    }
+    match cmd {
+        FUTEX_WAIT => {
+            let timeout_ns = if timeout == 0 {
+                None
+            } else {
+                let mut raw = [0u8; 16];
+                if let Err(error) = copy_from_user(timeout, &mut raw) {
+                    return error;
+                }
+                let sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                let nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+                if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+                    return EINVAL;
+                }
+                Some(
+                    (sec as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(nsec as u64),
+                )
+            };
+            crate::futex::wait(uaddr, val as u32, timeout_ns)
+        }
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => crate::futex::wake(mm, uaddr, val) as isize,
+        FUTEX_REQUEUE => crate::futex::requeue(mm, uaddr, uaddr2, val, timeout) as isize,
+        FUTEX_CMP_REQUEUE => {
+            let mut raw = [0u8; 4];
+            if let Err(error) = copy_from_user(uaddr, &mut raw) {
+                return error;
+            }
+            if u32::from_ne_bytes(raw) != val3 as u32 {
+                return EAGAIN;
+            }
+            crate::futex::requeue(mm, uaddr, uaddr2, val, timeout) as isize
+        }
+        _ => ENOSYS,
     }
 }
 
@@ -2593,6 +2775,11 @@ fn sys_clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
             arg,
             parent: core::ptr::null_mut(),
             frame: None,
+            // The legacy Canq clone shares the mm but keeps independent
+            // process semantics; Linux CLONE_THREAD uses a shared tgid.
+            tgid: 0,
+            clear_child_tid: 0,
+            signal_parent: t,
         },
     );
     unsafe { (*child).id as isize }
@@ -2640,6 +2827,9 @@ fn sys_fork(frame: &mut TrapFrame) -> isize {
             arg: 0,
             parent,
             frame: Some(child_frame),
+            tgid: 0,
+            clear_child_tid: 0,
+            signal_parent: core::ptr::null_mut(),
         },
     );
     unsafe { (*child).fpu = (*parent).fpu };
@@ -2845,18 +3035,13 @@ pub fn handle_user_fault(frame: &TrapFrame) -> ! {
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     LAST_FAULT_STVAL.store(frame.stval, Ordering::Release);
     USER_DONE.fetch_add(1, Ordering::Release);
-    unsafe {
-        (*current_task())
-            .term_signal
-            .store(crate::signal::SIGSEGV, Ordering::Release);
-    }
     crate::println!(
         "[user] fatal trap: scause={:#x} sepc={:#x} stval={:#x} (task killed)",
         frame.scause,
         frame.sepc,
         frame.stval
     );
-    task_exit_with_status(139)
+    crate::signal::terminate(current_task(), crate::signal::SIGSEGV);
 }
 
 // ---- self-tests -----------------------------------------------------------
@@ -3769,6 +3954,24 @@ pub fn run_tests() {
         );
         crate::println!("[user] shell: non-interactive /bin/sh exited cleanly");
     }
+
+    // ---- Linux CLONE_THREAD and futex ----
+    let reaped_before = mm::reaped_count();
+    let as_thread = load_image(USER_ELF).expect("user: load linux thread image");
+    spawn_user_on(
+        1,
+        "user-linux-thread",
+        as_thread,
+        MODE_LINUX_THREAD,
+        PRIO_MED,
+    );
+    wait_for_user(reaped_before + 1);
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: linux thread/futex test failed"
+    );
+    crate::println!("[user] linux thread/futex: passed");
 
     let after = frames::stats();
     assert_eq!(after, baseline, "user: frame accounting drifted");

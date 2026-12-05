@@ -28,7 +28,11 @@ A minimal, runnable SMP RISC-V 64 kernel:
   and shell job control (`&`, Ctrl-C, Ctrl-Z, `jobs`, `fg`, `bg`, `kill`);
 - **A small VFS** with devtmpfs (`/dev/null`, `/dev/zero`, `/dev/tty`, ...),
   procfs (`/proc/version`, `/proc/cpuinfo`, `/proc/<pid>/stat`, ...), tmpfs
-  directories, symlinks and a working BusyBox `ps`/`mount`.
+  directories, symlinks and a working BusyBox `ps`/`mount`;
+- **Linux threads and futexes**: `CLONE_THREAD` shares the address space,
+  TLS, descriptors and cwd; `futex` WAIT/WAKE/REQUEUE support musl pthread
+  mutexes, condition variables and `pthread_join`; `exit_group` and
+  `CLONE_CHILD_CLEARTID` wake peer threads.
 
 The v0.8.0 release scope was: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
@@ -56,7 +60,10 @@ delivery with a user `rt_sigreturn` trampoline, process groups and sessions,
 foreground-process-group tracking, and BusyBox job control.  The v0.10.0
 release adds a VFS mount dispatcher, devfs, a generated procfs, tmpfs
 directories and symlinks, and makes `ps`, `mount`, `mkdir -p` and `ln -s`
-usable in the shell.
+usable in the shell.  The v0.11.0 release adds Linux `CLONE_THREAD` semantics
+(shared `tgid`, TLS, `CLONE_PARENT_SETTID`/`CLONE_CHILD_CLEARTID`), a futex
+wait queue, `exit_group`, and runs a real musl pthread mutex/condvar/join
+test.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -278,10 +285,10 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.10.0 gates on `make verify`
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.11.0 gates on `make verify`
 (which runs `./check.sh`, Kani, Loom and ten further QEMU boots) and on the
-external-initramfs shell smoke test for tty signals, job control and VFS
-behaviour.
+external-initramfs shell smoke test for tty signals, job control, VFS
+behaviour and musl pthreads.
 
 ## Physical memory
 
@@ -521,6 +528,60 @@ behaviour.
   the copy.  The parent and child have private physical pages; a child write
   is not visible to the parent.
 
+## Linux threads and futexes
+
+The Linux `clone` path implements a real thread group when `CLONE_THREAD` is
+set: the child shares the parent's `AddressSpace` and therefore its page
+tables, file descriptors, cwd and brk; the RISC-V `tp` register is seeded
+from `CLONE_SETTLS`.  `getpid` returns the thread-group id while `gettid`
+returns the individual task id, and only the group leader is a waitable
+child.  `CLONE_PARENT_SETTID` publishes the tid to the parent and
+`CLONE_CHILD_CLEARTID` clears and futex-wakes a user word when the thread
+exits.
+
+`futex` implements `WAIT`, `WAKE`, `REQUEUE` and `CMP_REQUEUE` with a fixed
+64-entry queue keyed by address space and user address.  Waiters sleep in the
+timer queue and re-check wakeups, timeouts, signals and fatal-group-exit every
+10 ms, which keeps the lost-wakeup reasoning small.  `exit_group` marks all
+threads in the group for termination, wakes blocked or stopped ones, and the
+last thread releases the shared address space.  A task woken before its
+sleep deadline unlinks the pending timer before returning to user mode, so a
+timer node never outlives the kernel stack that holds it.  Wake paths only
+enqueue blocked tasks, so timer expiry, SIGCONT and group exit cannot queue a
+task twice.
+
+The optional external-initramfs test compiles a musl C program with
+`pthread_create`, a contended mutex, a condition variable, a timed condition
+wait, `pthread_join`, a detached thread blocked in a condition variable, and
+process exit while that thread is still waiting:
+
+```text
+pthread ok: counter=4 sum=10
+```
+
+The embedded `make verify` image also has a raw Linux clone/futex test: the
+parent creates a thread, wakes it through futex, waits for `CLEARTID`,
+verifies `getpid`/`gettid`, then calls `exit_group` while a second thread is
+blocked in futex and checks that the address space is reaped.
+
+### Thread limitations
+
+- Signal dispositions and the blocked mask are copied at clone time rather
+  than shared through a thread-group structure, so a later `sigaction` in
+  one thread does not update its peers.  `CLONE_SIGHAND` is otherwise
+  accepted.
+- `fork`/`execve` still require a single-threaded process
+  (`AddressSpace::refs() == 1`).
+- The group leader becomes reapable when it exits even if other threads are
+  still running; Linux keeps the whole group as a zombie until the last
+  thread exits.
+- The futex queue supports the operations musl needs; PI/robust futexes,
+  `WAKE_OP` and `WAIT_BITSET` are not implemented.  Wakeups have up to a
+  10 ms polling delay.
+- The legacy Canq `SYS_CLONE` also shares the address space but keeps the
+  old independent-task semantics, so a fault in one such thread does not
+  kill its peers.
+
 ## Intrusive timer heap
 
 - `intrusive_heap/` is a dependency-free `no_std` crate implementing an
@@ -544,7 +605,10 @@ behaviour.
   own kernel stack; the 10 ms timer interrupt pops expired nodes and wakes
   their tasks.  `sleep_ms` marks the task `TASK_BLOCKED` while holding the
   timer lock, so a deadline that expires on another hart cannot lose the
-  wakeup.  The timer lock is released before taking the runqueue lock.
+  wakeup.  The timer lock is released before taking the runqueue lock.  A
+  task woken early (for example by `exit_group`) unlinks its still-pending
+  timer before returning, so the node never outlives its kernel stack; wake
+  paths only enqueue tasks that are actually blocked.
 - The timer interrupt test runs two tasks sleeping 20 ms and 100 ms,
   verifies the shorter sleep wakes first and that the queue drains to empty.
   User mode also implements `sleep(ms)`.
@@ -554,8 +618,8 @@ behaviour.
   suite; `make heap-build` builds the crate for
   `riscv64gc-unknown-none-elf`.  Miri (`cargo +nightly miri test`) also
   passes all 9 tests under Stacked Borrows.
-- Not yet: timer cancellation, per-process timers/alarms, timeouts on
-  blocking primitives, and a dynamic tick.
+- Not yet: a general timer-cancel API, per-process timers/alarms, timeouts
+  on blocking primitives, and a dynamic tick.
 
 ## Context switching (Linux style)
 
@@ -921,6 +985,7 @@ src/
   sched.rs        Task, runqueue, schedule, switch, exit, mm switch
   sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
   timer.rs        intrusive timer queue and blocking sleep
+  futex.rs        fixed futex wait queues and wake/requeue
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
   sbi.rs          TIME / IPI / HSM
   alloc.rs        bump allocator (small kernel objects)
@@ -991,13 +1056,14 @@ specs/
   distinct regions per process; a full table returns ENOMEM and `mmap`
   rolls back its pages.
 - The interactive shell is BusyBox from the external initramfs; the embedded
-  `make verify` archive does not include it.  Linux `clone` is modelled with
-  a private address-space copy, which is enough for BusyBox `vfork`/`fork`
-  but not for shared-mm threads.  `/dev`, `/proc` and tmpfs directories are
-  implemented; mounts are fixed at boot, hard links and directory renames are
-  missing, and there is one global console/termios state.  Shell pipelines
-  use eight fixed 4 KiB pipes.  Signal support covers the common POSIX set
-  with a compact custom frame;
+  `make verify` archive does not include it.  Linux `CLONE_THREAD` shares
+  the address space and runs musl pthreads; BusyBox `vfork`
+  (`CLONE_VM|CLONE_VFORK` without `CLONE_THREAD`) still uses a private
+  address-space copy, and `fork`/`execve` reject multithreaded processes.
+  `/dev`, `/proc` and tmpfs directories are implemented; mounts are fixed at
+  boot, hard links and directory renames are missing, and there is one global
+  console/termios state.  Shell pipelines use eight fixed 4 KiB pipes.
+  Signal support covers the common POSIX set with a compact custom frame;
   `SA_SIGINFO`, `SA_RESTART`, alternate stacks, SIGTTOU/TOSTOP and
   Linux-compatible `ucontext` frames are not implemented.  Applets that need
   hard links, directory renames or a writable `/proc` still have limits.

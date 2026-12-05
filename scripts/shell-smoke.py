@@ -65,6 +65,8 @@ def main():
         (b"rmdir /tmp/vfsdir\n", 0.9),
         (b"echo write-full > /dev/full\n", 0.9),
         (b"mount\n", 0.9),
+        (b"/bin/sh /test-pthread.sh\n", 6.0),
+        (b"echo after-pthread\n", 0.9),
         (b"exit 0\n", 0.9),
     ]
     deadline = time.time() + timeout
@@ -123,6 +125,8 @@ def main():
         and "-> link-target" in shell_output
         and "No space left on device" in shell_output
         and "/dev/root on / type initramfs" in shell_output
+        and "pthread ok: counter=4 sum=10" in shell_output
+        and "after-pthread" in shell_output
         and "can't access tty" not in shell_output
         and "interactive /bin/sh exited cleanly" in shell_output
         and "ALL TESTS PASSED" in shell_output

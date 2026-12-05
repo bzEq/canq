@@ -141,17 +141,17 @@ fn send_signal(sig: u32) {
 
 /// Consume all bytes currently in the UART FIFO.  The timer interrupt calls
 /// this so Ctrl-C/Ctrl-Z work even when no process is blocked in read(0).
+/// The whole drain is serialized: reading a byte and queueing it must not be
+/// split across CPUs, otherwise two pollers can enqueue bytes out of order.
 pub fn poll_input() {
+    let _guard = INPUT_LOCK.lock();
     loop {
-        let byte = {
-            let _guard = INPUT_LOCK.lock();
-            unsafe {
-                let uart = UART0 as *const u8;
-                if uart.add(UART_LSR).read_volatile() & LSR_DR == 0 {
-                    None
-                } else {
-                    Some(uart.add(UART_RBR).read_volatile())
-                }
+        let byte = unsafe {
+            let uart = UART0 as *const u8;
+            if uart.add(UART_LSR).read_volatile() & LSR_DR == 0 {
+                None
+            } else {
+                Some(uart.add(UART_RBR).read_volatile())
             }
         };
         let Some(byte) = byte else {

@@ -149,6 +149,11 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
     // rewrites the trap frame to enter the user handler; a stop changes the
     // task state so the scheduler below switches away.
     if frame.sstatus & SSTATUS_SPP == 0 {
+        let task = crate::sched::current_task();
+        if crate::sched::group_exit_pending(task) {
+            let status = unsafe { (*task).group_status.load(Ordering::Acquire) };
+            crate::sched::task_exit_with_status(status);
+        }
         crate::signal::deliver_pending(frame);
     }
 

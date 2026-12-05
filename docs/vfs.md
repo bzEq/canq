@@ -38,17 +38,18 @@ Generated files:
 
 - `/proc/version`, `/proc/cpuinfo`, `/proc/meminfo`, `/proc/mounts`,
   `/proc/stat`, `/proc/uptime`;
-- `/proc/self` and `/proc/<pid>` directories for every live user task;
+- `/proc/self` and `/proc/<pid>` directories for every live process (thread
+  group leader);
 - `/proc/<pid>/{stat,cmdline,status,comm}`;
 - `/proc/<pid>/{exe,cwd}` symlinks;
 - `/proc/<pid>/fd` and `/proc/<pid>/fd/<n>`;
-- `/proc/<pid>/task/<pid>` mirrors the same files, so BusyBox's thread-aware
-  `ps` works.
+- `/proc/<pid>/task` listing every thread in the group, with
+  `/proc/<pid>/task/<tid>` mirroring the same files.
 
 `/proc/<pid>/stat` includes the trailing fields BusyBox's fast parser expects
-(`rss_rlim` through `exit_signal`) even though most are zero.  `cmdline` is
-the last `execve` path followed by a NUL; `ps` turns it into the command
-column.
+(`rss_rlim` through `exit_signal`) even though most are zero.  `status` reports
+the live thread count for the group.  `cmdline` is the last `execve` path
+followed by a NUL; `ps` turns it into the command column.
 
 Example session:
 

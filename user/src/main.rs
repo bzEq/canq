@@ -14,7 +14,7 @@
 
 use core::arch::asm;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const SYS_WRITE: usize = 1;
 const SYS_EXIT: usize = 2;
@@ -52,6 +52,7 @@ const MODE_CLANG_LINK: usize = 19;
 const MODE_CLANG_RUN: usize = 20;
 const MODE_SHELL: usize = 21;
 const MODE_SHELL_INTERACTIVE: usize = 22;
+const MODE_LINUX_THREAD: usize = 23;
 
 const WNOHANG: usize = 1;
 
@@ -74,6 +75,52 @@ static THREAD_READY_MAIN: AtomicUsize = AtomicUsize::new(0);
 static THREAD_READY_HELPER: AtomicUsize = AtomicUsize::new(0);
 static THREAD_B_VA: AtomicUsize = AtomicUsize::new(0);
 static THREAD_EXIT_DONE: AtomicUsize = AtomicUsize::new(0);
+
+// Linux CLONE_THREAD/futex test state.
+static LT_WORD: AtomicU32 = AtomicU32::new(0);
+static LT_START: AtomicU32 = AtomicU32::new(0);
+static LT_GO: AtomicU32 = AtomicU32::new(0);
+static LT_PTID: AtomicI32 = AtomicI32::new(0);
+static LT_CTID: AtomicI32 = AtomicI32::new(0);
+static LT_CHILD_TID: AtomicI32 = AtomicI32::new(0);
+static LT_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+static LT_TIMEOUT: [i64; 2] = [0, 5_000_000];
+static LT_SLEEP_READY: AtomicU32 = AtomicU32::new(0);
+static LT_SLEEP_WORD: AtomicU32 = AtomicU32::new(0);
+static LT_SLEEP_PTID: AtomicI32 = AtomicI32::new(0);
+
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .global linux_thread_start
+linux_thread_start:
+    addi a1, a1, -16
+    sd a5, 0(a1)
+    sd a6, 8(a1)
+    li a7, 220
+    ecall
+    beqz a0, 3f
+    ret
+3:
+    ld a1, 0(sp)
+    ld a0, 8(sp)
+    jalr a1
+    li a7, 93
+    ecall
+"#
+);
+
+extern "C" {
+    fn linux_thread_start(
+        flags: usize,
+        stack: usize,
+        parent_tid: *mut i32,
+        tls: usize,
+        child_tid: *mut i32,
+        func: extern "C" fn(usize) -> !,
+        arg: usize,
+    ) -> isize;
+}
 
 core::arch::global_asm!(
     r#"
@@ -1067,6 +1114,185 @@ fn fpu_test() -> ! {
     exit(0);
 }
 
+fn linux_gettid() -> isize {
+    syscall3(178, 0, 0, 0)
+}
+
+fn linux_getpid() -> isize {
+    syscall3(172, 0, 0, 0)
+}
+
+fn futex_wait(addr: usize, expected: u32, timeout: usize) -> isize {
+    syscall4(98, addr, 0, expected as usize, timeout)
+}
+
+fn futex_wake(addr: usize, count: usize) -> isize {
+    syscall3(98, addr, 1, count)
+}
+
+extern "C" fn linux_thread_child(_arg: usize) -> ! {
+    LT_CHILD_TID.store(linux_gettid() as i32, Ordering::Release);
+    LT_CHILD_PID.store(linux_getpid() as i32, Ordering::Release);
+    while LT_START.load(Ordering::Acquire) == 0 {
+        yield_now();
+    }
+    LT_CTID.store(linux_gettid() as i32, Ordering::Release);
+    LT_WORD.store(1, Ordering::Release);
+    let _ = futex_wake(LT_WORD.as_ptr() as usize, 1);
+    while LT_GO.load(Ordering::Acquire) == 0 {
+        yield_now();
+    }
+    syscall3(93, 0, 0, 0);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+extern "C" fn linux_sleeper(_arg: usize) -> ! {
+    LT_SLEEP_READY.store(1, Ordering::Release);
+    let _ = futex_wait(LT_SLEEP_WORD.as_ptr() as usize, 0, 0);
+    syscall3(93, 0, 0, 0);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn linux_thread_test() -> ! {
+    write(b"[user] linux thread/futex test\n");
+    let stack = mmap(2 * PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if stack <= 0 {
+        exit(170);
+    }
+    let stack_top = stack as usize + 2 * PAGE_SIZE;
+    let pid = linux_getpid();
+    let tid = linux_gettid();
+    if pid <= 0 || pid != tid {
+        exit(171);
+    }
+
+    LT_WORD.store(0, Ordering::Release);
+    LT_START.store(0, Ordering::Release);
+    LT_GO.store(0, Ordering::Release);
+    LT_PTID.store(0, Ordering::Release);
+    LT_CTID.store(0, Ordering::Release);
+    LT_CHILD_TID.store(0, Ordering::Release);
+    LT_CHILD_PID.store(0, Ordering::Release);
+
+    const FLAGS: usize = 0x0000_0100 // CLONE_VM
+        | 0x0000_0200 // CLONE_FS
+        | 0x0000_0400 // CLONE_FILES
+        | 0x0000_0800 // CLONE_SIGHAND
+        | 0x0001_0000 // CLONE_THREAD
+        | 0x0004_0000 // CLONE_SYSVSEM
+        | 0x0010_0000 // CLONE_PARENT_SETTID
+        | 0x0020_0000; // CLONE_CHILD_CLEARTID
+    let child = unsafe {
+        linux_thread_start(
+            FLAGS,
+            stack_top,
+            LT_PTID.as_ptr(),
+            0,
+            LT_CTID.as_ptr(),
+            linux_thread_child,
+            0,
+        )
+    };
+    if child <= 0 {
+        exit(172);
+    }
+    let child = child as i32;
+    let mut spins = 0u64;
+    while LT_PTID.load(Ordering::Acquire) != child {
+        yield_now();
+        spins += 1;
+        if spins > 100_000 {
+            exit(173);
+        }
+    }
+
+    // A timed wait on an unchanged word must expire.
+    let timeout = futex_wait(LT_WORD.as_ptr() as usize, 0, LT_TIMEOUT.as_ptr() as usize);
+    if timeout != -110 {
+        exit(174);
+    }
+
+    LT_START.store(1, Ordering::Release);
+    let mut result = futex_wait(LT_WORD.as_ptr() as usize, 0, 0);
+    while result == -4 {
+        result = futex_wait(LT_WORD.as_ptr() as usize, 0, 0);
+    }
+    if result != 0 && result != -11 {
+        exit(175);
+    }
+    if LT_WORD.load(Ordering::Acquire) != 1 {
+        exit(176);
+    }
+
+    spins = 0;
+    while LT_CTID.load(Ordering::Acquire) != child {
+        yield_now();
+        spins += 1;
+        if spins > 100_000 {
+            exit(177);
+        }
+    }
+    LT_GO.store(1, Ordering::Release);
+    while LT_CTID.load(Ordering::Acquire) != 0 {
+        let r = futex_wait(LT_CTID.as_ptr() as usize, child as u32, 0);
+        if r != 0 && r != -11 && r != -4 {
+            exit(178);
+        }
+    }
+    if LT_CHILD_TID.load(Ordering::Acquire) == tid as i32
+        || LT_CHILD_TID.load(Ordering::Acquire) <= 0
+    {
+        exit(179);
+    }
+    if LT_CHILD_PID.load(Ordering::Acquire) != pid as i32 {
+        exit(180);
+    }
+
+    // A second thread blocks forever in futex(); exit_group must wake it and
+    // let the address space be reaped by the kernel harness.
+    let stack2 = mmap(2 * PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if stack2 <= 0 {
+        exit(181);
+    }
+    LT_SLEEP_READY.store(0, Ordering::Release);
+    LT_SLEEP_WORD.store(0, Ordering::Release);
+    LT_SLEEP_PTID.store(0, Ordering::Release);
+    let sleeper = unsafe {
+        linux_thread_start(
+            FLAGS,
+            stack2 as usize + 2 * PAGE_SIZE,
+            LT_SLEEP_PTID.as_ptr(),
+            0,
+            core::ptr::null_mut(),
+            linux_sleeper,
+            0,
+        )
+    };
+    if sleeper <= 0 {
+        exit(182);
+    }
+    spins = 0;
+    while LT_SLEEP_READY.load(Ordering::Acquire) == 0 {
+        yield_now();
+        spins += 1;
+        if spins > 100_000 {
+            exit(183);
+        }
+    }
+    // Let the sleeper actually enqueue its polling timer, so exit_group also
+    // exercises early timer cancellation.
+    let _ = sleep(30);
+    write(b"[user] linux thread/futex: ok\n");
+    syscall3(94, 0, 0, 0); // exit_group
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 fn fs_test() -> ! {
     write(b"[user] fs test: open/read/lseek/close\n");
     let fd = openat(b"/hello.txt\0", 0);
@@ -1236,6 +1462,7 @@ pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
         MODE_CLANG_RUN => clang_run_test(),
         MODE_SHELL => shell_test(),
         MODE_SHELL_INTERACTIVE => shell_interactive_test(),
+        MODE_LINUX_THREAD => linux_thread_test(),
         _ => exit(10),
     }
 }

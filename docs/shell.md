@@ -46,12 +46,17 @@ provides `/dev`, `/proc`, tmpfs directories and symlinks, so `ps`, `mount`,
   initramfs.  `/bin/sh` is the BusyBox binary itself.
 - **Pipelines**: Linux `pipe2`, `dup`/`dup3`, `F_DUPFD` and a fixed pool of
   eight 4 KiB pipes.  `cmd1 | cmd2` and input/output redirection work.
+- **Threads**: Linux `clone` with `CLONE_THREAD` shares the address space,
+  TLS, fd table and cwd; `futex` WAIT/WAKE/REQUEUE, `exit_group` and
+  `CLONE_CHILD_CLEARTID` support musl pthread mutexes, condition variables
+  and joins.  The external test builds and runs a four-thread C program.
 - **Virtual filesystems**: `/dev/null`, `/dev/zero`, `/dev/full`,
   `/dev/console`, `/dev/tty`, `/dev/random` and `/dev/urandom`; generated
   `/proc/{version,cpuinfo,meminfo,mounts,stat,uptime}` and per-pid
-  `stat`/`cmdline`/`status`/`comm`, `exe`/`cwd`/`fd` symlinks and
-  `task/<pid>` mirrors.  `mkdirat`, `unlinkat`, `symlinkat` and `readlinkat`
-  operate on a tmpfs with explicit directories and symlinks.  See
+  `stat`/`cmdline`/`status`/`comm`, `exe`/`cwd`/`fd` symlinks, and a
+  `task` directory listing every group thread.  `mkdirat`, `unlinkat`,
+  `symlinkat` and `readlinkat` operate on a tmpfs with explicit directories
+  and symlinks.  See
   [`docs/vfs.md`](vfs.md).
 - **Job control**: `cmd &`, Ctrl-Z, `jobs`, `fg`, `bg` and `kill %1` work.
   A stopped job is reported through `wait4` and resumed with SIGCONT; Ctrl-C
@@ -87,7 +92,8 @@ CANQ_CLANG_APKS=/tmp/opencode/clang-apks scripts/shell-smoke.sh
 
 It sends a scripted session and checks the prompt, `cd`, redirection,
 `ls -l`, a pipeline, `grep`, Ctrl-C, Ctrl-Z, `bg`, `jobs`, `fg`, a custom
-SIGINT handler, the exit status and `ALL TESTS PASSED`.
+SIGINT handler, `/dev`, `/proc`, `ps`, `mount`, `mkdir -p`, symlinks, a musl
+pthread program, the exit status and `ALL TESTS PASSED`.
 
 Observed output:
 
@@ -168,8 +174,11 @@ ALL TESTS PASSED
   SIGTTOU/TOSTOP is not implemented, so background writes are allowed.
 - There is one global console and termios state.  `console`/`tty` opens use
   the same line discipline as fd 0..2, including `O_RDWR`.
-- `clone` with `CLONE_VM`/`CLONE_VFORK` is modelled as a private fork.  That
-  is sufficient for BusyBox process spawning but not for shared-mm threads.
+- Linux `CLONE_THREAD` shares the address space and runs musl pthreads.
+  BusyBox `vfork` (`CLONE_VM|CLONE_VFORK` without `CLONE_THREAD`) is modelled
+  as a private fork.  `fork`/`execve` reject multithreaded processes.  Signal
+  dispositions are copied per thread rather than shared, and the group
+  leader is reapable before the last thread exits.
 - The fixed pool has eight 4 KiB pipes; a writer blocks/yields when a pipe is
   full, and a reader sees EOF when all write ends close.
 - Mounts are fixed at boot (no `mount(2)`); BusyBox `mount` lists
@@ -181,7 +190,8 @@ ALL TESTS PASSED
 
 ## Next steps
 
-1. `clone` with actual shared memory for threads, and futex support.
+1. Shared signal dispositions and full Linux thread-group lifetime
+   (leader zombie until the last thread exits), plus `fork` from threads.
 2. A growable tmpfs, hard links and directory renames; a writable overlay.
 3. Persistent storage and an init process (`/sbin/init`, `/etc`).
 4. `SA_SIGINFO`, `SA_RESTART`, alternate signal stacks and Linux-compatible

@@ -101,6 +101,95 @@ int main(void) {
 }
 EOF
 
+cat > "$root/pthread_test.c" <<'EOF'
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <time.h>
+
+#define N 4
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t tcv = PTHREAD_COND_INITIALIZER;
+static int ready, counter;
+
+static void *sleeper(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&lock);
+    for (;;)
+        pthread_cond_wait(&cv, &lock);
+    return 0;
+}
+
+static void *worker(void *arg) {
+    long id = (long)arg;
+    pthread_mutex_lock(&lock);
+    counter++;
+    ready++;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&lock);
+    return (void *)(id + 1);
+}
+
+int main(void) {
+    pthread_t t[N];
+    for (long i = 0; i < N; i++) {
+        if (pthread_create(&t[i], 0, worker, (void *)i)) {
+            puts("pthread: create failed");
+            return 2;
+        }
+    }
+    pthread_mutex_lock(&lock);
+    while (ready < N)
+        pthread_cond_wait(&cv, &lock);
+    pthread_mutex_unlock(&lock);
+
+    long sum = 0;
+    for (int i = 0; i < N; i++) {
+        void *result;
+        if (pthread_join(t[i], &result)) {
+            puts("pthread: join failed");
+            return 3;
+        }
+        sum += (long)result;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 20 * 1000 * 1000;
+    if (ts.tv_nsec >= 1000000000) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000;
+    }
+    pthread_mutex_lock(&lock);
+    int timed = pthread_cond_timedwait(&tcv, &lock, &ts);
+    pthread_mutex_unlock(&lock);
+    if (timed != ETIMEDOUT) {
+        printf("pthread: timedwait=%d\n", timed);
+        return 5;
+    }
+
+    pthread_t s;
+    if (pthread_create(&s, 0, sleeper, 0) == 0)
+        pthread_detach(s);
+    printf("pthread ok: counter=%d sum=%ld\n", counter, sum);
+    return (counter == N && sum == (N * (N + 1)) / 2) ? 0 : 4;
+}
+EOF
+
+cat > "$root/test-pthread.sh" <<'EOF'
+#!/bin/sh
+set -e
+/bin/clang -c /pthread_test.c -o /tmp/pthread.o \
+    -fPIE -fno-stack-protector -mno-relax -isystem /usr/include \
+    -fintegrated-as -fintegrated-cc1 -resource-dir /usr/lib/clang/23
+/bin/ld.lld -pie --no-relax --threads=1 \
+    -dynamic-linker /lib/ld-musl-riscv64.so.1 \
+    -o /tmp/pthread /usr/lib/Scrt1.o /usr/lib/crti.o /tmp/pthread.o \
+    -L/lib -lc /usr/lib/libclang_rt.builtins-riscv64.a /usr/lib/crtn.o
+exec /tmp/pthread
+EOF
+chmod +x "$root/test-pthread.sh"
+
 python3 scripts/mkinitramfs.py "$root" "$work/initramfs.cpio"
 if [ -n "${CANQ_SHELL_SMOKE:-}" ]; then
     CANQ_INITRD="$work/initramfs.cpio" CANQ_TIMEOUT=${CANQ_TIMEOUT:-600} \

@@ -166,6 +166,14 @@ pub struct Task {
     /// Last exec path; separate from `mm` so procfs can read it without
     /// racing an in-flight exec on another hart.
     pub exec_path: IrqSpinLock<TaskPath>,
+    /// Thread-group id: equal to `id` for a process leader.
+    pub tgid: AtomicU32,
+    /// User address cleared and futex-woken when this thread exits.
+    pub clear_child_tid: AtomicUsize,
+    /// Set when another thread called exit_group(); the scheduler checks it
+    /// at trap exit and blocking syscall boundaries.
+    pub group_exit: AtomicBool,
+    pub group_status: AtomicUsize,
 }
 
 impl Task {
@@ -298,7 +306,9 @@ pub fn user_pids(out: &mut [u32]) -> usize {
     while i < MAX_TASKS && n < out.len() {
         if let Some(t) = tasks[i] {
             if unsafe {
-                (*t).state.load(Ordering::Acquire) != TASK_DEAD && !(*t).mm.is_null()
+                (*t).state.load(Ordering::Acquire) != TASK_DEAD
+                    && !(*t).mm.is_null()
+                    && (*t).tgid.load(Ordering::Acquire) == (*t).id
             } {
                 out[n] = unsafe { (*t).id };
                 n += 1;
@@ -307,6 +317,97 @@ pub fn user_pids(out: &mut [u32]) -> usize {
         i += 1;
     }
     n
+}
+
+/// Snapshot tasks in a thread group.
+pub fn tgid_tasks(tgid: u32, out: &mut [*mut Task]) -> usize {
+    let tasks = TASKS.lock();
+    let mut n = 0;
+    let mut i = 0;
+    while i < MAX_TASKS && n < out.len() {
+        if let Some(t) = tasks[i] {
+            if unsafe {
+                (*t).tgid.load(Ordering::Acquire) == tgid
+                    && (*t).state.load(Ordering::Acquire) != TASK_DEAD
+            } {
+                out[n] = t;
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Return the process leader (`id == tgid`) for a thread group.
+pub fn tgid_leader(tgid: u32) -> *mut Task {
+    let tasks = TASKS.lock();
+    let mut i = 0;
+    while i < MAX_TASKS {
+        if let Some(t) = tasks[i] {
+            if unsafe {
+                (*t).id == tgid
+                    && (*t).tgid.load(Ordering::Acquire) == tgid
+                    && (*t).state.load(Ordering::Acquire) != TASK_DEAD
+            } {
+                return t;
+            }
+        }
+        i += 1;
+    }
+    core::ptr::null_mut()
+}
+
+pub fn tgid_thread_count(tgid: u32) -> usize {
+    let mut tasks = [core::ptr::null_mut(); MAX_TASKS];
+    tgid_tasks(tgid, &mut tasks)
+}
+
+pub fn group_exit_pending(t: *mut Task) -> bool {
+    !t.is_null() && unsafe { (*t).group_exit.load(Ordering::Acquire) }
+}
+
+fn resched_cpu(cpu: usize) {
+    if cpu == this_cpu().id as usize {
+        this_cpu().need_resched.store(true, Ordering::Relaxed);
+    } else {
+        CPUS[cpu].need_resched.store(true, Ordering::Relaxed);
+        sbi::send_ipi(1usize << cpu);
+    }
+}
+
+/// Mark every thread in `tgid` for termination.  Running threads see the
+/// flag at trap exit; blocked/stopped threads are made runnable so they can
+/// observe it too.
+pub fn mark_group_exit(tgid: u32, status: usize) {
+    let cur = current_task();
+    let mut tasks = [core::ptr::null_mut(); MAX_TASKS];
+    let n = tgid_tasks(tgid, &mut tasks);
+    let mut i = 0;
+    while i < n {
+        let t = tasks[i];
+        if t != cur {
+            unsafe {
+                (*t).group_status.store(status, Ordering::Release);
+                (*t).group_exit.store(true, Ordering::Release);
+                let state = (*t).state.load(Ordering::Acquire);
+                if state == TASK_BLOCKED || state == TASK_STOPPED {
+                    make_runnable(t);
+                } else if state == TASK_RUNNING {
+                    resched_cpu((*t).cpu as usize);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Terminate the current thread group.  The caller exits with `status`.
+pub fn exit_group(status: usize) -> ! {
+    let cur = current_task();
+    let tgid = unsafe { (*cur).tgid.load(Ordering::Acquire) };
+    mark_group_exit(tgid, status);
+    task_exit_with_status(status)
 }
 
 /// Snapshot tasks in a process group.  The task table lock is released before
@@ -374,6 +475,10 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             stop_pending: AtomicBool::new(false),
             continued_pending: AtomicBool::new(false),
             exec_path: IrqSpinLock::new(TaskPath::new()),
+            tgid: AtomicU32::new(id),
+            clear_child_tid: AtomicUsize::new(0),
+            group_exit: AtomicBool::new(false),
+            group_status: AtomicUsize::new(0),
         },
     );
     register_task(p);
@@ -457,6 +562,12 @@ pub struct UserContext {
     pub parent: *mut Task,
     /// Exact trap frame to restore (used by `fork`).
     pub frame: Option<TrapFrame>,
+    /// Thread-group id for a CLONE_THREAD child; 0 means "own id".
+    pub tgid: u32,
+    /// User address to clear and futex-wake on thread exit.
+    pub clear_child_tid: usize,
+    /// Parent whose signal state and process group ids a thread inherits.
+    pub signal_parent: *mut Task,
 }
 
 /// Spawn a U-mode task.  Takes ownership of one `mm` reference; the caller
@@ -482,6 +593,22 @@ pub fn spawn_user_task(
         (*t).user_arg = ctx.arg;
         (*t).user_frame = ctx.frame;
         (*t).sp = init_context(stack as usize + crate::frames::STACK_SIZE, ctx.kentry, 0);
+        if ctx.tgid != 0 {
+            (*t).tgid.store(ctx.tgid, Ordering::Release);
+        }
+        (*t).clear_child_tid
+            .store(ctx.clear_child_tid, Ordering::Release);
+        if !ctx.signal_parent.is_null() {
+            (*t).pgid.store(
+                (*ctx.signal_parent).pgid.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            (*t).sid.store(
+                (*ctx.signal_parent).sid.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            crate::signal::copy_state(ctx.signal_parent, t);
+        }
     }
     if !ctx.parent.is_null() {
         unsafe {
@@ -566,7 +693,10 @@ pub fn make_runnable(t: *mut Task) {
     {
         let mut rq = CPUS[cpu].rq.lock_raw();
         unsafe {
-            if (*t).state.load(Ordering::Relaxed) != TASK_DEAD {
+            // Another wakeup (timer, SIGCONT, exit_group) may have queued the
+            // task already.  Enqueueing it twice would corrupt the runqueue.
+            let state = (*t).state.load(Ordering::Relaxed);
+            if state == TASK_BLOCKED || state == TASK_STOPPED {
                 (*t).state.store(TASK_RUNNABLE, Ordering::Release);
                 enqueue_locked(&mut rq, t);
             }
@@ -789,16 +919,26 @@ pub fn task_exit() -> ! {
 }
 
 pub fn task_exit_with_status(status: usize) -> ! {
+    let cur = current_task();
+    let ctid = unsafe { (*cur).clear_child_tid.swap(0, Ordering::AcqRel) };
+    if ctid != 0 {
+        let zero = 0u32.to_ne_bytes();
+        let _ = crate::user::copy_to_user(ctid, &zero);
+        unsafe { crate::futex::wake((*cur).mm, ctid, 1) };
+    }
     let _flags = irq_save();
     unsafe {
-        let cur = current_task();
         debug_assert!((*cur).waiting_on.load(Ordering::Relaxed).is_null());
         assert!((*cur).owned.is_empty(), "task exited while holding a turnstile");
         orphan_children(cur);
         (*cur).exit_status.store(status, Ordering::Release);
-        let parent = (*cur).parent.load(Ordering::Acquire);
-        if !parent.is_null() {
-            crate::signal::send(parent, crate::signal::SIGCHLD);
+        // Threads are not waitable children; only a process leader reports
+        // SIGCHLD to the parent.
+        if (*cur).tgid.load(Ordering::Acquire) == (*cur).id {
+            let parent = (*cur).parent.load(Ordering::Acquire);
+            if !parent.is_null() {
+                crate::signal::send(parent, crate::signal::SIGCHLD);
+            }
         }
         (*cur).state.store(TASK_DEAD, Ordering::Release);
     }
@@ -820,12 +960,14 @@ pub unsafe fn wake_after_handoff(t: *mut Task) {
     debug_assert!(!irqs_enabled());
     let cpu = (*t).cpu as usize;
     {
-        // A stopped task stays parked even when a timer expires.  SIGCONT
-        // re-enqueues it through make_runnable().
-        if (*t).state.load(Ordering::Relaxed) == TASK_STOPPED {
+        let mut rq = CPUS[cpu].rq.lock_raw();
+        // Only a blocked task needs this wakeup.  The timer, exit_group or a
+        // SIGCONT may have made it runnable already; enqueueing it twice
+        // would corrupt the runqueue.  A stopped task stays parked and is
+        // resumed through make_runnable().
+        if (*t).state.load(Ordering::Relaxed) != TASK_BLOCKED {
             return;
         }
-        let mut rq = CPUS[cpu].rq.lock_raw();
         (*t).state.store(TASK_RUNNABLE, Ordering::Relaxed);
         if !(*t).on_rq.load(Ordering::Relaxed) {
             enqueue_locked(&mut rq, t);

@@ -150,13 +150,18 @@ fn lookup_pid(pid: u32, rest: &[u8]) -> Option<Node> {
                 return Some(Node::Dir);
             }
             let (thread, after) = split(tail);
-            if parse_u32(thread)? != pid {
+            let tid = parse_u32(thread)?;
+            let same_group = sched::with_user_task(tid, |t| {
+                t.tgid.load(Ordering::Acquire) == pid
+            })
+            .unwrap_or(false);
+            if !same_group {
                 return None;
             }
             if after.is_empty() {
                 return Some(Node::Dir);
             }
-            return lookup_pid(pid, after);
+            return lookup_pid(tid, after);
         }
         _ => return None,
     };
@@ -266,21 +271,29 @@ fn dir_entry_pid(pid: u32, rest: &[u8], index: usize) -> Option<crate::fs::DirEn
     match name {
         b"task" => {
             if tail.is_empty() {
-                if index != 0 {
+                let mut tasks = [core::ptr::null_mut(); crate::sched::MAX_TASKS];
+                let n = sched::tgid_tasks(pid, &mut tasks);
+                if index >= n {
                     return None;
                 }
+                let tid = unsafe { (*tasks[index]).id };
                 let mut buf = [0u8; 10];
-                let len = format_u32(pid, &mut buf);
+                let len = format_u32(tid, &mut buf);
                 return Some(make_entry(&buf[..len], 0o040555, inode_for(b"task")));
             }
             let (thread, after) = split(tail);
-            if parse_u32(thread)? != pid {
+            let tid = parse_u32(thread)?;
+            let same_group = sched::with_user_task(tid, |t| {
+                t.tgid.load(Ordering::Acquire) == pid
+            })
+            .unwrap_or(false);
+            if !same_group {
                 return None;
             }
             if after.is_empty() {
-                return pid_entries(pid, index);
+                return pid_entries(tid, index);
             }
-            dir_entry_pid(pid, after, index)
+            dir_entry_pid(tid, after, index)
         }
         b"fd" => {
             if !tail.is_empty() {
@@ -363,6 +376,7 @@ fn format_u32(value: u32, out: &mut [u8]) -> usize {
 #[derive(Clone, Copy)]
 struct TaskSnap {
     pid: u32,
+    tgid: u32,
     ppid: u32,
     pgid: u32,
     sid: u32,
@@ -382,6 +396,7 @@ fn snapshot(pid: u32) -> Option<TaskSnap> {
         let path = t.exec_path.lock();
         let mut out = TaskSnap {
             pid: t.id,
+            tgid: t.tgid.load(Ordering::Acquire),
             ppid: 0,
             pgid: t.pgid.load(Ordering::Acquire),
             sid: t.sid.load(Ordering::Acquire),
@@ -491,8 +506,10 @@ fn generate(file: File, out: &mut Buf) {
                 // sigignore, sigcatch, wchan, nswap, cnswap, exit_signal,
                 // and last_seen_on_cpu.  BusyBox's fast parser skips these
                 // unconditionally, so the line must not end early.
+                out.push(b" 0 -1 0 0 0 0 0 0 0 0 20 0 ");
+                out.num(sched::tgid_thread_count(snap.tgid) as u64);
                 out.push(
-                    b" 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                    b" 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
                 );
             }
         }
@@ -516,7 +533,9 @@ fn generate(file: File, out: &mut Buf) {
                 out.num(snap.pid as u64);
                 out.push(b"\nPPid:\t");
                 out.num(snap.ppid as u64);
-                out.push(b"\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n");
+                out.push(b"\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t");
+                out.num(sched::tgid_thread_count(snap.tgid) as u64);
+                out.push(b"\n");
             }
         }
         File::PidComm(pid) => {
