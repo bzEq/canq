@@ -114,7 +114,8 @@ enum FdKind {
         ino: u64,
         mode: u32,
     },
-    Tmp {
+    Mem {
+        store: crate::vfs::MemStore,
         index: usize,
         offset: usize,
         append: bool,
@@ -1015,7 +1016,14 @@ impl AddressSpace {
                 ino,
                 mode,
             },
-            crate::vfs::Node::TmpFile(index) => FdKind::Tmp {
+            crate::vfs::Node::TmpFile(index) => FdKind::Mem {
+                store: crate::vfs::MemStore::Tmp,
+                index,
+                offset: 0,
+                append: flags & 0x400 != 0,
+            },
+            crate::vfs::Node::PersistFile(index) => FdKind::Mem {
+                store: crate::vfs::MemStore::Persist,
                 index,
                 offset: 0,
                 append: flags & 0x400 != 0,
@@ -1035,7 +1043,9 @@ impl AddressSpace {
                 _ => FdKind::Dev { node, offset: 0 },
             },
             crate::vfs::Node::ProcFile(file) => FdKind::Proc { file, offset: 0 },
-            crate::vfs::Node::TmpLink(_) | crate::vfs::Node::ProcLink(_) => return Err(ELOOP),
+            crate::vfs::Node::TmpLink(_)
+            | crate::vfs::Node::PersistLink(_)
+            | crate::vfs::Node::ProcLink(_) => return Err(ELOOP),
         };
         let mut table = self.fds.lock();
         let fd = table
@@ -1052,16 +1062,17 @@ impl AddressSpace {
     pub fn write_fd(&self, fd: usize, src: &[u8]) -> Result<usize, isize> {
         let mut table = self.fds.lock();
         match table.entries.get_mut(fd) {
-            Some(FdKind::Tmp {
+            Some(FdKind::Mem {
+                store,
                 index,
                 offset,
                 append,
             }) => {
-                let n = crate::tmpfs::write(*index, *offset, src, *append)?;
+                let n = store.store().write(*index, *offset, src, *append)?;
                 if !*append {
                     *offset += n;
                 } else {
-                    *offset = crate::tmpfs::len(*index).ok_or(ENOENT)?;
+                    *offset = store.store().len(*index).ok_or(ENOENT)?;
                 }
                 Ok(n)
             }
@@ -1221,7 +1232,7 @@ impl AddressSpace {
                 buf[..12].copy_from_slice(b"/dev/console");
                 12
             }
-            FdKind::File { .. } | FdKind::Tmp { .. } => {
+            FdKind::File { .. } | FdKind::Mem { .. } => {
                 buf[..5].copy_from_slice(b"/anon");
                 5
             }
@@ -1287,11 +1298,15 @@ impl AddressSpace {
                 *offset += n;
                 Ok(n)
             }
-            Some(FdKind::Tmp { index, offset, .. }) => crate::tmpfs::read(*index, *offset, dst)
-                .map(|n| {
-                    *offset += n;
-                    n
-                }),
+            Some(FdKind::Mem {
+                store,
+                index,
+                offset,
+                ..
+            }) => store.store().read(*index, *offset, dst).map(|n| {
+                *offset += n;
+                n
+            }),
             Some(FdKind::Dir { .. }) => Err(EISDIR),
             Some(FdKind::Pipe { index, read: true }) => crate::pipe::read(*index, dst),
             Some(FdKind::Pipe { read: false, .. }) => Err(EBADF),
@@ -1310,8 +1325,13 @@ impl AddressSpace {
     pub fn truncate_fd(&self, fd: usize, len: usize) -> Result<(), isize> {
         let mut table = self.fds.lock();
         match table.entries.get_mut(fd) {
-            Some(FdKind::Tmp { index, offset, .. }) => {
-                crate::tmpfs::truncate(*index, len)?;
+            Some(FdKind::Mem {
+                store,
+                index,
+                offset,
+                ..
+            }) => {
+                store.store().truncate(*index, len)?;
                 if *offset > len {
                     *offset = len;
                 }
@@ -1339,11 +1359,15 @@ impl AddressSpace {
                 ino: *ino,
                 dev: 1,
             }),
-            Some(FdKind::Tmp { index, .. }) => Ok(FdStat {
+            Some(FdKind::Mem { store, index, .. }) => Ok(FdStat {
                 mode: 0o100644,
-                size: crate::tmpfs::len(*index).ok_or(ENOENT)?,
+                size: store.store().len(*index).ok_or(ENOENT)?,
                 ino: crate::tmpfs::inode(*index),
-                dev: 2,
+                dev: if *store == crate::vfs::MemStore::Persist {
+                    5
+                } else {
+                    2
+                },
             }),
             Some(FdKind::Dir { .. }) => Ok(FdStat {
                 mode: 0o040755,
@@ -1393,7 +1417,7 @@ impl AddressSpace {
                 let end = core::cmp::min(data.len(), offset.saturating_add(len));
                 Ok(&data[offset..end])
             }
-            Some(FdKind::Tmp { .. }) => Err(EINVAL),
+            Some(FdKind::Mem { .. }) => Err(EINVAL),
             Some(FdKind::Dir { .. }) => Err(EISDIR),
             Some(FdKind::Pipe { .. }) => Err(EINVAL),
             Some(FdKind::Dev { .. }) | Some(FdKind::Proc { .. }) => Err(EINVAL),
@@ -1416,7 +1440,7 @@ impl AddressSpace {
                 dst[..n].copy_from_slice(&data[offset..offset + n]);
                 Ok(n)
             }
-            Some(FdKind::Tmp { index, .. }) => crate::tmpfs::read(*index, offset, dst),
+            Some(FdKind::Mem { store, index, .. }) => store.store().read(*index, offset, dst),
             Some(FdKind::Dir { .. }) => Err(EISDIR),
             Some(FdKind::Pipe { index, read: true }) => crate::pipe::read(*index, dst),
             Some(FdKind::Pipe { read: false, .. }) => Err(EBADF),
@@ -1489,7 +1513,7 @@ impl AddressSpace {
                     _ => return Err(EINVAL),
                 };
                 let new = base.checked_add(offset).ok_or(EINVAL)?;
-                if new < 0 || new as usize > data.len() {
+                if new < 0 {
                     return Err(EINVAL);
                 }
                 *pos = new as usize;
@@ -1509,12 +1533,13 @@ impl AddressSpace {
                 *index = new as usize;
                 Ok(new as usize)
             }
-            Some(FdKind::Tmp {
+            Some(FdKind::Mem {
+                store,
                 index,
                 offset: pos,
                 append,
             }) => {
-                let len = crate::tmpfs::len(*index).ok_or(ENOENT)?;
+                let len = store.store().len(*index).ok_or(ENOENT)?;
                 let base = match whence {
                     0 => 0isize,
                     1 => *pos as isize,
@@ -1522,7 +1547,7 @@ impl AddressSpace {
                     _ => return Err(EINVAL),
                 };
                 let new = base.checked_add(offset).ok_or(EINVAL)?;
-                if new < 0 || new as usize > len {
+                if new < 0 {
                     return Err(EINVAL);
                 }
                 *pos = new as usize;
@@ -1555,7 +1580,7 @@ impl AddressSpace {
                     _ => return Err(EINVAL),
                 };
                 let new = base.checked_add(offset).ok_or(EINVAL)?;
-                if new < 0 || new as usize > len {
+                if new < 0 {
                     return Err(EINVAL);
                 }
                 *pos = new as usize;

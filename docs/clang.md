@@ -124,7 +124,8 @@ Still to do:
 
 - A larger or growable tmpfs for general compilation and linking; the
   current 1 MiB pool is enough for the hello-world object and executable.
-- A persistent writable filesystem (the current tmpfs is per boot).
+- A larger persistent store or a real disk filesystem; `/persist` now
+  survives reboots, but the fixed 1 MiB pool is still small.
 - Signal delivery and a real `rt_sigreturn` if the chosen toolchain needs it.
 - `futex`/threads only if a future Clang build needs them.
 - `statx`, `getdents` and broader `/proc` support for tools that need them.

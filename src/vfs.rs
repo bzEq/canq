@@ -8,6 +8,7 @@
 //! | `/tmp` | fixed-pool tmpfs                     |
 //! | `/dev` | devfs (`null`, `zero`, `console`...) |
 //! | `/proc`| generated procfs                     |
+//! | `/persist` | disk-backed persistent store     |
 //!
 //! Resolution is lexical (paths arrive normalized from the syscall layer) but
 //! follows symlinks component by component with a fixed depth limit.  A
@@ -43,6 +44,22 @@ pub enum DirKind {
     Tmp,
     Dev,
     Proc,
+    Persist,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MemStore {
+    Tmp,
+    Persist,
+}
+
+impl MemStore {
+    pub fn store(self) -> &'static tmpfs::Store {
+        match self {
+            MemStore::Tmp => &tmpfs::TMP,
+            MemStore::Persist => &tmpfs::PERSIST,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +71,8 @@ pub enum Node {
     },
     TmpFile(usize),
     TmpLink(usize),
+    PersistFile(usize),
+    PersistLink(usize),
     Dev(devfs::Dev),
     ProcFile(procfs::File),
     ProcLink(procfs::Link),
@@ -152,6 +171,7 @@ fn dev_of(kind: DirKind) -> u32 {
         DirKind::Tmp => 2,
         DirKind::Dev => 3,
         DirKind::Proc => 4,
+        DirKind::Persist => 5,
     }
 }
 
@@ -167,6 +187,22 @@ fn resolve_tmp(rel: &[u8]) -> Option<Node> {
         Some((index, tmpfs::Kind::Link)) => Some(Node::TmpLink(index)),
         Some((_, tmpfs::Kind::Dir)) => Some(Node::Dir(DirKind::Tmp)),
         None if tmpfs::is_dir(rel) => Some(Node::Dir(DirKind::Tmp)),
+        None => None,
+    }
+}
+
+fn resolve_persist(rel: &[u8]) -> Option<Node> {
+    if rel.is_empty() {
+        return Some(Node::Dir(DirKind::Persist));
+    }
+    match tmpfs::PERSIST.lookup(rel) {
+        Some((_, tmpfs::Kind::File)) => {
+            let (index, _) = tmpfs::PERSIST.lookup(rel).expect("persist lookup changed");
+            Some(Node::PersistFile(index))
+        }
+        Some((index, tmpfs::Kind::Link)) => Some(Node::PersistLink(index)),
+        Some((_, tmpfs::Kind::Dir)) => Some(Node::Dir(DirKind::Persist)),
+        None if tmpfs::PERSIST.is_dir(rel) => Some(Node::Dir(DirKind::Persist)),
         None => None,
     }
 }
@@ -204,6 +240,12 @@ fn resolve_exact(path: &[u8]) -> Option<Node> {
     if let Some(rest) = rel.strip_prefix(b"proc/") {
         return resolve_proc(rest);
     }
+    if rel == b"persist" {
+        return Some(Node::Dir(DirKind::Persist));
+    }
+    if let Some(rest) = rel.strip_prefix(b"persist/") {
+        return resolve_persist(rest);
+    }
     if let Some((data, ino, mode)) = fs::lookup_full(rel) {
         return Some(Node::InitFile { data, ino, mode });
     }
@@ -216,6 +258,7 @@ fn resolve_exact(path: &[u8]) -> Option<Node> {
 fn readlink_node(node: Node, out: &mut [u8; 128]) -> Result<usize, isize> {
     match node {
         Node::TmpLink(index) => tmpfs::readlink_index(index, out),
+        Node::PersistLink(index) => tmpfs::PERSIST.readlink_index(index, out),
         Node::ProcLink(link) => procfs::readlink(link, out),
         _ => Err(EISDIR),
     }
@@ -251,7 +294,10 @@ pub fn resolve_into(path: &[u8], follow: bool, out: &mut [u8; 64]) -> Result<Nod
                 continue;
             }
             let node = resolve_exact(&buf[..end]).ok_or(ENOENT)?;
-            if matches!(node, Node::TmpLink(_) | Node::ProcLink(_)) {
+            if matches!(
+                node,
+                Node::TmpLink(_) | Node::PersistLink(_) | Node::ProcLink(_)
+            ) {
                 if end == len && !follow {
                     copy_path(out, &buf[..len]);
                     return Ok(node);
@@ -333,6 +379,18 @@ fn stat_node(node: Node, path: &[u8]) -> Stat {
             ino: tmpfs::inode(index),
             dev: 2,
         },
+        Node::PersistFile(index) => Stat {
+            mode: tmpfs::PERSIST.mode(index),
+            size: tmpfs::PERSIST.len(index).unwrap_or(0),
+            ino: tmpfs::inode(index),
+            dev: 5,
+        },
+        Node::PersistLink(index) => Stat {
+            mode: 0o120777,
+            size: tmpfs::PERSIST.len(index).unwrap_or(0),
+            ino: tmpfs::inode(index),
+            dev: 5,
+        },
         Node::Dev(dev) => Stat {
             mode: devfs::mode(dev),
             size: 0,
@@ -394,12 +452,17 @@ pub fn open(path: &[u8], flags: u32) -> Result<Opened, isize> {
     let node = match resolve_into(path, follow, &mut resolved) {
         Ok(node) => node,
         Err(ENOENT) if flags & O_CREAT != 0 => {
-            if path.strip_prefix(b"/tmp/").is_none() {
-                return Err(EROFS);
+            if path.strip_prefix(b"/tmp/").is_some() {
+                let index = tmpfs::open(path, flags)?;
+                copy_path(&mut resolved, path);
+                return Ok(opened(Node::TmpFile(index), &resolved));
             }
-            let index = tmpfs::open(path, flags)?;
-            copy_path(&mut resolved, path);
-            return Ok(opened(Node::TmpFile(index), &resolved));
+            if path.strip_prefix(b"/persist/").is_some() {
+                let index = tmpfs::PERSIST.open(path, flags)?;
+                copy_path(&mut resolved, path);
+                return Ok(opened(Node::PersistFile(index), &resolved));
+            }
+            return Err(EROFS);
         }
         Err(error) => return Err(error),
     };
@@ -417,7 +480,14 @@ pub fn open(path: &[u8], flags: u32) -> Result<Opened, isize> {
             let index = tmpfs::open_index(index, flags)?;
             Ok(opened(Node::TmpFile(index), &resolved))
         }
-        Node::TmpLink(_) | Node::ProcLink(_) => Err(ELOOP),
+        Node::PersistFile(index) => {
+            if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                return Err(EEXIST);
+            }
+            let index = tmpfs::PERSIST.open_index(index, flags)?;
+            Ok(opened(Node::PersistFile(index), &resolved))
+        }
+        Node::TmpLink(_) | Node::PersistLink(_) | Node::ProcLink(_) => Err(ELOOP),
         Node::Dev(dev) => Ok(opened(Node::Dev(dev), &resolved)),
         Node::ProcFile(file) => Ok(opened(Node::ProcFile(file), &resolved)),
     }
@@ -430,7 +500,7 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
                 return Some(entry);
             }
             let base = fs::dir_entry_count(path);
-            let mounts: [&[u8]; 3] = [b"tmp", b"dev", b"proc"];
+            let mounts: [&[u8]; 4] = [b"tmp", b"dev", b"proc", b"persist"];
             let slot = index.checked_sub(base)?;
             let name = *mounts.get(slot)?;
             if path != b"/" && !path.is_empty() {
@@ -446,6 +516,7 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
             Some(entry)
         }
         DirKind::Tmp => tmpfs::dir_entry(path, index),
+        DirKind::Persist => tmpfs::PERSIST.dir_entry(path, index),
         DirKind::Dev => {
             let (name, dev) = devfs::entry(index)?;
             let mut entry = fs::DirEntry {
@@ -471,6 +542,7 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
 pub fn readlink(path: &[u8], out: &mut [u8]) -> Result<usize, isize> {
     match resolve(path, false)? {
         Node::TmpLink(index) => tmpfs::readlink_index(index, out),
+        Node::PersistLink(index) => tmpfs::PERSIST.readlink_index(index, out),
         Node::ProcLink(link) => procfs::readlink(link, out),
         _ => Err(EINVAL),
     }
@@ -480,6 +552,7 @@ pub fn with_file<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<R, isize>
     match resolve(path, true)? {
         Node::InitFile { data, .. } => Ok(f(data)),
         Node::TmpFile(index) => tmpfs::with_file_index(index, f),
+        Node::PersistFile(index) => tmpfs::PERSIST.with_file_index(index, f),
         Node::Dir(_) => Err(EISDIR),
         _ => Err(EACCES),
     }
@@ -494,17 +567,23 @@ pub fn unlink(path: &[u8], flags: u32) -> Result<(), isize> {
     if !node.is_dir() && flags & AT_REMOVEDIR != 0 {
         return Err(ENOTDIR);
     }
-    if path.strip_prefix(b"/tmp/").is_none() {
-        return Err(EROFS);
+    if path.strip_prefix(b"/tmp/").is_some() {
+        return tmpfs::unlink(path);
     }
-    tmpfs::unlink(path)
+    if path.strip_prefix(b"/persist/").is_some() {
+        return tmpfs::PERSIST.unlink(path);
+    }
+    Err(EROFS)
 }
 
 pub fn rename(old: &[u8], new: &[u8]) -> Result<(), isize> {
-    if old.strip_prefix(b"/tmp/").is_none() || new.strip_prefix(b"/tmp/").is_none() {
-        return Err(EROFS);
+    if old.strip_prefix(b"/tmp/").is_some() && new.strip_prefix(b"/tmp/").is_some() {
+        return tmpfs::rename(old, new);
     }
-    tmpfs::rename(old, new)
+    if old.strip_prefix(b"/persist/").is_some() && new.strip_prefix(b"/persist/").is_some() {
+        return tmpfs::PERSIST.rename(old, new);
+    }
+    Err(EROFS)
 }
 
 pub fn mkdir(path: &[u8]) -> Result<(), isize> {
@@ -513,18 +592,24 @@ pub fn mkdir(path: &[u8]) -> Result<(), isize> {
     if resolve(path, false).is_ok() {
         return Err(EEXIST);
     }
-    if path.strip_prefix(b"/tmp/").is_none() {
-        return Err(EROFS);
+    if path.strip_prefix(b"/tmp/").is_some() {
+        return tmpfs::mkdir(path);
     }
-    tmpfs::mkdir(path)
+    if path.strip_prefix(b"/persist/").is_some() {
+        return tmpfs::PERSIST.mkdir(path);
+    }
+    Err(EROFS)
 }
 
 pub fn symlink(path: &[u8], target: &[u8]) -> Result<(), isize> {
     if resolve(path, false).is_ok() {
         return Err(EEXIST);
     }
-    if path.strip_prefix(b"/tmp/").is_none() {
-        return Err(EROFS);
+    if path.strip_prefix(b"/tmp/").is_some() {
+        return tmpfs::symlink(path, target);
     }
-    tmpfs::symlink(path, target)
+    if path.strip_prefix(b"/persist/").is_some() {
+        return tmpfs::PERSIST.symlink(path, target);
+    }
+    Err(EROFS)
 }

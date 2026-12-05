@@ -45,6 +45,7 @@ mod trap;
 mod tty;
 mod user;
 mod vfs;
+mod virtio_blk;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
@@ -187,6 +188,20 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     paging::enable();
     paging::self_test();
 
+    if virtio_blk::init() {
+        crate::println!(
+            "canq: virtio-blk {} MiB",
+            virtio_blk::capacity_sectors() / 2048
+        );
+        if tmpfs::PERSIST.load_persistent() {
+            crate::println!("canq: /persist loaded from disk");
+        } else {
+            crate::println!("canq: /persist disk image unusable; running volatile");
+        }
+    } else {
+        crate::println!("canq: no virtio-blk device; /persist is volatile");
+    }
+
     // The kernel is fully initialized. OpenSBI only entered us on the
     // boot hart, so start the others through SBI HSM; each one enters
     // secondary_entry() in boot.S, which installs its boot stack.
@@ -219,6 +234,11 @@ fn spawn_tests() {
     // The reaper owns children whose parent exited before reaping them.
     spawn_on(0, "reaper", sched::reaper_main, 0, PRIO_IDLE + 1);
 
+    if crate::fs::init_requested() {
+        spawn_on(0, "init-boot", init_boot, 0, PRIO_CHECKER);
+        return;
+    }
+
     // Grab the mutex early and hold it across yields, so the workers are
     // forced into the turnstile blocking path.
     spawn_on(0, "hog", hog, 0, PRIO_LOW);
@@ -239,6 +259,17 @@ fn spawn_tests() {
     }
 
     spawn_on(0, "test-main", test_main, 0, PRIO_CHECKER);
+}
+
+extern "C" fn init_boot(_arg: usize) {
+    let status = user::run_init();
+    if status == 0 {
+        crate::println!("ALL TESTS PASSED");
+        exit_qemu(0);
+    } else {
+        crate::println!("INIT FAILED: status={status}");
+        exit_qemu(status as u32);
+    }
 }
 
 extern "C" fn worker(arg: usize) {

@@ -15,13 +15,29 @@ initrd=()
 if [ -n "${CANQ_INITRD:-}" ]; then
     initrd=(-initrd "$CANQ_INITRD")
 fi
-append=()
+appendix=()
 if [ -n "${CANQ_SHELL:-}" ]; then
-    append=(-append "canq.shell")
+    appendix+=("canq.shell")
+fi
+if [ -n "${CANQ_INIT:-}" ]; then
+    appendix+=("canq.init")
+fi
+append=()
+if [ ${#appendix[@]} -ne 0 ]; then
+    append=(-append "${appendix[*]}")
+fi
+
+disk=()
+if [ -n "${CANQ_DISK:-}" ]; then
+    if [ ! -e "$CANQ_DISK" ]; then
+        truncate -s "${CANQ_DISK_SIZE:-2M}" "$CANQ_DISK"
+    fi
+    disk=(-drive "file=$CANQ_DISK,if=none,id=canqdisk,format=raw" \
+          -device "virtio-blk-device,drive=canqdisk")
 fi
 timeout=${CANQ_TIMEOUT:-120}
 
 exec env LD_LIBRARY_PATH="$lib" timeout "$timeout" "$qemu" \
     -machine virt -smp 4 -m 1G -nographic \
     -bios "$bios" -L "$share" \
-    -kernel "$kernel" "${initrd[@]}" "${append[@]}"
+    -kernel "$kernel" "${initrd[@]}" "${append[@]}" "${disk[@]}"

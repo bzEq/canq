@@ -44,10 +44,11 @@ const MODE_CLANG_RUN: usize = 20;
 const MODE_SHELL: usize = 21;
 const MODE_SHELL_INTERACTIVE: usize = 22;
 const MODE_LINUX_THREAD: usize = 23;
+const MODE_PERSIST: usize = 24;
 
-const MODE_ARGS: [&[u8]; 24] = [
+const MODE_ARGS: [&[u8]; 25] = [
     b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12", b"13", b"14",
-    b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22", b"23",
+    b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22", b"23", b"24",
 ];
 const MAX_USER_ARGS: usize = 16;
 
@@ -695,14 +696,28 @@ pub fn spawn_user_on(
     mode: usize,
     prio: u8,
 ) -> *mut Task {
-    let entry = unsafe { (*as_).entry };
     let mode_arg = MODE_ARGS[mode];
-    let (sp, argv, envp) = build_user_stack(
+    spawn_user_argv(
+        cpu,
+        name,
         as_,
         &[b"/bin/canq-user", mode_arg],
         &[],
+        prio,
     )
-    .expect("user: failed to build argv stack");
+}
+
+/// Spawn a user task with an explicit argv/envp.
+pub fn spawn_user_argv(
+    cpu: usize,
+    name: &'static str,
+    as_: *mut AddressSpace,
+    args: &[&[u8]],
+    env: &[&[u8]],
+    prio: u8,
+) -> *mut Task {
+    let entry = unsafe { (*as_).entry };
+    let (sp, argv, envp) = build_user_stack(as_, args, env).expect("user: failed to build argv stack");
     let mut frame = TrapFrame {
         regs: [0; 32],
         sepc: entry,
@@ -711,7 +726,7 @@ pub fn spawn_user_on(
         stval: 0,
     };
     frame.regs[2] = sp;
-    frame.regs[10] = 2;
+    frame.regs[10] = args.len();
     frame.regs[11] = argv;
     frame.regs[12] = envp;
     sched::spawn_user_task(
@@ -3413,6 +3428,31 @@ fn mmap_rollback_test() {
     crate::println!("[user] mmap rollback: partial mapping shot down and freed");
 }
 
+/// Start `/sbin/init` and wait for it to exit.  Returns the low 8 bits of the
+/// init process's exit status.
+pub fn run_init() -> isize {
+    let image = crate::fs::lookup(b"sbin/init").unwrap_or(USER_ELF);
+    let as_ = load_image(image).expect("user: load /sbin/init");
+    crate::println!("[user] init: starting /sbin/init");
+    let task = spawn_user_argv(
+        2,
+        "init",
+        as_,
+        &[b"/sbin/init"],
+        &[
+            b"PATH=/bin",
+            b"HOME=/",
+            b"TERM=dumb",
+        ],
+        PRIO_MED,
+    );
+    crate::tty::set_fg_pgrp(unsafe { (*task).pgid.load(Ordering::Acquire) });
+    while !unsafe { (*task).reaped.load(Ordering::Acquire) } {
+        sched::yield_now();
+    }
+    USER_EXIT_CODE.load(Ordering::Acquire) as isize
+}
+
 /// Start the externally supplied interactive shell and wait for it to exit.
 pub fn run_shell() {
     assert!(
@@ -3848,6 +3888,18 @@ pub fn run_tests() {
         "user: fs test faulted"
     );
     crate::println!("[user] fs: initramfs open/read/lseek/close passed");
+
+    // ---- /persist create/write/read/truncate ----
+    let reaped_before = mm::reaped_count();
+    let as_persist = load_image(USER_ELF).expect("user: load persist image");
+    spawn_user_on(2, "user-persist", as_persist, MODE_PERSIST, PRIO_MED);
+    wait_for_user(reaped_before + 1);
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: persist test failed"
+    );
+    crate::println!("[user] persist: create/write/read passed");
 
     // ---- optional real Clang smoke test (external initramfs) ----
     if crate::fs::lookup(b"bin/clang").is_some() {

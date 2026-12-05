@@ -1,7 +1,8 @@
-# Virtual filesystems: devfs, procfs and symlinks
+# Virtual filesystems: devfs, procfs, tmpfs and persist
 
-**Status: implemented.**  Canq 0.10.0 adds a small VFS layer with an implicit
-mount table:
+**Status: implemented.**  Canq 0.10.0 added the mount dispatcher, devfs,
+procfs and tmpfs; 0.12.0 adds the disk-backed `/persist` store.  The implicit
+mount table is:
 
 | mount  | backend |
 |--------|---------|
@@ -9,6 +10,7 @@ mount table:
 | `/tmp` | fixed-pool tmpfs |
 | `/dev` | devtmpfs-like device nodes |
 | `/proc`| generated procfs |
+| `/persist` | legacy virtio-blk persistent store |
 
 Path resolution, symlink following and directory enumeration are centralized
 in `src/vfs.rs`; the syscall layer no longer dispatches to `fs`/`tmpfs`
@@ -94,8 +96,10 @@ exercises `mkdir -p`, `ln -s`, `cat` through a link, `ls -l`, and `rm -r`.
 
 - Mounts are fixed at boot; there is no `mount(2)` or user-controlled mount
   table.  BusyBox `mount` lists `/proc/mounts` correctly.
-- Only `/tmp` is writable.  `mkdir`/`symlink`/`unlink` elsewhere return
-  `EROFS`.
+- Only `/tmp` and `/persist` are writable.  `mkdir`/`symlink`/`unlink`
+  elsewhere return `EROFS`.  `/persist` is a fixed 16-entry store of 64 KiB
+  files, with write-through metadata and data; see
+  [`docs/persist.md`](persist.md).
 - Hard links (`linkat`) and directory renames are not implemented.
 - `/proc/<pid>/cwd` and `/proc/<pid>/fd` are only readable for the current
   process; other tasks can be inspected through `stat`/`cmdline`.
@@ -105,7 +109,8 @@ exercises `mkdir -p`, `ln -s`, `cat` through a link, `ls -l`, and `rm -r`.
 
 ## Verification
 
-The embedded user-mode test opens `/proc/version` and `/dev/null`, checking
-procfs/devfs from `make verify`.  The external BusyBox shell smoke test adds
-`ls /dev`, `/proc/version`, `/proc/mounts`, `ps`, `mount`, `/dev/full`,
-`mkdir -p`, symlink traversal and `rm -r`.
+The embedded user-mode test opens `/proc/version`, `/dev/null` and a
+create/write/truncate/hole sequence on `/persist`, checking the VFS stores
+from `make verify`.  The external BusyBox shell smoke test adds `ls /dev`,
+`/proc/version`, `/proc/mounts`, `ps`, `mount`, `/dev/full`, `mkdir -p`,
+symlink traversal, `/persist` nesting and `rm -r`.

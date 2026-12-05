@@ -65,6 +65,12 @@ def main():
         (b"rmdir /tmp/vfsdir\n", 0.9),
         (b"echo write-full > /dev/full\n", 0.9),
         (b"mount\n", 0.9),
+        (b"echo persist-ok > /persist/shell.txt\n", 0.9),
+        (b"cat /persist/shell.txt\n", 0.9),
+        (b"mkdir /persist/shelldir\n", 0.9),
+        (b"echo persist-nested > /persist/shelldir/file.txt\n", 0.9),
+        (b"cat /persist/shelldir/file.txt\n", 0.9),
+        (b"ls -l /persist\n", 0.9),
         (b"/bin/sh /test-pthread.sh\n", 6.0),
         (b"echo after-pthread\n", 0.9),
         (b"exit 0\n", 0.9),
@@ -125,6 +131,9 @@ def main():
         and "-> link-target" in shell_output
         and "No space left on device" in shell_output
         and "/dev/root on / type initramfs" in shell_output
+        and "persist-ok" in shell_output
+        and "persist-nested" in shell_output
+        and "pfs on /persist type pfs" in shell_output
         and "pthread ok: counter=4 sum=10" in shell_output
         and "after-pthread" in shell_output
         and "can't access tty" not in shell_output

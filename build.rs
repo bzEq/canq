@@ -60,6 +60,21 @@ fn main() {
     let libfoo_data = std::fs::read(&libfoo).unwrap();
     let mut cpio = Vec::new();
     add_cpio(&mut cpio, 1, b"bin/canq-user", 0o100644, &elf_data);
+    add_cpio(&mut cpio, 9, b"sbin/init", 0o100755, &elf_data);
+    add_cpio(
+        &mut cpio,
+        10,
+        b"etc/init.conf",
+        0o100644,
+        b"# canq init configuration\n# action command...\nsysinit /bin/sh /etc/rcS\nshell\n",
+    );
+    add_cpio(
+        &mut cpio,
+        11,
+        b"etc/rcS",
+        0o100644,
+        b"echo \"canq init: rcS\"\n",
+    );
     add_cpio(&mut cpio, 3, b"bin/hello", 0o100644, &hello_data);
     add_cpio(&mut cpio, 4, b"bin/hello-dyn", 0o100644, &hello_dyn_data);
     // The interpreter and the NEEDED `libc.so` are the same file in a real

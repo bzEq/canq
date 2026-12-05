@@ -32,7 +32,13 @@ A minimal, runnable SMP RISC-V 64 kernel:
 - **Linux threads and futexes**: `CLONE_THREAD` shares the address space,
   TLS, descriptors and cwd; `futex` WAIT/WAKE/REQUEUE support musl pthread
   mutexes, condition variables and `pthread_join`; `exit_group` and
-  `CLONE_CHILD_CLEARTID` wake peer threads.
+  `CLONE_CHILD_CLEARTID` wake peer threads;
+- **Persistent storage**: a polled legacy virtio-mmio block driver backs a
+  write-through `/persist` filesystem with fixed 64 KiB slots, so files and
+  directories survive a reboot;
+- **User-space init**: `/sbin/init` reads `/etc/init.conf`, runs `sysinit`
+  and `once` commands through fork/exec/wait, starts an interactive shell,
+  and exits with its status.
 
 The v0.8.0 release scope was: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
@@ -63,7 +69,9 @@ directories and symlinks, and makes `ps`, `mount`, `mkdir -p` and `ln -s`
 usable in the shell.  The v0.11.0 release adds Linux `CLONE_THREAD` semantics
 (shared `tgid`, TLS, `CLONE_PARENT_SETTID`/`CLONE_CHILD_CLEARTID`), a futex
 wait queue, `exit_group`, and runs a real musl pthread mutex/condvar/join
-test.
+test.  The v0.12.0 release adds a legacy virtio-mmio block driver, a
+write-through `/persist` store, and a `/sbin/init` that runs `/etc/init.conf`
+and an interactive shell.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -73,6 +81,8 @@ wakeups.
 ./run.sh      # build and run the kernel self-test on QEMU (exit code 0 = pass)
 ./check.sh    # kernel self-test + heap + Loom + TLC safety/liveness/witnesses
 make verify   # check.sh + Kani + ten repeated QEMU stress runs
+# boot /sbin/init with /persist (needs the external BusyBox initramfs):
+CANQ_INITRD=/path/to/initramfs.cpio CANQ_DISK=/tmp/canq.img CANQ_INIT=1 ./run.sh
 make loom     # Loom permutations for refcount, shootdown, timer and turnstile
 CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh   # interactive BusyBox /bin/sh
 ```
@@ -285,10 +295,10 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.11.0 gates on `make verify`
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.12.0 gates on `make verify`
 (which runs `./check.sh`, Kani, Loom and ten further QEMU boots) and on the
-external-initramfs shell smoke test for tty signals, job control, VFS
-behaviour and musl pthreads.
+external-initramfs smoke tests for tty signals, job control, VFS behaviour,
+musl pthreads, `/persist`, and two `/sbin/init` boots sharing one disk.
 
 ## Physical memory
 
@@ -491,8 +501,9 @@ behaviour and musl pthreads.
   use Canq's compact frame rather than the Linux `ucontext`; static and
   dynamic musl TLS is initialized from the auxv, and
   ET_DYN executables, `PT_INTERP` and file-backed shared libraries are
-  supported; there is no writable persistent filesystem.  `munmap` is
-  restricted to the mmap window;
+  supported; writable data lives in `/tmp` (volatile) or `/persist`
+  (write-through, fixed 16 files of 64 KiB).  `munmap` is restricted to the
+  mmap window;
   `mprotect` can change any registered user VMA.  User page-table frames are
   freed on exit and empty subtrees are reclaimed at runtime when no remote
   hart is active; kernel page-table frames are not.
@@ -998,9 +1009,10 @@ src/
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
   child_table.rs  fixed child-slot table and Kani-checked slot allocator
   fs.rs           newc initramfs parser, DTB initrd and file lookup
-  tmpfs.rs        small writable pool for /tmp and compiler output
+  tmpfs.rs        fixed file store for /tmp and the disk-backed /persist
   pipe.rs         fixed-pool pipes for shell pipelines
   vfs.rs          mount dispatch, path resolution, symlink following
+  virtio_blk.rs   polled legacy virtio-mmio block driver
   devfs.rs        /dev null, zero, full, console, random
   procfs.rs       generated /proc system and per-pid files
   tty.rs          termios defaults and foreground process group
@@ -1008,11 +1020,11 @@ src/
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
   console.rs      16550 UART, line discipline and input polling
   main.rs         boot flow and self-tests
-user/             freestanding init program (built by build.rs)
+user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)
 scripts/          mkinitramfs.py, fetch-clang.sh, clang-smoke.sh,
-                  shell-smoke.sh, shell-smoke.py
+                  shell-smoke.sh, shell-smoke.py, init-smoke.py
 intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
 loom_models/      Loom/permutation models (host-only, not linked into kernel)
 verify/           Kani proofs for frame_alloc, asid_alloc, paging_core, refcount and child_table
@@ -1044,13 +1056,15 @@ specs/
 - The user ABI is deliberately small (`write`, `exit`, `yield`, `getpid`,
   `mmap`, `munmap`, `mprotect`, `clone`, `sleep`, `fork`, `wait`,
   `waitpid`, the read-only initramfs `openat`/`read`/`close`/`lseek` set,
-  writable tmpfs files, `brk`, PROT_NONE reservations, file-backed `mmap`
+  writable tmpfs and `/persist` files, `brk`, PROT_NONE reservations, file-backed `mmap`
   and the Linux numbers listed above).  Signals, process groups and terminal
   job control are present, with a compact non-Linux signal frame.  There is
-  no demand paging, no COW, no persistent writable filesystem; the image,
-  stack, heap, tmpfs and anonymous mappings are fully resident.  The tmpfs
-  pool is 1 MiB total (16 entries of 64 KiB), enough for the Clang smoke-test
-  object and executable but not for general linking.
+  no demand paging and no COW; the image, stack, heap, `/tmp`, `/persist`
+  and anonymous mappings are fully resident.  `/persist` holds 16 entries of
+  at most 64 KiB in a fixed 1 MiB pool and is not a general-purpose disk
+  filesystem, but it survives reboots.  `/tmp` is the same size and is
+  volatile.  These pools are enough for the Clang smoke-test object and
+  executable but not for general linking.
   Empty page-table subtrees are reclaimed immediately when local, or on the
   last remote switch-out.  A fixed 64-entry VMA table bounds the number of
   distinct regions per process; a full table returns ENOMEM and `mmap`
@@ -1060,13 +1074,17 @@ specs/
   the address space and runs musl pthreads; BusyBox `vfork`
   (`CLONE_VM|CLONE_VFORK` without `CLONE_THREAD`) still uses a private
   address-space copy, and `fork`/`execve` reject multithreaded processes.
-  `/dev`, `/proc` and tmpfs directories are implemented; mounts are fixed at
-  boot, hard links and directory renames are missing, and there is one global
+  `/dev`, `/proc`, tmpfs and `/persist` directories are implemented; mounts
+  are fixed at boot, hard links are missing, and there is one global
   console/termios state.  Shell pipelines use eight fixed 4 KiB pipes.
   Signal support covers the common POSIX set with a compact custom frame;
   `SA_SIGINFO`, `SA_RESTART`, alternate stacks, SIGTTOU/TOSTOP and
   Linux-compatible `ucontext` frames are not implemented.  Applets that need
   hard links, directory renames or a writable `/proc` still have limits.
+- `/sbin/init` runs `sysinit`/`once`/`shell` actions from `/etc/init.conf`,
+  but it is not a special PID 1 and does not reparent or reap orphans (the
+  kernel reaper still owns them).  `/etc` is read-only initramfs content;
+  only `/persist` survives a reboot.
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the

@@ -53,8 +53,15 @@ const MODE_CLANG_RUN: usize = 20;
 const MODE_SHELL: usize = 21;
 const MODE_SHELL_INTERACTIVE: usize = 22;
 const MODE_LINUX_THREAD: usize = 23;
+const MODE_PERSIST: usize = 24;
+const MODE_INIT: usize = 25;
 
 const WNOHANG: usize = 1;
+
+const O_WRONLY: usize = 1;
+const O_RDWR: usize = 2;
+const O_CREAT: usize = 0x40;
+const O_TRUNC: usize = 0x200;
 
 const PROT_READ: usize = 1;
 const PROT_WRITE: usize = 2;
@@ -249,6 +256,14 @@ fn waitpid(pid: isize, status: *mut u32, options: usize) -> isize {
 
 fn openat(path: &[u8], flags: usize) -> isize {
     syscall3(SYS_OPENAT, 0, path.as_ptr() as usize, flags)
+}
+
+fn mkdirat(path: &[u8], mode: usize) -> isize {
+    syscall3(34, (-100isize) as usize, path.as_ptr() as usize, mode)
+}
+
+fn write_fd(fd: isize, buf: &[u8]) -> isize {
+    syscall3(64, fd as usize, buf.as_ptr() as usize, buf.len())
 }
 
 fn read_fd(fd: isize, buf: &mut [u8]) -> isize {
@@ -1293,6 +1308,298 @@ fn linux_thread_test() -> ! {
     }
 }
 
+fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
+    let fd = openat(path, 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut total = 0usize;
+    loop {
+        if total >= buf.len() {
+            break;
+        }
+        let n = read_fd(fd, &mut buf[total..]);
+        if n <= 0 {
+            break;
+        }
+        total += n as usize;
+    }
+    let _ = close_fd(fd);
+    Some(total)
+}
+
+fn token_eq(token: *const u8, want: &[u8]) -> bool {
+    let mut i = 0;
+    loop {
+        let byte = unsafe { *token.add(i) };
+        if byte == 0 {
+            return i == want.len();
+        }
+        if i >= want.len() || byte != want[i] {
+            return false;
+        }
+        i += 1;
+    }
+}
+
+unsafe fn token_slice<'a>(ptr: *const u8) -> &'a [u8] {
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    core::slice::from_raw_parts(ptr, len)
+}
+
+fn run_program(argv: &[*const u8]) -> isize {
+    let pid = fork();
+    if pid < 0 {
+        return -1;
+    }
+    if pid == 0 {
+        let envp = [
+            b"PATH=/bin\0".as_ptr(),
+            b"HOME=/\0".as_ptr(),
+            b"TERM=dumb\0".as_ptr(),
+            core::ptr::null(),
+        ];
+        let path = unsafe { token_slice(argv[0]) };
+        let _ = execve_args(path, argv, &envp);
+        exit(127);
+    }
+    wait(pid)
+}
+
+fn init_run_actions(config: &mut [u8], len: usize) -> isize {
+    let mut last = 0isize;
+    let mut start = 0usize;
+    while start < len {
+        let mut end = start;
+        while end < len && config[end] != b'\n' {
+            end += 1;
+        }
+        if end < len {
+            config[end] = 0;
+        }
+        let line_end = if end < len { end } else { len };
+        let mut line = &mut config[start..line_end];
+        let mut lead = 0usize;
+        while lead < line.len()
+            && (line[lead] == b' ' || line[lead] == b'\t' || line[lead] == b'\r')
+        {
+            lead += 1;
+        }
+        let line = &mut line[lead..];
+        if line.is_empty() || line[0] == b'#' {
+            start = end + 1;
+            continue;
+        }
+
+        let mut argv = [core::ptr::null::<u8>(); 9];
+        let mut argc = 0usize;
+        let mut i = 0usize;
+        while i < line.len() && argc < 8 {
+            while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
+                i += 1;
+            }
+            if i >= line.len() {
+                break;
+            }
+            let begin = i;
+            while i < line.len() && line[i] != b' ' && line[i] != b'\t' {
+                i += 1;
+            }
+            if i < line.len() {
+                line[i] = 0;
+                i += 1;
+            }
+            argv[argc] = unsafe { line.as_ptr().add(begin) };
+            argc += 1;
+        }
+        if argc == 0 {
+            start = end + 1;
+            continue;
+        }
+        if token_eq(argv[0], b"sysinit") || token_eq(argv[0], b"once") {
+            if argc >= 2 {
+                write(b"[init] running: ");
+                // The command token is NUL-terminated by the tokenizer.
+                let mut p = argv[1];
+                loop {
+                    let b = unsafe { *p };
+                    if b == 0 {
+                        break;
+                    }
+                    let one = [b];
+                    let _ = write(&one);
+                    p = unsafe { p.add(1) };
+                }
+                write(b"\n");
+                last = run_program(&argv[1..argc + 1]);
+            }
+        } else if token_eq(argv[0], b"shell") {
+            let shell = [
+                b"/bin/sh\0".as_ptr(),
+                b"-i\0".as_ptr(),
+                core::ptr::null(),
+            ];
+            write(b"[init] starting shell\n");
+            last = run_program(&shell);
+        } else {
+            write(b"[init] unknown action\n");
+        }
+        start = end + 1;
+    }
+    last
+}
+
+fn init_main() -> ! {
+    write(b"[init] canq init v0.12\n");
+    let mut config = [0u8; 2050];
+    let mut last = 0isize;
+    if let Some(len) = read_file(b"/etc/init.conf\0", &mut config[..2048]) {
+        last = init_run_actions(&mut config, len);
+    } else {
+        write(b"[init] no /etc/init.conf; defaulting\n");
+        if openat(b"/etc/rcS\0", 0) >= 3 {
+            let script = [
+                b"/bin/sh\0".as_ptr(),
+                b"/etc/rcS\0".as_ptr(),
+                core::ptr::null(),
+            ];
+            last = run_program(&script);
+        }
+        let shell = [
+            b"/bin/sh\0".as_ptr(),
+            b"-i\0".as_ptr(),
+            core::ptr::null(),
+        ];
+        last = run_program(&shell);
+    }
+    write(b"[init] exiting\n");
+    exit(if last < 0 { 1 } else { last as usize & 0xff });
+}
+
+fn persist_test() -> ! {
+    write(b"[user] persist test: /persist create/write/read\n");
+    const TEXT: &[u8] = b"canq-persist-v1\n";
+    let mut previous = [0u8; 16];
+    let old = openat(b"/persist/selftest.txt\0", 0);
+    if old >= 3 {
+        let n = read_fd(old, &mut previous);
+        let _ = close_fd(old);
+        if n == 10 && &previous[..10] == b"short-tail" {
+            write(b"[user] persist test: previous data survived\n");
+        }
+    }
+    let fd = openat(
+        b"/persist/selftest.txt\0",
+        O_CREAT | O_TRUNC | O_RDWR,
+    );
+    if fd < 3 {
+        exit(190);
+    }
+    if write_fd(fd, TEXT) != TEXT.len() as isize {
+        exit(191);
+    }
+    if lseek_fd(fd, 0, 0) != 0 {
+        exit(192);
+    }
+    let mut buf = [0u8; 32];
+    if read_fd(fd, &mut buf) != TEXT.len() as isize {
+        exit(193);
+    }
+    if &buf[..TEXT.len()] != TEXT {
+        exit(194);
+    }
+    if close_fd(fd) != 0 {
+        exit(195);
+    }
+
+    // Truncate and append through a different descriptor.
+    let fd = openat(b"/persist/selftest.txt\0", O_RDWR | O_TRUNC);
+    if fd < 3 {
+        exit(196);
+    }
+    if write_fd(fd, b"short") != 5 {
+        exit(197);
+    }
+    if close_fd(fd) != 0 {
+        exit(198);
+    }
+    let fd = openat(b"/persist/selftest.txt\0", O_WRONLY);
+    if fd < 3 {
+        exit(199);
+    }
+    if lseek_fd(fd, 0, 2) != 5 {
+        exit(200);
+    }
+    if write_fd(fd, b"-tail") != 5 {
+        exit(201);
+    }
+    if close_fd(fd) != 0 {
+        exit(202);
+    }
+    let fd = openat(b"/persist/selftest.txt\0", 0);
+    if fd < 3 {
+        exit(203);
+    }
+    let n = read_fd(fd, &mut buf);
+    if n != 10 || &buf[..10] != b"short-tail" {
+        exit(204);
+    }
+    if close_fd(fd) != 0 {
+        exit(205);
+    }
+
+    // A write past EOF must zero-fill the hole, including on disk.
+    let fd = openat(b"/persist/gap.txt\0", O_RDWR | O_CREAT | O_TRUNC);
+    if fd < 3 {
+        exit(206);
+    }
+    if lseek_fd(fd, 10, 0) != 10 {
+        exit(207);
+    }
+    if write_fd(fd, b"X") != 1 {
+        exit(208);
+    }
+    if lseek_fd(fd, 0, 0) != 0 {
+        exit(209);
+    }
+    let n = read_fd(fd, &mut buf);
+    if n != 11 || buf[..10].iter().any(|&b| b != 0) || buf[10] != b'X' {
+        exit(210);
+    }
+    if close_fd(fd) != 0 {
+        exit(211);
+    }
+
+    // Directories are implicit in the flat on-disk name table, but an
+    // explicit mkdir entry must survive reboots too.
+    let made = mkdirat(b"/persist/pdir\0", 0o755);
+    if made < 0 && made != -17 {
+        exit(212);
+    }
+    let fd = openat(b"/persist/pdir/nested.txt\0", O_RDWR | O_CREAT | O_TRUNC);
+    if fd < 3 {
+        exit(213);
+    }
+    if write_fd(fd, b"nested") != 6 {
+        exit(214);
+    }
+    if lseek_fd(fd, 0, 0) != 0 {
+        exit(215);
+    }
+    let n = read_fd(fd, &mut buf);
+    if n != 6 || &buf[..6] != b"nested" {
+        exit(216);
+    }
+    if close_fd(fd) != 0 {
+        exit(217);
+    }
+    write(b"[user] persist test: ok\n");
+    exit(0);
+}
+
 fn fs_test() -> ! {
     write(b"[user] fs test: open/read/lseek/close\n");
     let fd = openat(b"/hello.txt\0", 0);
@@ -1410,9 +1717,28 @@ fn mprotect_fault_test() -> ! {
     exit(93);
 }
 
+unsafe fn argv0_is_init(argv: *const *const u8) -> bool {
+    if argv.is_null() {
+        return false;
+    }
+    let arg = *argv;
+    if arg.is_null() {
+        return false;
+    }
+    let mut len = 0usize;
+    while *arg.add(len) != 0 && len < 64 {
+        len += 1;
+    }
+    let path = core::slice::from_raw_parts(arg, len);
+    path == b"init" || (len >= 5 && path.ends_with(b"/init"))
+}
+
 unsafe fn entry_mode(argv: *const *const u8) -> usize {
     if argv.is_null() {
         return 10;
+    }
+    if argv0_is_init(argv) {
+        return MODE_INIT;
     }
     let arg = *argv.add(1);
     if arg.is_null() {
@@ -1463,6 +1789,8 @@ pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
         MODE_SHELL => shell_test(),
         MODE_SHELL_INTERACTIVE => shell_interactive_test(),
         MODE_LINUX_THREAD => linux_thread_test(),
+        MODE_PERSIST => persist_test(),
+        MODE_INIT => init_main(),
         _ => exit(10),
     }
 }

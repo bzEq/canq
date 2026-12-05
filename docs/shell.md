@@ -56,8 +56,13 @@ provides `/dev`, `/proc`, tmpfs directories and symlinks, so `ps`, `mount`,
   `stat`/`cmdline`/`status`/`comm`, `exe`/`cwd`/`fd` symlinks, and a
   `task` directory listing every group thread.  `mkdirat`, `unlinkat`,
   `symlinkat` and `readlinkat` operate on a tmpfs with explicit directories
-  and symlinks.  See
-  [`docs/vfs.md`](vfs.md).
+  and symlinks.  `/persist` is a disk-backed store that survives reboots and
+  supports the same operations.  See [`docs/vfs.md`](vfs.md) and
+  [`docs/persist.md`](persist.md).
+- **Init**: the `canq.init` boot argument starts `/sbin/init`, which reads
+  `/etc/init.conf`, runs `sysinit`/`once` commands through fork/exec/wait,
+  starts an interactive shell, and exits with its status.  `/etc` comes from
+  the initramfs; `/persist` is the writable persistent area.
 - **Job control**: `cmd &`, Ctrl-Z, `jobs`, `fg`, `bg` and `kill %1` work.
   A stopped job is reported through `wait4` and resumed with SIGCONT; Ctrl-C
   terminates the foreground group, and shell pipelines get their own group.
@@ -92,8 +97,10 @@ CANQ_CLANG_APKS=/tmp/opencode/clang-apks scripts/shell-smoke.sh
 
 It sends a scripted session and checks the prompt, `cd`, redirection,
 `ls -l`, a pipeline, `grep`, Ctrl-C, Ctrl-Z, `bg`, `jobs`, `fg`, a custom
-SIGINT handler, `/dev`, `/proc`, `ps`, `mount`, `mkdir -p`, symlinks, a musl
-pthread program, the exit status and `ALL TESTS PASSED`.
+SIGINT handler, `/dev`, `/proc`, `ps`, `mount`, `mkdir -p`, symlinks,
+`/persist` nesting, a musl pthread program, the exit status and
+`ALL TESTS PASSED`.  It then runs two init boots against the same disk image
+and checks that a file written through `/persist` survives the reboot.
 
 Observed output:
 
@@ -182,17 +189,18 @@ ALL TESTS PASSED
 - The fixed pool has eight 4 KiB pipes; a writer blocks/yields when a pipe is
   full, and a reader sees EOF when all write ends close.
 - Mounts are fixed at boot (no `mount(2)`); BusyBox `mount` lists
-  `/proc/mounts`.  Only `/tmp` is writable.  Hard links and directory renames
-  are not implemented; the tmpfs pool is 16 entries of 64 KiB and `/tmp` is
-  lost on reboot.  `/proc/<pid>/cwd` and `fd` links are readable only for the
-  current process.
+  `/proc/mounts`.  `/tmp` is volatile; `/persist` survives reboots but holds
+  only 16 entries of 64 KiB in a fixed image and has no journal.  Hard links
+  and directory renames are not implemented.  `/proc/<pid>/cwd` and `fd`
+  links are readable only for the current process.
 - The 64-entry VMA table and 1 GiB user window are unchanged limits.
 
 ## Next steps
 
 1. Shared signal dispositions and full Linux thread-group lifetime
    (leader zombie until the last thread exits), plus `fork` from threads.
-2. A growable tmpfs, hard links and directory renames; a writable overlay.
-3. Persistent storage and an init process (`/sbin/init`, `/etc`).
+2. A growable `/persist`, a journal or fsync, hard links and directory
+   renames; a writable overlay for `/etc`.
+3. Reparent orphans to init and give it full PID-1 lifetime semantics.
 4. `SA_SIGINFO`, `SA_RESTART`, alternate signal stacks and Linux-compatible
    signal frames for more demanding userland.
