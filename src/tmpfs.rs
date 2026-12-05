@@ -1,23 +1,19 @@
-//! Tiny in-memory file stores for `/tmp` and `/persist`.
+//! In-memory file stores for `/tmp`, `/run`, `/dev/shm` and `/persist`.
 //!
-//! The pool is intentionally small and fixed.  Names are relative to the
-//! mount and may contain `/`, so nested directories work without allocating
-//! inodes: an explicit directory entry creates an empty directory, while a
-//! file such as `a/b` also implies the directory `a`.  Symlinks store their
-//! target in the same per-entry data slot.
-//!
-//! `/persist` uses the same in-memory structure and writes the metadata block
-//! and changed data pages through to a virtio block device.  The on-disk
-//! format has a 4 KiB superblock followed by the fixed 1 MiB data pool.
+//! Each store owns a fixed maximum backing arena but exposes a smaller
+//! per-instance file count and slot size.  `/persist` keeps the original
+//! 16 x 64 KiB on-disk image (1 MiB data) while `/tmp` and `/dev/shm` use
+//! 32 x 256 KiB slots.  Names are relative to the mount, may contain `/`,
+//! and symlinks store their target in the slot data.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sync::IrqSpinLock;
 
-const MAX_FILES: usize = 16;
+const MAX_ENTRIES: usize = 32;
+const MAX_FILE_CAP: usize = 256 * 1024;
+const MAX_POOL: usize = MAX_ENTRIES * MAX_FILE_CAP;
 const NAME_MAX: usize = 64;
-const FILE_CAP: usize = 64 * 1024;
-const POOL_SIZE: usize = MAX_FILES * FILE_CAP;
 const PAGE_SIZE: usize = 4096;
 
 const ENOENT: isize = -2;
@@ -38,7 +34,6 @@ const PFS_MAGIC: &[u8; 8] = b"CANQPFS1";
 const PFS_VERSION: u32 = 1;
 const PFS_META_BYTES: usize = PAGE_SIZE;
 const PFS_DATA_SECTOR: u64 = (PFS_META_BYTES / 512) as u64;
-const PFS_TOTAL_SECTORS: u64 = PFS_DATA_SECTOR + (POOL_SIZE / 512) as u64;
 const PFS_ENTRY_OFF: usize = 16;
 const PFS_ENTRY_SIZE: usize = 72;
 
@@ -56,6 +51,8 @@ struct Entry {
     name_len: usize,
     name: [u8; NAME_MAX],
     len: usize,
+    refs: usize,
+    anon: bool,
 }
 
 const EMPTY: Entry = Entry {
@@ -64,31 +61,73 @@ const EMPTY: Entry = Entry {
     name_len: 0,
     name: [0; NAME_MAX],
     len: 0,
+    refs: 0,
+    anon: false,
 };
 
+#[repr(align(4096))]
+struct Pool([u8; MAX_POOL]);
+
 struct TmpFs {
-    entries: [Entry; MAX_FILES],
-    data: [u8; POOL_SIZE],
+    entries: [Entry; MAX_ENTRIES],
+    data: Pool,
 }
 
 const fn new_fs() -> TmpFs {
     TmpFs {
-        entries: [EMPTY; MAX_FILES],
-        data: [0; POOL_SIZE],
+        entries: [EMPTY; MAX_ENTRIES],
+        data: Pool([0; MAX_POOL]),
     }
 }
 
 pub struct Store {
     lock: IrqSpinLock<TmpFs>,
+    files: usize,
+    file_cap: usize,
+    mount: &'static [u8],
     persistent: AtomicBool,
 }
 
 impl Store {
-    pub const fn new() -> Self {
+    pub const fn new(files: usize, file_cap: usize, mount: &'static [u8]) -> Self {
+        assert!(files <= MAX_ENTRIES);
+        assert!(file_cap <= MAX_FILE_CAP);
+        assert!(file_cap.is_multiple_of(PAGE_SIZE));
         Store {
             lock: IrqSpinLock::new(new_fs()),
+            files,
+            file_cap,
+            mount,
             persistent: AtomicBool::new(false),
         }
+    }
+
+    pub fn file_cap(&self) -> usize {
+        self.file_cap
+    }
+
+    fn pool_size(&self) -> usize {
+        self.files * self.file_cap
+    }
+
+    fn pfs_total_sectors(&self) -> u64 {
+        PFS_DATA_SECTOR + (self.pool_size() / 512) as u64
+    }
+
+    /// Normalize a path below the mount; accepts `/tmp/foo`, `tmp/foo` and
+    /// `foo`.
+    fn rel<'a>(&self, path: &'a [u8]) -> &'a [u8] {
+        let path = path.strip_prefix(b"/").unwrap_or(path);
+        if path == self.mount {
+            return b"";
+        }
+        if path.len() > self.mount.len()
+            && &path[..self.mount.len()] == self.mount
+            && path[self.mount.len()] == b'/'
+        {
+            return &path[self.mount.len() + 1..];
+        }
+        path
     }
 
     fn persist_meta(&self, fs: &TmpFs) -> Result<(), isize> {
@@ -99,7 +138,7 @@ impl Store {
         meta[..8].copy_from_slice(PFS_MAGIC);
         meta[8..12].copy_from_slice(&PFS_VERSION.to_le_bytes());
         let mut i = 0;
-        while i < MAX_FILES {
+        while i < self.files {
             let entry = &fs.entries[i];
             let off = PFS_ENTRY_OFF + i * PFS_ENTRY_SIZE;
             meta[off] = entry.used as u8;
@@ -121,15 +160,15 @@ impl Store {
             return Ok(());
         }
         let start = start & !(PAGE_SIZE - 1);
-        let end = core::cmp::min(end, FILE_CAP);
-        let base = index * FILE_CAP;
-        let slot_sector = PFS_DATA_SECTOR + (index * FILE_CAP / 512) as u64;
+        let end = core::cmp::min(end, self.file_cap);
+        let base = index * self.file_cap;
+        let slot_sector = PFS_DATA_SECTOR + (index * self.file_cap / 512) as u64;
         let mut off = start;
         while off < end {
-            let page_end = core::cmp::min(off + PAGE_SIZE, FILE_CAP);
+            let page_end = core::cmp::min(off + PAGE_SIZE, self.file_cap);
             crate::virtio_blk::write(
                 slot_sector + (off / 512) as u64,
-                &fs.data[base + off..base + page_end],
+                &fs.data.0[base + off..base + page_end],
             )?;
             off = page_end;
         }
@@ -140,7 +179,7 @@ impl Store {
     /// image.  Returns false when no usable block device is present.
     pub fn load_persistent(&self) -> bool {
         if !crate::virtio_blk::present()
-            || crate::virtio_blk::capacity_sectors() < PFS_TOTAL_SECTORS
+            || crate::virtio_blk::capacity_sectors() < self.pfs_total_sectors()
         {
             return false;
         }
@@ -152,10 +191,10 @@ impl Store {
             && u32::from_le_bytes(meta[8..12].try_into().unwrap()) == PFS_VERSION;
 
         let mut fs = self.lock.lock();
-        fs.entries = [EMPTY; MAX_FILES];
+        fs.entries = [EMPTY; MAX_ENTRIES];
         if valid {
             let mut i = 0;
-            while i < MAX_FILES {
+            while i < self.files {
                 let off = PFS_ENTRY_OFF + i * PFS_ENTRY_SIZE;
                 let used = meta[off];
                 let kind = meta[off + 1];
@@ -164,7 +203,7 @@ impl Store {
                 if used > 1
                     || kind > 2
                     || name_len > NAME_MAX
-                    || len > FILE_CAP
+                    || len > self.file_cap
                     || (used == 1 && name_len == 0)
                 {
                     return self.format_locked(&mut fs);
@@ -182,6 +221,8 @@ impl Store {
                         name_len,
                         name,
                         len,
+                        refs: 0,
+                        anon: false,
                     };
                     let mut j = 0;
                     while j < i {
@@ -199,10 +240,10 @@ impl Store {
             }
 
             let mut chunk = 0;
-            while chunk < POOL_SIZE / PAGE_SIZE {
+            while chunk < self.pool_size() / PAGE_SIZE {
                 if crate::virtio_blk::read(
                     PFS_DATA_SECTOR + (chunk * PAGE_SIZE / 512) as u64,
-                    &mut fs.data[chunk * PAGE_SIZE..][..PAGE_SIZE],
+                    &mut fs.data.0[chunk * PAGE_SIZE..][..PAGE_SIZE],
                 )
                 .is_err()
                 {
@@ -218,7 +259,7 @@ impl Store {
     }
 
     fn format_locked(&self, fs: &mut TmpFs) -> bool {
-        fs.entries = [EMPTY; MAX_FILES];
+        fs.entries = [EMPTY; MAX_ENTRIES];
         self.persistent.store(true, Ordering::Release);
         let ok = self.persist_meta(fs).is_ok();
         if !ok {
@@ -229,14 +270,14 @@ impl Store {
 
     /// Look up an entry and its kind without following a final symlink.
     pub fn lookup(&self, path: &[u8]) -> Option<(usize, Kind)> {
-        let path = rel(path);
+        let path = self.rel(path);
         let fs = self.lock.lock();
-        find(&fs.entries, path).map(|index| (index, fs.entries[index].kind))
+        find(&fs.entries, self.files, path).map(|index| (index, fs.entries[index].kind))
     }
 
     pub fn kind(&self, index: usize) -> Option<Kind> {
         let fs = self.lock.lock();
-        if index < MAX_FILES && fs.entries[index].used {
+        if index < self.files && fs.entries[index].used {
             Some(fs.entries[index].kind)
         } else {
             None
@@ -251,15 +292,78 @@ impl Store {
         }
     }
 
+    /// Create an anonymous regular file, used by `memfd_create`.
+    pub fn create_anon(&self) -> Result<usize, isize> {
+        let mut fs = self.lock.lock();
+        let mut index = 0;
+        while index < self.files && fs.entries[index].used {
+            index += 1;
+        }
+        if index == self.files {
+            return Err(ENOSPC);
+        }
+        fs.entries[index] = Entry {
+            used: true,
+            kind: Kind::File,
+            name_len: 0,
+            name: [0; NAME_MAX],
+            len: 0,
+            refs: 1,
+            anon: true,
+        };
+        fs.data.0[index * self.file_cap..][..self.file_cap].fill(0);
+        Ok(index)
+    }
+
+    pub fn retain_index(&self, index: usize) {
+        let mut fs = self.lock.lock();
+        if index < self.files && fs.entries[index].used && fs.entries[index].anon {
+            fs.entries[index].refs += 1;
+        }
+    }
+
+    pub fn release_index(&self, index: usize) {
+        let mut fs = self.lock.lock();
+        if index < self.files && fs.entries[index].used && fs.entries[index].anon {
+            fs.entries[index].refs = fs.entries[index].refs.saturating_sub(1);
+            if fs.entries[index].refs == 0 {
+                fs.entries[index] = EMPTY;
+            }
+        }
+    }
+
+    /// Physical address of a byte in a file slot.  The store arena is inside
+    /// the identity-mapped kernel image, so this can back a shared mmap.
+    pub fn shared_base(&self, index: usize, offset: usize) -> Result<usize, isize> {
+        let fs = self.lock.lock();
+        if index >= self.files || !fs.entries[index].used {
+            return Err(ENOENT);
+        }
+        if fs.entries[index].kind != Kind::File || offset > self.file_cap {
+            return Err(EINVAL);
+        }
+        Ok(unsafe {
+            (core::ptr::addr_of!(fs.data.0) as *const u8).add(index * self.file_cap + offset)
+                as usize
+        })
+    }
+
+    /// True when `pa` points into this store's backing arena.
+    pub fn is_phys(&self, pa: usize) -> bool {
+        let fs = self.lock.lock();
+        let base = core::ptr::addr_of!(fs.data.0) as usize;
+        pa >= base && pa < base + self.pool_size()
+    }
+
     /// Open or create a regular file.  Returns the entry index.
     pub fn open(&self, path: &[u8], flags: u32) -> Result<usize, isize> {
-        let path = rel(path);
+        let path = self.rel(path);
         if path.is_empty() {
             return Err(EISDIR);
         }
         let writable = flags & (O_WRONLY | O_RDWR) != 0;
         let mut fs = self.lock.lock();
-        if let Some(index) = find(&fs.entries, path) {
+        if let Some(index) = find(&fs.entries, self.files, path) {
             match fs.entries[index].kind {
                 Kind::Dir => return Err(EISDIR),
                 Kind::Link => return Err(ELOOP),
@@ -277,7 +381,7 @@ impl Store {
         if flags & O_CREAT == 0 {
             return Err(ENOENT);
         }
-        let index = insert(&mut fs, path, Kind::File, 0)?;
+        let index = insert(&mut fs, self.files, self.file_cap, path, Kind::File, 0)?;
         self.persist_meta(&fs)?;
         Ok(index)
     }
@@ -286,7 +390,7 @@ impl Store {
     pub fn open_index(&self, index: usize, flags: u32) -> Result<usize, isize> {
         let writable = flags & (O_WRONLY | O_RDWR) != 0;
         let mut fs = self.lock.lock();
-        if index >= MAX_FILES || !fs.entries[index].used {
+        if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
         if fs.entries[index].kind != Kind::File {
@@ -305,39 +409,39 @@ impl Store {
     /// Run `f` on an already-resolved regular file.
     pub fn with_file_index<R>(&self, index: usize, f: impl FnOnce(&[u8]) -> R) -> Result<R, isize> {
         let fs = self.lock.lock();
-        if index >= MAX_FILES || !fs.entries[index].used {
+        if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
         if fs.entries[index].kind != Kind::File {
             return Err(EISDIR);
         }
         let len = fs.entries[index].len;
-        Ok(f(&fs.data[index * FILE_CAP..][..len]))
+        Ok(f(&fs.data.0[index * self.file_cap..][..len]))
     }
 
     pub fn mkdir(&self, path: &[u8]) -> Result<(), isize> {
-        let path = rel(path);
+        let path = self.rel(path);
         let mut fs = self.lock.lock();
-        insert(&mut fs, path, Kind::Dir, 0)?;
+        insert(&mut fs, self.files, self.file_cap, path, Kind::Dir, 0)?;
         self.persist_meta(&fs)
     }
 
     pub fn symlink(&self, path: &[u8], target: &[u8]) -> Result<(), isize> {
-        let path = rel(path);
-        if target.is_empty() || target.len() > FILE_CAP {
+        let path = self.rel(path);
+        if target.is_empty() || target.len() > self.file_cap {
             return Err(EINVAL);
         }
         let mut fs = self.lock.lock();
-        let index = insert(&mut fs, path, Kind::Link, target.len())?;
-        let base = index * FILE_CAP;
-        fs.data[base..base + target.len()].copy_from_slice(target);
+        let index = insert(&mut fs, self.files, self.file_cap, path, Kind::Link, target.len())?;
+        let base = index * self.file_cap;
+        fs.data.0[base..base + target.len()].copy_from_slice(target);
         self.persist_data(&fs, index, 0, target.len())?;
         self.persist_meta(&fs)
     }
 
     pub fn readlink_index(&self, index: usize, out: &mut [u8]) -> Result<usize, isize> {
         let fs = self.lock.lock();
-        if index >= MAX_FILES || !fs.entries[index].used {
+        if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
         if fs.entries[index].kind != Kind::Link {
@@ -345,13 +449,13 @@ impl Store {
         }
         let len = fs.entries[index].len;
         let n = core::cmp::min(out.len(), len);
-        out[..n].copy_from_slice(&fs.data[index * FILE_CAP..][..n]);
+        out[..n].copy_from_slice(&fs.data.0[index * self.file_cap..][..n]);
         Ok(n)
     }
 
     pub fn read(&self, index: usize, offset: usize, dst: &mut [u8]) -> Result<usize, isize> {
         let fs = self.lock.lock();
-        if index >= MAX_FILES || !fs.entries[index].used {
+        if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
         let len = fs.entries[index].len;
@@ -359,13 +463,13 @@ impl Store {
             return Ok(0);
         }
         let n = core::cmp::min(dst.len(), len - offset);
-        dst[..n].copy_from_slice(&fs.data[index * FILE_CAP + offset..][..n]);
+        dst[..n].copy_from_slice(&fs.data.0[index * self.file_cap + offset..][..n]);
         Ok(n)
     }
 
     pub fn write(&self, index: usize, offset: usize, src: &[u8], append: bool) -> Result<usize, isize> {
         let mut fs = self.lock.lock();
-        if index >= MAX_FILES || !fs.entries[index].used {
+        if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
         if fs.entries[index].kind != Kind::File {
@@ -378,16 +482,16 @@ impl Store {
         };
         if start
             .checked_add(src.len())
-            .map_or(true, |end| end > FILE_CAP)
+            .map_or(true, |end| end > self.file_cap)
         {
             return Err(ENOSPC);
         }
         let old_len = fs.entries[index].len;
-        let base = index * FILE_CAP;
+        let base = index * self.file_cap;
         if start > old_len {
-            fs.data[base + old_len..base + start].fill(0);
+            fs.data.0[base + old_len..base + start].fill(0);
         }
-        fs.data[base + start..][..src.len()].copy_from_slice(src);
+        fs.data.0[base + start..][..src.len()].copy_from_slice(src);
         let end = start + src.len();
         if end > old_len {
             fs.entries[index].len = end;
@@ -401,23 +505,23 @@ impl Store {
     }
 
     pub fn truncate(&self, index: usize, len: usize) -> Result<(), isize> {
-        if len > FILE_CAP {
+        if len > self.file_cap {
             return Err(ENOSPC);
         }
         let mut fs = self.lock.lock();
-        if index >= MAX_FILES || !fs.entries[index].used {
+        if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
         if fs.entries[index].kind != Kind::File {
             return Err(EINVAL);
         }
         let old = fs.entries[index].len;
-        let base = index * FILE_CAP;
+        let base = index * self.file_cap;
         if len > old {
-            fs.data[base + old..base + len].fill(0);
+            fs.data.0[base + old..base + len].fill(0);
             self.persist_data(&fs, index, old, len)?;
         } else if len < old {
-            fs.data[base + len..base + old].fill(0);
+            fs.data.0[base + len..base + old].fill(0);
         }
         fs.entries[index].len = len;
         self.persist_meta(&fs)
@@ -425,7 +529,7 @@ impl Store {
 
     pub fn len(&self, index: usize) -> Option<usize> {
         let fs = self.lock.lock();
-        if index < MAX_FILES && fs.entries[index].used {
+        if index < self.files && fs.entries[index].used {
             Some(fs.entries[index].len)
         } else {
             None
@@ -435,16 +539,16 @@ impl Store {
     /// Return the `index`-th immediate child of a directory.  `path` may
     /// include the mount prefix.
     pub fn dir_entry(&self, path: &[u8], index: usize) -> Option<crate::fs::DirEntry> {
-        let dir = rel(path);
+        let dir = self.rel(path);
         let dir = dir.strip_suffix(b"/").unwrap_or(dir);
         let fs = self.lock.lock();
         let mut ordinal = 0usize;
         let mut i = 0;
-        while i < MAX_FILES {
-            if fs.entries[i].used {
+        while i < self.files {
+            if fs.entries[i].used && fs.entries[i].name_len != 0 {
                 let name = &fs.entries[i].name[..fs.entries[i].name_len];
                 if let Some(child) = child_component(name, dir) {
-                    if !child_seen_before(&fs, dir, i, child) {
+                    if !child_seen_before(&fs.entries, self.files, dir, i, child) {
                         if ordinal == index {
                             let mut entry = crate::fs::DirEntry {
                                 name: [0; 64],
@@ -462,7 +566,8 @@ impl Store {
                             }
                             path_buf[path_len..path_len + child.len()].copy_from_slice(child);
                             let full_len = path_len + child.len();
-                            if let Some(index) = find(&fs.entries, &path_buf[..full_len]) {
+                            if let Some(index) = find(&fs.entries, self.files, &path_buf[..full_len])
+                            {
                                 entry.ino = inode(index);
                                 entry.mode = match fs.entries[index].kind {
                                     Kind::Dir => 0o040755,
@@ -483,8 +588,8 @@ impl Store {
     }
 
     pub fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), isize> {
-        let old = rel(old);
-        let new = rel(new);
+        let old = self.rel(old);
+        let new = self.rel(new);
         if old.is_empty() || new.is_empty() || old.len() > NAME_MAX || new.len() > NAME_MAX {
             return Err(EINVAL);
         }
@@ -492,14 +597,14 @@ impl Store {
             return Ok(());
         }
         let mut fs = self.lock.lock();
-        let src = find(&fs.entries, old).ok_or(ENOENT)?;
+        let src = find(&fs.entries, self.files, old).ok_or(ENOENT)?;
         if fs.entries[src].kind == Kind::Dir {
             return Err(EINVAL);
         }
-        if !is_dir_locked(&fs, parent(new)) {
+        if !is_dir_locked(&fs.entries, self.files, parent(new)) {
             return Err(ENOENT);
         }
-        if let Some(dst) = find(&fs.entries, new) {
+        if let Some(dst) = find(&fs.entries, self.files, new) {
             if fs.entries[dst].kind == Kind::Dir {
                 return Err(EISDIR);
             }
@@ -515,12 +620,12 @@ impl Store {
     }
 
     pub fn unlink(&self, path: &[u8]) -> Result<(), isize> {
-        let path = rel(path);
+        let path = self.rel(path);
         let mut fs = self.lock.lock();
-        let index = find(&fs.entries, path).ok_or(ENOENT)?;
+        let index = find(&fs.entries, self.files, path).ok_or(ENOENT)?;
         if fs.entries[index].kind == Kind::Dir {
             let mut i = 0;
-            while i < MAX_FILES {
+            while i < self.files {
                 if i != index && fs.entries[i].used {
                     let name = &fs.entries[i].name[..fs.entries[i].name_len];
                     if name.len() > path.len()
@@ -539,33 +644,20 @@ impl Store {
     }
 
     pub fn is_dir(&self, path: &[u8]) -> bool {
-        let path = rel(path);
+        let path = self.rel(path);
         let fs = self.lock.lock();
-        is_dir_locked(&fs, path)
+        is_dir_locked(&fs.entries, self.files, path)
     }
 }
 
-pub static TMP: Store = Store::new();
-pub static PERSIST: Store = Store::new();
+pub static TMP: Store = Store::new(32, 256 * 1024, b"tmp");
+pub static PERSIST: Store = Store::new(16, 64 * 1024, b"persist");
+pub static RUN: Store = Store::new(16, 64 * 1024, b"run");
+pub static SHM: Store = Store::new(32, 256 * 1024, b"dev/shm");
 
-/// Normalize a path below the mount; accepts `/tmp/foo`, `tmp/foo` and `foo`.
-fn rel(path: &[u8]) -> &[u8] {
-    let path = path.strip_prefix(b"/").unwrap_or(path);
-    if path == b"tmp" {
-        return b"";
-    }
-    if let Some(rest) = path.strip_prefix(b"tmp/") {
-        return rest;
-    }
-    if path == b"persist" {
-        return b"";
-    }
-    path.strip_prefix(b"persist/").unwrap_or(path)
-}
-
-fn find(entries: &[Entry; MAX_FILES], path: &[u8]) -> Option<usize> {
+fn find(entries: &[Entry; MAX_ENTRIES], files: usize, path: &[u8]) -> Option<usize> {
     let mut i = 0;
-    while i < MAX_FILES {
+    while i < files {
         if entries[i].used
             && entries[i].name_len == path.len()
             && &entries[i].name[..path.len()] == path
@@ -587,17 +679,17 @@ fn parent(name: &[u8]) -> &[u8] {
 
 /// True if `path` is a directory: empty (the store root), an explicit
 /// directory entry, or a parent implied by a deeper name.
-fn is_dir_locked(fs: &TmpFs, path: &[u8]) -> bool {
+fn is_dir_locked(entries: &[Entry; MAX_ENTRIES], files: usize, path: &[u8]) -> bool {
     if path.is_empty() {
         return true;
     }
-    if let Some(index) = find(&fs.entries, path) {
-        return fs.entries[index].kind == Kind::Dir;
+    if let Some(index) = find(entries, files, path) {
+        return entries[index].kind == Kind::Dir;
     }
     let mut i = 0;
-    while i < MAX_FILES {
-        if fs.entries[i].used {
-            let name = &fs.entries[i].name[..fs.entries[i].name_len];
+    while i < files {
+        if entries[i].used {
+            let name = &entries[i].name[..entries[i].name_len];
             if name.len() > path.len() && &name[..path.len()] == path && name[path.len()] == b'/'
             {
                 return true;
@@ -608,21 +700,28 @@ fn is_dir_locked(fs: &TmpFs, path: &[u8]) -> bool {
     false
 }
 
-fn insert(fs: &mut TmpFs, path: &[u8], kind: Kind, len: usize) -> Result<usize, isize> {
+fn insert(
+    fs: &mut TmpFs,
+    files: usize,
+    file_cap: usize,
+    path: &[u8],
+    kind: Kind,
+    len: usize,
+) -> Result<usize, isize> {
     if path.is_empty() || path.len() > NAME_MAX {
         return Err(EINVAL);
     }
-    if find(&fs.entries, path).is_some() {
+    if find(&fs.entries, files, path).is_some() {
         return Err(EEXIST);
     }
-    if !is_dir_locked(fs, parent(path)) {
+    if !is_dir_locked(&fs.entries, files, parent(path)) {
         return Err(ENOENT);
     }
     let mut index = 0;
-    while index < MAX_FILES && fs.entries[index].used {
+    while index < files && fs.entries[index].used {
         index += 1;
     }
-    if index == MAX_FILES {
+    if index == files {
         return Err(ENOSPC);
     }
     let mut entry = EMPTY;
@@ -631,7 +730,7 @@ fn insert(fs: &mut TmpFs, path: &[u8], kind: Kind, len: usize) -> Result<usize, 
     entry.name_len = path.len();
     entry.name[..path.len()].copy_from_slice(path);
     entry.len = len;
-    fs.data[index * FILE_CAP..][..FILE_CAP].fill(0);
+    fs.data.0[index * file_cap..][..file_cap].fill(0);
     fs.entries[index] = entry;
     Ok(index)
 }
@@ -663,11 +762,17 @@ fn child_component<'a>(name: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
     }
 }
 
-fn child_seen_before(fs: &TmpFs, dir: &[u8], limit: usize, child: &[u8]) -> bool {
+fn child_seen_before(
+    entries: &[Entry; MAX_ENTRIES],
+    files: usize,
+    dir: &[u8],
+    limit: usize,
+    child: &[u8],
+) -> bool {
     let mut i = 0;
-    while i < limit {
-        if fs.entries[i].used {
-            let name = &fs.entries[i].name[..fs.entries[i].name_len];
+    while i < limit && i < files {
+        if entries[i].used {
+            let name = &entries[i].name[..entries[i].name_len];
             if child_component(name, dir) == Some(child) {
                 return true;
             }
@@ -677,22 +782,15 @@ fn child_seen_before(fs: &TmpFs, dir: &[u8], limit: usize, child: &[u8]) -> bool
     false
 }
 
+/// True when `pa` is inside one of the in-memory stores.
+pub fn is_phys(pa: usize) -> bool {
+    TMP.is_phys(pa) || RUN.is_phys(pa) || SHM.is_phys(pa) || PERSIST.is_phys(pa)
+}
+
 // Compatibility wrappers so existing `/tmp` callers keep using the global
 // instance without spelling out `TMP` at every call site.
-pub fn lookup(path: &[u8]) -> Option<(usize, Kind)> {
-    TMP.lookup(path)
-}
-pub fn mode(index: usize) -> u32 {
-    TMP.mode(index)
-}
 pub fn open(path: &[u8], flags: u32) -> Result<usize, isize> {
     TMP.open(path, flags)
-}
-pub fn open_index(index: usize, flags: u32) -> Result<usize, isize> {
-    TMP.open_index(index, flags)
-}
-pub fn with_file_index<R>(index: usize, f: impl FnOnce(&[u8]) -> R) -> Result<R, isize> {
-    TMP.with_file_index(index, f)
 }
 pub fn mkdir(path: &[u8]) -> Result<(), isize> {
     TMP.mkdir(path)
@@ -700,24 +798,15 @@ pub fn mkdir(path: &[u8]) -> Result<(), isize> {
 pub fn symlink(path: &[u8], target: &[u8]) -> Result<(), isize> {
     TMP.symlink(path, target)
 }
-pub fn readlink_index(index: usize, out: &mut [u8]) -> Result<usize, isize> {
-    TMP.readlink_index(index, out)
-}
 pub fn read(index: usize, offset: usize, dst: &mut [u8]) -> Result<usize, isize> {
     TMP.read(index, offset, dst)
 }
 pub fn len(index: usize) -> Option<usize> {
     TMP.len(index)
 }
-pub fn dir_entry(path: &[u8], index: usize) -> Option<crate::fs::DirEntry> {
-    TMP.dir_entry(path, index)
-}
 pub fn rename(old: &[u8], new: &[u8]) -> Result<(), isize> {
     TMP.rename(old, new)
 }
 pub fn unlink(path: &[u8]) -> Result<(), isize> {
     TMP.unlink(path)
-}
-pub fn is_dir(path: &[u8]) -> bool {
-    TMP.is_dir(path)
 }

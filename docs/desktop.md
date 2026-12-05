@@ -1,7 +1,15 @@
 # Desktop roadmap: from ramfb to XFCE
 
-**Status:** 0.13.0 provides the display/input foundation.  X11, D-Bus and
-XFCE are the next milestones.
+**Status:** 0.14.0 provides the display/input foundation plus the POSIX
+IPC, event and shared-memory layer.  X11, D-Bus and XFCE are next.
+
+## 0.14.0: IPC and events
+
+See [`ipc.md`](ipc.md) for the full list.  This is the layer Xorg and D-Bus
+need: AF_UNIX sockets with `SCM_RIGHTS`/`SO_PEERCRED`, poll/epoll,
+eventfd/timerfd/signalfd, memfd and `MAP_SHARED` tmpfs mappings, larger
+`/tmp`/`/run`/`/dev/shm`, `SA_SIGINFO`/`SA_RESTART`, and turnstile-backed
+PI futexes (`FUTEX_LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI`).
 
 ## 0.13.0: framebuffer and input
 
@@ -46,12 +54,12 @@ destruction deliberately do not return them to the frame allocator.
 
 | Version | Goal | Gate |
 |---------|------|------|
-| 0.14.0 | AF_UNIX sockets, socketpair, `SCM_RIGHTS`/`SO_PEERCRED`, poll/epoll, eventfd/timerfd/signalfd, memfd/MAP_SHARED, `SA_SIGINFO`/`SA_RESTART` | socket/event regression tests |
+| 0.14.0 | AF_UNIX sockets, socketpair, `SCM_RIGHTS`/`SO_PEERCRED`, poll/epoll, eventfd/timerfd/signalfd, memfd/MAP_SHARED, `SA_SIGINFO`/`SA_RESTART`, PI futexes | `MODE_IPC` socket/event/PI regression test |
 | 0.15.0 | Xorg fbdev + evdev, xkb, fonts; disable udev, GLX, MIT-SHM and compositing | `xeyes`/`xterm` visible over VNC and interactive |
 | 0.16.0 | D-Bus, GLib, GTK3, fontconfig, a GTK demo | GTK window visible |
 | 0.17.0 | XFCE session, xfwm4, panel, xfdesktop, xfconf, Thunar | visible, interactive XFCE desktop and automated screenshot |
 
-Before Xorg, `/tmp` must grow beyond the current fixed 1 MiB pool and `/run`
-and `/dev/shm` need writable mounts; those changes belong with the 0.14.0
-IPC/shared-memory work.  The final desktop uses software rendering only
-(no DRM/KMS, GPU acceleration or compositor).
+0.14.0 provides the larger `/tmp` pool, `/run` and `/dev/shm`.  The final
+desktop still uses software rendering only (no DRM/KMS, GPU acceleration or
+compositor).  PI condvar requeue and edge-triggered epoll remain future
+work.

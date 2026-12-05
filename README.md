@@ -41,7 +41,12 @@ A minimal, runnable SMP RISC-V 64 kernel:
   and exits with its status;
 - **Framebuffer and input**: QEMU ramfb through fw_cfg DMA, `/dev/fb0` with
   fbdev ioctls and shared device mmap, plus virtio-mmio keyboard/tablet
-  devices exposed as `/dev/event0` and `/dev/event1` with basic evdev ioctls.
+  devices exposed as `/dev/event0` and `/dev/event1` with basic evdev ioctls;
+- **POSIX IPC and event layer**: AF_UNIX stream/datagram sockets (including
+  `socketpair`, `SCM_RIGHTS`, `SO_PEERCRED` and filesystem socket names),
+  `poll`/`ppoll`, epoll, eventfd, timerfd, signalfd, memfd and shared tmpfs
+  mappings, writable `/run` and `/dev/shm`, `SA_SIGINFO`/`SA_RESTART`, and
+  priority-inheriting `FUTEX_LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI`.
 
 The v0.8.0 release scope was: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
@@ -75,7 +80,9 @@ wait queue, `exit_group`, and runs a real musl pthread mutex/condvar/join
 test.  The v0.12.0 release adds a legacy virtio-mmio block driver, a
 write-through `/persist` store, and a `/sbin/init` that runs `/etc/init.conf`
 and an interactive shell.  The v0.13.0 release adds QEMU ramfb, `/dev/fb0`,
-virtio input and an automated screenshot/key-injection smoke test.
+virtio input and an automated screenshot/key-injection smoke test.  The
+v0.14.0 release adds the POSIX IPC/event layer, larger tmpfs mounts and
+priority-inheriting PI futexes.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -301,7 +308,7 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.13.0 gates on `make verify`
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.14.0 gates on `make verify`
 (which runs `./check.sh`, the ramfb/input smoke, Kani, Loom and ten further
 QEMU boots) and on the external-initramfs smoke tests for tty signals, job
 control, VFS behaviour, musl pthreads, `/persist`, and two `/sbin/init`
@@ -1001,9 +1008,14 @@ src/
   asm/fpu.S       FPU register save/restore
   cpu.rs          per-hart state (tp register), IRQ primitives
   sched.rs        Task, runqueue, schedule, switch, exit, mm switch
-  sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
+  sync.rs         IrqSpinLock, Turnstile, Mutex (handoff and PI)
   timer.rs        intrusive timer queue and blocking sleep
-  futex.rs        fixed futex wait queues and wake/requeue
+  futex.rs        futex wait/requeue plus turnstile-backed PI futexes
+  eventfd.rs      eventfd counters and poll readiness
+  timerfd.rs      timerfd objects
+  signalfd.rs     pending-signal file descriptors
+  epoll.rs        level-triggered epoll
+  unix_socket.rs  AF_UNIX stream/datagram sockets and SCM_RIGHTS
   ramfb.rs        fw_cfg ramfb configuration and framebuffer
   virtio_input.rs legacy virtio-mmio keyboard/tablet and evdev queues
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
@@ -1018,7 +1030,7 @@ src/
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
   child_table.rs  fixed child-slot table and Kani-checked slot allocator
   fs.rs           newc initramfs parser, DTB initrd and file lookup
-  tmpfs.rs        fixed file store for /tmp and the disk-backed /persist
+  tmpfs.rs        /tmp, /run, /dev/shm and the disk-backed /persist stores
   pipe.rs         fixed-pool pipes for shell pipelines
   vfs.rs          mount dispatch, path resolution, symlink following
   virtio_blk.rs   polled legacy virtio-mmio block driver
@@ -1087,19 +1099,21 @@ specs/
   `/dev`, `/proc`, tmpfs and `/persist` directories are implemented; mounts
   are fixed at boot, hard links are missing, and there is one global
   console/termios state.  Shell pipelines use eight fixed 4 KiB pipes.
-  Signal support covers the common POSIX set with a compact custom frame;
-  `SA_SIGINFO`, `SA_RESTART`, alternate stacks, SIGTTOU/TOSTOP and
-  Linux-compatible `ucontext` frames are not implemented.  Applets that need
-  hard links, directory renames or a writable `/proc` still have limits.
+  Signal support covers the common POSIX set, `SA_SIGINFO` and `SA_RESTART`;
+  alternate stacks, SIGTTOU/TOSTOP and Linux-compatible `ucontext` frames
+  are not implemented.  Applets that need hard links, directory renames or
+  a writable `/proc` still have limits.
 - `/sbin/init` runs `sysinit`/`once`/`shell` actions from `/etc/init.conf`,
   but it is not a special PID 1 and does not reparent or reap orphans (the
   kernel reaper still owns them).  `/etc` is read-only initramfs content;
   only `/persist` survives a reboot.
-- The 0.13.0 display is a 1024x768 software framebuffer with QEMU ramfb;
+- The 0.14.0 display is a 1024x768 software framebuffer with QEMU ramfb;
   there is no DRM/KMS, GPU acceleration, display hotplug or input hotplug.
-  The current `/tmp` pool is still 1 MiB; the larger tmpfs and `/run`,
-  `/dev/shm` work is part of the X11 milestone.  See
-  [`docs/desktop.md`](docs/desktop.md).
+  `/tmp` and `/dev/shm` provide 8 MiB each (32 x 256 KiB slots), `/run`
+  provides 1 MiB, and `/persist` keeps the compatible 1 MiB on-disk layout.
+  Epoll is level-triggered only; `EPOLLET`/`EPOLLONESHOT` and PI-futex
+  requeue (`FUTEX_WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`) are not implemented.
+  See [`docs/desktop.md`](docs/desktop.md) and [`docs/ipc.md`](docs/ipc.md).
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the

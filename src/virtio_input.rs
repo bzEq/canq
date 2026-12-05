@@ -383,6 +383,18 @@ pub fn name(index: usize) -> &'static [u8] {
     }
 }
 
+/// True when at least one event is queued for `index`.
+pub fn has_event(index: usize) -> bool {
+    let mut input = INPUT.lock();
+    poll_locked(&mut input);
+    let Some(physical) = physical(&input, index) else {
+        return false;
+    };
+    input.devices[physical]
+        .as_ref()
+        .is_some_and(|device| device.ring.len != 0)
+}
+
 /// Pop one raw 8-byte virtio input event.
 pub fn read_raw(index: usize, out: &mut [u8; EVENT_SIZE]) -> Option<()> {
     let mut input = INPUT.lock();

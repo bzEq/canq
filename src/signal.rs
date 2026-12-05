@@ -21,6 +21,8 @@ pub const SIGTTOU: u32 = 22;
 
 pub const SIG_DFL: usize = 0;
 pub const SIG_IGN: usize = 1;
+pub const SA_SIGINFO: u32 = 0x0000_0004;
+pub const SA_RESTART: u32 = 0x1000_0000;
 pub const SA_NODEFER: u32 = 0x4000_0000;
 pub const SA_RESETHAND: u32 = 0x8000_0000;
 
@@ -54,9 +56,10 @@ struct SignalFrame {
     sstatus: u64,
     blocked: u32,
     _pad: u32,
+    siginfo: [u8; 128],
 }
 
-const _: () = assert!(SIGFRAME_SIZE == 288);
+const _: () = assert!(SIGFRAME_SIZE == 416);
 
 fn bit(sig: u32) -> u32 {
     1u32 << (sig - 1)
@@ -113,6 +116,38 @@ pub fn pending_unblocked(t: *mut Task) -> bool {
         let p = (*t).pending.load(Ordering::Acquire) & !(*t).blocked.load(Ordering::Acquire);
         (p & !bit(SIGCONT)) != 0
     }
+}
+
+/// True when every pending unblocked signal has a handler installed with
+/// `SA_RESTART`.  Trap exit uses this to re-execute a restartable ecall
+/// after the handler returns.
+pub fn restart_pending(t: *mut Task) -> bool {
+    if t.is_null() {
+        return false;
+    }
+    let pending = unsafe {
+        (*t).pending.load(Ordering::Acquire) & !(*t).blocked.load(Ordering::Acquire)
+    } & !bit(SIGCONT);
+    if pending == 0 {
+        return false;
+    }
+    let mut sig = 1;
+    while sig < 32 {
+        if pending & bit(sig) != 0 {
+            let act = action(t, sig);
+            if act.handler <= 1 || act.flags & SA_RESTART == 0 {
+                return false;
+            }
+        }
+        sig += 1;
+    }
+    true
+}
+
+/// True when a blocking syscall should return `EINTR` instead of being
+/// restarted after a signal handler.
+pub fn interrupted(t: *mut Task) -> bool {
+    pending_unblocked(t) && !restart_pending(t)
 }
 
 pub fn send(t: *mut Task, sig: u32) -> bool {
@@ -213,6 +248,13 @@ fn setup_frame(frame: &mut TrapFrame, t: *mut Task, sig: u32, act: SigAction) ->
         sstatus: frame.sstatus as u64,
         blocked: unsafe { (*t).blocked.load(Ordering::Acquire) },
         _pad: 0,
+        siginfo: {
+            let mut info = [0u8; 128];
+            info[0..4].copy_from_slice(&sig.to_ne_bytes());
+            // SI_USER with an unknown sender.
+            info[8..12].copy_from_slice(&0i32.to_ne_bytes());
+            info
+        },
     };
     let bytes = unsafe {
         core::slice::from_raw_parts(&sf as *const SignalFrame as *const u8, SIGFRAME_SIZE)
@@ -232,7 +274,11 @@ fn setup_frame(frame: &mut TrapFrame, t: *mut Task, sig: u32, act: SigAction) ->
     frame.regs[1] = crate::mm::USER_VDSO_VA;
     frame.regs[2] = addr;
     frame.regs[10] = sig as usize;
-    frame.regs[11] = 0;
+    frame.regs[11] = if act.flags & SA_SIGINFO != 0 {
+        addr + core::mem::offset_of!(SignalFrame, siginfo)
+    } else {
+        0
+    };
     frame.regs[12] = 0;
     frame.sepc = act.handler;
     Ok(())
@@ -349,6 +395,7 @@ pub fn rt_sigreturn(frame: &mut TrapFrame) -> isize {
         sstatus: 0,
         blocked: 0,
         _pad: 0,
+        siginfo: [0; 128],
     };
     let bytes = unsafe {
         core::slice::from_raw_parts_mut(&mut sf as *mut SignalFrame as *mut u8, SIGFRAME_SIZE)

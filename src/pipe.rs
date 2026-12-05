@@ -16,6 +16,7 @@ struct Pipe {
     count: usize,
     readers: usize,
     writers: usize,
+    nonblock: bool,
 }
 
 const EMPTY: Pipe = Pipe {
@@ -26,6 +27,7 @@ const EMPTY: Pipe = Pipe {
     count: 0,
     readers: 0,
     writers: 0,
+    nonblock: false,
 };
 
 static PIPES: IrqSpinLock<[Pipe; MAX_PIPES]> = IrqSpinLock::new([EMPTY; MAX_PIPES]);
@@ -75,6 +77,18 @@ pub fn release(index: usize, read: bool) {
         pipes[index].used = false;
         pipes[index].count = 0;
     }
+}
+
+pub fn set_nonblock(index: usize, nonblock: bool) {
+    let mut pipes = PIPES.lock();
+    if index < MAX_PIPES && pipes[index].used {
+        pipes[index].nonblock = nonblock;
+    }
+}
+
+pub fn nonblock(index: usize) -> bool {
+    let pipes = PIPES.lock();
+    index < MAX_PIPES && pipes[index].used && pipes[index].nonblock
 }
 
 pub fn read(index: usize, dst: &mut [u8]) -> Result<usize, isize> {

@@ -32,8 +32,8 @@ const SYS_WAITPID: usize = 13;
 const SYS_EXECVE: usize = 14;
 const SYS_READ: usize = 15;
 const SYS_OPENAT: usize = 16;
-const SYS_CLOSE: usize = 19;
-const SYS_LSEEK: usize = 20;
+const SYS_CLOSE: usize = 57;
+const SYS_LSEEK: usize = 62;
 
 const MODE_FUZZ: usize = 6;
 const MODE_MPROTECT: usize = 7;
@@ -55,6 +55,7 @@ const MODE_SHELL_INTERACTIVE: usize = 22;
 const MODE_LINUX_THREAD: usize = 23;
 const MODE_PERSIST: usize = 24;
 const MODE_GFX: usize = 26;
+const MODE_IPC: usize = 27;
 const MODE_INIT: usize = 25;
 
 const WNOHANG: usize = 1;
@@ -96,6 +97,19 @@ static LT_TIMEOUT: [i64; 2] = [0, 5_000_000];
 static LT_SLEEP_READY: AtomicU32 = AtomicU32::new(0);
 static LT_SLEEP_WORD: AtomicU32 = AtomicU32::new(0);
 static LT_SLEEP_PTID: AtomicI32 = AtomicI32::new(0);
+static SIGINFO_SEEN: AtomicUsize = AtomicUsize::new(0);
+static SIGNAL_PARENT: AtomicUsize = AtomicUsize::new(0);
+static PI_WORD: AtomicU32 = AtomicU32::new(0);
+static PI_LOW_READY: AtomicU32 = AtomicU32::new(0);
+static PI_HIGH_WAITING: AtomicU32 = AtomicU32::new(0);
+static PI_MED_START: AtomicU32 = AtomicU32::new(0);
+static PI_LOW_DONE: AtomicU32 = AtomicU32::new(0);
+static PI_HIGH_DONE: AtomicU32 = AtomicU32::new(0);
+static PI_MED_DONE: AtomicU32 = AtomicU32::new(0);
+static PI_SEQ: AtomicU32 = AtomicU32::new(0);
+static PI_LOW_SEQ: AtomicU32 = AtomicU32::new(0);
+static PI_HIGH_SEQ: AtomicU32 = AtomicU32::new(0);
+static PI_MED_SEQ: AtomicU32 = AtomicU32::new(0);
 
 core::arch::global_asm!(
     r#"
@@ -1930,9 +1944,645 @@ pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
         MODE_LINUX_THREAD => linux_thread_test(),
         MODE_PERSIST => persist_test(),
         MODE_GFX => gfx_test(),
+        MODE_IPC => ipc_test(),
         MODE_INIT => init_main(),
         _ => exit(10),
     }
+}
+
+
+fn ppoll(fds: &mut [u8], nfds: usize, timeout: &[i64; 2]) -> isize {
+    syscall3(73, fds.as_mut_ptr() as usize, nfds, timeout.as_ptr() as usize)
+}
+
+fn epoll_pwait(epfd: isize, events: &mut [u8], maxevents: usize, timeout_ms: isize) -> isize {
+    syscall6(
+        22,
+        epfd as usize,
+        events.as_mut_ptr() as usize,
+        maxevents,
+        timeout_ms as usize,
+        0,
+        0,
+    )
+}
+
+fn fill_sockaddr(addr: &mut [u8; 110], path: &[u8]) -> usize {
+    addr.fill(0);
+    addr[0..2].copy_from_slice(&1u16.to_ne_bytes());
+    addr[2..2 + path.len()].copy_from_slice(path);
+    2 + path.len()
+}
+
+fn setprio(prio: usize) -> isize {
+    syscall3(1002, prio, 0, 0)
+}
+
+fn futex_pi(addr: usize, op: usize) -> isize {
+    syscall6(98, addr, op, 0, 0, 0, 0)
+}
+
+fn pi_lock(addr: usize) -> isize {
+    futex_pi(addr, 6)
+}
+
+fn pi_unlock(addr: usize) -> isize {
+    futex_pi(addr, 7)
+}
+
+fn pi_trylock(addr: usize) -> isize {
+    futex_pi(addr, 8)
+}
+
+fn pi_addr() -> usize {
+    &PI_WORD as *const AtomicU32 as usize
+}
+
+extern "C" fn pi_low(_arg: usize) -> ! {
+    let _ = setprio(8);
+    if pi_trylock(pi_addr()) != 0 {
+        exit(313);
+    }
+    PI_LOW_READY.store(1, Ordering::Release);
+    while PI_HIGH_WAITING.load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+    }
+    let mut n = 0u64;
+    while n < 5_000_000 {
+        n = n.wrapping_add(1);
+    }
+    if pi_unlock(pi_addr()) != 0 {
+        exit(284);
+    }
+    PI_LOW_SEQ.store(PI_SEQ.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
+    PI_LOW_DONE.store(1, Ordering::Release);
+    exit(0);
+}
+
+extern "C" fn pi_high(_arg: usize) -> ! {
+    let _ = setprio(24);
+    while PI_LOW_READY.load(Ordering::Acquire) == 0 {
+        let _ = sleep(1);
+    }
+    PI_HIGH_WAITING.store(1, Ordering::Release);
+    if pi_trylock(pi_addr()) != -11 {
+        exit(314);
+    }
+    if pi_lock(pi_addr()) != 0 {
+        exit(285);
+    }
+    PI_HIGH_SEQ.store(PI_SEQ.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
+    PI_HIGH_DONE.store(1, Ordering::Release);
+    if pi_unlock(pi_addr()) != 0 {
+        exit(286);
+    }
+    exit(0);
+}
+
+extern "C" fn pi_medium(_arg: usize) -> ! {
+    let _ = setprio(16);
+    while PI_MED_START.load(Ordering::Acquire) == 0 {
+        let _ = sleep(1);
+    }
+    let mut n = 0u64;
+    while n < 30_000_000 {
+        n = n.wrapping_add(1);
+    }
+    PI_MED_SEQ.store(PI_SEQ.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
+    PI_MED_DONE.store(1, Ordering::Release);
+    exit(0);
+}
+
+extern "C" fn sigusr1_handler(sig: usize, info: *const u8, _ctx: usize) -> usize {
+    if sig == 10 && !info.is_null() {
+        let signo = unsafe { core::ptr::read_volatile(info as *const u32) };
+        if signo == 10 {
+            SIGINFO_SEEN.store(2, Ordering::Release);
+            return 0;
+        }
+    }
+    SIGINFO_SEEN.store(1, Ordering::Release);
+    0
+}
+
+extern "C" fn signal_thread(_arg: usize) -> ! {
+    let _ = sleep(20);
+    let _ = syscall3(129, SIGNAL_PARENT.load(Ordering::Acquire), 10, 0);
+    let _ = syscall3(93, 0, 0, 0);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn ipc_test() -> ! {
+    write(b"[user] ipc: starting\n");
+    const AF_UNIX: usize = 1;
+    const SOCK_STREAM: usize = 1;
+    const POLLIN: u16 = 1;
+
+    // socketpair stream.
+    let mut sv = [0i32; 2];
+    if syscall4(199, AF_UNIX, SOCK_STREAM, 0, sv.as_mut_ptr() as usize) != 0 {
+        exit(240);
+    }
+    let (a, b) = (sv[0] as isize, sv[1] as isize);
+    if write_fd(a, b"hello-socket") != 12 {
+        exit(241);
+    }
+    let mut fds = [0u8; 8];
+    fds[0..4].copy_from_slice(&(b as i32).to_ne_bytes());
+    fds[4..6].copy_from_slice(&POLLIN.to_ne_bytes());
+    let timeout = [0i64, 200_000_000];
+    if ppoll(&mut fds, 1, &timeout) != 1 {
+        exit(242);
+    }
+    if u16::from_ne_bytes(fds[6..8].try_into().unwrap()) & POLLIN == 0 {
+        exit(243);
+    }
+    let mut buf = [0u8; 32];
+    if read_fd(b, &mut buf) != 12 || &buf[..12] != b"hello-socket" {
+        exit(244);
+    }
+    if syscall3(25, a as usize, 4, 0x800) != 0 {
+        exit(315);
+    }
+    let mut nonblock = [0u8; 4];
+    if read_fd(a, &mut nonblock) != -11 {
+        exit(316);
+    }
+    let _ = syscall3(25, a as usize, 4, 0);
+    let _ = close_fd(a);
+    let _ = close_fd(b);
+
+    // pipe2 with O_NONBLOCK.
+    let mut pp = [0i32; 2];
+    if syscall3(59, pp.as_mut_ptr() as usize, 0x800, 0) != 0 {
+        exit(321);
+    }
+    let mut byte = [0u8; 1];
+    if read_fd(pp[0] as isize, &mut byte) != -11 {
+        exit(322);
+    }
+    if write_fd(pp[1] as isize, b"p") != 1 || read_fd(pp[0] as isize, &mut byte) != 1 || byte[0] != b'p' {
+        exit(323);
+    }
+    let _ = close_fd(pp[0] as isize);
+    let _ = close_fd(pp[1] as isize);
+
+    // AF_UNIX datagram sendto/recvfrom.
+    let dserver = syscall3(198, AF_UNIX, 2, 0);
+    let dclient = syscall3(198, AF_UNIX, 2, 0);
+    if dserver < 3 || dclient < 3 {
+        exit(317);
+    }
+    let mut daddr = [0u8; 110];
+    let dlen = fill_sockaddr(&mut daddr, b"/tmp/canq-dgram.sock");
+    if syscall3(200, dserver as usize, daddr.as_ptr() as usize, dlen) != 0 {
+        exit(318);
+    }
+    let mut payload = *b"dgram";
+    if syscall6(
+        206,
+        dclient as usize,
+        payload.as_mut_ptr() as usize,
+        5,
+        0,
+        daddr.as_ptr() as usize,
+        dlen,
+    ) != 5
+    {
+        exit(319);
+    }
+    let mut dbuf = [0u8; 8];
+    if syscall6(
+        207,
+        dserver as usize,
+        dbuf.as_mut_ptr() as usize,
+        8,
+        0,
+        0,
+        0,
+    ) != 5
+        || &dbuf[..5] != b"dgram"
+    {
+        exit(320);
+    }
+    let _ = close_fd(dserver);
+    let _ = close_fd(dclient);
+
+    // eventfd.
+    let ev = syscall3(19, 0, 0, 0);
+    if ev < 3 {
+        exit(245);
+    }
+    let one = 1u64.to_ne_bytes();
+    if write_fd(ev, &one) != 8 {
+        exit(246);
+    }
+    let mut value = [0u8; 8];
+    if read_fd(ev, &mut value) != 8 || u64::from_ne_bytes(value) != 1 {
+        exit(247);
+    }
+    let _ = close_fd(ev);
+
+    // timerfd: 10 ms one-shot.
+    let tf = syscall3(85, 1, 0, 0);
+    if tf < 3 {
+        exit(248);
+    }
+    let mut spec = [0u8; 32];
+    spec[16..24].copy_from_slice(&0i64.to_ne_bytes());
+    spec[24..32].copy_from_slice(&10_000_000i64.to_ne_bytes());
+    if syscall4(86, tf as usize, 0, spec.as_ptr() as usize, 0) != 0 {
+        exit(249);
+    }
+    let mut tfd = [0u8; 8];
+    tfd[0..4].copy_from_slice(&(tf as i32).to_ne_bytes());
+    tfd[4..6].copy_from_slice(&POLLIN.to_ne_bytes());
+    let wait = [0i64, 500_000_000];
+    if ppoll(&mut tfd, 1, &wait) != 1 {
+        exit(250);
+    }
+    let mut expirations = [0u8; 8];
+    if read_fd(tf, &mut expirations) != 8 || u64::from_ne_bytes(expirations) == 0 {
+        exit(251);
+    }
+    let _ = close_fd(tf);
+
+    // epoll with an eventfd.
+    let ep = syscall3(20, 0, 0, 0);
+    if ep < 3 {
+        exit(252);
+    }
+    let ev = syscall3(19, 0, 0, 0);
+    if ev < 3 {
+        exit(253);
+    }
+    let mut event = [0u8; 12];
+    event[0..4].copy_from_slice(&1u32.to_ne_bytes());
+    event[4..12].copy_from_slice(&0x1234_5678u64.to_ne_bytes());
+    if syscall4(21, ep as usize, 1, ev as usize, event.as_ptr() as usize) != 0 {
+        exit(254);
+    }
+    let mut events = [0u8; 12];
+    if epoll_pwait(ep, &mut events, 1, 0) != 0 {
+        exit(255);
+    }
+    let one = 1u64.to_ne_bytes();
+    if write_fd(ev, &one) != 8 {
+        exit(256);
+    }
+    if epoll_pwait(ep, &mut events, 1, 100) != 1 {
+        exit(257);
+    }
+    if u64::from_ne_bytes(events[4..12].try_into().unwrap()) != 0x1234_5678 {
+        exit(258);
+    }
+    let _ = close_fd(ev);
+    let _ = close_fd(ep);
+
+    // Unix filesystem listener/connect/accept/peer credentials.
+    let server = syscall3(198, AF_UNIX, SOCK_STREAM, 0);
+    let client = syscall3(198, AF_UNIX, SOCK_STREAM, 0);
+    if server < 3 || client < 3 {
+        exit(259);
+    }
+    let mut addr = [0u8; 110];
+    let addrlen = fill_sockaddr(&mut addr, b"/tmp/canq-ipc.sock");
+    if syscall3(200, server as usize, addr.as_ptr() as usize, addrlen) != 0 {
+        exit(260);
+    }
+    if syscall3(201, server as usize, 4, 0) != 0 {
+        exit(261);
+    }
+    if syscall3(203, client as usize, addr.as_ptr() as usize, addrlen) != 0 {
+        exit(262);
+    }
+    let accepted = syscall4(242, server as usize, 0, 0, 0);
+    if accepted < 3 {
+        exit(263);
+    }
+    let mut cred = [0u8; 12];
+    let mut credlen = 12u32.to_ne_bytes();
+    if syscall6(209, accepted as usize, 1, 17, cred.as_mut_ptr() as usize, credlen.as_mut_ptr() as usize, 0) != 0 {
+        exit(264);
+    }
+    if u32::from_ne_bytes(cred[0..4].try_into().unwrap()) != getpid() as u32 {
+        exit(265);
+    }
+    if write_fd(client, b"accepted") != 8 {
+        exit(266);
+    }
+    let mut abuf = [0u8; 16];
+    if read_fd(accepted, &mut abuf) != 8 || &abuf[..8] != b"accepted" {
+        exit(267);
+    }
+    let mut st = [0u8; 128];
+    if syscall4(
+        79,
+        (-100isize) as usize,
+        b"/tmp/canq-ipc.sock\0".as_ptr() as usize,
+        st.as_mut_ptr() as usize,
+        0,
+    ) != 0
+    {
+        exit(309);
+    }
+    if u32::from_ne_bytes(st[16..20].try_into().unwrap()) & 0xf000 != 0xc000 {
+        exit(310);
+    }
+    if syscall3(
+        35,
+        (-100isize) as usize,
+        b"/tmp/canq-ipc.sock\0".as_ptr() as usize,
+        0,
+    ) != 0
+    {
+        exit(311);
+    }
+    if syscall4(
+        79,
+        (-100isize) as usize,
+        b"/tmp/canq-ipc.sock\0".as_ptr() as usize,
+        st.as_mut_ptr() as usize,
+        0,
+    ) >= 0
+    {
+        exit(312);
+    }
+    let _ = close_fd(accepted);
+    let _ = close_fd(client);
+    let _ = close_fd(server);
+
+    // /run and /dev/shm are writable tmpfs mounts.
+    let fd = openat(b"/run/ipc.state\0", O_CREAT | O_TRUNC | O_RDWR);
+    if fd < 3 || write_fd(fd, b"run-ok") != 6 || close_fd(fd) != 0 {
+        exit(268);
+    }
+    let fd = openat(b"/dev/shm/ipc.shm\0", O_CREAT | O_TRUNC | O_RDWR);
+    if fd < 3 || write_fd(fd, b"shm-ok") != 6 || close_fd(fd) != 0 {
+        exit(269);
+    }
+
+    // A /dev/shm file mapped MAP_SHARED shares the tmpfs backing pages.
+    let shfd = openat(b"/dev/shm/mapfile\0", O_CREAT | O_TRUNC | O_RDWR);
+    if shfd < 3 || syscall3(46, shfd as usize, PAGE_SIZE, 0) != 0 {
+        exit(324);
+    }
+    let shm = mmap_shared(PAGE_SIZE, PROT_READ | PROT_WRITE, shfd);
+    if shm <= 0 {
+        exit(325);
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(b"shm-map".as_ptr(), shm as *mut u8, 7);
+    }
+    if munmap(shm as usize, PAGE_SIZE) != 0 {
+        exit(326);
+    }
+    let mut smbuf = [0u8; 7];
+    if read_fd(shfd, &mut smbuf) != 7 || &smbuf != b"shm-map" {
+        exit(327);
+    }
+    let _ = close_fd(shfd);
+
+    // memfd + shared mapping.
+    let mfd = syscall3(279, b"canq-ipc\0".as_ptr() as usize, 0, 0);
+    if mfd < 3 {
+        exit(270);
+    }
+    if syscall3(46, mfd as usize, PAGE_SIZE, 0) != 0 {
+        exit(271);
+    }
+    let shared = mmap_shared(PAGE_SIZE, PROT_READ | PROT_WRITE, mfd);
+    if shared <= 0 {
+        exit(272);
+    }
+    let shared = shared as usize;
+    unsafe {
+        core::ptr::copy_nonoverlapping(b"memfd-shared".as_ptr(), shared as *mut u8, 12);
+    }
+    let mut mbuf = [0u8; 12];
+    if read_fd(mfd, &mut mbuf) != 12 || &mbuf[..12] != b"memfd-shared" {
+        exit(273);
+    }
+    if munmap(shared, PAGE_SIZE) != 0 {
+        exit(274);
+    }
+    let _ = close_fd(mfd);
+
+    // signalfd: block SIGUSR1, raise it, consume it through the fd.
+    let sigmask = (1u64 << (10 - 1)).to_ne_bytes();
+    if syscall4(135, 0, sigmask.as_ptr() as usize, 0, 8) != 0 {
+        exit(304);
+    }
+    let sfd = syscall4(74, (-1isize) as usize, sigmask.as_ptr() as usize, 8, 0);
+    if sfd < 3 {
+        exit(305);
+    }
+    if syscall3(129, getpid() as usize, 10, 0) != 0 {
+        exit(306);
+    }
+    let mut sinfo = [0u8; 128];
+    if read_fd(sfd, &mut sinfo) != 128 || u32::from_ne_bytes(sinfo[0..4].try_into().unwrap()) != 10 {
+        exit(307);
+    }
+    let _ = close_fd(sfd);
+    if syscall4(135, 1, sigmask.as_ptr() as usize, 0, 8) != 0 {
+        exit(308);
+    }
+
+    // SA_SIGINFO and SA_RESTART: a ppoll with a finite timeout must not return
+    // EINTR when the only pending signal has SA_RESTART.
+    let mut act = [0u8; 32];
+    act[0..8].copy_from_slice(&(sigusr1_handler as usize as u64).to_ne_bytes());
+    act[8..16].copy_from_slice(&(0x0000_0004u64 | 0x1000_0000u64).to_ne_bytes());
+    if syscall4(134, 10, act.as_ptr() as usize, 0, 8) != 0 {
+        exit(275);
+    }
+    let ev = syscall3(19, 0, 0, 0);
+    if ev < 3 {
+        exit(276);
+    }
+    let mut ign = [0u8; 32];
+    ign[0..8].copy_from_slice(&1u64.to_ne_bytes());
+    if syscall4(134, 17, ign.as_ptr() as usize, 0, 8) != 0 {
+        exit(281);
+    }
+    let block_chld = (1u64 << 16).to_ne_bytes();
+    if syscall4(135, 0, block_chld.as_ptr() as usize, 0, 8) != 0 {
+        exit(282);
+    }
+    SIGNAL_PARENT.store(getpid() as usize, Ordering::Release);
+    SIGINFO_SEEN.store(0, Ordering::Release);
+    let stack = mmap(64 * 1024, PROT_READ | PROT_WRITE);
+    if stack <= 0 {
+        exit(277);
+    }
+    let child = clone(
+        signal_thread as usize,
+        stack as usize + 64 * 1024,
+        0,
+        1,
+    );
+    if child < 0 {
+        exit(278);
+    }
+    let mut pfd = [0u8; 8];
+    pfd[0..4].copy_from_slice(&(ev as i32).to_ne_bytes());
+    pfd[4..6].copy_from_slice(&POLLIN.to_ne_bytes());
+    let wait = [0i64, 100_000_000];
+    let polled = ppoll(&mut pfd, 1, &wait);
+    if polled != 0 {
+        let mut msg = [0u8; 24];
+        msg[..9].copy_from_slice(b"ipc poll=");
+        let v = polled as i64;
+        msg[16..24].copy_from_slice(&v.to_ne_bytes());
+        let _ = write(&msg);
+        exit(279);
+    }
+    let slept = sleep(30);
+    let _ = slept;
+    if SIGINFO_SEEN.load(Ordering::Acquire) != 2 {
+        exit(280);
+    }
+    let _ = close_fd(ev);
+    let _ = munmap(stack as usize, 64 * 1024);
+
+    // SCM_RIGHTS over a stream socketpair.
+    let mut sv = [0i32; 2];
+    if syscall4(199, AF_UNIX, SOCK_STREAM, 0, sv.as_mut_ptr() as usize) != 0 {
+        exit(296);
+    }
+    let ev = syscall3(19, 0, 0, 0);
+    if ev < 3 {
+        exit(297);
+    }
+    let one = 1u64.to_ne_bytes();
+    if write_fd(ev, &one) != 8 {
+        exit(298);
+    }
+    let mut data = *b"x";
+    let mut iov = [0u8; 16];
+    iov[0..8].copy_from_slice(&(data.as_mut_ptr() as usize as u64).to_ne_bytes());
+    iov[8..16].copy_from_slice(&1u64.to_ne_bytes());
+    let mut ctrl = [0u8; 20];
+    ctrl[0..8].copy_from_slice(&20u64.to_ne_bytes());
+    ctrl[8..12].copy_from_slice(&1i32.to_ne_bytes());
+    ctrl[12..16].copy_from_slice(&1i32.to_ne_bytes());
+    ctrl[16..20].copy_from_slice(&(ev as i32).to_ne_bytes());
+    let mut hdr = [0u8; 56];
+    hdr[16..24].copy_from_slice(&(iov.as_ptr() as usize as u64).to_ne_bytes());
+    hdr[24..32].copy_from_slice(&1u64.to_ne_bytes());
+    hdr[32..40].copy_from_slice(&(ctrl.as_ptr() as usize as u64).to_ne_bytes());
+    hdr[40..48].copy_from_slice(&20u64.to_ne_bytes());
+    if syscall3(211, sv[0] as usize, hdr.as_ptr() as usize, 0) != 1 {
+        exit(299);
+    }
+    let _ = close_fd(ev);
+    let mut out_data = [0u8; 8];
+    let mut out_iov = [0u8; 16];
+    out_iov[0..8].copy_from_slice(&(out_data.as_mut_ptr() as usize as u64).to_ne_bytes());
+    out_iov[8..16].copy_from_slice(&8u64.to_ne_bytes());
+    let mut out_ctrl = [0u8; 128];
+    let mut out_hdr = [0u8; 56];
+    out_hdr[16..24].copy_from_slice(&(out_iov.as_ptr() as usize as u64).to_ne_bytes());
+    out_hdr[24..32].copy_from_slice(&1u64.to_ne_bytes());
+    out_hdr[32..40].copy_from_slice(&(out_ctrl.as_ptr() as usize as u64).to_ne_bytes());
+    out_hdr[40..48].copy_from_slice(&128u64.to_ne_bytes());
+    if syscall3(212, sv[1] as usize, out_hdr.as_ptr() as usize, 0) != 1
+        || out_data[0] != b'x'
+    {
+        exit(300);
+    }
+    let cmsg_len = u64::from_ne_bytes(out_ctrl[0..8].try_into().unwrap());
+    if cmsg_len != 20 {
+        exit(301);
+    }
+    let got_fd = i32::from_ne_bytes(out_ctrl[16..20].try_into().unwrap());
+    if got_fd < 3 {
+        exit(302);
+    }
+    let mut got = [0u8; 8];
+    if read_fd(got_fd as isize, &mut got) != 8 || u64::from_ne_bytes(got) != 1 {
+        exit(303);
+    }
+    let _ = close_fd(got_fd as isize);
+    let _ = close_fd(sv[0] as isize);
+    let _ = close_fd(sv[1] as isize);
+
+    // Priority-inheritance futex: low owns, high waits, medium spins.
+    PI_WORD.store(0, Ordering::Release);
+    PI_LOW_READY.store(0, Ordering::Release);
+    PI_HIGH_WAITING.store(0, Ordering::Release);
+    PI_MED_START.store(0, Ordering::Release);
+    PI_LOW_DONE.store(0, Ordering::Release);
+    PI_HIGH_DONE.store(0, Ordering::Release);
+    PI_MED_DONE.store(0, Ordering::Release);
+    PI_SEQ.store(0, Ordering::Release);
+    let low_stack = mmap(64 * 1024, PROT_READ | PROT_WRITE);
+    if low_stack <= 0 {
+        exit(287);
+    }
+    if clone(pi_low as usize, low_stack as usize + 64 * 1024, 0, 1) <= 0 {
+        exit(288);
+    }
+    let mut waits = 0;
+    while PI_LOW_READY.load(Ordering::Acquire) == 0 && waits < 500 {
+        let _ = sleep(1);
+        waits += 1;
+    }
+    if PI_LOW_READY.load(Ordering::Acquire) == 0 {
+        exit(289);
+    }
+    let high_stack = mmap(64 * 1024, PROT_READ | PROT_WRITE);
+    if high_stack <= 0 {
+        exit(290);
+    }
+    if clone(pi_high as usize, high_stack as usize + 64 * 1024, 0, 1) <= 0 {
+        exit(291);
+    }
+    waits = 0;
+    while PI_HIGH_WAITING.load(Ordering::Acquire) == 0 && waits < 500 {
+        let _ = sleep(1);
+        waits += 1;
+    }
+    let _ = sleep(50);
+    let med_stack = mmap(64 * 1024, PROT_READ | PROT_WRITE);
+    if med_stack <= 0 {
+        exit(292);
+    }
+    if clone(pi_medium as usize, med_stack as usize + 64 * 1024, 0, 1) <= 0 {
+        exit(293);
+    }
+    PI_MED_START.store(1, Ordering::Release);
+
+    waits = 0;
+    while (PI_LOW_DONE.load(Ordering::Acquire) == 0
+        || PI_HIGH_DONE.load(Ordering::Acquire) == 0
+        || PI_MED_DONE.load(Ordering::Acquire) == 0)
+        && waits < 1000
+    {
+        let _ = sleep(10);
+        waits += 1;
+    }
+    if PI_LOW_DONE.load(Ordering::Acquire) == 0
+        || PI_HIGH_DONE.load(Ordering::Acquire) == 0
+        || PI_MED_DONE.load(Ordering::Acquire) == 0
+    {
+        exit(294);
+    }
+    let low_seq = PI_LOW_SEQ.load(Ordering::Acquire);
+    let high_seq = PI_HIGH_SEQ.load(Ordering::Acquire);
+    let med_seq = PI_MED_SEQ.load(Ordering::Acquire);
+    if low_seq == 0 || high_seq == 0 || med_seq == 0 || !(high_seq < med_seq) {
+        exit(295);
+    }
+    let _ = munmap(low_stack as usize, 64 * 1024);
+    let _ = munmap(high_stack as usize, 64 * 1024);
+    let _ = munmap(med_stack as usize, 64 * 1024);
+
+    write(b"[user] ipc: ok\n");
+    exit(0);
 }
 
 #[panic_handler]

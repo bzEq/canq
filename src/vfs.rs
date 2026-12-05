@@ -19,6 +19,7 @@ use crate::devfs;
 use crate::fs;
 use crate::procfs;
 use crate::tmpfs;
+use crate::unix_socket;
 
 const ENOENT: isize = -2;
 const EACCES: isize = -13;
@@ -42,6 +43,8 @@ const O_NOFOLLOW: u32 = 0x0002_0000;
 pub enum DirKind {
     Init,
     Tmp,
+    Run,
+    Shm,
     Dev,
     Proc,
     Persist,
@@ -51,6 +54,8 @@ pub enum DirKind {
 pub enum MemStore {
     Tmp,
     Persist,
+    Run,
+    Shm,
 }
 
 impl MemStore {
@@ -58,6 +63,8 @@ impl MemStore {
         match self {
             MemStore::Tmp => &tmpfs::TMP,
             MemStore::Persist => &tmpfs::PERSIST,
+            MemStore::Run => &tmpfs::RUN,
+            MemStore::Shm => &tmpfs::SHM,
         }
     }
 }
@@ -69,10 +76,15 @@ pub enum Node {
         ino: u64,
         mode: u32,
     },
-    TmpFile(usize),
-    TmpLink(usize),
-    PersistFile(usize),
-    PersistLink(usize),
+    MemFile {
+        store: MemStore,
+        index: usize,
+    },
+    MemLink {
+        store: MemStore,
+        index: usize,
+    },
+    UnixSocket,
     Dev(devfs::Dev),
     ProcFile(procfs::File),
     ProcLink(procfs::Link),
@@ -172,37 +184,21 @@ fn dev_of(kind: DirKind) -> u32 {
         DirKind::Dev => 3,
         DirKind::Proc => 4,
         DirKind::Persist => 5,
+        DirKind::Run => 6,
+        DirKind::Shm => 7,
     }
 }
 
-fn resolve_tmp(rel: &[u8]) -> Option<Node> {
+fn resolve_mem(store: MemStore, kind: DirKind, rel: &[u8]) -> Option<Node> {
     if rel.is_empty() {
-        return Some(Node::Dir(DirKind::Tmp));
+        return Some(Node::Dir(kind));
     }
-    match tmpfs::lookup(rel) {
-        Some((_, tmpfs::Kind::File)) => {
-            let (index, _) = tmpfs::lookup(rel).expect("tmpfs lookup changed");
-            Some(Node::TmpFile(index))
-        }
-        Some((index, tmpfs::Kind::Link)) => Some(Node::TmpLink(index)),
-        Some((_, tmpfs::Kind::Dir)) => Some(Node::Dir(DirKind::Tmp)),
-        None if tmpfs::is_dir(rel) => Some(Node::Dir(DirKind::Tmp)),
-        None => None,
-    }
-}
-
-fn resolve_persist(rel: &[u8]) -> Option<Node> {
-    if rel.is_empty() {
-        return Some(Node::Dir(DirKind::Persist));
-    }
-    match tmpfs::PERSIST.lookup(rel) {
-        Some((_, tmpfs::Kind::File)) => {
-            let (index, _) = tmpfs::PERSIST.lookup(rel).expect("persist lookup changed");
-            Some(Node::PersistFile(index))
-        }
-        Some((index, tmpfs::Kind::Link)) => Some(Node::PersistLink(index)),
-        Some((_, tmpfs::Kind::Dir)) => Some(Node::Dir(DirKind::Persist)),
-        None if tmpfs::PERSIST.is_dir(rel) => Some(Node::Dir(DirKind::Persist)),
+    let backend = store.store();
+    match backend.lookup(rel) {
+        Some((index, tmpfs::Kind::File)) => Some(Node::MemFile { store, index }),
+        Some((index, tmpfs::Kind::Link)) => Some(Node::MemLink { store, index }),
+        Some((_, tmpfs::Kind::Dir)) => Some(Node::Dir(kind)),
+        None if backend.is_dir(rel) => Some(Node::Dir(kind)),
         None => None,
     }
 }
@@ -222,17 +218,34 @@ fn resolve_exact(path: &[u8]) -> Option<Node> {
     if rel.is_empty() {
         return Some(Node::Dir(DirKind::Init));
     }
+    if unix_socket::path_bound(path) {
+        return Some(Node::UnixSocket);
+    }
     if rel == b"tmp" {
         return Some(Node::Dir(DirKind::Tmp));
     }
     if let Some(rest) = rel.strip_prefix(b"tmp/") {
-        return resolve_tmp(rest);
+        return resolve_mem(MemStore::Tmp, DirKind::Tmp, rest);
+    }
+    if rel == b"run" {
+        return Some(Node::Dir(DirKind::Run));
+    }
+    if let Some(rest) = rel.strip_prefix(b"run/") {
+        return resolve_mem(MemStore::Run, DirKind::Run, rest);
+    }
+    if rel == b"dev/shm" {
+        return Some(Node::Dir(DirKind::Shm));
+    }
+    if let Some(rest) = rel.strip_prefix(b"dev/shm/") {
+        return resolve_mem(MemStore::Shm, DirKind::Shm, rest);
     }
     if rel == b"dev" {
         return Some(Node::Dir(DirKind::Dev));
     }
     if let Some(rest) = rel.strip_prefix(b"dev/") {
-        return devfs::lookup(rest).map(Node::Dev);
+        if let Some(dev) = devfs::lookup(rest) {
+            return Some(Node::Dev(dev));
+        }
     }
     if rel == b"proc" {
         return Some(Node::Dir(DirKind::Proc));
@@ -244,7 +257,10 @@ fn resolve_exact(path: &[u8]) -> Option<Node> {
         return Some(Node::Dir(DirKind::Persist));
     }
     if let Some(rest) = rel.strip_prefix(b"persist/") {
-        return resolve_persist(rest);
+        return resolve_mem(MemStore::Persist, DirKind::Persist, rest);
+    }
+    if unix_socket::path_bound(path) {
+        return Some(Node::UnixSocket);
     }
     if let Some((data, ino, mode)) = fs::lookup_full(rel) {
         return Some(Node::InitFile { data, ino, mode });
@@ -257,8 +273,7 @@ fn resolve_exact(path: &[u8]) -> Option<Node> {
 
 fn readlink_node(node: Node, out: &mut [u8; 128]) -> Result<usize, isize> {
     match node {
-        Node::TmpLink(index) => tmpfs::readlink_index(index, out),
-        Node::PersistLink(index) => tmpfs::PERSIST.readlink_index(index, out),
+        Node::MemLink { store, index } => store.store().readlink_index(index, out),
         Node::ProcLink(link) => procfs::readlink(link, out),
         _ => Err(EISDIR),
     }
@@ -296,7 +311,7 @@ pub fn resolve_into(path: &[u8], follow: bool, out: &mut [u8; 64]) -> Result<Nod
             let node = resolve_exact(&buf[..end]).ok_or(ENOENT)?;
             if matches!(
                 node,
-                Node::TmpLink(_) | Node::PersistLink(_) | Node::ProcLink(_)
+                Node::MemLink { .. } | Node::ProcLink(_)
             ) {
                 if end == len && !follow {
                     copy_path(out, &buf[..len]);
@@ -367,29 +382,33 @@ fn stat_node(node: Node, path: &[u8]) -> Stat {
             ino,
             dev: 1,
         },
-        Node::TmpFile(index) => Stat {
-            mode: tmpfs::mode(index),
-            size: tmpfs::len(index).unwrap_or(0),
+        Node::MemFile { store, index } => Stat {
+            mode: store.store().mode(index),
+            size: store.store().len(index).unwrap_or(0),
             ino: tmpfs::inode(index),
-            dev: 2,
+            dev: match store {
+                MemStore::Tmp => 2,
+                MemStore::Persist => 5,
+                MemStore::Run => 6,
+                MemStore::Shm => 7,
+            },
         },
-        Node::TmpLink(index) => Stat {
+        Node::MemLink { store, index } => Stat {
             mode: 0o120777,
-            size: tmpfs::len(index).unwrap_or(0),
+            size: store.store().len(index).unwrap_or(0),
             ino: tmpfs::inode(index),
+            dev: match store {
+                MemStore::Tmp => 2,
+                MemStore::Persist => 5,
+                MemStore::Run => 6,
+                MemStore::Shm => 7,
+            },
+        },
+        Node::UnixSocket => Stat {
+            mode: 0o140777,
+            size: 0,
+            ino: inode_of(path),
             dev: 2,
-        },
-        Node::PersistFile(index) => Stat {
-            mode: tmpfs::PERSIST.mode(index),
-            size: tmpfs::PERSIST.len(index).unwrap_or(0),
-            ino: tmpfs::inode(index),
-            dev: 5,
-        },
-        Node::PersistLink(index) => Stat {
-            mode: 0o120777,
-            size: tmpfs::PERSIST.len(index).unwrap_or(0),
-            ino: tmpfs::inode(index),
-            dev: 5,
         },
         Node::Dev(dev) => Stat {
             mode: devfs::mode(dev),
@@ -447,20 +466,30 @@ pub fn open(path: &[u8], flags: u32) -> Result<Opened, isize> {
     if flags & O_DIRECTORY != 0 && !is_dir(path) {
         return Err(ENOTDIR);
     }
+    if unix_socket::path_bound(path) {
+        return Err(EACCES);
+    }
     let follow = flags & O_NOFOLLOW == 0;
     let mut resolved = [0u8; 64];
     let node = match resolve_into(path, follow, &mut resolved) {
         Ok(node) => node,
         Err(ENOENT) if flags & O_CREAT != 0 => {
-            if path.strip_prefix(b"/tmp/").is_some() {
-                let index = tmpfs::open(path, flags)?;
+            let create: Option<(MemStore, Result<usize, isize>)> =
+                if path.strip_prefix(b"/tmp/").is_some() {
+                    Some((MemStore::Tmp, tmpfs::TMP.open(path, flags)))
+                } else if path.strip_prefix(b"/persist/").is_some() {
+                    Some((MemStore::Persist, tmpfs::PERSIST.open(path, flags)))
+                } else if path.strip_prefix(b"/run/").is_some() {
+                    Some((MemStore::Run, tmpfs::RUN.open(path, flags)))
+                } else if path.strip_prefix(b"/dev/shm/").is_some() {
+                    Some((MemStore::Shm, tmpfs::SHM.open(path, flags)))
+                } else {
+                    None
+                };
+            if let Some((store, result)) = create {
+                let index = result?;
                 copy_path(&mut resolved, path);
-                return Ok(opened(Node::TmpFile(index), &resolved));
-            }
-            if path.strip_prefix(b"/persist/").is_some() {
-                let index = tmpfs::PERSIST.open(path, flags)?;
-                copy_path(&mut resolved, path);
-                return Ok(opened(Node::PersistFile(index), &resolved));
+                return Ok(opened(Node::MemFile { store, index }, &resolved));
             }
             return Err(EROFS);
         }
@@ -473,21 +502,15 @@ pub fn open(path: &[u8], flags: u32) -> Result<Opened, isize> {
             Err(EROFS)
         }
         Node::InitFile { .. } => Ok(opened(node, &resolved)),
-        Node::TmpFile(index) => {
+        Node::MemFile { store, index } => {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                 return Err(EEXIST);
             }
-            let index = tmpfs::open_index(index, flags)?;
-            Ok(opened(Node::TmpFile(index), &resolved))
+            let index = store.store().open_index(index, flags)?;
+            Ok(opened(Node::MemFile { store, index }, &resolved))
         }
-        Node::PersistFile(index) => {
-            if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
-                return Err(EEXIST);
-            }
-            let index = tmpfs::PERSIST.open_index(index, flags)?;
-            Ok(opened(Node::PersistFile(index), &resolved))
-        }
-        Node::TmpLink(_) | Node::PersistLink(_) | Node::ProcLink(_) => Err(ELOOP),
+        Node::MemLink { .. } | Node::ProcLink(_) => Err(ELOOP),
+        Node::UnixSocket => Err(EACCES),
         Node::Dev(dev) => Ok(opened(Node::Dev(dev), &resolved)),
         Node::ProcFile(file) => Ok(opened(Node::ProcFile(file), &resolved)),
     }
@@ -500,7 +523,7 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
                 return Some(entry);
             }
             let base = fs::dir_entry_count(path);
-            let mounts: [&[u8]; 4] = [b"tmp", b"dev", b"proc", b"persist"];
+            let mounts: [&[u8]; 5] = [b"tmp", b"dev", b"proc", b"persist", b"run"];
             let slot = index.checked_sub(base)?;
             let name = *mounts.get(slot)?;
             if path != b"/" && !path.is_empty() {
@@ -515,9 +538,21 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
             entry.name[..name.len()].copy_from_slice(name);
             Some(entry)
         }
-        DirKind::Tmp => tmpfs::dir_entry(path, index),
+        DirKind::Tmp => tmpfs::TMP.dir_entry(path, index),
+        DirKind::Run => tmpfs::RUN.dir_entry(path, index),
+        DirKind::Shm => tmpfs::SHM.dir_entry(path, index),
         DirKind::Persist => tmpfs::PERSIST.dir_entry(path, index),
         DirKind::Dev => {
+            if index == devfs::ENTRIES.len() {
+                let mut entry = fs::DirEntry {
+                    name: [0; 64],
+                    name_len: 3,
+                    ino: inode_of(b"shm"),
+                    mode: 0o040755,
+                };
+                entry.name[..3].copy_from_slice(b"shm");
+                return Some(entry);
+            }
             let (name, dev) = devfs::entry(index)?;
             let mut entry = fs::DirEntry {
                 name: [0; 64],
@@ -541,8 +576,7 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
 
 pub fn readlink(path: &[u8], out: &mut [u8]) -> Result<usize, isize> {
     match resolve(path, false)? {
-        Node::TmpLink(index) => tmpfs::readlink_index(index, out),
-        Node::PersistLink(index) => tmpfs::PERSIST.readlink_index(index, out),
+        Node::MemLink { store, index } => store.store().readlink_index(index, out),
         Node::ProcLink(link) => procfs::readlink(link, out),
         _ => Err(EINVAL),
     }
@@ -551,8 +585,7 @@ pub fn readlink(path: &[u8], out: &mut [u8]) -> Result<usize, isize> {
 pub fn with_file<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<R, isize> {
     match resolve(path, true)? {
         Node::InitFile { data, .. } => Ok(f(data)),
-        Node::TmpFile(index) => tmpfs::with_file_index(index, f),
-        Node::PersistFile(index) => tmpfs::PERSIST.with_file_index(index, f),
+        Node::MemFile { store, index } => store.store().with_file_index(index, f),
         Node::Dir(_) => Err(EISDIR),
         _ => Err(EACCES),
     }
@@ -560,6 +593,13 @@ pub fn with_file<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<R, isize>
 
 pub fn unlink(path: &[u8], flags: u32) -> Result<(), isize> {
     const AT_REMOVEDIR: u32 = 0x200;
+    if unix_socket::path_bound(path) {
+        if flags & AT_REMOVEDIR != 0 {
+            return Err(ENOTDIR);
+        }
+        unix_socket::unbind(path);
+        return Ok(());
+    }
     let node = resolve(path, false)?;
     if node.is_dir() && flags & AT_REMOVEDIR == 0 {
         return Err(EISDIR);
@@ -573,6 +613,12 @@ pub fn unlink(path: &[u8], flags: u32) -> Result<(), isize> {
     if path.strip_prefix(b"/persist/").is_some() {
         return tmpfs::PERSIST.unlink(path);
     }
+    if path.strip_prefix(b"/run/").is_some() {
+        return tmpfs::RUN.unlink(path);
+    }
+    if path.strip_prefix(b"/dev/shm/").is_some() {
+        return tmpfs::SHM.unlink(path);
+    }
     Err(EROFS)
 }
 
@@ -582,6 +628,12 @@ pub fn rename(old: &[u8], new: &[u8]) -> Result<(), isize> {
     }
     if old.strip_prefix(b"/persist/").is_some() && new.strip_prefix(b"/persist/").is_some() {
         return tmpfs::PERSIST.rename(old, new);
+    }
+    if old.strip_prefix(b"/run/").is_some() && new.strip_prefix(b"/run/").is_some() {
+        return tmpfs::RUN.rename(old, new);
+    }
+    if old.strip_prefix(b"/dev/shm/").is_some() && new.strip_prefix(b"/dev/shm/").is_some() {
+        return tmpfs::SHM.rename(old, new);
     }
     Err(EROFS)
 }
@@ -598,6 +650,12 @@ pub fn mkdir(path: &[u8]) -> Result<(), isize> {
     if path.strip_prefix(b"/persist/").is_some() {
         return tmpfs::PERSIST.mkdir(path);
     }
+    if path.strip_prefix(b"/run/").is_some() {
+        return tmpfs::RUN.mkdir(path);
+    }
+    if path.strip_prefix(b"/dev/shm/").is_some() {
+        return tmpfs::SHM.mkdir(path);
+    }
     Err(EROFS)
 }
 
@@ -610,6 +668,12 @@ pub fn symlink(path: &[u8], target: &[u8]) -> Result<(), isize> {
     }
     if path.strip_prefix(b"/persist/").is_some() {
         return tmpfs::PERSIST.symlink(path, target);
+    }
+    if path.strip_prefix(b"/run/").is_some() {
+        return tmpfs::RUN.symlink(path, target);
+    }
+    if path.strip_prefix(b"/dev/shm/").is_some() {
+        return tmpfs::SHM.symlink(path, target);
     }
     Err(EROFS)
 }

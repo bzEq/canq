@@ -928,6 +928,7 @@ pub fn task_exit_with_status(status: usize) -> ! {
     }
     let _flags = irq_save();
     unsafe {
+        crate::futex::task_exit(cur);
         debug_assert!((*cur).waiting_on.load(Ordering::Relaxed).is_null());
         assert!((*cur).owned.is_empty(), "task exited while holding a turnstile");
         orphan_children(cur);
@@ -1055,6 +1056,10 @@ pub unsafe fn recompute_priority(task: *mut Task) {
                 candidate = waiter;
             }
         }
+        let futex = crate::futex::max_waiter_prio(task);
+        if futex > candidate {
+            candidate = futex;
+        }
         if (*task).pi.load(Ordering::Acquire) != before {
             continue;
         }
@@ -1103,6 +1108,10 @@ pub unsafe fn check_pi(task: *mut Task) {
         if waiter > candidate {
             candidate = waiter;
         }
+    }
+    let futex = crate::futex::max_waiter_prio(task);
+    if futex > candidate {
+        candidate = futex;
     }
 
     assert_eq!(

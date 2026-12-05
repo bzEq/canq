@@ -182,3 +182,403 @@ pub fn requeue(
     }
     moved
 }
+
+// ---- priority-inheritance futexes ------------------------------------------
+
+use crate::sync::Turnstile;
+
+const MAX_PI_STATES: usize = 64;
+const FUTEX_WAITERS: u32 = 0x8000_0000;
+const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+const TID_MASK: u32 = 0x3fff_ffff;
+const EDEADLK: isize = -35;
+const EPERM: isize = -1;
+
+struct PiState {
+    used: bool,
+    mm: usize,
+    addr: usize,
+    owner_tid: u32,
+    turnstile: Turnstile,
+}
+
+impl PiState {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            mm: 0,
+            addr: 0,
+            owner_tid: 0,
+            turnstile: Turnstile::new(),
+        }
+    }
+}
+
+static PI: IrqSpinLock<[PiState; MAX_PI_STATES]> =
+    IrqSpinLock::new([const { PiState::new() }; MAX_PI_STATES]);
+
+fn find_state(table: &[PiState; MAX_PI_STATES], mm: *mut crate::mm::AddressSpace, addr: usize) -> Option<usize> {
+    let key = mm as usize;
+    let mut i = 0;
+    while i < MAX_PI_STATES {
+        if table[i].used && table[i].mm == key && table[i].addr == addr {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn owner_task(tid: u32, mm: *mut crate::mm::AddressSpace) -> *mut crate::sched::Task {
+    if tid == 0 {
+        return core::ptr::null_mut();
+    }
+    let task = crate::sched::find_task(tid);
+    if task.is_null() || unsafe { (*task).mm } != mm {
+        core::ptr::null_mut()
+    } else {
+        task
+    }
+}
+
+fn get_or_create(
+    table: &mut [PiState; MAX_PI_STATES],
+    mm: *mut crate::mm::AddressSpace,
+    addr: usize,
+    owner: *mut crate::sched::Task,
+    owner_tid: u32,
+) -> Result<usize, isize> {
+    if let Some(index) = find_state(table, mm, addr) {
+        table[index].owner_tid = owner_tid;
+        table[index].turnstile.set_owner_ptr(owner);
+        return Ok(index);
+    }
+    let mut index = 0;
+    while index < MAX_PI_STATES && table[index].used {
+        index += 1;
+    }
+    if index == MAX_PI_STATES {
+        index = MAX_PI_STATES;
+        let mut i = 0;
+        while i < MAX_PI_STATES {
+            if table[i].turnstile.waiter_count() == 0 {
+                index = i;
+                break;
+            }
+            i += 1;
+        }
+        if index == MAX_PI_STATES {
+            return Err(ENOMEM);
+        }
+    }
+    table[index] = PiState {
+        used: true,
+        mm: mm as usize,
+        addr,
+        owner_tid,
+        turnstile: Turnstile::new(),
+    };
+    table[index].turnstile.set_owner_ptr(owner);
+    Ok(index)
+}
+
+fn clear_waiters_bit(index: usize) {
+    let addr = PI.lock()[index].addr;
+    if let Ok(word) = crate::user::copy_u32_from_user(addr) {
+        if word & FUTEX_WAITERS != 0 && word & TID_MASK != 0 {
+            let _ = crate::user::user_cmpxchg_u32(addr, word, word & !FUTEX_WAITERS);
+        }
+    }
+}
+
+/// Abort our own PI wait.  Returns 0 when ownership was handed to us while
+/// the timeout/signal path was racing with `FUTEX_UNLOCK_PI`.
+fn abort_wait(addr: usize, tid: u32) -> isize {
+    let task = current_task();
+    let mm = unsafe { (*task).mm };
+    let table = PI.lock();
+    if let Ok(word) = crate::user::copy_u32_from_user(addr) {
+        if word & TID_MASK == tid {
+            return 0;
+        }
+    }
+    if let Some(index) = find_state(&table, mm, addr) {
+        let owner = table[index].turnstile.owner_ptr();
+        let removed = table[index].turnstile.remove_waiter(task);
+        if removed && table[index].turnstile.waiter_count() == 0 {
+            drop(table);
+            clear_waiters_bit(index);
+            if !owner.is_null() {
+                unsafe { crate::sched::recompute_priority(owner) };
+            }
+            return EAGAIN;
+        }
+        if removed {
+            drop(table);
+            if !owner.is_null() {
+                unsafe { crate::sched::recompute_priority(owner) };
+            }
+            return EAGAIN;
+        }
+    }
+    EAGAIN
+}
+
+/// Linux `FUTEX_LOCK_PI` / `FUTEX_TRYLOCK_PI`.
+pub fn lock_pi(addr: usize, try_only: bool, timeout_ns: Option<u64>) -> isize {
+    let task = current_task();
+    if task.is_null() || unsafe { (*task).mm.is_null() } {
+        return EFAULT;
+    }
+    let mm = unsafe { (*task).mm };
+    let tid = unsafe { (*task).id };
+    let deadline = timeout_ns.map(|ns| {
+        crate::trap::rdtime().saturating_add((ns / 100).max(1))
+    });
+
+    loop {
+        let word = match crate::user::copy_u32_from_user(addr) {
+            Ok(word) => word,
+            Err(error) => return error,
+        };
+        let owner_tid = word & TID_MASK;
+        if owner_tid == 0 {
+            let new = tid | (word & FUTEX_OWNER_DIED);
+            if crate::user::user_cmpxchg_u32(addr, word, new).is_ok_and(|old| old == word) {
+                return 0;
+            }
+            if try_only {
+                return EAGAIN;
+            }
+            continue;
+        }
+        if owner_tid == tid {
+            return EDEADLK;
+        }
+        let owner = if word & FUTEX_OWNER_DIED != 0 {
+            core::ptr::null_mut()
+        } else {
+            owner_task(owner_tid, mm)
+        };
+        if owner.is_null() {
+            // The owner is gone.  Take the lock and leave OWNER_DIED set so
+            // the caller can report EOWNERDEAD.
+            if crate::user::user_cmpxchg_u32(addr, word, tid | FUTEX_OWNER_DIED)
+                .is_ok_and(|old| old == word)
+            {
+                return 0;
+            }
+            if try_only {
+                return EAGAIN;
+            }
+            continue;
+        }
+        if try_only {
+            return EAGAIN;
+        }
+
+        // Serialize the WAITERS transition and enqueue with UNLOCK_PI.
+        let mut table = PI.lock();
+        let current = match crate::user::copy_u32_from_user(addr) {
+            Ok(word) => word,
+            Err(error) => return error,
+        };
+        if current != word || current & TID_MASK != owner_tid {
+            drop(table);
+            continue;
+        }
+        let index = match get_or_create(&mut table, mm, addr, owner, owner_tid) {
+            Ok(index) => index,
+            Err(error) => return error,
+        };
+        let want = word | FUTEX_WAITERS;
+        if !crate::user::user_cmpxchg_u32(addr, word, want).is_ok_and(|old| old == word) {
+            drop(table);
+            continue;
+        }
+        table[index].turnstile.enqueue_waiter(task);
+        drop(table);
+        break;
+    }
+
+    loop {
+        let word = match crate::user::copy_u32_from_user(addr) {
+            Ok(word) => word,
+            Err(error) => return error,
+        };
+        if word & TID_MASK == tid {
+            return 0;
+        }
+        if crate::signal::interrupted(task) {
+            let result = abort_wait(addr, tid);
+            return if result == 0 { 0 } else { EINTR };
+        }
+        if let Some(deadline) = deadline {
+            if crate::trap::rdtime() >= deadline {
+                let result = abort_wait(addr, tid);
+                return if result == 0 { 0 } else { ETIMEDOUT };
+            }
+        }
+        let step = match deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_sub(crate::trap::rdtime());
+                core::cmp::min((left / 10_000).max(1), 10) as usize
+            }
+            None => 10,
+        };
+        crate::timer::sleep_ms(step as u64);
+    }
+}
+
+/// Linux `FUTEX_UNLOCK_PI`.
+pub fn unlock_pi(addr: usize) -> isize {
+    let task = current_task();
+    if task.is_null() || unsafe { (*task).mm.is_null() } {
+        return EFAULT;
+    }
+    let mm = unsafe { (*task).mm };
+    let tid = unsafe { (*task).id };
+    let mut table = PI.lock();
+    let word = match crate::user::copy_u32_from_user(addr) {
+        Ok(word) => word,
+        Err(error) => return error,
+    };
+    if word & TID_MASK != tid {
+        return EPERM;
+    }
+    let index = match find_state(&table, mm, addr) {
+        Some(index) => index,
+        None => {
+            drop(table);
+            return match crate::user::user_cmpxchg_u32(addr, word, 0) {
+                Ok(old) if old == word => 0,
+                Ok(_) => EAGAIN,
+                Err(error) => error,
+            };
+        }
+    };
+    if table[index].turnstile.waiter_count() == 0 {
+        drop(table);
+        return match crate::user::user_cmpxchg_u32(addr, word, 0) {
+            Ok(old) if old == word => 0,
+            Ok(_) => EAGAIN,
+            Err(error) => error,
+        };
+    }
+    let Some(next) = table[index].turnstile.take_highest_waiter() else {
+        return EAGAIN;
+    };
+    let remaining = table[index].turnstile.waiter_count() != 0;
+    let next_tid = unsafe { (*next).id };
+    let newword = next_tid | if remaining { FUTEX_WAITERS } else { 0 };
+    if !crate::user::user_cmpxchg_u32(addr, word, newword).is_ok_and(|old| old == word) {
+        table[index].turnstile.enqueue_waiter(next);
+        return EAGAIN;
+    }
+    table[index].owner_tid = next_tid;
+    table[index].turnstile.set_owner_ptr(next);
+    if !remaining {
+        // Keep the state addressable in case the next owner fast-unlocks.
+        table[index].owner_tid = next_tid;
+    }
+    drop(table);
+    unsafe {
+        crate::sched::recompute_priority(task);
+        crate::sched::recompute_priority(next);
+        crate::sched::wake_after_handoff(next);
+    }
+    0
+}
+
+/// Highest waiter priority donated to `task` through a PI futex.  Called by
+/// `sched::recompute_priority` with IRQs disabled.
+pub fn max_waiter_prio(task: *mut crate::sched::Task) -> u8 {
+    let table = PI.lock_raw();
+    let mut best = 0u8;
+    let mut i = 0;
+    while i < MAX_PI_STATES {
+        if table[i].used && table[i].turnstile.owner_ptr() == task {
+            let prio = table[i].turnstile.max_waiter_prio();
+            if prio > best {
+                best = prio;
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Clean up a task that is exiting: remove it from any PI wait queue and
+/// transfer or mark dead every PI futex it owns.
+pub fn task_exit(task: *mut crate::sched::Task) {
+    let tid = unsafe { (*task).id };
+    let mut owners = [core::ptr::null_mut::<crate::sched::Task>(); MAX_PI_STATES];
+    let mut owner_count = 0usize;
+    let mut table = PI.lock();
+    let mut i = 0;
+    while i < MAX_PI_STATES {
+        if table[i].used {
+            let removed = table[i].turnstile.remove_waiter(task);
+            if removed && table[i].turnstile.waiter_count() == 0 {
+                let addr = table[i].addr;
+                if let Ok(word) = crate::user::copy_u32_from_user(addr) {
+                    if word & FUTEX_WAITERS != 0 && word & TID_MASK != 0 {
+                        let _ = crate::user::user_cmpxchg_u32(
+                            addr,
+                            word,
+                            word & !FUTEX_WAITERS,
+                        );
+                    }
+                }
+            }
+            if removed {
+                let owner = table[i].turnstile.owner_ptr();
+                if !owner.is_null()
+                    && owner != task
+                    && !owners[..owner_count].contains(&owner)
+                    && owner_count < MAX_PI_STATES
+                {
+                    owners[owner_count] = owner;
+                    owner_count += 1;
+                }
+            }
+            if table[i].turnstile.owner_ptr() == task {
+                let addr = table[i].addr;
+                let word = crate::user::copy_u32_from_user(addr).unwrap_or(0);
+                if word & TID_MASK == tid {
+                    if let Some(next) = table[i].turnstile.take_highest_waiter() {
+                        let remaining = table[i].turnstile.waiter_count() != 0;
+                        let next_tid = unsafe { (*next).id };
+                        let newword = next_tid
+                            | FUTEX_OWNER_DIED
+                            | if remaining { FUTEX_WAITERS } else { 0 };
+                        let _ = crate::user::user_cmpxchg_u32(addr, word, newword);
+                        table[i].owner_tid = next_tid;
+                        table[i].turnstile.set_owner_ptr(next);
+                        if !owners[..owner_count].contains(&next)
+                            && owner_count < MAX_PI_STATES
+                        {
+                            owners[owner_count] = next;
+                            owner_count += 1;
+                        }
+                        unsafe { crate::sched::wake_after_handoff(next) };
+                    } else {
+                        let _ = crate::user::user_cmpxchg_u32(addr, word, FUTEX_OWNER_DIED);
+                        table[i].owner_tid = 0;
+                        table[i].turnstile.set_owner_ptr(core::ptr::null_mut());
+                    }
+                } else {
+                    table[i].owner_tid = 0;
+                    table[i].turnstile.set_owner_ptr(core::ptr::null_mut());
+                }
+            }
+        }
+        i += 1;
+    }
+    drop(table);
+    let mut i = 0;
+    while i < owner_count {
+        unsafe { crate::sched::recompute_priority(owners[i]) };
+        i += 1;
+    }
+}

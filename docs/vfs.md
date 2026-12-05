@@ -7,7 +7,9 @@ mount table is:
 | mount  | backend |
 |--------|---------|
 | `/`    | read-only newc initramfs |
-| `/tmp` | fixed-pool tmpfs |
+| `/tmp` | 32 x 256 KiB tmpfs |
+| `/run` | 16 x 64 KiB tmpfs |
+| `/dev/shm` | 32 x 256 KiB tmpfs |
 | `/dev` | devtmpfs-like device nodes |
 | `/proc`| generated procfs |
 | `/persist` | legacy virtio-blk persistent store |
@@ -57,10 +59,13 @@ Example session:
 
 ```text
 ~ # ls /dev
-console  full     null     random   tty      urandom  zero
+console  full     null     random   shm      tty      urandom
+zero
 ~ # cat /proc/mounts
 /dev/root / initramfs ro,relatime 0 0
 tmpfs /tmp tmpfs rw,relatime 0 0
+tmpfs /run tmpfs rw,relatime 0 0
+tmpfs /dev/shm tmpfs rw,relatime 0 0
 devtmpfs /dev devtmpfs rw,relatime 0 0
 proc /proc proc rw,relatime 0 0
 ~ # ls -l /proc/self/exe
@@ -72,14 +77,17 @@ PID   USER     TIME  COMMAND
 ~ # mount
 /dev/root on / type initramfs (ro,relatime)
 tmpfs on /tmp type tmpfs (rw,relatime)
+tmpfs on /run type tmpfs (rw,relatime)
+tmpfs on /dev/shm type tmpfs (rw,relatime)
 devtmpfs on /dev type devtmpfs (rw,relatime)
 proc on /proc type proc (rw,relatime)
 ```
 
 ## tmpfs directories and symlinks
 
-`/tmp` now has regular files, explicit empty directories and symlinks in one
-fixed pool (16 entries, 64 KiB each, 1 MiB total).  Names may contain `/`, so
+`/tmp` has regular files, explicit empty directories and symlinks in a
+32 x 256 KiB pool (8 MiB total).  `/run` uses 16 x 64 KiB and `/dev/shm`
+32 x 256 KiB.  Names may contain `/`, so
 a file such as `a/b` also implies the directory `a`.  The following syscalls
 are implemented:
 
@@ -96,10 +104,10 @@ exercises `mkdir -p`, `ln -s`, `cat` through a link, `ls -l`, and `rm -r`.
 
 - Mounts are fixed at boot; there is no `mount(2)` or user-controlled mount
   table.  BusyBox `mount` lists `/proc/mounts` correctly.
-- Only `/tmp` and `/persist` are writable.  `mkdir`/`symlink`/`unlink`
-  elsewhere return `EROFS`.  `/persist` is a fixed 16-entry store of 64 KiB
-  files, with write-through metadata and data; see
-  [`docs/persist.md`](persist.md).
+- Only `/tmp`, `/run`, `/dev/shm` and `/persist` are writable.
+  `mkdir`/`symlink`/`unlink` elsewhere return `EROFS`.  `/persist` remains a
+  fixed 16-entry store of 64 KiB files, with write-through metadata and data;
+  see [`docs/persist.md`](persist.md).
 - Hard links (`linkat`) and directory renames are not implemented.
 - `/proc/<pid>/cwd` and `/proc/<pid>/fd` are only readable for the current
   process; other tasks can be inspected through `stat`/`cmdline`.

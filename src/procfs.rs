@@ -464,6 +464,8 @@ fn generate(file: File, out: &mut Buf) {
         File::Mounts => {
             out.push(b"/dev/root / initramfs ro,relatime 0 0\n");
             out.push(b"tmpfs /tmp tmpfs rw,relatime 0 0\n");
+            out.push(b"tmpfs /run tmpfs rw,relatime 0 0\n");
+            out.push(b"tmpfs /dev/shm tmpfs rw,relatime 0 0\n");
             out.push(b"pfs /persist pfs rw,relatime 0 0\n");
             out.push(b"devtmpfs /dev devtmpfs rw,relatime 0 0\n");
             out.push(b"proc /proc proc rw,relatime 0 0\n");

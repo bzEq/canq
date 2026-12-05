@@ -160,6 +160,82 @@ impl Turnstile {
         let inner = self.inner.lock_raw();
         max_waiter_prio(&inner.waiters)
     }
+
+    pub(crate) fn owner_ptr(&self) -> *mut Task {
+        self.owner.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_owner_ptr(&self, owner: *mut Task) {
+        self.owner.store(owner, Ordering::Relaxed);
+    }
+
+    /// Enqueue a PI-futex waiter.  Ownership is not linked into the owner's
+    /// `Mutex` list; PI futex states are scanned by `recompute_priority`.
+    pub(crate) fn enqueue_waiter(&self, task: *mut Task) {
+        let mut inner = self.inner.lock_raw();
+        unsafe {
+            (*task).state.store(TASK_BLOCKED, Ordering::Relaxed);
+            (*task).blocks.fetch_add(1, Ordering::Relaxed);
+            (*task)
+                .waiting_on
+                .store(self as *const Turnstile as *mut Turnstile, Ordering::Relaxed);
+            inner.blocked_total += 1;
+            inner.waiters.push_back(UnsafeRef::from_raw(task));
+            let prio = (*task).eprio();
+            let owner = self.owner.load(Ordering::Relaxed);
+            if !owner.is_null() {
+                sched::propagate_priority(owner, prio);
+            }
+        }
+    }
+
+    /// Remove a waiter that timed out or was interrupted.  Returns true when
+    /// it was still queued.
+    pub(crate) fn remove_waiter(&self, task: *mut Task) -> bool {
+        let mut inner = self.inner.lock_raw();
+        let mut present = false;
+        for waiter in inner.waiters.iter() {
+            if waiter as *const Task as *mut Task == task {
+                present = true;
+                break;
+            }
+        }
+        if !present {
+            return false;
+        }
+        let mut cursor = unsafe { inner.waiters.cursor_mut_from_ptr(task) };
+        let removed = cursor.remove().is_some();
+        drop(cursor);
+        if removed {
+            unsafe {
+                if (*task).waiting_on.load(Ordering::Relaxed)
+                    == self as *const Turnstile as *mut Turnstile
+                {
+                    (*task).waiting_on.store(core::ptr::null_mut(), Ordering::Relaxed);
+                }
+            }
+        }
+        removed
+    }
+
+    /// Pop the highest-priority waiter and clear its `waiting_on` link.
+    pub(crate) fn take_highest_waiter(&self) -> Option<*mut Task> {
+        let mut inner = self.inner.lock_raw();
+        let task = take_highest_waiter(&mut inner.waiters)?;
+        unsafe {
+            if (*task).waiting_on.load(Ordering::Relaxed)
+                == self as *const Turnstile as *mut Turnstile
+            {
+                (*task).waiting_on.store(core::ptr::null_mut(), Ordering::Relaxed);
+            }
+        }
+        Some(task)
+    }
+
+    pub(crate) fn waiter_count(&self) -> usize {
+        let inner = self.inner.lock_raw();
+        inner.waiters.iter().count()
+    }
 }
 
 pub struct Mutex<T> {

@@ -119,6 +119,7 @@ enum FdKind {
         index: usize,
         offset: usize,
         append: bool,
+        anon: bool,
     },
     Dir {
         path: [u8; 64],
@@ -138,6 +139,11 @@ enum FdKind {
         file: crate::procfs::File,
         offset: usize,
     },
+    Event(usize),
+    Timer(usize),
+    Signal(usize),
+    Epoll(usize),
+    Socket(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -156,15 +162,94 @@ const fn init_fd_table() -> FdTable {
 }
 
 fn retain_entry(entry: &FdKind) {
-    if let FdKind::Pipe { index, read } = *entry {
-        crate::pipe::retain(index, read);
+    match *entry {
+        FdKind::Pipe { index, read } => crate::pipe::retain(index, read),
+        FdKind::Event(index) => crate::eventfd::retain(index),
+        FdKind::Timer(index) => crate::timerfd::retain(index),
+        FdKind::Signal(index) => crate::signalfd::retain(index),
+        FdKind::Epoll(index) => crate::epoll::retain(index),
+        FdKind::Socket(index) => crate::unix_socket::retain(index),
+        FdKind::Mem {
+            store,
+            index,
+            anon: true,
+            ..
+        } => store.store().retain_index(index),
+        _ => {}
     }
 }
 
 fn release_entry(entry: &FdKind) {
-    if let FdKind::Pipe { index, read } = *entry {
-        crate::pipe::release(index, read);
+    match *entry {
+        FdKind::Pipe { index, read } => crate::pipe::release(index, read),
+        FdKind::Event(index) => crate::eventfd::release(index),
+        FdKind::Timer(index) => crate::timerfd::release(index),
+        FdKind::Signal(index) => crate::signalfd::release(index),
+        FdKind::Epoll(index) => crate::epoll::release(index),
+        FdKind::Socket(index) => crate::unix_socket::release(index),
+        FdKind::Mem {
+            store,
+            index,
+            anon: true,
+            ..
+        } => store.store().release_index(index),
+        _ => {}
     }
+}
+
+const MAX_SCM: usize = 64;
+/// In-flight `SCM_RIGHTS` descriptors.  A token keeps the underlying object
+/// alive between `sendmsg` and the matching `recvmsg`.
+static SCM: IrqSpinLock<[Option<FdKind>; MAX_SCM]> = IrqSpinLock::new([None; MAX_SCM]);
+
+/// Retain `fd` and move the reference into the in-flight table.
+pub fn scm_retain_fd(fd: usize) -> Result<usize, isize> {
+    let mut scm = SCM.lock();
+    let token = scm.iter().position(Option::is_none).ok_or(EMFILE)?;
+    let as_ = unsafe { (*crate::sched::current_task()).mm };
+    if as_.is_null() {
+        return Err(EBADF);
+    }
+    let table = unsafe { (*as_).fds.lock() };
+    let entry = match table.entries.get(fd) {
+        Some(FdKind::Empty) | None => return Err(EBADF),
+        Some(entry) => *entry,
+    };
+    retain_entry(&entry);
+    scm[token] = Some(entry);
+    Ok(token)
+}
+
+/// Drop an in-flight descriptor that was never installed.
+pub fn scm_release(token: usize) {
+    let mut scm = SCM.lock();
+    if let Some(entry) = scm.get_mut(token).and_then(Option::take) {
+        release_entry(&entry);
+    }
+}
+
+/// Install an in-flight descriptor into the current process's fd table.
+pub fn scm_install(token: usize) -> Result<usize, isize> {
+    let mut scm = SCM.lock();
+    let entry = match scm.get_mut(token).and_then(Option::take) {
+        Some(entry) => entry,
+        None => return Err(EBADF),
+    };
+    let as_ = unsafe { (*crate::sched::current_task()).mm };
+    if as_.is_null() {
+        release_entry(&entry);
+        return Err(EBADF);
+    }
+    let mut table = unsafe { (*as_).fds.lock() };
+    let fd = match table.entries.iter().position(|slot| matches!(slot, FdKind::Empty)) {
+        Some(fd) => fd,
+        None => {
+            release_entry(&entry);
+            return Err(EMFILE);
+        }
+    };
+    table.entries[fd] = entry;
+    Ok(fd)
 }
 
 fn retain_table(table: &FdTable) {
@@ -1016,17 +1101,12 @@ impl AddressSpace {
                 ino,
                 mode,
             },
-            crate::vfs::Node::TmpFile(index) => FdKind::Mem {
-                store: crate::vfs::MemStore::Tmp,
+            crate::vfs::Node::MemFile { store, index } => FdKind::Mem {
+                store,
                 index,
                 offset: 0,
                 append: flags & 0x400 != 0,
-            },
-            crate::vfs::Node::PersistFile(index) => FdKind::Mem {
-                store: crate::vfs::MemStore::Persist,
-                index,
-                offset: 0,
-                append: flags & 0x400 != 0,
+                anon: false,
             },
             crate::vfs::Node::Dir(kind) => FdKind::Dir {
                 path: opened.path,
@@ -1043,9 +1123,8 @@ impl AddressSpace {
                 _ => FdKind::Dev { node, offset: 0 },
             },
             crate::vfs::Node::ProcFile(file) => FdKind::Proc { file, offset: 0 },
-            crate::vfs::Node::TmpLink(_)
-            | crate::vfs::Node::PersistLink(_)
-            | crate::vfs::Node::ProcLink(_) => return Err(ELOOP),
+            crate::vfs::Node::MemLink { .. } | crate::vfs::Node::ProcLink(_) => return Err(ELOOP),
+            crate::vfs::Node::UnixSocket => return Err(EACCES),
         };
         let mut table = self.fds.lock();
         let fd = table
@@ -1067,6 +1146,7 @@ impl AddressSpace {
                 index,
                 offset,
                 append,
+                ..
             }) => {
                 let n = store.store().write(*index, *offset, src, *append)?;
                 if !*append {
@@ -1086,6 +1166,11 @@ impl AddressSpace {
             Some(FdKind::Pipe { read: true, .. }) => Err(EBADF),
             Some(FdKind::Dev { node, .. }) => crate::devfs::write(*node, src),
             Some(FdKind::Proc { .. }) => Err(EACCES),
+            Some(FdKind::Event(index)) => crate::eventfd::write(*index, src),
+            Some(FdKind::Socket(index)) => crate::unix_socket::write(*index, src),
+            Some(FdKind::Timer(_)) | Some(FdKind::Signal(_)) | Some(FdKind::Epoll(_)) => {
+                Err(EINVAL)
+            }
             Some(FdKind::ConsoleIn) => Err(EINVAL),
             _ => Err(EBADF),
         }
@@ -1135,6 +1220,259 @@ impl AddressSpace {
         }
     }
 
+    fn install_entry(&self, entry: FdKind) -> Result<usize, isize> {
+        let mut table = self.fds.lock();
+        let fd = table
+            .entries
+            .iter()
+            .position(|slot| matches!(slot, FdKind::Empty))
+            .ok_or(EMFILE)?;
+        table.entries[fd] = entry;
+        Ok(fd)
+    }
+
+    pub fn create_eventfd(&self, init: u32, flags: u32) -> Result<usize, isize> {
+        let index = crate::eventfd::create(init, flags).ok_or(EMFILE)?;
+        self.install_entry(FdKind::Event(index))
+    }
+
+    pub fn create_timerfd(&self, clockid: u32, flags: u32) -> Result<usize, isize> {
+        let index = crate::timerfd::create(clockid, flags).ok_or(EMFILE)?;
+        self.install_entry(FdKind::Timer(index))
+    }
+
+    pub fn create_signalfd(&self, mask: u32, flags: u32) -> Result<usize, isize> {
+        let index = crate::signalfd::create(mask, flags).ok_or(EMFILE)?;
+        self.install_entry(FdKind::Signal(index))
+    }
+
+    pub fn create_memfd(&self) -> Result<usize, isize> {
+        let index = crate::tmpfs::TMP.create_anon()?;
+        self.install_entry(FdKind::Mem {
+            store: crate::vfs::MemStore::Tmp,
+            index,
+            offset: 0,
+            append: false,
+            anon: true,
+        })
+    }
+
+    pub fn create_epoll(&self, flags: u32) -> Result<usize, isize> {
+        let index = crate::epoll::create(flags).ok_or(EMFILE)?;
+        self.install_entry(FdKind::Epoll(index))
+    }
+
+    pub fn update_signalfd(&self, fd: usize, mask: u32) -> Result<(), isize> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::Signal(index)) => crate::signalfd::set_mask(*index, mask),
+            _ => Err(EBADF),
+        }
+    }
+
+
+    pub fn timer_fd(&self, fd: usize) -> Option<usize> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::Timer(index)) => Some(*index),
+            _ => None,
+        }
+    }
+
+
+    pub fn epoll_fd(&self, fd: usize) -> Option<usize> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::Epoll(index)) => Some(*index),
+            _ => None,
+        }
+    }
+
+    pub fn socket_fd(&self, fd: usize) -> Option<usize> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::Socket(index)) => Some(*index),
+            _ => None,
+        }
+    }
+
+    pub fn install_socket(&self, index: usize) -> Result<usize, isize> {
+        match self.install_entry(FdKind::Socket(index)) {
+            Ok(fd) => Ok(fd),
+            Err(error) => {
+                crate::unix_socket::release(index);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn mem_fd(&self, fd: usize) -> Option<(crate::vfs::MemStore, usize)> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::Mem { store, index, .. }) => Some((*store, *index)),
+            _ => None,
+        }
+    }
+
+    pub fn is_nonblock(&self, fd: usize) -> bool {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::Event(index)) => crate::eventfd::nonblock(*index),
+            Some(FdKind::Timer(index)) => crate::timerfd::nonblock(*index),
+            Some(FdKind::Signal(index)) => crate::signalfd::nonblock(*index),
+            Some(FdKind::Socket(index)) => crate::unix_socket::nonblock(*index),
+            Some(FdKind::Pipe { index, .. }) => crate::pipe::nonblock(*index),
+            _ => false,
+        }
+    }
+
+    pub fn set_nonblock(&self, fd: usize, nonblock: bool) -> Result<(), isize> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::Event(index)) => {
+                crate::eventfd::set_nonblock(*index, nonblock);
+                Ok(())
+            }
+            Some(FdKind::Timer(index)) => {
+                crate::timerfd::set_nonblock(*index, nonblock);
+                Ok(())
+            }
+            Some(FdKind::Signal(index)) => {
+                crate::signalfd::set_nonblock(*index, nonblock);
+                Ok(())
+            }
+            Some(FdKind::Epoll(_)) => Ok(()),
+            Some(FdKind::Pipe { index, .. }) => {
+                crate::pipe::set_nonblock(*index, nonblock);
+                Ok(())
+            }
+            Some(FdKind::Socket(index)) => {
+                crate::unix_socket::set_nonblock(*index, nonblock);
+                Ok(())
+            }
+            // O_NONBLOCK is accepted and ignored for ordinary files,
+            // directories, devices and procfs entries.
+            Some(FdKind::File { .. })
+            | Some(FdKind::Mem { .. })
+            | Some(FdKind::Dir { .. })
+            | Some(FdKind::Dev { .. })
+            | Some(FdKind::Proc { .. })
+            | Some(FdKind::ConsoleIn)
+            | Some(FdKind::ConsoleOut)
+            | Some(FdKind::ConsoleRw) => Ok(()),
+            _ => Err(EBADF),
+        }
+    }
+
+    /// True for descriptors whose reads should return as soon as some data
+    /// is available instead of filling the whole user buffer.
+    pub fn is_short_read(&self, fd: usize) -> bool {
+        let table = self.fds.lock();
+        matches!(
+            table.entries.get(fd),
+            Some(FdKind::Event(_))
+                | Some(FdKind::Timer(_))
+                | Some(FdKind::Signal(_))
+                | Some(FdKind::Socket(_))
+        )
+    }
+
+    /// Poll one descriptor.  Returns Linux POLL* bits.
+    pub fn poll_fd(&self, fd: usize, events: u16) -> u16 {
+        const POLLIN: u16 = 0x1;
+        const POLLOUT: u16 = 0x4;
+        const POLLERR: u16 = 0x8;
+        const POLLHUP: u16 = 0x10;
+        const POLLNVAL: u16 = 0x20;
+        let table = self.fds.lock();
+        let entry = match table.entries.get(fd) {
+            Some(entry) => entry,
+            None => return POLLNVAL,
+        };
+        match entry {
+            FdKind::Empty => POLLNVAL,
+            FdKind::Pipe { index, read } => {
+                let (ready, gone) = crate::pipe::poll(*index, *read);
+                let mut revents = 0;
+                if *read {
+                    if ready {
+                        revents |= POLLIN;
+                    }
+                    if gone {
+                        revents |= POLLHUP;
+                    }
+                } else {
+                    if ready {
+                        revents |= POLLOUT;
+                    }
+                    if gone {
+                        revents |= POLLERR;
+                    }
+                }
+                revents
+            }
+            FdKind::Event(index) => {
+                let (ready, gone) = crate::eventfd::poll(*index);
+                let mut revents = if ready { POLLIN } else { 0 };
+                if gone {
+                    revents |= POLLERR;
+                }
+                revents
+            }
+            FdKind::Timer(index) => {
+                let (ready, gone) = crate::timerfd::poll(*index);
+                let mut revents = if ready { POLLIN } else { 0 };
+                if gone {
+                    revents |= POLLERR;
+                }
+                revents
+            }
+            FdKind::Signal(index) => {
+                let (ready, gone) = crate::signalfd::poll(*index);
+                let mut revents = if ready { POLLIN } else { 0 };
+                if gone {
+                    revents |= POLLERR;
+                }
+                revents
+            }
+            FdKind::Epoll(index) => {
+                let mm = self as *const AddressSpace as *mut AddressSpace;
+                if crate::epoll::any_ready(mm, *index) {
+                    POLLIN
+                } else {
+                    0
+                }
+            }
+            FdKind::ConsoleIn | FdKind::ConsoleRw => {
+                let mut revents = 0;
+                if crate::console::data_ready() {
+                    revents |= POLLIN;
+                }
+                if matches!(entry, FdKind::ConsoleRw) {
+                    revents |= POLLOUT;
+                }
+                revents
+            }
+            FdKind::ConsoleOut => POLLOUT,
+            FdKind::Dev { node, .. } => match node {
+                crate::devfs::Dev::Input(index) => {
+                    if crate::virtio_input::has_event(*index) {
+                        POLLIN
+                    } else {
+                        0
+                    }
+                }
+                crate::devfs::Dev::Fb => events & (POLLIN | POLLOUT),
+                _ => events & (POLLIN | POLLOUT),
+            },
+            FdKind::File { .. }
+            | FdKind::Mem { .. }
+            | FdKind::Dir { .. }
+            | FdKind::Proc { .. } => events & (POLLIN | POLLOUT),
+            FdKind::Socket(index) => crate::unix_socket::poll(*index, events),
+        }
+    }
+
     pub fn is_console_in(&self, fd: usize) -> bool {
         let table = self.fds.lock();
         matches!(
@@ -1143,13 +1481,6 @@ impl AddressSpace {
         )
     }
 
-    pub fn is_console_out(&self, fd: usize) -> bool {
-        let table = self.fds.lock();
-        matches!(
-            table.entries.get(fd),
-            Some(FdKind::ConsoleOut) | Some(FdKind::ConsoleRw)
-        )
-    }
 
     pub fn dev_fd(&self, fd: usize) -> Option<crate::devfs::Dev> {
         let table = self.fds.lock();
@@ -1172,13 +1503,6 @@ impl AddressSpace {
     }
 
     /// Return the pipe index and direction when `fd` is a pipe end.
-    pub fn pipe_fd(&self, fd: usize) -> Option<(usize, bool)> {
-        let table = self.fds.lock();
-        match table.entries.get(fd) {
-            Some(FdKind::Pipe { index, read }) => Some((*index, *read)),
-            _ => None,
-        }
-    }
 
     /// Return the next dirent for an open directory and advance its offset.
     pub fn read_dir_entry(&self, fd: usize) -> Result<Option<crate::fs::DirEntry>, isize> {
@@ -1284,6 +1608,26 @@ impl AddressSpace {
                 buf[..5].copy_from_slice(b"proc:");
                 5
             }
+            FdKind::Event(_) => {
+                buf[..9].copy_from_slice(b"anon:event");
+                9
+            }
+            FdKind::Timer(_) => {
+                buf[..9].copy_from_slice(b"anon:timer");
+                9
+            }
+            FdKind::Signal(_) => {
+                buf[..10].copy_from_slice(b"anon:signal");
+                10
+            }
+            FdKind::Epoll(_) => {
+                buf[..9].copy_from_slice(b"anon:epoll");
+                9
+            }
+            FdKind::Socket(_) => {
+                buf[..7].copy_from_slice(b"socket:");
+                7
+            }
         };
         let n = core::cmp::min(out.len(), len);
         out[..n].copy_from_slice(&buf[..n]);
@@ -1328,6 +1672,11 @@ impl AddressSpace {
                 *offset += n;
                 Ok(n)
             }
+            Some(FdKind::Event(index)) => crate::eventfd::read(*index, dst),
+            Some(FdKind::Timer(index)) => crate::timerfd::read(*index, dst),
+            Some(FdKind::Signal(index)) => crate::signalfd::read(*index, dst),
+            Some(FdKind::Socket(index)) => crate::unix_socket::read(*index, dst),
+            Some(FdKind::Epoll(_)) => Err(EINVAL),
             Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleRw) => Ok(0),
             Some(FdKind::ConsoleOut) => Err(EINVAL),
             _ => Err(EBADF),
@@ -1353,6 +1702,11 @@ impl AddressSpace {
             Some(FdKind::Dir { .. }) => Err(EISDIR),
             Some(FdKind::Pipe { .. }) => Err(EINVAL),
             Some(FdKind::Dev { .. }) | Some(FdKind::Proc { .. }) => Err(EINVAL),
+            Some(FdKind::Event(_))
+            | Some(FdKind::Timer(_))
+            | Some(FdKind::Signal(_))
+            | Some(FdKind::Epoll(_))
+            | Some(FdKind::Socket(_)) => Err(EINVAL),
             Some(FdKind::ConsoleIn)
             | Some(FdKind::ConsoleOut)
             | Some(FdKind::ConsoleRw) => Err(EINVAL),
@@ -1375,10 +1729,11 @@ impl AddressSpace {
                 mode: 0o100644,
                 size: store.store().len(*index).ok_or(ENOENT)?,
                 ino: crate::tmpfs::inode(*index),
-                dev: if *store == crate::vfs::MemStore::Persist {
-                    5
-                } else {
-                    2
+                dev: match store {
+                    crate::vfs::MemStore::Tmp => 2,
+                    crate::vfs::MemStore::Persist => 5,
+                    crate::vfs::MemStore::Run => 6,
+                    crate::vfs::MemStore::Shm => 7,
                 },
             }),
             Some(FdKind::Dir { .. }) => Ok(FdStat {
@@ -1404,6 +1759,36 @@ impl AddressSpace {
                 size: crate::procfs::len(*file),
                 ino: crate::procfs::inode(*file),
                 dev: 4,
+            }),
+            Some(FdKind::Event(index)) => Ok(FdStat {
+                mode: 0o100600,
+                size: 8,
+                ino: 0x7000 + *index as u64,
+                dev: 0,
+            }),
+            Some(FdKind::Timer(index)) => Ok(FdStat {
+                mode: 0o100600,
+                size: 8,
+                ino: 0x7100 + *index as u64,
+                dev: 0,
+            }),
+            Some(FdKind::Signal(index)) => Ok(FdStat {
+                mode: 0o100600,
+                size: 128,
+                ino: 0x7200 + *index as u64,
+                dev: 0,
+            }),
+            Some(FdKind::Epoll(index)) => Ok(FdStat {
+                mode: 0o100600,
+                size: 0,
+                ino: 0x7300 + *index as u64,
+                dev: 0,
+            }),
+            Some(FdKind::Socket(index)) => Ok(FdStat {
+                mode: 0o140777,
+                size: 0,
+                ino: 0x7400 + *index as u64,
+                dev: 0,
             }),
             Some(FdKind::ConsoleIn)
             | Some(FdKind::ConsoleOut)
@@ -1433,6 +1818,11 @@ impl AddressSpace {
             Some(FdKind::Dir { .. }) => Err(EISDIR),
             Some(FdKind::Pipe { .. }) => Err(EINVAL),
             Some(FdKind::Dev { .. }) | Some(FdKind::Proc { .. }) => Err(EINVAL),
+            Some(FdKind::Event(_))
+            | Some(FdKind::Timer(_))
+            | Some(FdKind::Signal(_))
+            | Some(FdKind::Epoll(_))
+            | Some(FdKind::Socket(_)) => Err(EINVAL),
             Some(FdKind::ConsoleIn)
             | Some(FdKind::ConsoleOut)
             | Some(FdKind::ConsoleRw) => Err(EINVAL),
@@ -1458,6 +1848,11 @@ impl AddressSpace {
             Some(FdKind::Pipe { read: false, .. }) => Err(EBADF),
             Some(FdKind::Dev { node, .. }) => crate::devfs::read(*node, offset, dst),
             Some(FdKind::Proc { file, .. }) => crate::procfs::read(*file, offset, dst),
+            Some(FdKind::Event(index)) => crate::eventfd::read(*index, dst),
+            Some(FdKind::Timer(index)) => crate::timerfd::read(*index, dst),
+            Some(FdKind::Signal(index)) => crate::signalfd::read(*index, dst),
+            Some(FdKind::Socket(_)) => Err(ESPIPE),
+            Some(FdKind::Epoll(_)) => Err(EINVAL),
             Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleRw) => Ok(0),
             Some(FdKind::ConsoleOut) => Err(EINVAL),
             _ => Err(EBADF),
@@ -1550,6 +1945,7 @@ impl AddressSpace {
                 index,
                 offset: pos,
                 append,
+                ..
             }) => {
                 let len = store.store().len(*index).ok_or(ENOENT)?;
                 let base = match whence {
@@ -1598,6 +1994,11 @@ impl AddressSpace {
                 *pos = new as usize;
                 Ok(new as usize)
             }
+            Some(FdKind::Event(_))
+            | Some(FdKind::Timer(_))
+            | Some(FdKind::Signal(_))
+            | Some(FdKind::Epoll(_))
+            | Some(FdKind::Socket(_)) => Err(ESPIPE),
             Some(FdKind::Empty) | None => Err(EBADF),
             _ => Err(ESPIPE),
         }
@@ -1778,6 +2179,72 @@ impl AddressSpace {
         while mapped < pages {
             let va = start + mapped * PAGE_SIZE;
             let pa = crate::ramfb::phys_base() + offset + mapped * PAGE_SIZE;
+            if pt.map(&mut mem, va, pa, flags).is_err() {
+                let mut i = 0;
+                while i < mapped {
+                    let _ = pt.unmap(&mut mem, start + i * PAGE_SIZE);
+                    i += 1;
+                }
+                return Err(MmapError::NoSpace);
+            }
+            mapped += 1;
+        }
+        if let Err(error) = self.vma_insert_locked(VmRegion {
+            start,
+            pages,
+            flags,
+        }) {
+            let mut i = 0;
+            while i < pages {
+                let _ = pt.unmap(&mut mem, start + i * PAGE_SIZE);
+                i += 1;
+            }
+            return Err(error);
+        }
+        Ok(start)
+    }
+
+    /// Map the stable backing pages of a tmpfs/memfd file directly.
+    pub fn mmap_shared(
+        &self,
+        len: usize,
+        prot: usize,
+        fd: usize,
+        offset: usize,
+    ) -> Result<usize, MmapError> {
+        assert!(
+            crate::cpu::irqs_enabled(),
+            "mmap_shared requires IRQs enabled"
+        );
+        let _range = self.mmap_lock.lock();
+        let flags = prot_flags(prot)?;
+        if len == 0 || len > MAX_MMAP_PAGES * PAGE_SIZE || !offset.is_multiple_of(PAGE_SIZE) {
+            return Err(MmapError::Invalid);
+        }
+        let pages = len.div_ceil(PAGE_SIZE);
+        let size = pages * PAGE_SIZE;
+        let (store, index) = self.mem_fd(fd).ok_or(MmapError::Invalid)?;
+        let backend = store.store();
+        if offset
+            .checked_add(size)
+            .map_or(true, |end| end > backend.file_cap())
+        {
+            return Err(MmapError::Invalid);
+        }
+        let base = backend
+            .shared_base(index, offset)
+            .map_err(|_| MmapError::Invalid)?;
+        let _guard = MM_LOCK.lock();
+        let start = match self.vma_find_gap_locked(pages) {
+            Some(start) => start,
+            None => return Err(MmapError::NoSpace),
+        };
+        let pt = PageTable::from_root(self.root);
+        let mut mem = KernelMem;
+        let mut mapped = 0;
+        while mapped < pages {
+            let va = start + mapped * PAGE_SIZE;
+            let pa = base + mapped * PAGE_SIZE;
             if pt.map(&mut mem, va, pa, flags).is_err() {
                 let mut i = 0;
                 while i < mapped {
@@ -2224,7 +2691,7 @@ impl AddressSpace {
             while i < n {
                 if old_ptes[i] != 0 {
                     let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
-                    if !crate::ramfb::is_fb_phys(frame.address()) {
+                    if !crate::ramfb::is_fb_phys(frame.address()) && !crate::tmpfs::is_phys(frame.address()) {
                         assert!(
                             frames::free_frame(frame).is_ok(),
                             "mmap frame double free: {:#x}",
@@ -2419,7 +2886,7 @@ impl AddressSpace {
                 while i < n {
                     if old_ptes[i] != 0 {
                         let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
-                        if !crate::ramfb::is_fb_phys(frame.address()) {
+                        if !crate::ramfb::is_fb_phys(frame.address()) && !crate::tmpfs::is_phys(frame.address()) {
                             let _ = frames::free_frame(frame);
                         }
                     }
@@ -2464,7 +2931,7 @@ impl AddressSpace {
             while i < n {
                 if old_ptes[i] != 0 {
                     let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
-                    if !crate::ramfb::is_fb_phys(frame.address()) {
+                    if !crate::ramfb::is_fb_phys(frame.address()) && !crate::tmpfs::is_phys(frame.address()) {
                         let _ = frames::free_frame(frame);
                     }
                 }
@@ -2693,7 +3160,7 @@ impl AddressSpace {
                     }
                     assert!(pte_is_leaf(leaf), "non-leaf in L0 table");
                     let frame = PhysFrame::from_address(pte_pa(leaf));
-                    if !crate::ramfb::is_fb_phys(frame.address()) {
+                    if !crate::ramfb::is_fb_phys(frame.address()) && !crate::tmpfs::is_phys(frame.address()) {
                         assert!(
                             frames::free_frame(frame).is_ok(),
                             "user page double free: {:#x}",
