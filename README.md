@@ -346,9 +346,14 @@ RUSTFLAGS by `build-rp2350.sh`; the linker script is selected with
   Hazard3 core (marker `0xffffded3`, IMAGE_TYPE = EXE/RISCV/RP2350,
   ENTRY_POINT = `_start` + initial SP); then copies `.data`, zeroes
   `.bss`, parks `mtvec` on a halt loop and tails into `rust_main`.
+- **`src/asm/trap_rp2350.S`** - machine-mode trap vector: saves every
+  register plus `mepc`/`mstatus`/`mcause`/`mtval` into a 144-byte frame,
+  calls `trap_handler`, restores and `mret`s (the RV32 `trap32.S` mirror
+  with machine CSRs).
 - **`src/board.rs`** - clock tree (12 MHz crystal -> CLK_REF -> CLK_SYS
   -> CLK_PERI, no PLL), UART0 reset release, pin muxing (GP0/GP1 ->
-  UART0, GP22 -> SIO GPIO) and the milestone-1 heartbeat loop.
+  UART0, GP22 -> SIO GPIO), the platform timer (`mtime`/`mtimecmp` at
+  `0xd000_01b0`/`0xd000_01b8`) and the heartbeat loop.
 - **`src/console.rs`** - PL011-style UART0 at `0x4007_0000`, 115200 8N1
   from the 12 MHz peripheral clock, instead of the QEMU 16550.
 - **`src/cpu.rs`** - one hart; the IRQ primitives target `mstatus.MIE`
@@ -363,10 +368,16 @@ series resistor to GND. Note that the Pico 2 W's *onboard* LED is not
 wired to any RP2350 pin - it hangs off the CYW43439 wireless chip - so
 blinking GP25 does nothing on this board.
 
-Current scope on hardware: no interrupts, timers or scheduler yet (the
-QEMU self-test and demo stay compiled out of the boot path). Next:
-Hazard3 machine-mode traps, the on-chip machine timer (`mtime`/`mtimecmp`
-at `0xd000_01b0`/`0xd000_01b8`) and the RP2350 TIMER block.
+The full kernel now boots on hardware: the machine-mode trap vector,
+platform-timer tick, preemptive scheduling, turnstile mutexes with
+priority inheritance and the RTOS self-tests plus demo - the on-board run
+ends with `ALL TESTS PASSED` on UART0. The platform-timer compare drives
+the *standard* RISC-V machine timer interrupt (`mip.MTIP` / `mcause` 7,
+enabled through `mie.MTIE`), not the Hazard3 xh3irq external array; an
+earlier attempt routed it via xh3irq source 29 (`mcause` 11) and saw only
+a single spurious edge, never the periodic tick. Scope is still a single
+core: core 1 stays in reset (bare metal has no SBI/HSM to release it), so
+dual-core SMP is a later step.
 
 ## TLA+ model checking
 

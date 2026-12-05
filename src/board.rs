@@ -13,6 +13,8 @@
 //! pin 29): external LED + series resistor from GP22 to GND. UART0 on
 //! GP0 (TX) / GP1 (RX) emits the same heartbeat as text at 115200 8N1.
 
+use core::arch::asm;
+
 const CLOCKS_BASE: usize = 0x4001_0000;
 const RESETS_BASE: usize = 0x4002_0000;
 const IO_BANK0_BASE: usize = 0x4002_8000;
@@ -64,6 +66,14 @@ const PADS_ISO_BIT: u32 = 1 << 8; // pad isolation (clear to connect)
 const SIO_GPIO_OUT: usize = 0x10;
 const SIO_GPIO_OUT_XOR: usize = 0x28;
 const SIO_GPIO_OE_SET: usize = 0x38;
+
+// SIO @ 0xd000_0000: RISC-V platform timer window. mtime is shared
+// between the two cores; the mtimecmp/mtimecmph compare is core-local.
+const SIO_MTIME_CTRL: usize = 0x1a4;
+const SIO_MTIME: usize = 0x1b0; // low half; high half at +4
+const SIO_MTIMECMP: usize = 0x1b8; // low half; high half at +4
+const MTIME_CTRL_EN: u32 = 1 << 0; // reset 1: the counter already runs
+const MTIME_CTRL_FULLSPEED: u32 = 1 << 1; // tick mtime at clk_sys
 
 /// GPIO driving the external blink LED (see module comment).
 pub const LED_PIN: u32 = 22;
@@ -161,7 +171,65 @@ fn pins_init() {
     write32(SIO_BASE + SIO_GPIO_OE_SET, 1 << LED_PIN);
 }
 
+/// Platform timer + interrupt source for the kernel tick.
+///
+/// The RP2350 Hazard3 has the xh3irq extension: peripheral (and platform
+/// timer) interrupts arrive as machine external interrupts (mcause 11)
+/// through windowed CSRs - the operand carries a 16-bit window index in
+/// bits [4:0] and a data mask in bits [31:16]. The RISC-V platform timer
+/// compare is external source 29 (window 1, bit 13). These interrupts are
+/// level-sensitive and not latched: re-arming mtimecmp is the only way to
+/// clear one (pico-sdk's riscv_platform_timer and Zephyr's
+/// riscv_machine_timer driver work the same way).
+pub fn timer_init() {
+    // mtime at clk_sys (12 MHz here). EN is already set by reset; make it
+    // explicit and select the full-speed (core clock) tick source.
+    let ctrl = read32(SIO_BASE + SIO_MTIME_CTRL);
+    write32(
+        SIO_BASE + SIO_MTIME_CTRL,
+        ctrl | MTIME_CTRL_EN | MTIME_CTRL_FULLSPEED,
+    );
+
+    // The RP2350 platform-timer compare drives the standard RISC-V machine
+    // timer interrupt: mip.MTIP asserts while mtime >= mtimecmp and the core
+    // takes a machine timer interrupt (mcause 7) once mie.MTIE and
+    // mstatus.MIE are set. MTIP is level-sensitive, so re-arming mtimecmp in
+    // the tick handler is what clears it. The compare is *not* delivered
+    // through the Hazard3 xh3irq external array - enabling that source only
+    // ever produced a single spurious edge, never the periodic tick.
+    unsafe {
+        asm!("csrs mie, {}", in(reg) 1usize << 7, options(nomem, nostack)); // mie.MTIE
+    }
+}
+
+/// Arm this core's timer compare, pico-sdk's rollover-safe write order:
+/// low half to all-ones first (the compare can never match mid-update),
+/// then high, then low.
+pub fn set_mtimecmp(v: u64) {
+    write32(SIO_BASE + SIO_MTIMECMP, u32::MAX);
+    write32(SIO_BASE + SIO_MTIMECMP + 4, (v >> 32) as u32);
+    write32(SIO_BASE + SIO_MTIMECMP, v as u32);
+}
+
+/// 64-bit mtime with the hi-lo-hi retry from the RISC-V ISA manual.
+pub fn rdtime64() -> u64 {
+    loop {
+        let h0 = read32(SIO_BASE + SIO_MTIME + 4);
+        let l = read32(SIO_BASE + SIO_MTIME);
+        let h1 = read32(SIO_BASE + SIO_MTIME + 4);
+        if h0 == h1 {
+            return l as u64 | ((h1 as u64) << 32);
+        }
+    }
+}
+
 pub fn init() {
+    // Clock tree FIRST (XOSC -> CLK_REF -> CLK_SYS -> CLK_PERI). Every
+    // peripheral register touched below - UART0 at 0x4007_0000, IO_BANK0,
+    // PADS_BANK0 - sits behind clk_peri. Accessing one before the tree is
+    // up can hang the bus with no way out (the CPU waits forever for a bus
+    // response that never comes). This clocks-first ordering is the proven
+    // milestone-1 sequence.
     clocks_init();
     uart0_reset_release();
     crate::console::init();

@@ -113,10 +113,19 @@ pub fn self_test() {
     assert!(free_frame(f2).is_ok());
     assert_eq!(stats(), before, "frame accounting drifted");
 
-    // OpenSBI's first frame is reserved forever.
+    // QEMU: OpenSBI occupies the first frames, so freeing MEMORY_START must
+    // report Reserved. RP2350: the frame pool is entirely free SRAM and
+    // frames::init() reserves nothing, so the first frame is simply
+    // unallocated - freeing it reports NotAllocated instead.
+    #[cfg(not(rp2350))]
     assert_eq!(
         free_frame(PhysFrame::from_address(MEMORY_START)),
         Err(FrameError::Reserved)
+    );
+    #[cfg(rp2350)]
+    assert_eq!(
+        free_frame(PhysFrame::from_address(MEMORY_START)),
+        Err(FrameError::NotAllocated)
     );
 
     // Contiguous allocation/free, as used for task stacks.

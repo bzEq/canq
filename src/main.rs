@@ -119,15 +119,29 @@ const ARCH_NAME: &str = "RISC-V64";
 #[cfg(target_arch = "riscv32")]
 const ARCH_NAME: &str = "RISC-V32";
 
-/// RP2350 (Raspberry Pi Pico 2 W) bring-up: board init, banner, blink.
+/// RP2350 (Raspberry Pi Pico 2 W): full kernel boot - machine-mode timer
+/// tick, scheduler, self-tests and the RTOS demo on hardware.
 #[cfg(rp2350)]
 #[no_mangle]
 pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
     board::init();
     crate::println!("canq: RP2350 Hazard3 core on Raspberry Pi Pico 2 W");
     crate::println!("canq: XIP flash @ 0x1000_0000, data/stack/heap @ SRAM 0x2000_0000");
-    crate::println!("canq: milestone 1 - UART0 banner + GP22 LED blink (no IRQs yet)");
-    board::run()
+    crate::println!("canq: milestone 2 - machine-mode tick + scheduler + self-tests");
+
+    cpu::set_this_cpu(0);
+    trap::init_trap_vector();
+    frames::init();
+    frames::self_test();
+
+    for c in 0..MAX_CPUS {
+        sched::create_idle(c);
+    }
+    spawn_tests();
+    trap::init_timer();
+
+    crate::println!("canq: entering scheduler on hart 0");
+    sched::idle_loop()
 }
 
 #[cfg(not(rp2350))]
@@ -196,7 +210,19 @@ pub extern "C" fn rust_secondary(hartid: usize) -> ! {
 
 fn spawn_tests() {
     // Grab the mutex early and hold it across yields, so the workers are
-    // forced into the turnstile blocking path.
+    // forced into the turnstile blocking path. On the single-core RP2350
+    // build, strict priority scheduling would run every PRIO_MED worker to
+    // completion before this PRIO_LOW hog ever gets the CPU, leaving the
+    // turnstile uncontended (blocked_total stays 0, failing the blocked>0
+    // check). Spawning the hog at PRIO_MED - and first, so same-priority FIFO
+    // puts it ahead of the workers - makes it seize the lock and hold it
+    // across its yields while the workers block on it, reproducing on one
+    // core what real concurrency gives the multicore build for free. (The hog
+    // must not outrank the workers: a higher-priority hog would simply be
+    // rescheduled after each yield and the workers would still never run.)
+    #[cfg(rp2350)]
+    spawn_on(0, "hog", hog, 0, PRIO_MED);
+    #[cfg(not(rp2350))]
     spawn_on(0, "hog", hog, 0, PRIO_LOW);
 
     let mut id = 0;

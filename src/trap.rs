@@ -2,11 +2,18 @@ use core::arch::asm;
 use core::sync::atomic::Ordering;
 
 use crate::cpu::this_cpu;
+#[cfg(not(rp2350))]
 use crate::sbi;
 
 /// 10 MHz timebase on QEMU virt -> 100_000 ticks = 10 ms.
+#[cfg(not(rp2350))]
 pub const TICK_INTERVAL: u64 = 100_000;
+#[cfg(rp2350)]
+/// RP2350: mtime ticks at clk_sys = 12 MHz (fullspeed) -> 120_000 = 10 ms.
+pub const TICK_INTERVAL: u64 = 120_000;
 
+/// Trap frame. On RP2350 (machine mode) the sepc/sstatus/scause/stval
+/// fields hold mepc/mstatus/mcause/mtval - same offsets, same order.
 #[repr(C)]
 pub struct TrapFrame {
     pub regs: [usize; 32],
@@ -40,9 +47,16 @@ pub fn rdtime() -> u64 {
     t
 }
 
+/// RP2350: read the shared SIO mtime directly - machine mode has full
+/// MMIO access, so no shadow clock is needed.
+#[cfg(all(target_arch = "riscv32", rp2350))]
+pub fn rdtime() -> u64 {
+    crate::board::rdtime64()
+}
+
 /// Low 32 bits of mtime via the `time` CSR. On RV32 the CSR only
 /// exposes the low half; `refresh_time()` reconstructs the 64-bit value.
-#[cfg(target_arch = "riscv32")]
+#[cfg(all(target_arch = "riscv32", not(rp2350)))]
 #[inline]
 fn rdtime32() -> u32 {
     let t: u32;
@@ -64,7 +78,7 @@ fn rdtime32() -> u32 {
 /// readers only. The writer stores the low word before the high word;
 /// readers retry while the low word changes mid-read, which cannot
 /// observe a high word from a newer refresh than the low word.
-#[cfg(target_arch = "riscv32")]
+#[cfg(all(target_arch = "riscv32", not(rp2350)))]
 pub fn rdtime() -> u64 {
     let cpu = this_cpu();
     loop {
@@ -78,7 +92,7 @@ pub fn rdtime() -> u64 {
 }
 
 /// Seed/refresh this hart's 64-bit time shadow from the `time` CSR.
-#[cfg(target_arch = "riscv32")]
+#[cfg(all(target_arch = "riscv32", not(rp2350)))]
 fn refresh_time() {
     let cpu = this_cpu();
     let lo = rdtime32();
@@ -94,6 +108,15 @@ fn refresh_time() {
 }
 
 pub fn init_trap_vector() {
+    #[cfg(rp2350)]
+    unsafe {
+        asm!(
+            "csrw mtvec, {}",
+            in(reg) trap_entry as usize,
+            options(nomem, nostack)
+        );
+    }
+    #[cfg(not(rp2350))]
     unsafe {
         asm!(
             "csrw stvec, {}",
@@ -104,18 +127,32 @@ pub fn init_trap_vector() {
 }
 
 pub fn init_timer() {
-    // RV32: seed this hart's shadow before computing the first deadline
-    // (the shadow starts at 0 and rdtime() would otherwise return it).
-    #[cfg(target_arch = "riscv32")]
-    refresh_time();
-    sbi::set_timer(rdtime() + TICK_INTERVAL);
-    // Enable SSIE (IPI) and STIE (timer).
-    unsafe {
-        asm!(
-            "csrs sie, {}",
-            in(reg) (1usize << 1) | (1usize << 5),
-            options(nomem, nostack)
-        );
+    #[cfg(rp2350)]
+    {
+        // Machine mode, no SBI: enable the platform timer interrupt source
+        // (Hazard3 external source 29), arm the first deadline, then let
+        // machine interrupts run.
+        crate::board::timer_init();
+        crate::board::set_mtimecmp(rdtime() + TICK_INTERVAL);
+        unsafe {
+            asm!("csrsi mstatus, 8", options(nomem, nostack));
+        }
+    }
+    #[cfg(not(rp2350))]
+    {
+        // RV32: seed this hart's shadow before computing the first deadline
+        // (the shadow starts at 0 and rdtime() would otherwise return it).
+        #[cfg(target_arch = "riscv32")]
+        refresh_time();
+        sbi::set_timer(rdtime() + TICK_INTERVAL);
+        // Enable SSIE (IPI) and STIE (timer).
+        unsafe {
+            asm!(
+                "csrs sie, {}",
+                in(reg) (1usize << 1) | (1usize << 5),
+                options(nomem, nostack)
+            );
+        }
     }
 }
 
@@ -126,28 +163,45 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
     let is_interrupt = (scause as isize) < 0;
 
     if is_interrupt {
-        match scause & 0xff {
-            // Supervisor software interrupt: IPI (wakeup/preempt).
-            1 => unsafe {
-                asm!("csrci sip, 2", options(nomem, nostack));
-                // TLB shootdown acks only exist where paging is enabled.
-                #[cfg(target_arch = "riscv64")]
-                crate::paging::handle_shootdown_ipi();
-                this_cpu().need_resched.store(true, Ordering::Relaxed);
-            },
-            // Supervisor timer interrupt.
-            5 => {
-                #[cfg(target_arch = "riscv32")]
-                refresh_time();
-                let now = rdtime();
-                sbi::set_timer(now + TICK_INTERVAL);
-                this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
-                // Fire expired kernel timers; callbacks run in this
-                // interrupt context (see timers::on_tick).
-                crate::timers::on_tick(now);
-                this_cpu().need_resched.store(true, Ordering::Relaxed);
+        #[cfg(rp2350)]
+        {
+            // Standard RISC-V machine timer interrupt (mcause 7). MTIP is
+            // level-sensitive: re-arming mtimecmp below is what clears it.
+            let cause = scause & 0xff;
+            assert!(cause == 7, "unexpected interrupt: cause={cause:#x}");
+            let now = rdtime();
+            crate::board::set_mtimecmp(now + TICK_INTERVAL);
+            this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
+            // Fire expired kernel timers; callbacks run in this
+            // interrupt context (see timers::on_tick).
+            crate::timers::on_tick(now);
+            this_cpu().need_resched.store(true, Ordering::Relaxed);
+        }
+        #[cfg(not(rp2350))]
+        {
+            match scause & 0xff {
+                // Supervisor software interrupt: IPI (wakeup/preempt).
+                1 => unsafe {
+                    asm!("csrci sip, 2", options(nomem, nostack));
+                    // TLB shootdown acks only exist where paging is enabled.
+                    #[cfg(target_arch = "riscv64")]
+                    crate::paging::handle_shootdown_ipi();
+                    this_cpu().need_resched.store(true, Ordering::Relaxed);
+                },
+                // Supervisor timer interrupt.
+                5 => {
+                    #[cfg(target_arch = "riscv32")]
+                    refresh_time();
+                    let now = rdtime();
+                    sbi::set_timer(now + TICK_INTERVAL);
+                    this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
+                    // Fire expired kernel timers; callbacks run in this
+                    // interrupt context (see timers::on_tick).
+                    crate::timers::on_tick(now);
+                    this_cpu().need_resched.store(true, Ordering::Relaxed);
+                }
+                other => panic!("unexpected interrupt: cause={other:#x}"),
             }
-            other => panic!("unexpected interrupt: cause={other:#x}"),
         }
     } else {
         panic!(
