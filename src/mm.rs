@@ -90,9 +90,10 @@ const ENOENT: isize = -2;
 const EMFILE: isize = -24;
 const EINVAL: isize = -22;
 const ESPIPE: isize = -29;
+const EISDIR: isize = -21;
 
 pub struct FdStat {
-    pub is_file: bool,
+    pub mode: u32,
     pub size: usize,
     pub ino: u64,
     pub dev: u64,
@@ -107,11 +108,22 @@ enum FdKind {
         data: &'static [u8],
         offset: usize,
         ino: u64,
+        mode: u32,
     },
     Tmp {
         index: usize,
         offset: usize,
         append: bool,
+    },
+    Dir {
+        path: [u8; 64],
+        path_len: usize,
+        index: usize,
+        tmp: bool,
+    },
+    Pipe {
+        index: usize,
+        read: bool,
     },
 }
 
@@ -128,6 +140,24 @@ const fn init_fd_table() -> FdTable {
     table.entries[1] = FdKind::ConsoleOut;
     table.entries[2] = FdKind::ConsoleOut;
     table
+}
+
+fn retain_entry(entry: &FdKind) {
+    if let FdKind::Pipe { index, read } = *entry {
+        crate::pipe::retain(index, read);
+    }
+}
+
+fn release_entry(entry: &FdKind) {
+    if let FdKind::Pipe { index, read } = *entry {
+        crate::pipe::release(index, read);
+    }
+}
+
+fn retain_table(table: &FdTable) {
+    for entry in &table.entries {
+        retain_entry(entry);
+    }
 }
 
 const PROT_WRITE: usize = 1 << 1;
@@ -198,6 +228,9 @@ pub struct AddressSpace {
     /// Path of the current executable, reported by `/proc/self/exe`.
     exec_path: [u8; 64],
     exec_path_len: usize,
+    /// Current working directory, empty for `/`.
+    cwd: [u8; 64],
+    cwd_len: usize,
     /// Current `brk` break.  Pages up to `ceil(brk)` are mapped RW but are
     /// not registered in the VMA table; `brk` is a separate fixed window.
     brk: Cell<usize>,
@@ -332,6 +365,8 @@ impl AddressSpace {
                     interp_base: 0,
                     exec_path: [0; 64],
                     exec_path_len: 0,
+                    cwd: [0; 64],
+                    cwd_len: 0,
                     brk: Cell::new(USER_HEAP_BASE),
                     vmas: [const { Cell::new(VMA_EMPTY) }; MAX_VMAS],
                     vma_len: Cell::new(0),
@@ -358,6 +393,43 @@ impl AddressSpace {
 
     pub fn exec_path(&self) -> &[u8] {
         &self.exec_path[..self.exec_path_len]
+    }
+
+    fn release_fds(&self) {
+        let mut table = self.fds.lock();
+        for entry in &mut table.entries {
+            if !matches!(entry, FdKind::Empty) {
+                release_entry(entry);
+                *entry = FdKind::Empty;
+            }
+        }
+    }
+
+    pub fn cwd(&self) -> &[u8] {
+        if self.cwd_len == 0 {
+            b"/"
+        } else {
+            &self.cwd[..self.cwd_len]
+        }
+    }
+
+    pub fn set_cwd(&mut self, path: &[u8]) {
+        let len = core::cmp::min(path.len(), self.cwd.len());
+        self.cwd[..len].copy_from_slice(&path[..len]);
+        self.cwd_len = len;
+    }
+
+    /// Copy the path of an open directory fd, for relative path resolution.
+    pub fn dir_path(&self, fd: usize) -> Option<([u8; 64], usize)> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::Dir { path, path_len, .. }) => {
+                let mut out = [0u8; 64];
+                out[..*path_len].copy_from_slice(&path[..*path_len]);
+                Some((out, *path_len))
+            }
+            _ => None,
+        }
     }
 
     pub fn asid(&self) -> u16 {
@@ -811,11 +883,14 @@ impl AddressSpace {
             (*dst).interp_base = self.interp_base;
             (*dst).exec_path = self.exec_path;
             (*dst).exec_path_len = self.exec_path_len;
+            (*dst).cwd = self.cwd;
+            (*dst).cwd_len = self.cwd_len;
             (*dst).brk.set(self.brk.get());
         }
         self.copy_vmas_to(dst);
         unsafe {
             let fds = *self.fds.lock();
+            retain_table(&fds);
             *(*dst).fds.lock() = fds;
         }
         if VERIFY_FORK_COPY.load(Ordering::Acquire) {
@@ -924,12 +999,32 @@ impl AddressSpace {
         const O_CREAT: u32 = 0x40;
         let writable = flags & (O_WRONLY | O_RDWR) != 0;
         let wants_create = flags & O_CREAT != 0;
+        if !writable && !wants_create && (fs::is_dir(path) || crate::tmpfs::is_dir(path)) {
+            let mut dir_path = [0u8; 64];
+            let len = core::cmp::min(path.len(), dir_path.len());
+            dir_path[..len].copy_from_slice(&path[..len]);
+            let entry = FdKind::Dir {
+                path: dir_path,
+                path_len: len,
+                index: 0,
+                tmp: crate::tmpfs::is_dir(path),
+            };
+            let mut table = self.fds.lock();
+            let fd = table
+                .entries
+                .iter()
+                .position(|entry| matches!(entry, FdKind::Empty))
+                .ok_or(EMFILE)?;
+            table.entries[fd] = entry;
+            return Ok(fd);
+        }
         let entry = if !writable && !wants_create {
-            match fs::lookup_with_ino(path) {
-                Some((data, ino)) => FdKind::File {
+            match fs::lookup_full(path) {
+                Some((data, ino, mode)) => FdKind::File {
                     data,
                     offset: 0,
                     ino,
+                    mode,
                 },
                 None if crate::tmpfs::exists(path) => {
                     let index = crate::tmpfs::open(path, flags)?;
@@ -977,8 +1072,99 @@ impl AddressSpace {
                 }
                 Ok(n)
             }
+            Some(FdKind::ConsoleOut) => {
+                crate::console::write_bytes(src);
+                Ok(src.len())
+            }
             Some(FdKind::File { .. }) => Err(EBADF),
-            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Err(EINVAL),
+            Some(FdKind::Dir { .. }) => Err(EISDIR),
+            Some(FdKind::Pipe { index, read: false }) => crate::pipe::write(*index, src),
+            Some(FdKind::Pipe { read: true, .. }) => Err(EBADF),
+            Some(FdKind::ConsoleIn) => Err(EINVAL),
+            _ => Err(EBADF),
+        }
+    }
+
+    /// Move the descriptor table across `execve`, retaining shared pipes.
+    pub fn inherit_fds(&self, old: &AddressSpace) {
+        let table = *old.fds.lock();
+        retain_table(&table);
+        let mut dst = self.fds.lock();
+        for entry in &mut dst.entries {
+            if !matches!(entry, FdKind::Empty) {
+                release_entry(entry);
+            }
+        }
+        *dst = table;
+    }
+
+    pub fn create_pipe(&self) -> Result<(usize, usize), isize> {
+        let index = crate::pipe::create().ok_or(EMFILE)?;
+        let mut table = self.fds.lock();
+        let mut read_fd = None;
+        let mut write_fd = None;
+        let mut i = 0;
+        while i < MAX_FDS {
+            if matches!(table.entries[i], FdKind::Empty) {
+                if read_fd.is_none() {
+                    read_fd = Some(i);
+                } else if write_fd.is_none() {
+                    write_fd = Some(i);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        match (read_fd, write_fd) {
+            (Some(read_fd), Some(write_fd)) => {
+                table.entries[read_fd] = FdKind::Pipe { index, read: true };
+                table.entries[write_fd] = FdKind::Pipe { index, read: false };
+                Ok((read_fd, write_fd))
+            }
+            _ => {
+                crate::pipe::release(index, true);
+                crate::pipe::release(index, false);
+                Err(EMFILE)
+            }
+        }
+    }
+
+    pub fn is_console_in(&self, fd: usize) -> bool {
+        let table = self.fds.lock();
+        matches!(table.entries.get(fd), Some(FdKind::ConsoleIn))
+    }
+
+    /// Return the next dirent for an open directory and advance its offset.
+    pub fn read_dir_entry(&self, fd: usize) -> Result<Option<crate::fs::DirEntry>, isize> {
+        let mut table = self.fds.lock();
+        match table.entries.get_mut(fd) {
+            Some(FdKind::Dir {
+                path,
+                path_len,
+                index,
+                tmp,
+            }) => {
+                let entry = if *tmp {
+                    crate::tmpfs::dir_entry(&path[..*path_len], *index)
+                } else {
+                    crate::fs::dir_entry(&path[..*path_len], *index)
+                };
+                if entry.is_some() {
+                    *index += 1;
+                }
+                Ok(entry)
+            }
+            _ => Err(EBADF),
+        }
+    }
+
+    pub fn rewind_dir_entry(&self, fd: usize) -> Result<(), isize> {
+        let mut table = self.fds.lock();
+        match table.entries.get_mut(fd) {
+            Some(FdKind::Dir { index, .. }) => {
+                *index = index.saturating_sub(1);
+                Ok(())
+            }
             _ => Err(EBADF),
         }
     }
@@ -997,6 +1183,9 @@ impl AddressSpace {
                     *offset += n;
                     n
                 }),
+            Some(FdKind::Dir { .. }) => Err(EISDIR),
+            Some(FdKind::Pipe { index, read: true }) => crate::pipe::read(*index, dst),
+            Some(FdKind::Pipe { read: false, .. }) => Err(EBADF),
             Some(FdKind::ConsoleIn) => Ok(0),
             Some(FdKind::ConsoleOut) => Err(EINVAL),
             _ => Err(EBADF),
@@ -1014,6 +1203,8 @@ impl AddressSpace {
                 Ok(())
             }
             Some(FdKind::File { .. }) => Err(EINVAL),
+            Some(FdKind::Dir { .. }) => Err(EISDIR),
+            Some(FdKind::Pipe { .. }) => Err(EINVAL),
             Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Err(EINVAL),
             _ => Err(EBADF),
         }
@@ -1022,20 +1213,34 @@ impl AddressSpace {
     pub fn stat_fd(&self, fd: usize) -> Result<FdStat, isize> {
         let table = self.fds.lock();
         match table.entries.get(fd) {
-            Some(FdKind::File { data, ino, .. }) => Ok(FdStat {
-                is_file: true,
+            Some(FdKind::File {
+                data, ino, mode, ..
+            }) => Ok(FdStat {
+                mode: *mode,
                 size: data.len(),
                 ino: *ino,
                 dev: 1,
             }),
             Some(FdKind::Tmp { index, .. }) => Ok(FdStat {
-                is_file: true,
+                mode: 0o100644,
                 size: crate::tmpfs::len(*index).ok_or(ENOENT)?,
                 ino: crate::tmpfs::inode(*index),
                 dev: 2,
             }),
+            Some(FdKind::Dir { .. }) => Ok(FdStat {
+                mode: 0o040755,
+                size: 4096,
+                ino: 1,
+                dev: 0,
+            }),
+            Some(FdKind::Pipe { index, .. }) => Ok(FdStat {
+                mode: 0o010600,
+                size: 0,
+                ino: 0x3000 + *index as u64,
+                dev: 0,
+            }),
             Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Ok(FdStat {
-                is_file: false,
+                mode: 0o020666,
                 size: 0,
                 ino: 0,
                 dev: 0,
@@ -1057,6 +1262,8 @@ impl AddressSpace {
                 Ok(&data[offset..end])
             }
             Some(FdKind::Tmp { .. }) => Err(EINVAL),
+            Some(FdKind::Dir { .. }) => Err(EISDIR),
+            Some(FdKind::Pipe { .. }) => Err(EINVAL),
             Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Err(EINVAL),
             _ => Err(EBADF),
         }
@@ -1075,16 +1282,56 @@ impl AddressSpace {
                 Ok(n)
             }
             Some(FdKind::Tmp { index, .. }) => crate::tmpfs::read(*index, offset, dst),
+            Some(FdKind::Dir { .. }) => Err(EISDIR),
+            Some(FdKind::Pipe { index, read: true }) => crate::pipe::read(*index, dst),
+            Some(FdKind::Pipe { read: false, .. }) => Err(EBADF),
             Some(FdKind::ConsoleIn) => Ok(0),
             Some(FdKind::ConsoleOut) => Err(EINVAL),
             _ => Err(EBADF),
         }
     }
 
+    /// Duplicate `fd` into the lowest free slot at or above `min_fd`.
+    pub fn dup_fd(&self, fd: usize, min_fd: usize) -> Result<usize, isize> {
+        let mut table = self.fds.lock();
+        let entry = match table.entries.get(fd) {
+            Some(entry) if !matches!(entry, FdKind::Empty) => *entry,
+            _ => return Err(EBADF),
+        };
+        let target = table
+            .entries
+            .iter()
+            .enumerate()
+            .skip(min_fd)
+            .position(|(_, slot)| matches!(slot, FdKind::Empty))
+            .map(|offset| offset + min_fd)
+            .ok_or(EMFILE)?;
+        retain_entry(&entry);
+        table.entries[target] = entry;
+        Ok(target)
+    }
+
+    /// Duplicate `fd` to exactly `target`, replacing any previous entry.
+    pub fn dup_fd_at(&self, fd: usize, target: usize) -> Result<usize, isize> {
+        if target >= MAX_FDS {
+            return Err(EBADF);
+        }
+        let mut table = self.fds.lock();
+        let entry = match table.entries.get(fd) {
+            Some(entry) if !matches!(entry, FdKind::Empty) => *entry,
+            _ => return Err(EBADF),
+        };
+        release_entry(&table.entries[target]);
+        retain_entry(&entry);
+        table.entries[target] = entry;
+        Ok(target)
+    }
+
     pub fn close_fd(&self, fd: usize) -> Result<(), isize> {
         let mut table = self.fds.lock();
         match table.entries.get_mut(fd) {
             Some(entry) if !matches!(entry, FdKind::Empty) => {
+                release_entry(entry);
                 *entry = FdKind::Empty;
                 Ok(())
             }
@@ -1109,6 +1356,20 @@ impl AddressSpace {
                     return Err(EINVAL);
                 }
                 *pos = new as usize;
+                Ok(new as usize)
+            }
+            Some(FdKind::Dir { index, .. }) => {
+                let base = match whence {
+                    0 => 0isize,
+                    1 => *index as isize,
+                    2 => return Err(EINVAL),
+                    _ => return Err(EINVAL),
+                };
+                let new = base.checked_add(offset).ok_or(EINVAL)?;
+                if new < 0 {
+                    return Err(EINVAL);
+                }
+                *index = new as usize;
                 Ok(new as usize)
             }
             Some(FdKind::Tmp {
@@ -2140,6 +2401,7 @@ impl AddressSpace {
         assert!(!as_.is_null());
         let as_ = &mut *as_;
         assert_eq!(as_.active.load(Ordering::Acquire), 0, "destroy active mm");
+        as_.release_fds();
         assert!(as_.asid != 0, "destroy kernel mm");
         paging::flush_asid(as_.asid);
 

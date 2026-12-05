@@ -29,6 +29,7 @@ mod fs;
 mod mm;
 mod paging;
 mod paging_core;
+mod pipe;
 mod panic;
 mod refcount;
 mod sbi;
@@ -465,6 +466,11 @@ extern "C" fn test_main(_arg: usize) {
 
     // ---- user mode, address spaces, syscalls, per-mm shootdown ----
     user::run_tests();
+
+    // Optional interactive shell, requested by the QEMU bootargs.
+    if crate::fs::shell_requested() {
+        user::run_shell();
+    }
 
     if value == EXPECTED && blocked > 0 && pi_ok {
         crate::println!("ALL TESTS PASSED");

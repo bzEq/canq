@@ -13,8 +13,9 @@ pub static INITRAMFS: &[u8] = include_bytes!(env!("INITRAMFS"));
 static INITRD_START: AtomicUsize = AtomicUsize::new(0);
 static INITRD_END: AtomicUsize = AtomicUsize::new(0);
 static DTB_SIZE: AtomicUsize = AtomicUsize::new(0);
+static SHELL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn be32(base: usize, off: usize) -> Option<u32> {
     let mut bytes = [0u8; 4];
@@ -91,6 +92,11 @@ pub fn init_from_dtb(dtb: usize) -> Option<(usize, usize)> {
                     initrd_start = be_value(p, len);
                 } else if name == b"linux,initrd-end" {
                     initrd_end = be_value(p, len);
+                } else if name == b"bootargs" && len != 0 {
+                    let bytes = unsafe { core::slice::from_raw_parts(p as *const u8, len) };
+                    if bytes.windows(10).any(|w| w == b"canq.shell") {
+                        SHELL_REQUESTED.store(true, Ordering::Release);
+                    }
                 }
                 p = p.checked_add((len + 3) & !3)?;
             }
@@ -110,6 +116,10 @@ pub fn init_from_dtb(dtb: usize) -> Option<(usize, usize)> {
 
 pub fn dtb_size() -> usize {
     DTB_SIZE.load(Ordering::Acquire)
+}
+
+pub fn shell_requested() -> bool {
+    SHELL_REQUESTED.load(Ordering::Acquire)
 }
 
 fn archive() -> &'static [u8] {
@@ -146,7 +156,7 @@ fn align4(value: usize) -> usize {
 /// Resolve a path to a file and its newc inode.  The loader uses the inode
 /// to detect the same library reached through two paths (for example the
 /// interpreter and `/lib/libc.so`).
-pub fn lookup_with_ino(path: &[u8]) -> Option<(&'static [u8], u64)> {
+pub fn lookup_full(path: &[u8]) -> Option<(&'static [u8], u64, u32)> {
     let path = path.strip_prefix(b"/").unwrap_or(path);
     let data = archive();
     let mut off = 0;
@@ -155,6 +165,7 @@ pub fn lookup_with_ino(path: &[u8]) -> Option<(&'static [u8], u64)> {
             return None;
         }
         let ino = hex8(data, off + 6)? as u64;
+        let mode = (hex8(data, off + 14)? & 0o7777) as u32;
         let filesize = hex8(data, off + 54)?;
         let namesize = hex8(data, off + 94)?;
         let name_start = off + 110;
@@ -169,11 +180,154 @@ pub fn lookup_with_ino(path: &[u8]) -> Option<(&'static [u8], u64)> {
             return None;
         }
         if name == path {
-            return Some((&data[data_start..data_end], ino));
+            return Some((&data[data_start..data_end], ino, 0o100000 | mode));
         }
         off = align4(data_end);
     }
     None
+}
+
+/// One immediate child of an archive-implied directory.
+pub struct DirEntry {
+    pub name: [u8; 64],
+    pub name_len: usize,
+    pub ino: u64,
+    pub mode: u32,
+}
+
+fn child_component<'a>(name: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
+    let rest = if dir.is_empty() {
+        name
+    } else if name.len() > dir.len() && &name[..dir.len()] == dir && name[dir.len()] == b'/' {
+        &name[dir.len() + 1..]
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let end = rest.iter().position(|&byte| byte == b'/').unwrap_or(rest.len());
+    if end == 0 {
+        None
+    } else {
+        Some(&rest[..end])
+    }
+}
+
+fn child_seen_before(data: &[u8], dir: &[u8], limit: usize, child: &[u8]) -> bool {
+    let mut off = 0;
+    while off + 110 <= limit {
+        if &data[off..off + 6] != b"070701" {
+            return false;
+        }
+        let Some(filesize) = hex8(data, off + 54) else {
+            return false;
+        };
+        let Some(namesize) = hex8(data, off + 94) else {
+            return false;
+        };
+        let name_start = off + 110;
+        let Some(name_end) = name_start.checked_add(namesize) else {
+            return false;
+        };
+        if name_end > data.len() || namesize == 0 {
+            return false;
+        }
+        let name = &data[name_start..name_end - 1];
+        if let Some(other) = child_component(name, dir) {
+            if other == child {
+                return true;
+            }
+        }
+        off = align4(align4(name_end).saturating_add(filesize));
+    }
+    false
+}
+
+fn archive_dir_entry(dir: &[u8], index: usize) -> Option<DirEntry> {
+    let data = archive();
+    let mut ordinal = 0usize;
+    let mut off = 0usize;
+    while off + 110 <= data.len() {
+        if &data[off..off + 6] != b"070701" {
+            return None;
+        }
+        let ino = hex8(data, off + 6)? as u64;
+        let filesize = hex8(data, off + 54)?;
+        let namesize = hex8(data, off + 94)?;
+        let name_start = off + 110;
+        let name_end = name_start.checked_add(namesize)?;
+        if name_end > data.len() || namesize == 0 {
+            return None;
+        }
+        let name = &data[name_start..name_end - 1];
+        if name == b"TRAILER!!!" {
+            off = align4(align4(name_end).saturating_add(filesize));
+            continue;
+        }
+        if let Some(child) = child_component(name, dir) {
+            if !child_seen_before(data, dir, off, child) {
+                if ordinal == index {
+                    if child.len() > 64 {
+                        return None;
+                    }
+                    let mut path = [0u8; 64];
+                    let mut path_len = 0;
+                    if !dir.is_empty() {
+                        path[..dir.len()].copy_from_slice(dir);
+                        path_len = dir.len();
+                        path[path_len] = b'/';
+                        path_len += 1;
+                    }
+                    path[path_len..path_len + child.len()].copy_from_slice(child);
+                    let path_len = path_len + child.len();
+                    let (entry_mode, entry_ino) = if let Some((_, full_ino, full_mode)) =
+                        lookup_full(&path[..path_len])
+                    {
+                        (full_mode, full_ino)
+                    } else {
+                        (0o040755, 0x4000 + ino)
+                    };
+                    let mut entry = DirEntry {
+                        name: [0; 64],
+                        name_len: child.len(),
+                        ino: entry_ino,
+                        mode: entry_mode,
+                    };
+                    entry.name[..child.len()].copy_from_slice(child);
+                    return Some(entry);
+                }
+                ordinal += 1;
+            }
+        }
+        off = align4(align4(name_end).saturating_add(filesize));
+    }
+    // `/tmp` exists as a virtual directory on the writable tmpfs.
+    if dir.is_empty() && ordinal == index {
+        let mut entry = DirEntry {
+            name: [0; 64],
+            name_len: 3,
+            ino: 0x2000,
+            mode: 0o040755,
+        };
+        entry.name[..3].copy_from_slice(b"tmp");
+        return Some(entry);
+    }
+    None
+}
+
+/// Return the `index`-th immediate child of an archive directory.
+pub fn dir_entry(path: &[u8], index: usize) -> Option<DirEntry> {
+    let path = path.strip_prefix(b"/").unwrap_or(path);
+    let path = path.strip_suffix(b"/").unwrap_or(path);
+    if path == b"tmp" || path.starts_with(b"tmp/") {
+        return None;
+    }
+    archive_dir_entry(path, index)
+}
+
+pub fn lookup_with_ino(path: &[u8]) -> Option<(&'static [u8], u64)> {
+    lookup_full(path).map(|(data, ino, _)| (data, ino))
 }
 
 pub fn lookup(path: &[u8]) -> Option<&'static [u8]> {

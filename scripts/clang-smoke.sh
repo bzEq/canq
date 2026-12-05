@@ -83,6 +83,15 @@ if [ -n "$include_dir" ]; then
     mkdir -p "$root/usr/lib/clang/23"
     cp -a "$include_dir" "$root/usr/lib/clang/23/"
 fi
+busybox=$(find "$work/apk" -path "*/bin/busybox" -type f | head -1)
+test -n "$busybox"
+cp "$busybox" "$root/bin/busybox"
+cp "$busybox" "$root/bin/sh"
+for applet in ls cat echo pwd mkdir rmdir rm cp mv ln mount ps grep sed awk find date \
+    uname whoami id env true false sleep test sh; do
+    ln -sf busybox "$root/bin/$applet"
+done
+
 cat > "$root/hello_world.c" <<'EOF'
 #include <stdio.h>
 
@@ -93,4 +102,8 @@ int main(void) {
 EOF
 
 python3 scripts/mkinitramfs.py "$root" "$work/initramfs.cpio"
+if [ -n "${CANQ_SHELL_SMOKE:-}" ]; then
+    CANQ_INITRD="$work/initramfs.cpio" CANQ_TIMEOUT=${CANQ_TIMEOUT:-600} \
+        exec python3 scripts/shell-smoke.py
+fi
 CANQ_INITRD="$work/initramfs.cpio" CANQ_TIMEOUT=${CANQ_TIMEOUT:-600} ./run.sh

@@ -15,9 +15,13 @@ initrd=()
 if [ -n "${CANQ_INITRD:-}" ]; then
     initrd=(-initrd "$CANQ_INITRD")
 fi
+append=()
+if [ -n "${CANQ_SHELL:-}" ]; then
+    append=(-append "canq.shell")
+fi
 timeout=${CANQ_TIMEOUT:-120}
 
 exec env LD_LIBRARY_PATH="$lib" timeout "$timeout" "$qemu" \
     -machine virt -smp 4 -m 1G -nographic \
     -bios "$bios" -L "$share" \
-    -kernel "$kernel" "${initrd[@]}"
+    -kernel "$kernel" "${initrd[@]}" "${append[@]}"

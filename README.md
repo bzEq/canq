@@ -21,9 +21,12 @@ A minimal, runnable SMP RISC-V 64 kernel:
   process: the kernel loads `ET_DYN` binaries and `PT_INTERP`, maps shared
   libraries with file-backed `mmap`, and Clang compiles and links an
   ordinary musl C hello world using `<stdio.h>`, which the kernel then execs
-  from tmpfs.
+  from tmpfs;
+- **An interactive BusyBox `/bin/sh`** with a UART prompt, canonical line
+  input, external applets, `cd`/relative paths, `|` pipelines, input/output
+  redirection and Linux `wait4` exit statuses.
 
-The v0.7.2 release scope: kernel threads plus user-mode
+The v0.8.0 release scope: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
 `ecall` ABI (including `clone`, `fork`/`wait`, `execve`, `sleep`, runtime
 `mmap`/`munmap`/`mprotect`, and VA reuse), a sorted per-mm VMA table, recycled
@@ -43,7 +46,8 @@ sleep.  Tasks are still pinned to CPUs; there is no load balancing or demand
 paging.  The initial file system is a read-only newc initramfs, with a small
 writable tmpfs for compiler output; the dynamic loader, per-process fd table,
 auxiliary vector and Linux generic syscall surface are enough to run Alpine's
-musl Clang and produce an object file.
+musl Clang, link and run a libc hello world, and host an interactive BusyBox
+shell.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -54,6 +58,7 @@ wakeups.
 ./check.sh    # kernel self-test + heap + Loom + TLC safety/liveness/witnesses
 make verify   # check.sh + Kani + ten repeated QEMU stress runs
 make loom     # Loom permutations for refcount, shootdown, timer and turnstile
+CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh   # interactive BusyBox /bin/sh
 ```
 
 Dependencies (already prepared under `tools/` in this workspace):
@@ -76,11 +81,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=256590 allocated=5554 reserved=5554
+[frame] self-test ok: free=256578 allocated=5566 reserved=5566
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=256055 allocated=6089 reserved=5554
+[test] frames: free=256043 allocated=6101 reserved=5566
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -97,7 +102,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 35240 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 36288 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -165,7 +170,7 @@ musl printf: 42
 [user] musl-shared test: exec a PIE with libfoo.so
 shared lib value: 42
 [user] musl-shared: libfoo.so mapped and called
-[user] all user-mode tests passed; frames free=256054 allocated=6090 reserved=5554
+[user] all user-mode tests passed; frames free=256042 allocated=6102 reserved=5566
 ALL TESTS PASSED
 ```
 
@@ -264,7 +269,7 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.7.2 gates on `make verify`,
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.8.0 gates on `make verify`,
 which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
 
 ## Physical memory
@@ -835,6 +840,45 @@ small embedded initramfs and skips the optional Clang phase, so it needs no
 compiler packages.  The staged design and the remaining self-hosting work are
 in [`docs/clang.md`](docs/clang.md).
 
+## Interactive shell
+
+**Implemented.**  The external initramfs can boot BusyBox 1.38.0 as
+dynamically linked `/bin/sh`.  The kernel provides UART line input, `fork`
+via Linux `clone`, `execve` with descriptor inheritance, pipes, redirected
+descriptors, `chdir`/`getcwd`, directory enumeration and Linux `wait4`
+status encoding.  A scripted session looks like:
+
+```text
+[user] shell: interactive shell ready
+sh: can't access tty; job control turned off
+~ # echo shell-interactive-ok
+shell-interactive-ok
+~ # cd /tmp
+/tmp # echo redirection-ok > test.txt
+/tmp # cat < test.txt
+redirection-ok
+/tmp # ls -l /tmp
+total 11
+-rw-r--r--    1 0        0             8664 Jan  1 00:00 hello
+-rw-r--r--    1 0        0             1736 Jan  1 00:00 hello.o
+-rw-r--r--    1 0        0               15 Jan  1 00:00 test.txt
+/tmp # echo pipeline-ok | cat
+pipeline-ok
+/tmp # ls / | grep bin
+bin
+/tmp # exit 0
+[user] shell: interactive /bin/sh exited cleanly
+ALL TESTS PASSED
+```
+
+`scripts/shell-smoke.sh` reuses the Clang/BusyBox external initramfs and
+drives QEMU's stdin/stdout through `scripts/shell-smoke.py`.  The shell is
+requested with the `canq.shell` boot argument (`CANQ_INITRD=... CANQ_SHELL=1
+./run.sh`).
+Job control, terminal ioctls, signals and a `/proc` file system are not
+implemented yet, so BusyBox reports that it cannot access a tty.
+See [`docs/shell.md`](docs/shell.md).
+
 ## Layout
 
 ```
@@ -860,13 +904,15 @@ src/
   child_table.rs  fixed child-slot table and Kani-checked slot allocator
   fs.rs           newc initramfs parser, DTB initrd and file lookup
   tmpfs.rs        small writable pool for /tmp and compiler output
+  pipe.rs         fixed-pool pipes for shell pipelines
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
-  console.rs      16550 UART
+  console.rs      16550 UART + canonical line input
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)
-scripts/          mkinitramfs.py, fetch-clang.sh, clang-smoke.sh
+scripts/          mkinitramfs.py, fetch-clang.sh, clang-smoke.sh,
+                  shell-smoke.sh, shell-smoke.py
 intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
 loom_models/      Loom/permutation models (host-only, not linked into kernel)
 verify/           Kani proofs for frame_alloc, asid_alloc, paging_core, refcount and child_table
@@ -907,6 +953,14 @@ specs/
   last remote switch-out.  A fixed 64-entry VMA table bounds the number of
   distinct regions per process; a full table returns ENOMEM and `mmap`
   rolls back its pages.
+- The interactive shell is BusyBox from the external initramfs; the embedded
+  `make verify` archive does not include it.  Linux `clone` is modelled with
+  a private address-space copy, which is enough for BusyBox `vfork`/`fork`
+  but not for shared-mm threads.  There is no tty ioctl/job control, signal
+  delivery, terminal process-group management, `mkdir`, or `/proc`; shell
+  pipelines use eight fixed 4 KiB pipes and `wait4` statuses are encoded for
+  normal exits and SIGSEGV.  `ps`, `mkdir`, `mount` and other applets that
+  need those facilities will not work.
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the

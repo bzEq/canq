@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Fetch the pinned Alpine riscv64 musl packages used by clang-smoke.sh.
+# Fetch the pinned Alpine riscv64 musl packages used by clang-smoke.sh and
+# shell-smoke.sh.
 # Set CANQ_ALPINE_MIRROR to a closer mirror if the default is slow, e.g.
 #   CANQ_ALPINE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/alpine
 set -euo pipefail
@@ -25,6 +26,7 @@ packages=(
     musl-dev-1.2.6-r7.apk
     compiler-rt-23.1.6-r0.apk
     linux-headers-7.3.7-r0.apk
+    busybox-1.38.0-r9.apk
 )
 
 for package in "${packages[@]}"; do

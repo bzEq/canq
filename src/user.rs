@@ -41,10 +41,12 @@ const MODE_CLANG: usize = 17;
 const MODE_CLANG_COMPILE: usize = 18;
 const MODE_CLANG_LINK: usize = 19;
 const MODE_CLANG_RUN: usize = 20;
+const MODE_SHELL: usize = 21;
+const MODE_SHELL_INTERACTIVE: usize = 22;
 
-const MODE_ARGS: [&[u8]; 21] = [
+const MODE_ARGS: [&[u8]; 23] = [
     b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12", b"13", b"14",
-    b"15", b"16", b"17", b"18", b"19", b"20",
+    b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22",
 ];
 const MAX_USER_ARGS: usize = 16;
 
@@ -79,9 +81,16 @@ const LINUX_READV: usize = 65;
 const LINUX_WRITEV: usize = 66;
 const LINUX_WRITE: usize = 64;
 const LINUX_PREAD64: usize = 67;
+const LINUX_PIPE2: usize = 59;
+const LINUX_CHDIR: usize = 49;
+const LINUX_FCHDIR: usize = 50;
+const LINUX_GETDENTS64: usize = 61;
 const LINUX_NEWFSTATAT: usize = 79;
 const LINUX_FSTAT: usize = 80;
 const LINUX_FTRUNCATE: usize = 46;
+const LINUX_DUP: usize = 23;
+const LINUX_DUP3: usize = 24;
+const LINUX_CLONE: usize = 220;
 const LINUX_RISCV_HWPROBE: usize = 258;
 const LINUX_RISCV_FLUSH_ICACHE: usize = 259;
 const LINUX_GETCWD: usize = 17;
@@ -834,8 +843,13 @@ fn sys_execve(
         return EAGAIN;
     }
 
-    let mut path = [0u8; 64];
-    let len = match copy_path(path_ptr, &mut path) {
+    let mut raw_path = [0u8; 64];
+    let raw_len = match copy_path(path_ptr, &mut raw_path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    let mut path = [0u8; 128];
+    let len = match resolve_path(old, AT_FDCWD, &raw_path[..raw_len], &mut path) {
         Ok(len) => len,
         Err(error) => return error,
     };
@@ -876,7 +890,12 @@ fn sys_execve(
         Ok(as_) => as_,
         Err(_) => return ENOMEM,
     };
-    unsafe { (*new_as).set_exec_path(&path[..len]) };
+    unsafe {
+        (*new_as).set_exec_path(&path[..len]);
+        let cwd = (*old).cwd();
+        (*new_as).set_cwd(cwd);
+        (*new_as).inherit_fds(&*old);
+    }
     let entry = unsafe { (*new_as).entry };
 
     // With no user argv, provide the legacy [path, mode] pair so the
@@ -945,12 +964,6 @@ fn sys_write(ptr: usize, len: usize) -> isize {
 }
 
 fn sys_write_fd(fd: usize, ptr: usize, len: usize) -> isize {
-    if fd == 1 || fd == 2 {
-        return sys_write(ptr, len);
-    }
-    if fd == 0 {
-        return EINVAL;
-    }
     if len > MAX_USER_IO {
         return EINVAL;
     }
@@ -972,6 +985,11 @@ fn sys_write_fd(fd: usize, ptr: usize, len: usize) -> isize {
         match unsafe { (*as_).write_fd(fd, &buf[..chunk]) } {
             Ok(0) => break,
             Ok(n) => done += n,
+            Err(error) if error == EAGAIN => {
+                crate::cpu::enable_irqs();
+                sched::yield_now();
+                crate::cpu::disable_irqs();
+            }
             Err(error) => return error,
         }
     }
@@ -1020,9 +1038,16 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_READV
             | LINUX_WRITEV
             | LINUX_PREAD64
+            | LINUX_PIPE2
+            | LINUX_CHDIR
+            | LINUX_FCHDIR
+            | LINUX_GETDENTS64
             | LINUX_NEWFSTATAT
             | LINUX_FSTAT
             | LINUX_FTRUNCATE
+            | LINUX_DUP
+            | LINUX_DUP3
+            | LINUX_CLONE
             | LINUX_RISCV_HWPROBE
             | LINUX_RISCV_FLUSH_ICACHE
             | LINUX_GETCWD
@@ -1084,8 +1109,15 @@ fn linux_ecall(
         LINUX_WRITE => sys_write_fd(a0, a1, a2),
         LINUX_WRITEV => sys_writev(a0, a1, a2),
         LINUX_PREAD64 => sys_pread64(a0, a1, a2, a3),
+        LINUX_GETDENTS64 => sys_getdents64(a0, a1, a2),
+        LINUX_PIPE2 => sys_pipe2(a0, a1),
+        LINUX_CHDIR => sys_chdir(a0),
+        LINUX_FCHDIR => sys_fchdir(a0),
         LINUX_FSTAT => sys_fstat(a0, a1),
         LINUX_FTRUNCATE => sys_ftruncate(a0, a1),
+        LINUX_DUP => sys_dup(a0),
+        LINUX_DUP3 => sys_dup3(a0, a1),
+        LINUX_CLONE => sys_linux_clone(frame, a0, a1),
         LINUX_RISCV_HWPROBE | LINUX_RISCV_FLUSH_ICACHE => 0,
         LINUX_NEWFSTATAT => sys_fstatat(a0, a1, a2, a3),
         LINUX_GETCWD => sys_getcwd(a0, a1),
@@ -1150,7 +1182,7 @@ fn linux_ecall(
             }
             result
         }
-        LINUX_WAIT4 => sys_waitpid(a0 as isize, a1, a2),
+        LINUX_WAIT4 => sys_waitpid_linux(a0 as isize, a1, a2),
         LINUX_SET_TID_ADDRESS => unsafe { (*current_task()).id as isize },
         LINUX_SET_ROBUST_LIST => 0,
         _ => ENOSYS,
@@ -1320,8 +1352,161 @@ const O_CREAT: usize = 0x0000_0040;
 const O_EXCL: usize = 0x0000_0080;
 const O_TRUNC: usize = 0x0000_0200;
 const O_APPEND: usize = 0x0000_0400;
+const O_DIRECTORY: usize = 0x0001_0000;
+const O_NOFOLLOW: usize = 0x0002_0000;
+const O_PATH: usize = 0x0020_0000;
 
-fn sys_openat(_dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> isize {
+const AT_FDCWD: usize = (-100isize) as usize;
+const ENOTDIR: isize = -20;
+
+fn normalize_path(base: &[u8], path: &[u8], out: &mut [u8; 128]) -> Result<usize, isize> {
+    let mut tmp = [0u8; 128];
+    let n = if path.first() == Some(&b'/') {
+        if path.len() > tmp.len() {
+            return Err(ENAMETOOLONG);
+        }
+        tmp[..path.len()].copy_from_slice(path);
+        path.len()
+    } else {
+        let base = if base.is_empty() { b"/" } else { base };
+        if base.len() + 1 + path.len() > tmp.len() {
+            return Err(ENAMETOOLONG);
+        }
+        tmp[..base.len()].copy_from_slice(base);
+        let mut n = base.len();
+        if tmp[n - 1] != b'/' {
+            tmp[n] = b'/';
+            n += 1;
+        }
+        tmp[n..n + path.len()].copy_from_slice(path);
+        n + path.len()
+    };
+
+    out[0] = b'/';
+    let mut olen = 1usize;
+    let mut i = 0usize;
+    while i < n {
+        while i < n && tmp[i] == b'/' {
+            i += 1;
+        }
+        let start = i;
+        while i < n && tmp[i] != b'/' {
+            i += 1;
+        }
+        let comp = &tmp[start..i];
+        if comp.is_empty() || comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            while olen > 1 && out[olen - 1] != b'/' {
+                olen -= 1;
+            }
+            if olen > 1 {
+                olen -= 1;
+            }
+            continue;
+        }
+        if olen > 1 {
+            out[olen] = b'/';
+            olen += 1;
+        }
+        if olen + comp.len() > out.len() {
+            return Err(ENAMETOOLONG);
+        }
+        out[olen..olen + comp.len()].copy_from_slice(comp);
+        olen += comp.len();
+    }
+    Ok(olen)
+}
+
+fn resolve_path(
+    as_: *mut AddressSpace,
+    dirfd: usize,
+    path: &[u8],
+    out: &mut [u8; 128],
+) -> Result<usize, isize> {
+    if path.first() == Some(&b'/') {
+        return normalize_path(b"", path, out);
+    }
+    let (base, base_len) = if dirfd == AT_FDCWD {
+        let cwd = unsafe { (*as_).cwd() };
+        let mut base = [0u8; 64];
+        base[..cwd.len()].copy_from_slice(cwd);
+        (base, cwd.len())
+    } else {
+        match unsafe { (*as_).dir_path(dirfd) } {
+            Some(path) => path,
+            None => return Err(ENOTDIR),
+        }
+    };
+    normalize_path(&base[..base_len], path, out)
+}
+
+fn copy_resolved_path(
+    as_: *mut AddressSpace,
+    dirfd: usize,
+    ptr: usize,
+    out: &mut [u8; 128],
+) -> Result<usize, isize> {
+    let mut raw = [0u8; 64];
+    let len = copy_path(ptr, &mut raw)?;
+    resolve_path(as_, dirfd, &raw[..len], out)
+}
+
+fn sys_pipe2(ptr: usize, flags: usize) -> isize {
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        return EINVAL;
+    }
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let (read_fd, write_fd) = match unsafe { (*as_).create_pipe() } {
+        Ok(fds) => fds,
+        Err(error) => return error,
+    };
+    let mut raw = [0u8; 8];
+    raw[0..4].copy_from_slice(&(read_fd as i32).to_ne_bytes());
+    raw[4..8].copy_from_slice(&(write_fd as i32).to_ne_bytes());
+    match copy_to_user(ptr, &raw) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
+}
+
+fn sys_chdir(ptr: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut path = [0u8; 128];
+    let len = match copy_resolved_path(as_, AT_FDCWD, ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    if crate::fs::is_dir(&path[..len]) || crate::tmpfs::is_dir(&path[..len]) {
+        unsafe { (*as_).set_cwd(&path[..len]) };
+        0
+    } else {
+        ENOENT
+    }
+}
+
+fn sys_fchdir(fd: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    match unsafe { (*as_).dir_path(fd) } {
+        Some((path, len)) => {
+            unsafe { (*as_).set_cwd(&path[..len]) };
+            0
+        }
+        None => ENOTDIR,
+    }
+}
+
+fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> isize {
     const ALLOWED: usize = O_CLOEXEC
         | O_LARGEFILE
         | O_NONBLOCK
@@ -1330,6 +1515,9 @@ fn sys_openat(_dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> isi
         | O_EXCL
         | O_TRUNC
         | O_APPEND
+        | O_DIRECTORY
+        | O_NOFOLLOW
+        | O_PATH
         | 0x3;
     if flags & !ALLOWED != 0 || flags & 0x3 == 0x3 {
         return EINVAL;
@@ -1338,8 +1526,8 @@ fn sys_openat(_dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> isi
     if as_.is_null() {
         return EFAULT;
     }
-    let mut path = [0u8; 64];
-    let len = match copy_path(path_ptr, &mut path) {
+    let mut path = [0u8; 128];
+    let len = match copy_resolved_path(as_, dirfd, path_ptr, &mut path) {
         Ok(len) => len,
         Err(error) => return error,
     };
@@ -1358,12 +1546,35 @@ fn sys_read(fd: usize, ptr: usize, len: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
+    if unsafe { (*as_).is_console_in(fd) } {
+        let chunk = core::cmp::min(MAX_USER_READ, len);
+        if chunk == 0 {
+            return 0;
+        }
+        let mut buf = [0u8; MAX_USER_READ];
+        crate::cpu::enable_irqs();
+        let n = crate::console::read_line(&mut buf[..chunk]);
+        crate::cpu::disable_irqs();
+        if n == 0 {
+            return 0;
+        }
+        return match copy_to_user(ptr, &buf[..n]) {
+            Ok(()) => n as isize,
+            Err(error) => error,
+        };
+    }
     let mut buf = [0u8; MAX_USER_READ];
     let mut done = 0;
     while done < len {
         let chunk = core::cmp::min(MAX_USER_READ, len - done);
         let n = match unsafe { (*as_).read_fd(fd, &mut buf[..chunk]) } {
             Ok(n) => n,
+            Err(error) if error == EAGAIN => {
+                crate::cpu::enable_irqs();
+                sched::yield_now();
+                crate::cpu::disable_irqs();
+                continue;
+            }
             Err(error) => return error,
         };
         if n == 0 {
@@ -1427,11 +1638,10 @@ fn dir_stat_bytes() -> [u8; 128] {
     out
 }
 
-fn stat_bytes(is_file: bool, size: usize, ino: u64, dev: u64) -> [u8; 128] {
+fn stat_bytes(mode: u32, size: usize, ino: u64, dev: u64) -> [u8; 128] {
     let mut out = [0u8; 128];
     out[0..8].copy_from_slice(&dev.to_ne_bytes());
     out[8..16].copy_from_slice(&ino.to_ne_bytes());
-    let mode: u32 = if is_file { 0o100444 } else { 0o020666 };
     out[16..20].copy_from_slice(&mode.to_ne_bytes());
     out[20..24].copy_from_slice(&1u32.to_ne_bytes());
     out[48..56].copy_from_slice(&(size as u64).to_ne_bytes());
@@ -1462,18 +1672,19 @@ fn sys_fstat(fd: usize, ptr: usize) -> isize {
         Ok(stat) => stat,
         Err(error) => return error,
     };
-    match copy_to_user(
-        ptr,
-        &stat_bytes(stat.is_file, stat.size, stat.ino, stat.dev),
-    ) {
+    match copy_to_user(ptr, &stat_bytes(stat.mode, stat.size, stat.ino, stat.dev)) {
         Ok(()) => 0,
         Err(error) => error,
     }
 }
 
-fn sys_fstatat(_dirfd: usize, path_ptr: usize, ptr: usize, _flags: usize) -> isize {
-    let mut path = [0u8; 64];
-    let len = match copy_path(path_ptr, &mut path) {
+fn sys_fstatat(dirfd: usize, path_ptr: usize, ptr: usize, _flags: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut path = [0u8; 128];
+    let len = match copy_resolved_path(as_, dirfd, path_ptr, &mut path) {
         Ok(len) => len,
         Err(error) => return error,
     };
@@ -1483,8 +1694,8 @@ fn sys_fstatat(_dirfd: usize, path_ptr: usize, ptr: usize, _flags: usize) -> isi
             Err(error) => error,
         };
     }
-    if let Some((data, ino)) = crate::fs::lookup_with_ino(&path[..len]) {
-        return match copy_to_user(ptr, &stat_bytes(true, data.len(), ino, 1)) {
+    if let Some((data, ino, mode)) = crate::fs::lookup_full(&path[..len]) {
+        return match copy_to_user(ptr, &stat_bytes(mode, data.len(), ino, 1)) {
             Ok(()) => 0,
             Err(error) => error,
         };
@@ -1494,25 +1705,76 @@ fn sys_fstatat(_dirfd: usize, path_ptr: usize, ptr: usize, _flags: usize) -> isi
         Err(error) => return error,
     };
     let size = crate::tmpfs::len(index).unwrap_or(0);
-    match copy_to_user(ptr, &stat_bytes(true, size, crate::tmpfs::inode(index), 2)) {
+    match copy_to_user(ptr, &stat_bytes(0o100644, size, crate::tmpfs::inode(index), 2)) {
         Ok(()) => 0,
         Err(error) => error,
     }
 }
 
 fn sys_getcwd(ptr: usize, size: usize) -> isize {
-    if size < 2 {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let cwd = unsafe { (*as_).cwd() };
+    if size < cwd.len() + 1 {
         return ERANGE;
     }
-    match copy_to_user(ptr, b"/\0") {
-        Ok(()) => 2,
+    let mut out = [0u8; 64];
+    out[..cwd.len()].copy_from_slice(cwd);
+    match copy_to_user(ptr, &out[..cwd.len() + 1]) {
+        Ok(()) => (cwd.len() + 1) as isize,
         Err(error) => error,
     }
 }
 
-fn sys_readlinkat(_dirfd: usize, path_ptr: usize, buf: usize, size: usize) -> isize {
-    let mut path = [0u8; 64];
-    let len = match copy_path(path_ptr, &mut path) {
+fn sys_getdents64(fd: usize, ptr: usize, count: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut written = 0usize;
+    loop {
+        let entry = match unsafe { (*as_).read_dir_entry(fd) } {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(error) => return error,
+        };
+        let reclen = (19 + entry.name_len + 1 + 7) & !7;
+        if written + reclen > count {
+            let _ = unsafe { (*as_).rewind_dir_entry(fd) };
+            if written == 0 {
+                return EINVAL;
+            }
+            break;
+        }
+        let mut raw = [0u8; 128];
+        raw[0..8].copy_from_slice(&entry.ino.to_ne_bytes());
+        raw[8..16].copy_from_slice(&0i64.to_ne_bytes());
+        raw[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+        let file_type = if entry.mode & 0o170000 == 0o040000 { 4 } else { 8 };
+        raw[18] = file_type;
+        raw[19..19 + entry.name_len].copy_from_slice(&entry.name[..entry.name_len]);
+        raw[19 + entry.name_len] = 0;
+        let dst = match ptr.checked_add(written) {
+            Some(dst) => dst,
+            None => return EFAULT,
+        };
+        if let Err(error) = copy_to_user(dst, &raw[..reclen]) {
+            return error;
+        }
+        written += reclen;
+    }
+    written as isize
+}
+
+fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf: usize, size: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut path = [0u8; 128];
+    let len = match copy_resolved_path(as_, dirfd, path_ptr, &mut path) {
         Ok(len) => len,
         Err(error) => return error,
     };
@@ -1544,9 +1806,13 @@ fn sys_readlinkat(_dirfd: usize, path_ptr: usize, buf: usize, size: usize) -> is
     }
 }
 
-fn sys_faccessat(_dirfd: usize, path_ptr: usize) -> isize {
-    let mut path = [0u8; 64];
-    let len = match copy_path(path_ptr, &mut path) {
+fn sys_faccessat(dirfd: usize, path_ptr: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut path = [0u8; 128];
+    let len = match copy_resolved_path(as_, dirfd, path_ptr, &mut path) {
         Ok(len) => len,
         Err(error) => return error,
     };
@@ -1561,23 +1827,61 @@ fn sys_faccessat(_dirfd: usize, path_ptr: usize) -> isize {
     }
 }
 
-fn sys_fcntl(fd: usize, cmd: usize, _arg: usize) -> isize {
+fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EBADF;
     }
-    if unsafe { (*as_).stat_fd(fd) }.is_err() {
-        return EBADF;
-    }
     match cmd {
+        0 | 1030 => match unsafe { (*as_).dup_fd(fd, arg) } {
+            Ok(fd) => fd as isize,
+            Err(error) => error,
+        },
         1 | 2 | 3 | 4 => 0, // F_GETFD/F_SETFD/F_GETFL/F_SETFL
         _ => ENOSYS,
     }
 }
 
-fn sys_unlinkat(_dirfd: usize, path_ptr: usize) -> isize {
-    let mut path = [0u8; 64];
-    let len = match copy_path(path_ptr, &mut path) {
+fn sys_dup(fd: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EBADF;
+    }
+    match unsafe { (*as_).dup_fd(fd, 0) } {
+        Ok(fd) => fd as isize,
+        Err(error) => error,
+    }
+}
+
+fn sys_dup3(old: usize, new: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EBADF;
+    }
+    match unsafe { (*as_).dup_fd_at(old, new) } {
+        Ok(fd) => fd as isize,
+        Err(error) => error,
+    }
+}
+
+fn sys_linux_clone(frame: &mut TrapFrame, flags: usize, _stack: usize) -> isize {
+    const CLONE_THREAD: usize = 0x0001_0000;
+    if flags & CLONE_THREAD != 0 {
+        return ENOSYS;
+    }
+    // BusyBox uses vfork (CLONE_VM|CLONE_VFORK|SIGCHLD) even though it only
+    // needs a child that immediately execs.  A private copy gives it the same
+    // file descriptors and memory snapshot without sharing the address space.
+    sys_fork(frame)
+}
+
+fn sys_unlinkat(dirfd: usize, path_ptr: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut path = [0u8; 128];
+    let len = match copy_resolved_path(as_, dirfd, path_ptr, &mut path) {
         Ok(len) => len,
         Err(error) => return error,
     };
@@ -1588,22 +1892,26 @@ fn sys_unlinkat(_dirfd: usize, path_ptr: usize) -> isize {
 }
 
 fn sys_renameat2(
-    _olddirfd: usize,
+    olddirfd: usize,
     old_ptr: usize,
-    _newdirfd: usize,
+    newdirfd: usize,
     new_ptr: usize,
     flags: usize,
 ) -> isize {
     if flags != 0 {
         return EINVAL;
     }
-    let mut old = [0u8; 64];
-    let old_len = match copy_path(old_ptr, &mut old) {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut old = [0u8; 128];
+    let old_len = match copy_resolved_path(as_, olddirfd, old_ptr, &mut old) {
         Ok(len) => len,
         Err(error) => return error,
     };
-    let mut new = [0u8; 64];
-    let new_len = match copy_path(new_ptr, &mut new) {
+    let mut new = [0u8; 128];
+    let new_len = match copy_resolved_path(as_, newdirfd, new_ptr, &mut new) {
         Ok(len) => len,
         Err(error) => return error,
     };
@@ -1927,7 +2235,7 @@ fn sys_wait(pid: isize) -> isize {
 
 /// `waitpid(pid, &status, options)`.  This kernel reports the raw 8-bit exit
 /// status; `WNOHANG` returns 0 when a matching child is still running.
-fn sys_waitpid(pid: isize, status_ptr: usize, options: usize) -> isize {
+fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool) -> isize {
     if pid == 0 || pid < -1 || options & !WNOHANG != 0 {
         return ECHILD;
     }
@@ -1946,7 +2254,16 @@ fn sys_waitpid(pid: isize, status_ptr: usize, options: usize) -> isize {
                 continue;
             }
             if unsafe { (*child).state.load(Ordering::Acquire) } == TASK_DEAD {
-                let status = unsafe { (*child).exit_status.load(Ordering::Acquire) } as u32;
+                let raw = unsafe { (*child).exit_status.load(Ordering::Acquire) } as u32;
+                let status = if linux_status {
+                    if raw == 139 {
+                        11 // killed by SIGSEGV
+                    } else {
+                        (raw & 0xff) << 8
+                    }
+                } else {
+                    raw
+                };
                 if status_ptr != 0 {
                     if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
                         return error;
@@ -1968,6 +2285,14 @@ fn sys_waitpid(pid: isize, status_ptr: usize, options: usize) -> isize {
         }
         sched::yield_now();
     }
+}
+
+fn sys_waitpid(pid: isize, status_ptr: usize, options: usize) -> isize {
+    wait_child(pid, status_ptr, options, false)
+}
+
+fn sys_waitpid_linux(pid: isize, status_ptr: usize, options: usize) -> isize {
+    wait_child(pid, status_ptr, options, true)
 }
 
 pub fn handle_ecall(frame: &mut TrapFrame) {
@@ -2414,6 +2739,28 @@ fn mmap_rollback_test() {
         "user: mmap rollback leaked frames"
     );
     crate::println!("[user] mmap rollback: partial mapping shot down and freed");
+}
+
+/// Start the externally supplied interactive shell and wait for it to exit.
+pub fn run_shell() {
+    assert!(
+        crate::fs::lookup(b"bin/sh").is_some(),
+        "shell requested but /bin/sh is missing"
+    );
+    let as_ = load_image(USER_ELF).expect("user: load interactive shell launcher");
+    crate::println!("[user] shell: interactive shell ready");
+    let shell = spawn_user_on(2, "user-shell-interactive", as_, MODE_SHELL_INTERACTIVE, PRIO_MED);
+    // Forks and execs inside the shell also reap address spaces, so wait for
+    // this specific task rather than for a global reap count.
+    while !unsafe { (*shell).reaped.load(Ordering::Acquire) } {
+        sched::yield_now();
+    }
+    assert_eq!(
+        USER_EXIT_CODE.load(Ordering::Acquire),
+        0,
+        "user: interactive /bin/sh exited with a failure code"
+    );
+    crate::println!("[user] shell: interactive /bin/sh exited cleanly");
 }
 
 pub fn run_tests() {
@@ -2914,6 +3261,25 @@ pub fn run_tests() {
             "user: hello_world faulted"
         );
         crate::println!("[user] clang: hello_world ran from tmpfs");
+    }
+
+    // ---- optional BusyBox /bin/sh smoke test (external initramfs) ----
+    if crate::fs::lookup(b"bin/sh").is_some() {
+        let reaped_before = mm::reaped_count();
+        let as_shell = load_image(USER_ELF).expect("user: load shell launcher");
+        spawn_user_on(2, "user-shell", as_shell, MODE_SHELL, PRIO_MED);
+        wait_for_user(reaped_before + 2);
+        assert_eq!(
+            USER_EXIT_CODE.load(Ordering::Acquire),
+            0,
+            "user: /bin/sh exited with a failure code"
+        );
+        assert_eq!(
+            USER_FAULTS.load(Ordering::Acquire),
+            5,
+            "user: /bin/sh faulted"
+        );
+        crate::println!("[user] shell: non-interactive /bin/sh exited cleanly");
     }
 
     let after = frames::stats();

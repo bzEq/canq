@@ -50,6 +50,8 @@ const MODE_CLANG: usize = 17;
 const MODE_CLANG_COMPILE: usize = 18;
 const MODE_CLANG_LINK: usize = 19;
 const MODE_CLANG_RUN: usize = 20;
+const MODE_SHELL: usize = 21;
+const MODE_SHELL_INTERACTIVE: usize = 22;
 
 const WNOHANG: usize = 1;
 
@@ -1011,6 +1013,44 @@ fn clang_run_test() -> ! {
     exit(163);
 }
 
+fn shell_interactive_test() -> ! {
+    write(b"[user] shell: starting interactive /bin/sh\n");
+    let path = b"/bin/sh\0";
+    let argv = [b"sh\0".as_ptr(), b"-i\0".as_ptr(), core::ptr::null()];
+    let envp = [
+        b"PATH=/bin\0".as_ptr(),
+        b"HOME=/\0".as_ptr(),
+        b"TERM=dumb\0".as_ptr(),
+        core::ptr::null(),
+    ];
+    let result = execve_args(path, &argv, &envp);
+    if result < 0 {
+        exit(166);
+    }
+    exit(167);
+}
+
+fn shell_test() -> ! {
+    write(b"[user] shell test: exec /bin/sh -c echo\n");
+    let path = b"/bin/sh\0";
+    let argv = [
+        b"sh\0".as_ptr(),
+        b"-c\0".as_ptr(),
+        b"echo shell-ok\0".as_ptr(),
+        core::ptr::null(),
+    ];
+    let envp = [
+        b"PATH=/bin\0".as_ptr(),
+        b"HOME=/\0".as_ptr(),
+        core::ptr::null(),
+    ];
+    let result = execve_args(path, &argv, &envp);
+    if result < 0 {
+        exit(164);
+    }
+    exit(165);
+}
+
 fn fpu_test() -> ! {
     write(b"[user] FPU test: alternating 64-bit floating point\n");
     let mut x = 1.5f64;
@@ -1170,6 +1210,8 @@ pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
         MODE_CLANG_COMPILE => clang_compile_test(),
         MODE_CLANG_LINK => clang_link_test(),
         MODE_CLANG_RUN => clang_run_test(),
+        MODE_SHELL => shell_test(),
+        MODE_SHELL_INTERACTIVE => shell_interactive_test(),
         _ => exit(10),
     }
 }

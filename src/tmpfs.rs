@@ -50,6 +50,12 @@ const fn new_fs() -> TmpFs {
 
 static TMPFS: IrqSpinLock<TmpFs> = IrqSpinLock::new(new_fs());
 
+/// Tmpfs is mounted at `/tmp`; store only the name below that directory.
+fn file_name(path: &[u8]) -> &[u8] {
+    let path = path.strip_prefix(b"/").unwrap_or(path);
+    path.strip_prefix(b"tmp/").unwrap_or(path)
+}
+
 fn find(entries: &[Entry; MAX_FILES], path: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < MAX_FILES {
@@ -66,7 +72,7 @@ fn find(entries: &[Entry; MAX_FILES], path: &[u8]) -> Option<usize> {
 
 /// Open or create a file.  Returns the entry index.
 pub fn open(path: &[u8], flags: u32) -> Result<usize, isize> {
-    let path = path.strip_prefix(b"/").unwrap_or(path);
+    let path = file_name(path);
     if path.is_empty() || path.len() > NAME_MAX {
         return Err(EINVAL);
     }
@@ -176,8 +182,37 @@ pub fn inode(index: usize) -> u64 {
 /// Run `f` on the contents of an existing file while holding the pool lock.
 /// The loader copies the bytes into user pages before returning, so the
 /// closure must not retain the slice.
-pub fn with_file<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<R, isize> {
+pub fn dir_entry(path: &[u8], index: usize) -> Option<crate::fs::DirEntry> {
     let path = path.strip_prefix(b"/").unwrap_or(path);
+    let path = path.strip_suffix(b"/").unwrap_or(path);
+    if path != b"tmp" {
+        return None;
+    }
+    let fs = TMPFS.lock();
+    let mut ordinal = 0usize;
+    let mut i = 0;
+    while i < MAX_FILES {
+        if fs.entries[i].used {
+            if ordinal == index {
+                let len = fs.entries[i].name_len;
+                let mut entry = crate::fs::DirEntry {
+                    name: [0; 64],
+                    name_len: len,
+                    ino: inode(i),
+                    mode: 0o100644,
+                };
+                entry.name[..len].copy_from_slice(&fs.entries[i].name[..len]);
+                return Some(entry);
+            }
+            ordinal += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn with_file<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<R, isize> {
+    let path = file_name(path);
     let fs = TMPFS.lock();
     let index = find(&fs.entries, path).ok_or(ENOENT)?;
     let len = fs.entries[index].len;
@@ -185,14 +220,14 @@ pub fn with_file<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<R, isize>
 }
 
 pub fn exists(path: &[u8]) -> bool {
-    let path = path.strip_prefix(b"/").unwrap_or(path);
+    let path = file_name(path);
     let fs = TMPFS.lock();
     find(&fs.entries, path).is_some()
 }
 
 pub fn rename(old: &[u8], new: &[u8]) -> Result<(), isize> {
-    let old = old.strip_prefix(b"/").unwrap_or(old);
-    let new = new.strip_prefix(b"/").unwrap_or(new);
+    let old = file_name(old);
+    let new = file_name(new);
     if old.is_empty() || new.is_empty() || old.len() > NAME_MAX || new.len() > NAME_MAX {
         return Err(EINVAL);
     }
@@ -214,7 +249,7 @@ pub fn rename(old: &[u8], new: &[u8]) -> Result<(), isize> {
 }
 
 pub fn unlink(path: &[u8]) -> Result<(), isize> {
-    let path = path.strip_prefix(b"/").unwrap_or(path);
+    let path = file_name(path);
     let mut fs = TMPFS.lock();
     let index = find(&fs.entries, path).ok_or(ENOENT)?;
     fs.entries[index].used = false;
