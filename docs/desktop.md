@@ -1,10 +1,9 @@
 # Desktop roadmap: from ramfb to XFCE
 
-**Status:** 0.16.0 runs a visible GTK3 window on Xorg, with a session D-Bus
-and GLib.  Image and icon loading through glycin now works on the 0.17
-branch.  XFCE is next.
+**Status:** 0.17.0 runs a visible, session-managed XFCE 4.20 desktop on Xorg,
+with a session D-Bus, xfconf, xfwm4, the panel and xfdesktop.
 
-## 0.17.0 (in progress): image and icon loading
+## 0.17.0: image and icon loading
 
 gdk-pixbuf 2.44 delegates image decoding to glycin's out-of-process loaders.
 Getting them to start, negotiate over their private D-Bus socket and return a
@@ -34,7 +33,7 @@ decoded image required several kernel fixes:
 SVG icon and loads a PNG window icon with `gtk_window_set_icon_from_file`, so
 the loader handshake and the X icon property are covered end to end.
 
-## 0.17.0 (in progress): XFCE 4.20
+## 0.17.0: XFCE 4.20 session
 
 `scripts/xfce-packages.txt` pins the 60 additional Alpine riscv64 packages
 needed on top of the GTK image (`xfce4-panel`, `xfwm4`, `xfdesktop`,
@@ -52,9 +51,14 @@ make xfce-smoke
 APKINDEX files; `scripts/fetch-xfce.sh` downloads only packages that the GTK
 cache does not already contain.
 
-`make xfce-smoke` boots Xorg, a session D-Bus, `xfconfd`, a panel with a
-clock and a painted desktop.  It takes about two to three minutes under
-emulation.  Kernel limits raised for the desktop:
+`make xfce-smoke` boots Xorg, a session D-Bus, `xfconfd` and
+`xfce4-session`.  The session starts xfwm4, xfsettingsd, the panel
+(Applications menu, separator and clock), `Thunar --daemon` and xfdesktop.
+The smoke waits for `_NET_CURRENT_DESKTOP`, checks that the panel is mapped,
+verifies that `.ICEauthority` contains a cookie, and screenshots the painted
+desktop.  A full run takes about five minutes under emulation.
+
+Kernel limits and interfaces added for the desktop:
 
 - `MAX_VMAS` is 512; GTK applications map hundreds of font, icon and locale
   regions before their first window.
@@ -64,16 +68,35 @@ emulation.  Kernel limits raised for the desktop:
   raised to 32/32/32/16 objects.
 - `faccessat2` is implemented so GIO can query files with
   `AT_SYMLINK_NOFOLLOW`/`AT_EACCESS` flags.
+- `linkat` creates real hard links on `/tmp`, `/run` and `/dev/shm`.  libICE
+  locks `~/.ICEauthority` by linking `.ICEauthority-c` to `.ICEauthority-l`;
+  without hard links `xfce4-session` reported "Failed to setup the ICE
+  authentication data" and could not manage its clients.
+- `execve` accepts 64 arguments and up to 16 KiB of argument/environment
+  strings.  `xfce4-session` exports enough variables that the old 16-entry
+  limit made GLib report "Argument list too long" when the panel launched its
+  configuration migration helper.
+- The per-process child table holds 32 entries.  A session keeps several
+  long-lived clients while also spawning short-lived glycin loaders.
 
-Startup order matters under emulation: `xfwm4` needs roughly 80 seconds to
-load its theme and publish `_NET_CURRENT_DESKTOP`.  The smoke maps the panel
-first, starts the window manager, waits for that property, and only then
-starts `xfdesktop`.
+`xfce4-session` now starts the whole desktop itself.  It sets
+`SESSION_MANAGER`, writes `.ICEauthority`, and starts the failsafe clients
+in priority order.  `xfwm4` still takes several minutes to load its theme and
+publish `_NET_CURRENT_DESKTOP` while the panel, Thunar and xfdesktop start
+concurrently; the smoke waits up to 400 seconds for that property.  The image
+also replaces the xfwm4 button XPMs with 1x1 placeholders, because glycin
+starts a separate loader process for every image.
 
-Known limitations: the full `xfce4-session` starts, but its ICE/session
-authentication handshake is still rejected, so the smoke launches the
-components directly in the same order.  Icon-heavy applications are slow
-because every icon is decoded by a freshly spawned glycin loader process.
+Known limitations: there is no system D-Bus, so upower, polkit and ConsoleKit
+proxies are unavailable.  The smoke checks a mapped panel and a painted
+desktop, but does not yet inject input or open a Thunar/terminal window.  A
+late `xfwm4` restart can fail with `EAGAIN` when `xfce4-session` forks from a
+multithreaded process; the initial session is unaffected.  libwnck's embedded
+16x16 default icon does not survive GIO's memory-stream path through glycin,
+so the image preloads a small `libwnck-shim.so` that retries the image as a
+file and finally returns a generated 16x16 pixbuf.  Icon-heavy applications
+remain slow because every icon is decoded by a freshly spawned glycin loader
+process.
 
 ## 0.16.0: D-Bus, GLib and GTK3
 
@@ -229,8 +252,11 @@ destruction deliberately do not return them to the frame allocator.
 |---------|------|------|
 | 0.15.0 | Xorg fbdev + evdev, xkb, fonts, pty, xterm/xeyes/xev | `make xorg-smoke` passes |
 | 0.16.0 | D-Bus, GLib, GTK3, fontconfig, a GTK demo | `make gtk-smoke` passes |
-| 0.17.0 | XFCE session, xfwm4, panel, xfdesktop, xfconf, Thunar | visible, interactive XFCE desktop and automated screenshot |
+| 0.17.0 | XFCE session, xfwm4, panel, xfdesktop, xfconf, Thunar | `make xfce-smoke` passes with a session-managed desktop |
 
-The final desktop still uses software rendering only (no DRM/KMS, GPU
-acceleration or compositor).  PI condvar requeue and edge-triggered epoll
-remain future work.
+After 0.17 the next desktop milestone is interaction: inject pointer and
+keyboard events into an xfce4-terminal or Thunar window, add a system bus and
+the services that expect it, and reduce the glycin loader startup cost.  The
+final desktop still uses software rendering only (no DRM/KMS, GPU acceleration
+or compositor).  PI condvar requeue and edge-triggered epoll remain future
+work.

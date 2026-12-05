@@ -65,53 +65,7 @@ XFDESKTOP_XML = r"""<?xml version="1.0" encoding="UTF-8"?>
 </channel>
 """
 
-RCS = r"""echo "xfce: start"
-mkdir -p /tmp/.X11-unix /run/dbus
-mkdir -p /tmp/home/.config /tmp/home/.cache /tmp/run
-chmod 700 /tmp/run
-/usr/libexec/Xorg :0 -ac -nolisten tcp -keeptty -nolock -noreset -logfile /tmp/Xorg.0.log -extension GLX -extension MIT-SHM > /tmp/xorg.out 2> /tmp/xorg.err &
-i=0
-while [ $i -lt 20 ]; do
-    if DISPLAY=:0 /usr/bin/xsetroot -solid '#204060'; then
-        echo "xfce: xorg-ok"
-        break
-    fi
-    i=$((i + 1))
-    sleep 1
-done
-/usr/bin/dbus-daemon --session --fork --print-address=1 --print-pid=1 > /tmp/dbus.out 2>&1
-export DBUS_SESSION_BUS_ADDRESS=$(sed -n 1p /tmp/dbus.out)
-export DISPLAY=:0
-export HOME=/tmp/home
-export XDG_CONFIG_HOME=/tmp/home/.config
-export XDG_CACHE_HOME=/tmp/home/.cache
-export XDG_RUNTIME_DIR=/tmp/run
-export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-export NO_AT_BRIDGE=1
-export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
-export GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas
-/usr/lib/xfce4/xfconf/xfconfd > /tmp/xfconfd.out 2>&1 &
-echo "xfce: xfconfd-pid=$!"
-sleep 1
-/usr/bin/xfce4-panel > /tmp/panel.out 2>&1 &
-echo "xfce: panel-pid=$!"
-sleep 2
-/usr/bin/xfwm4 --compositor=off > /tmp/xfwm4.out 2>&1 &
-echo "xfce: wm-pid=$!"
-i=0
-while [ $i -lt 30 ]; do
-    if /bin/xrootprop 2>/dev/null | grep -q "_NET_CURRENT_DESKTOP: format"; then
-        echo "xfce: wm-ready"
-        break
-    fi
-    i=$((i + 1))
-    sleep 5
-done
-/usr/bin/xfdesktop > /tmp/desktop.out 2>&1 &
-echo "xfce: desktop-pid=$!"
-sleep 20
-echo "xfce: ready"
-"""
+RCS = os.path.join(ROOT_DIR, "scripts", "xfce-rcS.sh")
 
 
 def run(*args, **kwargs):
@@ -155,12 +109,89 @@ def unpack_xfce(sysroot, root):
             )
 
 
+WINDOW_XPM = """/* XPM */
+static char *canq[] = {
+"1 1 1 1",
+"a c #808080",
+"a"
+};
+"""
+
+
+def shrink_window_theme(root):
+    """Replace xfwm4 button images with a 1x1 placeholder.
+
+    xfwm4 decodes each button through glycin, which starts one loader process
+    per image.  Under emulation that delays the window manager by minutes, so
+    the smoke image uses flat decorations.  Drop this once glycin reuses or
+    caches loader processes.
+    """
+    themes = os.path.join(root, "usr/share/themes")
+    if not os.path.isdir(themes):
+        return
+    for dirpath, _dirnames, filenames in os.walk(themes):
+        if os.path.basename(dirpath) != "xfwm4":
+            continue
+        for name in filenames:
+            if name.endswith(".xpm"):
+                with open(os.path.join(dirpath, name), "w") as f:
+                    f.write(WINDOW_XPM)
+
+
+def build_wnck_shim(gtk, root):
+    """Compile the libwnck default-icon fallback shim."""
+    clang = os.environ.get("CANQ_CLANG") or shutil.which("clang")
+    if clang is None:
+        raise SystemExit("clang not found; set CANQ_CLANG")
+    libs = [
+        gtk.find_lib("libgdk_pixbuf-2.0.so.0"),
+        gtk.find_lib("libgobject-2.0.so.0"),
+        gtk.find_lib("libglib-2.0.so.0"),
+    ]
+    if any(lib is None for lib in libs):
+        raise SystemExit("gdk-pixbuf libraries missing from the APK cache")
+    out = os.path.join(root, "usr/lib", "libwnck-shim.so")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    run(
+        clang,
+        "--target=riscv64-linux-musl",
+        f"--sysroot={gtk.APK}",
+        "-fuse-ld=lld",
+        "-fPIC",
+        "-shared",
+        "-nostartfiles",
+        "-nodefaultlibs",
+        "-O2",
+        "-o",
+        out,
+        os.path.join(ROOT_DIR, "scripts", "xorg-helpers", "wnck-shim.c"),
+        *libs,
+        "-lc",
+        "-Wl,-soname,libwnck-shim.so",
+        "-Wl,--strip-debug",
+    )
+
+
 def main():
     gtk = load_gtk_builder()
     gtk.main()
     root = gtk.ROOT
 
     unpack_xfce(gtk.APK, root)
+    shrink_window_theme(root)
+    build_wnck_shim(gtk, root)
+    shutil.copyfile(
+        os.path.join(
+            root,
+            "usr/share/icons/Adwaita/16x16/mimetypes/application-x-executable.png",
+        ),
+        os.path.join(root, "usr/share/canq-icon.png"),
+    )
+    # libelogind is dlopen()ed by libxfce4util; the closure walk does not
+    # always see its libcap dependency.
+    libcap = gtk.find_lib("libcap.so.2")
+    if libcap is not None:
+        gtk.copy_file(libcap, os.path.join(root, "usr/lib/libcap.so.2"))
     # XFCE plugins and helpers are dlopen()ed, so walk every ELF file that
     # landed in the root and pull its DT_NEEDED closure from the merged
     # sysroot.  This also covers libraries the GTK helper list never used.
@@ -237,8 +268,7 @@ def main():
         shutil.copyfile(rcs, os.path.join(root, "etc", "rcS"))
         os.chmod(os.path.join(root, "etc", "rcS"), 0o755)
     else:
-        with open(os.path.join(root, "etc", "rcS"), "w") as f:
-            f.write(RCS)
+        shutil.copyfile(RCS, os.path.join(root, "etc", "rcS"))
         os.chmod(os.path.join(root, "etc", "rcS"), 0o755)
 
     run(

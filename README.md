@@ -85,7 +85,8 @@ v0.14.0 release adds the POSIX IPC/event layer, larger tmpfs mounts and
 priority-inheriting PI futexes.  The v0.15.0 release adds a working Xorg
 fbdev/evdev stack, XKB, fonts, pseudo-terminals and a visible xterm/xeyes
 smoke test.  The v0.16.0 release adds a session D-Bus, GLib, GTK3 and a
-visible GTK window smoke test.
+visible GTK window smoke test.  The v0.17.0 release adds glycin image/icon
+loading and a session-managed XFCE 4.20 desktop.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -1106,12 +1107,13 @@ specs/
   address-space copy.  A multithreaded process can fork again by copying the
   shared address space, which is enough for `posix_spawn` in GTK.
   `/dev`, `/proc`, tmpfs and `/persist` directories are implemented; mounts
-  are fixed at boot, hard links are missing, and there is one global
-  console/termios state.  Shell pipelines use eight fixed 4 KiB pipes.
+  are fixed at boot, hard links are limited to the in-memory stores, and
+  there is one global console/termios state.  Shell pipelines use eight fixed
+  4 KiB pipes.
   Signal support covers the common POSIX set, `SA_SIGINFO` and `SA_RESTART`;
   alternate stacks, SIGTTOU/TOSTOP and Linux-compatible `ucontext` frames
-  are not implemented.  Applets that need hard links, directory renames or
-  a writable `/proc` still have limits.
+  are not implemented.  Applets that need directory renames or a writable
+  `/proc` still have limits.
 - `/sbin/init` runs `sysinit`/`once`/`shell` actions from `/etc/init.conf`,
   but it is not a special PID 1 and does not reparent or reap orphans (the
   kernel reaper still owns them).  `/etc` is read-only initramfs content;
@@ -1124,8 +1126,8 @@ specs/
   `scripts/gtk-initramfs.py` and `scripts/xfce-initramfs.py`.  gdk-pixbuf's
   glycin loaders decode PNG and SVG icons through a private D-Bus handshake;
   `make gtk-smoke` loads a window icon and runs `gdk-pixbuf-pixdata` over both
-  formats.  `make xfce-smoke` boots XFCE 4.20 with a 31-pixel clock panel on a
-  painted desktop.  `/tmp` and `/dev/shm` provide 8 MiB each
+  formats.  `make xfce-smoke` boots a session-managed XFCE 4.20 desktop with
+  a 31-pixel panel and xfdesktop.  `/tmp` and `/dev/shm` provide 8 MiB each
   (32 x 256 KiB slots), `/run` provides 1 MiB, and `/persist` keeps the
   compatible 1 MiB on-disk layout.  Epoll is level-triggered only;
   `EPOLLET`/`EPOLLONESHOT`, PI-futex requeue
