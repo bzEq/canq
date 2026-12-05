@@ -35,14 +35,20 @@ PANEL_XML = r"""<?xml version="1.0" encoding="UTF-8"?>
       <property name="plugin-ids" type="array">
         <value type="int" value="1"/>
         <value type="int" value="2"/>
+        <value type="int" value="3"/>
       </property>
     </property>
   </property>
   <property name="plugins" type="empty">
-    <property name="plugin-1" type="string" value="separator">
+    <property name="plugin-1" type="string" value="applicationsmenu">
+      <property name="show-button-title" type="bool" value="true"/>
+      <property name="button-title" type="string" value="Applications"/>
+      <property name="button-icon" type="string" value=""/>
+    </property>
+    <property name="plugin-2" type="string" value="separator">
       <property name="expand" type="bool" value="true"/>
     </property>
-    <property name="plugin-2" type="string" value="clock"/>
+    <property name="plugin-3" type="string" value="clock"/>
   </property>
 </channel>
 """
@@ -198,6 +204,12 @@ def main():
     os.makedirs(os.path.dirname(panel_cfg), exist_ok=True)
     with open(panel_cfg, "w") as f:
         f.write(PANEL_XML)
+    # Text-only menus keep the applications menu from decoding an icon for
+    # every entry through glycin while it opens.
+    gtk_cfg = os.path.join(root, "etc/gtk-3.0/settings.ini")
+    os.makedirs(os.path.dirname(gtk_cfg), exist_ok=True)
+    with open(gtk_cfg, "w") as f:
+        f.write("[Settings]\ngtk-menu-images=false\ngtk-button-images=false\n")
     desktop_cfg = os.path.join(
         root, "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfdesktop.xml"
     )
