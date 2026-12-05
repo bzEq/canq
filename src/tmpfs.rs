@@ -98,6 +98,7 @@ pub fn open(path: &[u8], flags: u32) -> Result<usize, isize> {
     entry.used = true;
     entry.name_len = path.len();
     entry.name[..path.len()].copy_from_slice(path);
+    fs.data[index * FILE_CAP..][..FILE_CAP].fill(0);
     fs.entries[index] = entry;
     Ok(index)
 }
@@ -140,6 +141,25 @@ pub fn write(index: usize, offset: usize, src: &[u8], append: bool) -> Result<us
     Ok(src.len())
 }
 
+pub fn truncate(index: usize, len: usize) -> Result<(), isize> {
+    if len > FILE_CAP {
+        return Err(ENOSPC);
+    }
+    let mut fs = TMPFS.lock();
+    if index >= MAX_FILES || !fs.entries[index].used {
+        return Err(ENOENT);
+    }
+    let old = fs.entries[index].len;
+    let base = index * FILE_CAP;
+    if len > old {
+        fs.data[base + old..base + len].fill(0);
+    } else if len < old {
+        fs.data[base + len..base + old].fill(0);
+    }
+    fs.entries[index].len = len;
+    Ok(())
+}
+
 pub fn len(index: usize) -> Option<usize> {
     let fs = TMPFS.lock();
     if index < MAX_FILES && fs.entries[index].used {
@@ -151,6 +171,17 @@ pub fn len(index: usize) -> Option<usize> {
 
 pub fn inode(index: usize) -> u64 {
     0x1000 + index as u64
+}
+
+/// Run `f` on the contents of an existing file while holding the pool lock.
+/// The loader copies the bytes into user pages before returning, so the
+/// closure must not retain the slice.
+pub fn with_file<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<R, isize> {
+    let path = path.strip_prefix(b"/").unwrap_or(path);
+    let fs = TMPFS.lock();
+    let index = find(&fs.entries, path).ok_or(ENOENT)?;
+    let len = fs.entries[index].len;
+    Ok(f(&fs.data[index * FILE_CAP..][..len]))
 }
 
 pub fn exists(path: &[u8]) -> bool {

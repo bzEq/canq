@@ -1003,6 +1003,22 @@ impl AddressSpace {
         }
     }
 
+    pub fn truncate_fd(&self, fd: usize, len: usize) -> Result<(), isize> {
+        let mut table = self.fds.lock();
+        match table.entries.get_mut(fd) {
+            Some(FdKind::Tmp { index, offset, .. }) => {
+                crate::tmpfs::truncate(*index, len)?;
+                if *offset > len {
+                    *offset = len;
+                }
+                Ok(())
+            }
+            Some(FdKind::File { .. }) => Err(EINVAL),
+            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Err(EINVAL),
+            _ => Err(EBADF),
+        }
+    }
+
     pub fn stat_fd(&self, fd: usize) -> Result<FdStat, isize> {
         let table = self.fds.lock();
         match table.entries.get(fd) {

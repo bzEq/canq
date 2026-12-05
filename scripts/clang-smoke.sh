@@ -50,6 +50,17 @@ copy_lib libz.so.1
 copy_lib libzstd.so.1
 copy_lib libxml2.so.2
 copy_lib liblzma.so.5
+copy_lib liblldCOFF.so.23.1
+copy_lib liblldCommon.so.23.1
+copy_lib liblldELF.so.23.1
+copy_lib liblldMachO.so.23.1
+copy_lib liblldMinGW.so.23.1
+copy_lib liblldWasm.so.23.1
+copy_lib libscudo.so
+
+lld=$(find "$work/apk" -path "*/usr/bin/ld.lld" -type f | head -1)
+test -n "$lld"
+cp "$lld" "$root/bin/ld.lld"
 
 musl=$(find "$work/apk" -name "libc.musl-riscv64.so.1" | head -1)
 test -n "$musl"
@@ -62,8 +73,23 @@ if [ -n "$include_dir" ]; then
     mkdir -p "$root/usr/lib/clang/23"
     cp -a "$include_dir" "$root/usr/lib/clang/23/"
 fi
-cat > "$root/hello.c" <<'EOF'
-int add(int a, int b) { return a + b; }
+cat > "$root/hello_world.c" <<'EOF'
+static long syscall3(long nr, long a0, long a1, long a2) {
+    register long x10 asm("a0") = a0;
+    register long x11 asm("a1") = a1;
+    register long x12 asm("a2") = a2;
+    register long x17 asm("a7") = nr;
+    asm volatile("ecall" : "+r"(x10) : "r"(x11), "r"(x12), "r"(x17) : "memory");
+    return x10;
+}
+
+void _start(void) {
+    static const char msg[] = "hello from clang on canq\n";
+    syscall3(64, 1, (long)msg, sizeof(msg) - 1);
+    syscall3(93, 0, 0, 0);
+    for (;;) {
+    }
+}
 EOF
 
 python3 scripts/mkinitramfs.py "$root" "$work/initramfs.cpio"

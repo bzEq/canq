@@ -48,6 +48,8 @@ const MODE_MUSL_DYN: usize = 15;
 const MODE_MUSL_SHARED: usize = 16;
 const MODE_CLANG: usize = 17;
 const MODE_CLANG_COMPILE: usize = 18;
+const MODE_CLANG_LINK: usize = 19;
+const MODE_CLANG_RUN: usize = 20;
 
 const WNOHANG: usize = 1;
 
@@ -933,14 +935,19 @@ fn clang_test() -> ! {
 }
 
 fn clang_compile_test() -> ! {
-    write(b"[user] clang compile test: -c /hello.c -o /tmp/hello.o\n");
+    write(b"[user] clang compile test: -c /hello_world.c -o /tmp/hello.o\n");
     let path = b"/bin/clang\0";
     let argv = [
         b"clang\0".as_ptr(),
         b"-c\0".as_ptr(),
-        b"/hello.c\0".as_ptr(),
+        b"/hello_world.c\0".as_ptr(),
         b"-o\0".as_ptr(),
         b"/tmp/hello.o\0".as_ptr(),
+        b"-fPIE\0".as_ptr(),
+        b"-ffreestanding\0".as_ptr(),
+        b"-fno-stack-protector\0".as_ptr(),
+        b"-fno-builtin\0".as_ptr(),
+        b"-mno-relax\0".as_ptr(),
         b"-fintegrated-as\0".as_ptr(),
         b"-fintegrated-cc1\0".as_ptr(),
         b"-resource-dir\0".as_ptr(),
@@ -957,6 +964,45 @@ fn clang_compile_test() -> ! {
         exit(158);
     }
     exit(159);
+}
+
+fn clang_link_test() -> ! {
+    write(b"[user] clang link test: ld.lld -pie /tmp/hello.o -o /tmp/hello\n");
+    let path = b"/bin/ld.lld\0";
+    let argv = [
+        b"ld.lld\0".as_ptr(),
+        b"-pie\0".as_ptr(),
+        b"-e\0".as_ptr(),
+        b"_start\0".as_ptr(),
+        b"--no-relax\0".as_ptr(),
+        b"--threads=1\0".as_ptr(),
+        b"-o\0".as_ptr(),
+        b"/tmp/hello\0".as_ptr(),
+        b"/tmp/hello.o\0".as_ptr(),
+        core::ptr::null(),
+    ];
+    let envp = [
+        b"LD_LIBRARY_PATH=/lib\0".as_ptr(),
+        b"PATH=/bin\0".as_ptr(),
+        core::ptr::null(),
+    ];
+    let result = execve_args(path, &argv, &envp);
+    if result < 0 {
+        exit(160);
+    }
+    exit(161);
+}
+
+fn clang_run_test() -> ! {
+    write(b"[user] clang run test: exec /tmp/hello\n");
+    let path = b"/tmp/hello\0";
+    let argv = [b"hello\0".as_ptr(), core::ptr::null()];
+    let envp = [core::ptr::null()];
+    let result = execve_args(path, &argv, &envp);
+    if result < 0 {
+        exit(162);
+    }
+    exit(163);
 }
 
 fn fpu_test() -> ! {
@@ -1116,6 +1162,8 @@ pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
         MODE_MUSL_SHARED => musl_shared_test(),
         MODE_CLANG => clang_test(),
         MODE_CLANG_COMPILE => clang_compile_test(),
+        MODE_CLANG_LINK => clang_link_test(),
+        MODE_CLANG_RUN => clang_run_test(),
         _ => exit(10),
     }
 }

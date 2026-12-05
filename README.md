@@ -19,10 +19,10 @@ A minimal, runnable SMP RISC-V 64 kernel:
   invariants, allocation/IPI fault injection, and a fixed-seed syscall fuzzer;
 - **A real Clang 23.1.6** running as a dynamically linked riscv64 musl
   process: the kernel loads `ET_DYN` binaries and `PT_INTERP`, maps shared
-  libraries with file-backed `mmap`, and Clang compiles a C file to an ELF
-  object in a writable tmpfs.
+  libraries with file-backed `mmap`, and Clang compiles and links a
+  freestanding C hello world, which the kernel then execs from tmpfs.
 
-The v0.7.0 release scope: kernel threads plus user-mode
+The v0.7.1 release scope: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
 `ecall` ABI (including `clone`, `fork`/`wait`, `execve`, `sleep`, runtime
 `mmap`/`munmap`/`mprotect`, and VA reuse), a sorted per-mm VMA table, recycled
@@ -75,11 +75,11 @@ canq: priority inheritance enabled
 canq: boot hart 0, 4 harts configured
 canq: hart 1 start -> 0
 ...
-[frame] self-test ok: free=256591 allocated=5553 reserved=5553
+[frame] self-test ok: free=256590 allocated=5554 reserved=5554
 [paging] self-test ok: Sv39 enabled, W^X + map/unmap verified
 ...
 [test] counter=3400 expected=3400 turnstile_blocks=2400
-[test] frames: free=256056 allocated=6088 reserved=5553
+[test] frames: free=256055 allocated=6089 reserved=5554
 [paging] TLB shootdown ok: 3 acks
 [paging] concurrent shootdowns ok: 32 requests in 8 rounds, max 4 in flight
 [paging] IPI faults: lost IPI retried, duplicate ignored
@@ -96,7 +96,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 33728 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 35016 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -164,7 +164,7 @@ musl printf: 42
 [user] musl-shared test: exec a PIE with libfoo.so
 shared lib value: 42
 [user] musl-shared: libfoo.so mapped and called
-[user] all user-mode tests passed; frames free=256055 allocated=6089 reserved=5553
+[user] all user-mode tests passed; frames free=256054 allocated=6090 reserved=5554
 ALL TESTS PASSED
 ```
 
@@ -263,7 +263,7 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.7.0 gates on `make verify`,
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.7.1 gates on `make verify`,
 which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
 
 ## Physical memory
@@ -373,7 +373,8 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   located through the DTB); `/bin/canq-user` is used by exec, `/bin/hello*`
   are the musl smoke tests, and the file syscalls read `/hello.txt`.
   `src/tmpfs.rs` adds a small writable filesystem for `/tmp`; compiler output
-  is written there and produced with `write`/`lseek`/`renameat2`.
+  is written there with `write`/`lseek`/`ftruncate`/`renameat2`, and the
+  linked program is exec'd directly from tmpfs.
   `user/musl/build.sh` and `build-dyn.sh` document how to rebuild the
   fixtures; normal builds use the committed binaries so no C toolchain is
   required.
@@ -393,14 +394,14 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   syscall numbers used by static musl: `openat`, `close`, `lseek`, `read`,
   `write`, `writev`, `exit`/`exit_group`, `getpid`, `brk`, `mmap`, `munmap`,
   `mprotect`, `execve`, `wait4`, `set_tid_address` and `set_robust_list`,
-  plus the loader/runtime calls `pread64`, `fstat`, `newfstatat`,
+  plus the loader/runtime calls `pread64`, `fstat`, `ftruncate`, `newfstatat`,
   `faccessat`, `readlinkat`, `getcwd`, `fcntl`, `ioctl`, `renameat2`,
   `unlinkat`, `clock_gettime`, `gettimeofday`, `nanosleep`, `getrandom`,
   `uname`, `sysinfo`, `getrusage`, `getuid`/`geteuid`/`getgid`/`getegid`,
   `gettid`, `prlimit64`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`,
-  `sched_getaffinity`, `madvise` and `prctl`.  `execve` copies
-  user `argv`/`envp` into the new stack and resolves a read-only image
-  backend.  The initial stack also carries the standard auxiliary vector
+  `sched_getaffinity`, `riscv_hwprobe`, `riscv_flush_icache`, `madvise` and
+  `prctl`.  `execve` copies user `argv`/`envp` into the new stack and
+  resolves an initramfs or tmpfs image.  The initial stack also carries the standard auxiliary vector
   (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_ENTRY`, `AT_RANDOM`,
   `AT_EXECFN`, ...), which musl uses to locate `PT_TLS` and initialize the
   thread pointer.  `write` validates every page with the process page table
@@ -815,12 +816,18 @@ Alpine clang version 23.1.6
 Target: riscv64-alpine-linux-musl
 Thread model: posix
 [user] clang: --version exited cleanly
-[user] clang compile test: -c /hello.c -o /tmp/hello.o
-[user] clang: -c wrote a 1352-byte ELF object
+[user] clang compile test: -c /hello_world.c -o /tmp/hello.o
+[user] clang: -c wrote a 1504-byte ELF object
+[user] clang link test: ld.lld -pie /tmp/hello.o -o /tmp/hello
+[user] clang: ld.lld wrote a 2464-byte executable
+[user] clang run test: exec /tmp/hello
+hello from clang on canq
+[user] clang: hello_world ran from tmpfs
 ```
 
-`scripts/clang-smoke.sh` extracts the pinned Alpine packages fetched by
-`scripts/fetch-clang.sh`, builds a ~236 MiB external newc archive with
+`scripts/clang-smoke.sh` extracts the pinned Alpine packages (including
+`ld.lld`) fetched by `scripts/fetch-clang.sh`, builds a ~236 MiB external
+newc archive with
 `scripts/mkinitramfs.py`, and boots QEMU with `-initrd` (the kernel reads the
 range from the DTB and reserves it).  The normal `make verify` gate uses the
 small embedded initramfs and skips the optional Clang phase, so it needs no
@@ -894,7 +901,7 @@ specs/
   no persistent writable filesystem, and no signal delivery; the image,
   stack, heap, tmpfs and anonymous mappings are fully resident.  The tmpfs
   pool is 1 MiB total (four 256 KiB files), which is enough for the Clang
-  smoke-test object but not for general linking.
+  smoke-test object and executable but not for general linking.
   Empty page-table subtrees are reclaimed immediately when local, or on the
   last remote switch-out.  A fixed 64-entry VMA table bounds the number of
   distinct regions per process; a full table returns ENOMEM and `mmap`

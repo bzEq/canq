@@ -39,10 +39,12 @@ const MODE_MUSL_DYN: usize = 15;
 const MODE_MUSL_SHARED: usize = 16;
 const MODE_CLANG: usize = 17;
 const MODE_CLANG_COMPILE: usize = 18;
+const MODE_CLANG_LINK: usize = 19;
+const MODE_CLANG_RUN: usize = 20;
 
-const MODE_ARGS: [&[u8]; 20] = [
+const MODE_ARGS: [&[u8]; 21] = [
     b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12", b"13", b"14",
-    b"15", b"16", b"17", b"18", b"19",
+    b"15", b"16", b"17", b"18", b"19", b"20",
 ];
 const MAX_USER_ARGS: usize = 16;
 
@@ -79,6 +81,9 @@ const LINUX_WRITE: usize = 64;
 const LINUX_PREAD64: usize = 67;
 const LINUX_NEWFSTATAT: usize = 79;
 const LINUX_FSTAT: usize = 80;
+const LINUX_FTRUNCATE: usize = 46;
+const LINUX_RISCV_HWPROBE: usize = 258;
+const LINUX_RISCV_FLUSH_ICACHE: usize = 259;
 const LINUX_GETCWD: usize = 17;
 const LINUX_FCNTL: usize = 25;
 const LINUX_UNLINKAT: usize = 35;
@@ -831,9 +836,12 @@ fn sys_execve(
         Ok(len) => len,
         Err(error) => return error,
     };
-    let data = match crate::fs::lookup(&path[..len]) {
-        Some(data) => data,
-        None => return ENOENT,
+    let image = match crate::fs::lookup(&path[..len]) {
+        Some(data) => load_image(data),
+        None => match crate::tmpfs::with_file(&path[..len], load_image) {
+            Ok(result) => result,
+            Err(error) => return error,
+        },
     };
 
     let mut arg_bufs = [[0u8; 64]; MAX_USER_ARGS];
@@ -861,7 +869,7 @@ fn sys_execve(
         i += 1;
     }
 
-    let new_as = match load_image(data) {
+    let new_as = match image {
         Ok(as_) => as_,
         Err(_) => return ENOMEM,
     };
@@ -994,6 +1002,9 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_PREAD64
             | LINUX_NEWFSTATAT
             | LINUX_FSTAT
+            | LINUX_FTRUNCATE
+            | LINUX_RISCV_HWPROBE
+            | LINUX_RISCV_FLUSH_ICACHE
             | LINUX_GETCWD
             | LINUX_FCNTL
             | LINUX_UNLINKAT
@@ -1054,6 +1065,8 @@ fn linux_ecall(
         LINUX_WRITEV => sys_writev(a0, a1, a2),
         LINUX_PREAD64 => sys_pread64(a0, a1, a2, a3),
         LINUX_FSTAT => sys_fstat(a0, a1),
+        LINUX_FTRUNCATE => sys_ftruncate(a0, a1),
+        LINUX_RISCV_HWPROBE | LINUX_RISCV_FLUSH_ICACHE => 0,
         LINUX_NEWFSTATAT => sys_fstatat(a0, a1, a2, a3),
         LINUX_GETCWD => sys_getcwd(a0, a1),
         LINUX_FCNTL => sys_fcntl(a0, a1, a2),
@@ -1379,6 +1392,17 @@ fn stat_bytes(is_file: bool, size: usize, ino: u64, dev: u64) -> [u8; 128] {
     let blocks = ((size as u64) + 511) / 512;
     out[64..72].copy_from_slice(&blocks.to_ne_bytes());
     out
+}
+
+fn sys_ftruncate(fd: usize, len: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    match unsafe { (*as_).truncate_fd(fd, len) } {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
 }
 
 fn sys_fstat(fd: usize, ptr: usize) -> isize {
@@ -2802,6 +2826,46 @@ pub fn run_tests() {
         crate::tmpfs::read(index, 0, &mut magic).expect("read clang object");
         assert_eq!(&magic, b"\x7fELF", "clang object has no ELF magic");
         crate::println!("[user] clang: -c wrote a {len}-byte ELF object");
+
+        // ---- link the object with ld.lld from the same initramfs ----
+        let reaped_before = mm::reaped_count();
+        let as_link = load_image(USER_ELF).expect("user: load clang link launcher");
+        spawn_user_on(2, "user-clang-link", as_link, MODE_CLANG_LINK, PRIO_MED);
+        wait_for_user(reaped_before + 2);
+        assert_eq!(
+            USER_EXIT_CODE.load(Ordering::Acquire),
+            0,
+            "user: ld.lld exited with a failure code"
+        );
+        assert_eq!(
+            USER_FAULTS.load(Ordering::Acquire),
+            5,
+            "user: ld.lld faulted"
+        );
+        let index = crate::tmpfs::open(b"tmp/hello", 0).expect("hello binary missing");
+        let len = crate::tmpfs::len(index).expect("hello binary length");
+        assert!(len > 4, "hello binary is too short");
+        let mut magic = [0u8; 4];
+        crate::tmpfs::read(index, 0, &mut magic).expect("read hello binary");
+        assert_eq!(&magic, b"\x7fELF", "hello binary has no ELF magic");
+        crate::println!("[user] clang: ld.lld wrote a {len}-byte executable");
+
+        // ---- exec the freshly linked executable from tmpfs ----
+        let reaped_before = mm::reaped_count();
+        let as_run = load_image(USER_ELF).expect("user: load hello launcher");
+        spawn_user_on(1, "user-clang-run", as_run, MODE_CLANG_RUN, PRIO_MED);
+        wait_for_user(reaped_before + 2);
+        assert_eq!(
+            USER_EXIT_CODE.load(Ordering::Acquire),
+            0,
+            "user: hello_world exited with a failure code"
+        );
+        assert_eq!(
+            USER_FAULTS.load(Ordering::Acquire),
+            5,
+            "user: hello_world faulted"
+        );
+        crate::println!("[user] clang: hello_world ran from tmpfs");
     }
 
     let after = frames::stats();

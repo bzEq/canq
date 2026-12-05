@@ -19,6 +19,9 @@ packages=(
     zstd-libs-1.6.0-r1.apk
     libxml2-2.13.9-r5.apk
     xz-libs-5.8.4-r0.apk
+    lld23-23.1.6-r0.apk
+    lld23-libs-23.1.6-r0.apk
+    scudo-malloc-23.1.6-r0.apk
 )
 
 for package in "${packages[@]}"; do
