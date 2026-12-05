@@ -2074,7 +2074,7 @@ fn sys_epoll_pwait(
     timeout_arg: usize,
     timespec_timeout: bool,
 ) -> isize {
-    if maxevents == 0 || maxevents > 256 {
+    if maxevents == 0 || maxevents > 1024 {
         return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
@@ -2100,7 +2100,7 @@ fn sys_epoll_pwait(
         (timeout_arg as u64).saturating_mul(1_000_000)
     };
     let start = crate::trap::rdtime().saturating_mul(100);
-    let mut out = [0u8; 16 * 256];
+    let mut out = [0u8; 16 * 1024];
     loop {
         match crate::epoll::scan(as_, index, &mut out, maxevents) {
             Ok(0) => {}
@@ -3512,10 +3512,27 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
     const TIOCGPGRP: usize = 0x540f;
     const TIOCSPGRP: usize = 0x5410;
     const TIOCGWINSZ: usize = 0x5413;
+    const FIONBIO: usize = 0x5421;
 
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EFAULT;
+    }
+    // FIONBIO is a generic file/socket ioctl, not a terminal one.  GLib and
+    // glycin use it to make their private D-Bus socket non-blocking.
+    if request == FIONBIO {
+        if arg == 0 {
+            return EFAULT;
+        }
+        let mut raw = [0u8; 4];
+        if let Err(error) = copy_from_user(arg, &mut raw) {
+            return error;
+        }
+        let nonblock = u32::from_ne_bytes(raw) != 0;
+        return match unsafe { (*as_).set_nonblock(fd, nonblock) } {
+            Ok(()) => 0,
+            Err(error) => error,
+        };
     }
     if let Some(device) = unsafe { (*as_).dev_fd(fd) } {
         return match device {
@@ -3656,10 +3673,15 @@ fn sys_linux_clone(
     const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
     if flags & CLONE_THREAD == 0 {
-        // BusyBox uses vfork (CLONE_VM|CLONE_VFORK|SIGCHLD) even though it
-        // only needs a child that immediately execs.  A private copy gives it
-        // the same file descriptors and memory snapshot.
-        return sys_fork(frame);
+        // BusyBox and musl's posix_spawn use vfork
+        // (CLONE_VM|CLONE_VFORK|SIGCHLD) even though they only need a child
+        // that immediately execs.  A private copy gives them the same file
+        // descriptors and memory snapshot, and it also works when the parent
+        // has other threads.  Plain fork stays restricted to single-threaded
+        // processes.
+        const CLONE_VFORK: usize = 0x0000_4000;
+        let vfork = flags & CLONE_VM != 0 && flags & CLONE_VFORK != 0;
+        return sys_fork(frame, vfork);
     }
     if flags & CLONE_VM == 0 {
         return EINVAL;
@@ -4392,6 +4414,7 @@ fn sys_futex(
 ) -> isize {
     const FUTEX_WAIT: usize = 0;
     const FUTEX_WAKE: usize = 1;
+    const FUTEX_WAIT_BITSET: usize = 9;
     const FUTEX_LOCK_PI: usize = 6;
     const FUTEX_UNLOCK_PI: usize = 7;
     const FUTEX_TRYLOCK_PI: usize = 8;
@@ -4423,6 +4446,27 @@ fn sys_futex(
                         .saturating_mul(1_000_000_000)
                         .saturating_add(nsec as u64),
                 )
+            };
+            crate::futex::wait(uaddr, val as u32, timeout_ns)
+        }
+        FUTEX_WAIT_BITSET => {
+            let timeout_ns = if timeout == 0 {
+                None
+            } else {
+                let mut raw = [0u8; 16];
+                if let Err(error) = copy_from_user(timeout, &mut raw) {
+                    return error;
+                }
+                let sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                let nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+                if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+                    return EINVAL;
+                }
+                let deadline_ns = (sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec as u64);
+                let now_ns = (crate::trap::rdtime() as u64).saturating_mul(100);
+                Some(deadline_ns.saturating_sub(now_ns))
             };
             crate::futex::wait(uaddr, val as u32, timeout_ns)
         }
@@ -4603,18 +4647,20 @@ fn sys_clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
     unsafe { (*child).id as isize }
 }
 
-/// Fork the current single-threaded process.  The child gets a deep copy of
+/// Fork the current process.  `allow_shared` permits the vfork path used by
+/// `posix_spawn` to copy an address space that other threads still share; a
+/// plain fork requires a single-threaded process and otherwise returns
+/// `EAGAIN`.  The child gets a deep copy of
 /// the address space and resumes after the `ecall` with `a0 = 0`.
-fn sys_fork(frame: &mut TrapFrame) -> isize {
+fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
     let parent = current_task();
     let as_ = unsafe { (*parent).mm };
     if as_.is_null() {
         return EFAULT;
     }
-    if unsafe { (*as_).refs() } != 1 {
-        return EAGAIN; // fork is not supported for multi-threaded processes
+    if unsafe { (*as_).refs() } != 1 && !allow_shared {
+        return EAGAIN;
     }
-
     if unsafe { (*parent).children.find_free() }.is_none() {
         return EAGAIN;
     }
@@ -4835,7 +4881,7 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
         SYS_MPROTECT => sys_mprotect(a0, a1, a2),
         SYS_CLONE => sys_clone(a0, a1, a2, a3),
         SYS_SLEEP => sys_sleep(a0),
-        SYS_FORK => sys_fork(frame),
+        SYS_FORK => sys_fork(frame, false),
         SYS_WAIT => sys_wait(a0 as isize),
         SYS_WAITPID => sys_waitpid(a0 as isize, a1, a2),
         SYS_READ => sys_read(a0, a1, a2),

@@ -1,8 +1,64 @@
 # Desktop roadmap: from ramfb to XFCE
 
-**Status:** 0.15.0 runs a visible Xorg server on the ramfb framebuffer with
-evdev keyboard/tablet input, an interactive xterm and xeyes.  D-Bus, GTK and
-XFCE are next.
+**Status:** 0.16.0 runs a visible GTK3 window on Xorg, with a session D-Bus
+and GLib.  XFCE is next.
+
+## 0.16.0: D-Bus, GLib and GTK3
+
+The GTK initramfs merges Alpine's `gtk+3.0`, `glib`, `dbus`, `fontconfig`,
+`pango`, `cairo`, `gdk-pixbuf`, `adwaita-icon-theme` and their dependencies
+(about 110 MiB).  Xorg, XKB data, DejaVu fonts, the Adwaita icon theme and a
+tiny `gtk-window` helper live in the same image.
+
+Kernel support added for this milestone:
+
+- `ioctl(FIONBIO)` is accepted on any descriptor; GLib uses it to make its
+  private D-Bus socket non-blocking.
+- `futex(FUTEX_WAIT_BITSET)` with absolute timeouts is implemented; GLib's
+  main context uses it for timed waits.
+- `epoll_pwait` accepts GLib's 1024-event array (the previous limit was 256).
+- `vfork`/`posix_spawn` can start a child from a multithreaded process by
+  copying the shared address space; plain `fork` still requires a
+  single-threaded process.
+- `/proc/<pid>/fd/N` reports the original path for initramfs files instead of
+  always reporting `/anon`.
+
+Automated smoke test:
+
+```sh
+scripts/fetch-gtk.sh                  # pin the Alpine package cache
+make gtk-smoke                        # build initramfs + QMP screenshot test
+```
+
+`scripts/gtk-smoke.py` reuses (or builds) the GTK initramfs, injects an
+`/etc/rcS`, boots with `CANQ_INIT=1`, starts Xorg, a session `dbus-daemon`,
+`dbus-send ... org.freedesktop.DBus.ListNames` and the `gtk-window` helper,
+then checks the serial markers and a QMP screenshot: a 640x480 light window
+titled `Canq GTK3` on a red root.
+
+Visible session:
+
+```sh
+CANQ_GTK_INITRAMFS=/tmp/opencode/canq-gtk/initramfs.cpio \
+    CANQ_DISPLAY=vnc CANQ_RAMFB=1 CANQ_SHELL=1 ./run.sh
+# in the guest:
+mkdir -p /tmp/.X11-unix
+/usr/libexec/Xorg :0 -ac -nolisten tcp -keeptty -nolock -noreset &
+export DISPLAY=:0
+/bin/gtk-window
+vncviewer 127.0.0.1:5901
+```
+
+Known limitation: gdk-pixbuf 2.44 delegates image decoding to glycin's
+out-of-process loaders.  The loaders start, but their private D-Bus handshake
+still stalls on Canq's socket/fd layer, so applications that load icons or
+images (including `gtk3-demo`) are not usable yet.  The minimal `gtk-window`
+helper avoids image loading and proves the X11, GLib, GTK and session D-Bus
+stack.  Image/icon loading is the main 0.17 prerequisite for XFCE.
+
+The host needs `clang` with `ld.lld`, `cpio`, `tar`, `readelf`, and the
+GLib/GTK cache tools (`glib-compile-schemas`, `update-mime-database`,
+`gtk-update-icon-cache`).
 
 ## 0.15.0: Xorg on fbdev + evdev
 
@@ -107,7 +163,7 @@ destruction deliberately do not return them to the frame allocator.
 | Version | Goal | Gate |
 |---------|------|------|
 | 0.15.0 | Xorg fbdev + evdev, xkb, fonts, pty, xterm/xeyes/xev | `make xorg-smoke` passes |
-| 0.16.0 | D-Bus, GLib, GTK3, fontconfig, a GTK demo | GTK window visible |
+| 0.16.0 | D-Bus, GLib, GTK3, fontconfig, a GTK demo | `make gtk-smoke` passes |
 | 0.17.0 | XFCE session, xfwm4, panel, xfdesktop, xfconf, Thunar | visible, interactive XFCE desktop and automated screenshot |
 
 The final desktop still uses software rendering only (no DRM/KMS, GPU

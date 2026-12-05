@@ -116,6 +116,8 @@ enum FdKind {
         offset: usize,
         ino: u64,
         mode: u32,
+        path: [u8; 64],
+        path_len: usize,
     },
     Mem {
         store: crate::vfs::MemStore,
@@ -930,10 +932,11 @@ impl AddressSpace {
         unsafe { (*dst).vma_len.set(len) };
     }
 
-    /// Deep-copy this address space for `fork`.  Only valid for a
-    /// single-threaded process (`refs == 1`); the caller is the sole user.
-    /// Takes `mmap_lock` internally and returns a new, inactive address space
-    /// with its own ASID.
+    /// Deep-copy this address space for `fork`/`vfork`.  Plain `fork` only
+    /// calls it for a single-threaded process; `vfork` may call it while
+    /// other threads share the mm, and the child immediately execs.  Takes
+    /// `mmap_lock` internally and returns a new, inactive address space with
+    /// its own ASID.
     pub fn fork_copy(&self) -> Option<*mut AddressSpace> {
         self.fork_copy_impl(None)
     }
@@ -950,9 +953,6 @@ impl AddressSpace {
             "fork_copy requires IRQs enabled"
         );
         let _range = self.mmap_lock.lock();
-        if self.refs() != 1 {
-            return None;
-        }
 
         let dst = AddressSpace::new()?;
         let mut mem = ForkMem::new(budget);
@@ -1133,6 +1133,8 @@ impl AddressSpace {
                 offset: 0,
                 ino,
                 mode,
+                path: opened.path,
+                path_len: opened.path_len,
             },
             crate::vfs::Node::MemFile { store, index } => FdKind::Mem {
                 store,
@@ -1621,7 +1623,12 @@ impl AddressSpace {
                 buf[..12].copy_from_slice(b"/dev/console");
                 12
             }
-            FdKind::File { .. } | FdKind::Mem { .. } => {
+            FdKind::File { path, path_len, .. } => {
+                let n = core::cmp::min(*path_len, buf.len());
+                buf[..n].copy_from_slice(&path[..n]);
+                n
+            }
+            FdKind::Mem { .. } => {
                 buf[..5].copy_from_slice(b"/anon");
                 5
             }

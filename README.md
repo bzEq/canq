@@ -84,7 +84,8 @@ virtio input and an automated screenshot/key-injection smoke test.  The
 v0.14.0 release adds the POSIX IPC/event layer, larger tmpfs mounts and
 priority-inheriting PI futexes.  The v0.15.0 release adds a working Xorg
 fbdev/evdev stack, XKB, fonts, pseudo-terminals and a visible xterm/xeyes
-smoke test.
+smoke test.  The v0.16.0 release adds a session D-Bus, GLib, GTK3 and a
+visible GTK window smoke test.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -99,6 +100,7 @@ CANQ_INITRD=/path/to/initramfs.cpio CANQ_DISK=/tmp/canq.img CANQ_INIT=1 ./run.sh
 CANQ_GFX=1 ./run.sh                    # VNC desktop on 127.0.0.1:1
 python3 scripts/display-smoke.py       # headless screenshot + key test
 make xorg-smoke                        # Xorg + xterm + xeyes (external initramfs)
+make gtk-smoke                         # Xorg + D-Bus + GTK3 window (external initramfs)
 make loom     # Loom permutations for refcount, shootdown, timer and turnstile
 CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh   # interactive BusyBox /bin/sh
 ```
@@ -315,8 +317,9 @@ Fifteen consecutive 0.5.0 QEMU runs passed; 0.15.0 gates on `make verify`
 (which runs `./check.sh`, the ramfb/input smoke, Kani, Loom and ten further
 QEMU boots), on the external-initramfs smoke tests for tty signals, job
 control, VFS behaviour, musl pthreads, `/persist`, and two `/sbin/init`
-boots sharing one disk, and on `make xorg-smoke` for the visible Xorg,
-xterm and keyboard path.
+boots sharing one disk, on `make xorg-smoke` for the visible Xorg,
+xterm and keyboard path, and on `make gtk-smoke` for the session D-Bus and
+GTK3 window path.
 
 ## Physical memory
 
@@ -1099,7 +1102,8 @@ specs/
   `make verify` archive does not include it.  Linux `CLONE_THREAD` shares
   the address space and runs musl pthreads; BusyBox `vfork`
   (`CLONE_VM|CLONE_VFORK` without `CLONE_THREAD`) still uses a private
-  address-space copy, and `fork`/`execve` reject multithreaded processes.
+  address-space copy.  A multithreaded process can fork again by copying the
+  shared address space, which is enough for `posix_spawn` in GTK.
   `/dev`, `/proc`, tmpfs and `/persist` directories are implemented; mounts
   are fixed at boot, hard links are missing, and there is one global
   console/termios state.  Shell pipelines use eight fixed 4 KiB pipes.
@@ -1111,11 +1115,14 @@ specs/
   but it is not a special PID 1 and does not reparent or reap orphans (the
   kernel reaper still owns them).  `/etc` is read-only initramfs content;
   only `/persist` survives a reboot.
-- The 0.15.0 display is a 1024x768 software framebuffer with QEMU ramfb and
-  a working Xorg fbdev/evdev stack; there is no DRM/KMS, GPU acceleration,
-  display hotplug, input hotplug or compositor.  Xorg, XKB data, fonts and
-  xterm live in an optional external initramfs built by
-  `scripts/xorg-initramfs.py`.  `/tmp` and `/dev/shm` provide 8 MiB each
+- The 0.16.0 display is a 1024x768 software framebuffer with QEMU ramfb,
+  a working Xorg fbdev/evdev stack, session D-Bus, GLib and a visible GTK3
+  window; there is no DRM/KMS, GPU acceleration, display hotplug, input
+  hotplug or compositor.  Xorg, XKB data, fonts, GTK and D-Bus live in
+  optional external initramfs images built by `scripts/xorg-initramfs.py` and
+  `scripts/gtk-initramfs.py`.  gdk-pixbuf's glycin image loaders still stall
+  in their private D-Bus handshake, so GTK applications that load icons or
+  images (such as `gtk3-demo`) are not usable yet.  `/tmp` and `/dev/shm` provide 8 MiB each
   (32 x 256 KiB slots), `/run` provides 1 MiB, and `/persist` keeps the
   compatible 1 MiB on-disk layout.  Epoll is level-triggered only;
   `EPOLLET`/`EPOLLONESHOT`, PI-futex requeue
