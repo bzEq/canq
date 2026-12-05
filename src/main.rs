@@ -31,6 +31,7 @@ mod futex;
 mod mm;
 mod paging;
 mod paging_core;
+mod ramfb;
 mod pipe;
 mod panic;
 mod procfs;
@@ -46,6 +47,7 @@ mod tty;
 mod user;
 mod vfs;
 mod virtio_blk;
+mod virtio_input;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
@@ -188,6 +190,18 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     paging::enable();
     paging::self_test();
 
+    if ramfb::init() {
+        crate::println!("canq: ramfb {}x{} XRGB8888", ramfb::WIDTH, ramfb::HEIGHT);
+    } else {
+        crate::println!("canq: no ramfb display");
+    }
+    let inputs = virtio_input::init();
+    if inputs != 0 {
+        crate::println!("canq: {inputs} virtio input device(s)");
+    } else {
+        crate::println!("canq: no virtio input device");
+    }
+
     if virtio_blk::init() {
         crate::println!(
             "canq: virtio-blk {} MiB",
@@ -234,6 +248,11 @@ fn spawn_tests() {
     // The reaper owns children whose parent exited before reaping them.
     spawn_on(0, "reaper", sched::reaper_main, 0, PRIO_IDLE + 1);
 
+    if crate::fs::gfx_requested() {
+        spawn_on(0, "gfx-boot", gfx_boot, 0, PRIO_CHECKER);
+        return;
+    }
+
     if crate::fs::init_requested() {
         spawn_on(0, "init-boot", init_boot, 0, PRIO_CHECKER);
         return;
@@ -259,6 +278,18 @@ fn spawn_tests() {
     }
 
     spawn_on(0, "test-main", test_main, 0, PRIO_CHECKER);
+}
+
+extern "C" fn gfx_boot(_arg: usize) {
+    ramfb::fill(0x0010_1820);
+    let status = user::run_gfx();
+    if status == 0 {
+        crate::println!("ALL TESTS PASSED");
+        exit_qemu(0);
+    } else {
+        crate::println!("GFX FAILED: status={status}");
+        exit_qemu(status as u32);
+    }
 }
 
 extern "C" fn init_boot(_arg: usize) {

@@ -22,6 +22,9 @@ fi
 if [ -n "${CANQ_INIT:-}" ]; then
     appendix+=("canq.init")
 fi
+if [ -n "${CANQ_GFX:-}" ]; then
+    appendix+=("canq.gfx")
+fi
 append=()
 if [ ${#appendix[@]} -ne 0 ]; then
     append=(-append "${appendix[*]}")
@@ -35,9 +38,24 @@ if [ -n "${CANQ_DISK:-}" ]; then
     disk=(-drive "file=$CANQ_DISK,if=none,id=canqdisk,format=raw" \
           -device "virtio-blk-device,drive=canqdisk")
 fi
+display=(-nographic)
+gfx=()
+qmp=()
+if [ -n "${CANQ_GFX:-}" ]; then
+    mode=${CANQ_DISPLAY:-vnc}
+    case "$mode" in
+        none) display=(-display none -serial mon:stdio) ;;
+        vnc) display=(-vnc "${CANQ_VNC:-127.0.0.1:1}" -serial mon:stdio) ;;
+        *) display=(-display "$mode" -serial mon:stdio) ;;
+    esac
+    gfx=(-device ramfb -device virtio-keyboard-device -device virtio-tablet-device)
+fi
+if [ -n "${CANQ_QMP:-}" ]; then
+    qmp=(-qmp "unix:$CANQ_QMP,server=on,wait=off")
+fi
 timeout=${CANQ_TIMEOUT:-120}
 
 exec env LD_LIBRARY_PATH="$lib" timeout "$timeout" "$qemu" \
-    -machine virt -smp 4 -m 1G -nographic \
+    -machine virt -smp 4 -m 1G "${display[@]}" \
     -bios "$bios" -L "$share" \
-    -kernel "$kernel" "${initrd[@]}" "${append[@]}" "${disk[@]}"
+    -kernel "$kernel" "${initrd[@]}" "${append[@]}" "${disk[@]}" "${gfx[@]}" "${qmp[@]}"

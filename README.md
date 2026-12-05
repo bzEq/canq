@@ -38,7 +38,10 @@ A minimal, runnable SMP RISC-V 64 kernel:
   directories survive a reboot;
 - **User-space init**: `/sbin/init` reads `/etc/init.conf`, runs `sysinit`
   and `once` commands through fork/exec/wait, starts an interactive shell,
-  and exits with its status.
+  and exits with its status;
+- **Framebuffer and input**: QEMU ramfb through fw_cfg DMA, `/dev/fb0` with
+  fbdev ioctls and shared device mmap, plus virtio-mmio keyboard/tablet
+  devices exposed as `/dev/event0` and `/dev/event1` with basic evdev ioctls.
 
 The v0.8.0 release scope was: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
@@ -71,7 +74,8 @@ usable in the shell.  The v0.11.0 release adds Linux `CLONE_THREAD` semantics
 wait queue, `exit_group`, and runs a real musl pthread mutex/condvar/join
 test.  The v0.12.0 release adds a legacy virtio-mmio block driver, a
 write-through `/persist` store, and a `/sbin/init` that runs `/etc/init.conf`
-and an interactive shell.
+and an interactive shell.  The v0.13.0 release adds QEMU ramfb, `/dev/fb0`,
+virtio input and an automated screenshot/key-injection smoke test.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -83,6 +87,8 @@ wakeups.
 make verify   # check.sh + Kani + ten repeated QEMU stress runs
 # boot /sbin/init with /persist (needs the external BusyBox initramfs):
 CANQ_INITRD=/path/to/initramfs.cpio CANQ_DISK=/tmp/canq.img CANQ_INIT=1 ./run.sh
+CANQ_GFX=1 ./run.sh                    # VNC desktop on 127.0.0.1:1
+python3 scripts/display-smoke.py       # headless screenshot + key test
 make loom     # Loom permutations for refcount, shootdown, timer and turnstile
 CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh   # interactive BusyBox /bin/sh
 ```
@@ -295,10 +301,11 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.12.0 gates on `make verify`
-(which runs `./check.sh`, Kani, Loom and ten further QEMU boots) and on the
-external-initramfs smoke tests for tty signals, job control, VFS behaviour,
-musl pthreads, `/persist`, and two `/sbin/init` boots sharing one disk.
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.13.0 gates on `make verify`
+(which runs `./check.sh`, the ramfb/input smoke, Kani, Loom and ten further
+QEMU boots) and on the external-initramfs smoke tests for tty signals, job
+control, VFS behaviour, musl pthreads, `/persist`, and two `/sbin/init`
+boots sharing one disk.
 
 ## Physical memory
 
@@ -997,6 +1004,8 @@ src/
   sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
   timer.rs        intrusive timer queue and blocking sleep
   futex.rs        fixed futex wait queues and wake/requeue
+  ramfb.rs        fw_cfg ramfb configuration and framebuffer
+  virtio_input.rs legacy virtio-mmio keyboard/tablet and evdev queues
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
   sbi.rs          TIME / IPI / HSM
   alloc.rs        bump allocator (small kernel objects)
@@ -1024,7 +1033,8 @@ user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)
 scripts/          mkinitramfs.py, fetch-clang.sh, clang-smoke.sh,
-                  shell-smoke.sh, shell-smoke.py, init-smoke.py
+                  shell-smoke.sh, shell-smoke.py, init-smoke.py,
+                  display-smoke.py
 intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
 loom_models/      Loom/permutation models (host-only, not linked into kernel)
 verify/           Kani proofs for frame_alloc, asid_alloc, paging_core, refcount and child_table
@@ -1085,6 +1095,11 @@ specs/
   but it is not a special PID 1 and does not reparent or reap orphans (the
   kernel reaper still owns them).  `/etc` is read-only initramfs content;
   only `/persist` survives a reboot.
+- The 0.13.0 display is a 1024x768 software framebuffer with QEMU ramfb;
+  there is no DRM/KMS, GPU acceleration, display hotplug or input hotplug.
+  The current `/tmp` pool is still 1 MiB; the larger tmpfs and `/run`,
+  `/dev/shm` work is part of the X11 milestone.  See
+  [`docs/desktop.md`](docs/desktop.md).
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the

@@ -9,6 +9,9 @@ common=(-XX:+UseParallelGC -jar "$tla" -deadlock -cleanup -workers 4)
 echo "== QEMU kernel self-test =="
 ./run.sh
 
+echo "== QEMU ramfb/input smoke =="
+python3 scripts/display-smoke.py
+
 echo
 echo "== intrusive heap: host tests =="
 (cd intrusive_heap && cargo test --target x86_64-unknown-linux-gnu)

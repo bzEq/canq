@@ -8,6 +8,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const EACCES: isize = -13;
+const EINVAL: isize = -22;
 const ENOSPC: isize = -28;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,9 +20,11 @@ pub enum Dev {
     Tty,
     Random,
     Urandom,
+    Fb,
+    Input(usize),
 }
 
-pub const ENTRIES: [(&[u8], Dev); 7] = [
+pub const ENTRIES: [(&[u8], Dev); 10] = [
     (b"null", Dev::Null),
     (b"zero", Dev::Zero),
     (b"full", Dev::Full),
@@ -29,6 +32,9 @@ pub const ENTRIES: [(&[u8], Dev); 7] = [
     (b"tty", Dev::Tty),
     (b"random", Dev::Random),
     (b"urandom", Dev::Urandom),
+    (b"fb0", Dev::Fb),
+    (b"event0", Dev::Input(0)),
+    (b"event1", Dev::Input(1)),
 ];
 
 pub fn lookup(name: &[u8]) -> Option<Dev> {
@@ -60,6 +66,7 @@ pub fn entry(index: usize) -> Option<(&'static [u8], Dev)> {
 pub fn mode(dev: Dev) -> u32 {
     match dev {
         Dev::Console | Dev::Tty => 0o020600,
+        Dev::Fb | Dev::Input(_) => 0o060600,
         _ => 0o020666,
     }
 }
@@ -104,6 +111,27 @@ pub fn read(dev: Dev, _offset: usize, dst: &mut [u8]) -> Result<usize, isize> {
             Ok(dst.len())
         }
         Dev::Console | Dev::Tty => Err(EACCES),
+        Dev::Fb => Err(EINVAL),
+        Dev::Input(index) => {
+            if dst.len() < 24 {
+                return Err(EINVAL);
+            }
+            let mut raw = [0u8; 8];
+            match crate::virtio_input::read_raw(index, &mut raw) {
+                Some(()) => {
+                    let ticks = crate::trap::rdtime();
+                    let sec = (ticks / 10_000_000) as i64;
+                    let usec = ((ticks / 10) % 1_000_000) as i64;
+                    dst[0..8].copy_from_slice(&sec.to_ne_bytes());
+                    dst[8..16].copy_from_slice(&usec.to_ne_bytes());
+                    dst[16..18].copy_from_slice(&u16::from_le_bytes(raw[0..2].try_into().unwrap()).to_ne_bytes());
+                    dst[18..20].copy_from_slice(&u16::from_le_bytes(raw[2..4].try_into().unwrap()).to_ne_bytes());
+                    dst[20..24].copy_from_slice(&i32::from_le_bytes(raw[4..8].try_into().unwrap()).to_ne_bytes());
+                    Ok(24)
+                }
+                None => Err(-11),
+            }
+        }
     }
 }
 
@@ -112,5 +140,6 @@ pub fn write(dev: Dev, src: &[u8]) -> Result<usize, isize> {
         Dev::Null | Dev::Zero | Dev::Random | Dev::Urandom => Ok(src.len()),
         Dev::Full => Err(ENOSPC),
         Dev::Console | Dev::Tty => Err(EACCES),
+        Dev::Fb | Dev::Input(_) => Err(EINVAL),
     }
 }

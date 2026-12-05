@@ -1,4 +1,4 @@
-.PHONY: build run check tlc race clean heap-test heap-build kani loom verify stress
+.PHONY: build run check tlc race clean heap-test heap-build kani loom verify stress gfx-smoke
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -52,6 +52,9 @@ verify: check kani
 		echo "stress run $$i: passed"; \
 	done
 	@echo "verify: all checks passed"
+
+gfx-smoke:
+	python3 scripts/display-smoke.py
 
 stress:
 	@for i in $$(seq 1 10); do \

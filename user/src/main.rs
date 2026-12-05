@@ -54,6 +54,7 @@ const MODE_SHELL: usize = 21;
 const MODE_SHELL_INTERACTIVE: usize = 22;
 const MODE_LINUX_THREAD: usize = 23;
 const MODE_PERSIST: usize = 24;
+const MODE_GFX: usize = 26;
 const MODE_INIT: usize = 25;
 
 const WNOHANG: usize = 1;
@@ -183,6 +184,32 @@ fn syscall3(n: usize, a0: usize, a1: usize, a2: usize) -> isize {
     ret as isize
 }
 
+fn syscall6(
+    n: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
+    let ret: usize;
+    unsafe {
+        asm!(
+            "ecall",
+            inlateout("a0") a0 => ret,
+            in("a1") a1,
+            in("a2") a2,
+            in("a3") a3,
+            in("a4") a4,
+            in("a5") a5,
+            in("a7") n,
+            options(nostack),
+        );
+    }
+    ret as isize
+}
+
 fn syscall4(n: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
     let ret: usize;
     unsafe {
@@ -226,6 +253,10 @@ fn mmap(len: usize, prot: usize) -> isize {
     syscall3(SYS_MMAP, len, prot, 0)
 }
 
+fn mmap_shared(len: usize, prot: usize, fd: isize) -> isize {
+    syscall6(222, 0, len, prot, 1, fd as usize, 0)
+}
+
 fn munmap(addr: usize, len: usize) -> isize {
     syscall3(SYS_MUNMAP, addr, len, 0)
 }
@@ -260,6 +291,10 @@ fn openat(path: &[u8], flags: usize) -> isize {
 
 fn mkdirat(path: &[u8], mode: usize) -> isize {
     syscall3(34, (-100isize) as usize, path.as_ptr() as usize, mode)
+}
+
+fn ioctl(fd: isize, request: usize, arg: usize) -> isize {
+    syscall3(29, fd as usize, request, arg)
 }
 
 fn write_fd(fd: isize, buf: &[u8]) -> isize {
@@ -1381,7 +1416,7 @@ fn init_run_actions(config: &mut [u8], len: usize) -> isize {
             config[end] = 0;
         }
         let line_end = if end < len { end } else { len };
-        let mut line = &mut config[start..line_end];
+        let line = &mut config[start..line_end];
         let mut lead = 0usize;
         while lead < line.len()
             && (line[lead] == b' ' || line[lead] == b'\t' || line[lead] == b'\r')
@@ -1453,9 +1488,9 @@ fn init_run_actions(config: &mut [u8], len: usize) -> isize {
 }
 
 fn init_main() -> ! {
-    write(b"[init] canq init v0.12\n");
+    write(b"[init] canq init\n");
     let mut config = [0u8; 2050];
-    let mut last = 0isize;
+    let last;
     if let Some(len) = read_file(b"/etc/init.conf\0", &mut config[..2048]) {
         last = init_run_actions(&mut config, len);
     } else {
@@ -1466,7 +1501,7 @@ fn init_main() -> ! {
                 b"/etc/rcS\0".as_ptr(),
                 core::ptr::null(),
             ];
-            last = run_program(&script);
+            let _ = run_program(&script);
         }
         let shell = [
             b"/bin/sh\0".as_ptr(),
@@ -1477,6 +1512,110 @@ fn init_main() -> ! {
     }
     write(b"[init] exiting\n");
     exit(if last < 0 { 1 } else { last as usize & 0xff });
+}
+
+fn gfx_test() -> ! {
+    write(b"[user] gfx: drawing framebuffer\n");
+    let fd = openat(b"/dev/fb0\0", O_RDWR);
+    if fd < 3 {
+        exit(220);
+    }
+    let mut vinfo = [0u8; 160];
+    if ioctl(fd, 0x4600, vinfo.as_mut_ptr() as usize) != 0 {
+        exit(225);
+    }
+    if u32::from_ne_bytes(vinfo[0..4].try_into().unwrap()) != 1024
+        || u32::from_ne_bytes(vinfo[4..8].try_into().unwrap()) != 768
+        || u32::from_ne_bytes(vinfo[24..28].try_into().unwrap()) != 32
+    {
+        exit(226);
+    }
+    let mut finfo = [0u8; 80];
+    if ioctl(fd, 0x4602, finfo.as_mut_ptr() as usize) != 0 {
+        exit(227);
+    }
+    if u32::from_ne_bytes(finfo[52..56].try_into().unwrap()) != 4096 {
+        exit(228);
+    }
+    const FB_LEN: usize = 1024 * 768 * 4;
+    let fb = mmap_shared(FB_LEN, PROT_READ | PROT_WRITE, fd);
+    if fb <= 0 {
+        exit(221);
+    }
+    let base = fb as usize;
+    const COLORS: [u32; 8] = [
+        0x00ff_0000,
+        0x0000_ff00,
+        0x0000_00ff,
+        0x00ff_ff00,
+        0x00ff_00ff,
+        0x0000_ffff,
+        0x00ff_ffff,
+        0x0020_4080,
+    ];
+    let mut y = 0usize;
+    while y < 768 {
+        let color = COLORS[(y / 96) % COLORS.len()];
+        let mut x = 0usize;
+        while x < 1024 {
+            unsafe { ((base + y * 4096 + x * 4) as *mut u32).write_volatile(color) };
+            x += 1;
+        }
+        y += 1;
+    }
+    write(b"[user] gfx: framebuffer ready\n");
+    let evfd = openat(b"/dev/event0\0", 0);
+    if evfd < 3 {
+        exit(222);
+    }
+    let mut name = [0u8; 32];
+    if ioctl(evfd, 0x8020_4506, name.as_mut_ptr() as usize) != 0 {
+        exit(229);
+    }
+    if &name[..4] != b"QEMU" {
+        exit(231);
+    }
+    let mut evbits = [0u8; 8];
+    if ioctl(evfd, 0x8008_4520, evbits.as_mut_ptr() as usize) != 0
+        || evbits[0] & 0x03 != 0x03
+    {
+        exit(230);
+    }
+    let mut event = [0u8; 24];
+    let n = read_fd(evfd, &mut event);
+    if n != 24 {
+        exit(223);
+    }
+    let kind = u16::from_ne_bytes(event[16..18].try_into().unwrap());
+    let code = u16::from_ne_bytes(event[18..20].try_into().unwrap());
+    let value = i32::from_ne_bytes(event[20..24].try_into().unwrap());
+    if kind != 1 {
+        exit(224);
+    }
+    write(b"[user] gfx: key event\n");
+    let _ = code;
+
+    // The second event device is the absolute tablet.
+    let tfd = openat(b"/dev/event1\0", 0);
+    if tfd < 3 {
+        exit(232);
+    }
+    let mut abs = [0u8; 24];
+    if ioctl(tfd, 0x8018_4540, abs.as_mut_ptr() as usize) != 0 {
+        exit(233);
+    }
+    if i32::from_ne_bytes(abs[8..12].try_into().unwrap()) != 1023 {
+        exit(234);
+    }
+    let _ = close_fd(tfd);
+
+    // A shared framebuffer mapping must not free the ramfb pages when it is
+    // removed; address-space destruction would double-free them otherwise.
+    if munmap(base, FB_LEN) != 0 {
+        exit(235);
+    }
+    let _ = value;
+    exit(0);
 }
 
 fn persist_test() -> ! {
@@ -1790,6 +1929,7 @@ pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
         MODE_SHELL_INTERACTIVE => shell_interactive_test(),
         MODE_LINUX_THREAD => linux_thread_test(),
         MODE_PERSIST => persist_test(),
+        MODE_GFX => gfx_test(),
         MODE_INIT => init_main(),
         _ => exit(10),
     }

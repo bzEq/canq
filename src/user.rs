@@ -45,10 +45,11 @@ const MODE_SHELL: usize = 21;
 const MODE_SHELL_INTERACTIVE: usize = 22;
 const MODE_LINUX_THREAD: usize = 23;
 const MODE_PERSIST: usize = 24;
+const MODE_GFX: usize = 26;
 
-const MODE_ARGS: [&[u8]; 25] = [
+const MODE_ARGS: [&[u8]; 27] = [
     b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12", b"13", b"14",
-    b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22", b"23", b"24",
+    b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22", b"23", b"24", b"25", b"26",
 ];
 const MAX_USER_ARGS: usize = 16;
 
@@ -1267,6 +1268,12 @@ fn linux_ecall(
         LINUX_GETPID => unsafe { (*current_task()).tgid.load(Ordering::Acquire) as isize },
         LINUX_MMAP => {
             let fixed = a3 & MAP_FIXED != 0;
+            let fb = unsafe {
+                (*current_task())
+                    .mm
+                    .as_ref()
+                    .is_some_and(|mm| mm.is_fb_fd(a4))
+            };
             if a3 & MAP_ANONYMOUS != 0 {
                 if a4 != usize::MAX || a5 != 0 {
                     EINVAL
@@ -1275,7 +1282,13 @@ fn linux_ecall(
                 } else {
                     sys_mmap(a1, a2)
                 }
-            } else if a3 & MAP_SHARED != 0 || a3 & MAP_PRIVATE == 0 {
+            } else if a3 & MAP_SHARED != 0 {
+                if fb {
+                    sys_mmap_fb(a1, a2, a5)
+                } else {
+                    ENOSYS
+                }
+            } else if a3 & MAP_PRIVATE == 0 {
                 ENOSYS
             } else if a4 == usize::MAX || !a5.is_multiple_of(PAGE_SIZE) {
                 EINVAL
@@ -1340,6 +1353,20 @@ fn sys_mmap(len: usize, prot: usize) -> isize {
             LAST_MMAP_VA.store(va, Ordering::Release);
             va as isize
         }
+        Err(e) => mmap_errno(e),
+    }
+}
+
+fn sys_mmap_fb(len: usize, prot: usize, offset: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    crate::cpu::enable_irqs();
+    let result = unsafe { (*as_).mmap_fb(len, prot, offset) };
+    crate::cpu::disable_irqs();
+    match result {
+        Ok(va) => va as isize,
         Err(e) => mmap_errno(e),
     }
 }
@@ -1893,6 +1920,139 @@ fn termios_from_bytes(raw: &[u8; 36]) -> crate::tty::Termios {
     term
 }
 
+fn fb_ioctl(request: usize, arg: usize) -> isize {
+    const FBIOGET_VSCREENINFO: usize = 0x4600;
+    const FBIOPUT_VSCREENINFO: usize = 0x4601;
+    const FBIOGET_FSCREENINFO: usize = 0x4602;
+    const FBIOGETCMAP: usize = 0x4604;
+    const FBIOPUTCMAP: usize = 0x4605;
+    const FBIOBLANK: usize = 0x4611;
+
+    if arg == 0 {
+        return EFAULT;
+    }
+    let mut raw = [0u8; 160];
+    match request {
+        FBIOGET_VSCREENINFO => {
+            let put32 = |raw: &mut [u8; 160], off: usize, value: u32| {
+                raw[off..off + 4].copy_from_slice(&value.to_ne_bytes());
+            };
+            put32(&mut raw, 0, crate::ramfb::WIDTH as u32);
+            put32(&mut raw, 4, crate::ramfb::HEIGHT as u32);
+            put32(&mut raw, 8, crate::ramfb::WIDTH as u32);
+            put32(&mut raw, 12, crate::ramfb::HEIGHT as u32);
+            put32(&mut raw, 24, 32);
+            put32(&mut raw, 32, 16);
+            put32(&mut raw, 36, 8);
+            put32(&mut raw, 44, 8);
+            put32(&mut raw, 48, 8);
+            put32(&mut raw, 56, 0);
+            put32(&mut raw, 60, 8);
+            match copy_to_user(arg, &raw) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        FBIOPUT_VSCREENINFO => 0,
+        FBIOGET_FSCREENINFO => {
+            raw = [0u8; 160];
+            raw[..10].copy_from_slice(b"canq-ramfb");
+            raw[16..24].copy_from_slice(&(crate::ramfb::phys_base() as u64).to_ne_bytes());
+            raw[24..28].copy_from_slice(&(crate::ramfb::SIZE as u32).to_ne_bytes());
+            raw[28..32].copy_from_slice(&0u32.to_ne_bytes()); // FB_TYPE_PACKED_PIXELS
+            raw[36..40].copy_from_slice(&2u32.to_ne_bytes()); // FB_VISUAL_TRUECOLOR
+            raw[52..56].copy_from_slice(&(crate::ramfb::STRIDE as u32).to_ne_bytes());
+            match copy_to_user(arg, &raw[..80]) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        FBIOGETCMAP | FBIOPUTCMAP => 0,
+        FBIOBLANK => 0,
+        _ => ENOTTY,
+    }
+}
+
+fn input_ioctl(index: usize, request: usize, arg: usize) -> isize {
+    const EVIOCGVERSION: usize = 0x8004_4501;
+    const EVIOCGID: usize = 0x8008_4502;
+    let size = (request >> 16) & 0x3fff;
+    let nr = request & 0xff;
+    if arg == 0 && size != 0 {
+        return EFAULT;
+    }
+    match nr {
+        EVIOCGVERSION => match copy_to_user(arg, &0x0001_0001u32.to_ne_bytes()) {
+            Ok(()) => 0,
+            Err(error) => error,
+        },
+        EVIOCGID => {
+            let mut id = [0u8; 8];
+            id[0..2].copy_from_slice(&6u16.to_ne_bytes());
+            id[2..4].copy_from_slice(&0x0627u16.to_ne_bytes());
+            id[4..6].copy_from_slice(&1u16.to_ne_bytes());
+            id[6..8].copy_from_slice(&1u16.to_ne_bytes());
+            match copy_to_user(arg, &id) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        0x06 => {
+            let name = crate::virtio_input::name(index);
+            let n = core::cmp::min(size, name.len());
+            match copy_to_user(arg, &name[..n]) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        0x18 | 0x19 | 0x1a | 0x1b => {
+            let bitmap = [0u8; 256];
+            let n = core::cmp::min(size, bitmap.len());
+            match copy_to_user(arg, &bitmap[..n]) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        0x20..=0x2f => {
+            let ev = nr - 0x20;
+            let mut bitmap = [0u8; 256];
+            let n = core::cmp::min(size, bitmap.len());
+            if ev == 0 {
+                bitmap[0] = 1 << 0 | 1 << 1 | 1 << 4;
+                bitmap[2] = 1 << 1;
+                if crate::virtio_input::kind(index) == crate::virtio_input::Kind::Tablet {
+                    bitmap[0] |= 1 << 3;
+                }
+            } else if ev == 3 {
+                bitmap[0] = 1 << 0 | 1 << 1;
+            } else if ev == 1 {
+                let mut bit = 1usize;
+                while bit <= 0x120 {
+                    bitmap[bit / 8] |= 1 << (bit % 8);
+                    bit += 1;
+                }
+            }
+            match copy_to_user(arg, &bitmap[..n]) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        0x40..=0x7f => {
+            let mut info = [0u8; 24];
+            let axis = nr - 0x40;
+            let max: i32 = if axis == 0 { 1023 } else if axis == 1 { 767 } else { 0 };
+            info[8..12].copy_from_slice(&max.to_ne_bytes());
+            let n = core::cmp::min(size, info.len());
+            match copy_to_user(arg, &info[..n]) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        0x90 | 0xa0 => 0,
+        _ => ENOTTY,
+    }
+}
+
 fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
     const TCGETS: usize = 0x5401;
     const TCSETS: usize = 0x5402;
@@ -1905,6 +2065,13 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EFAULT;
+    }
+    if let Some(device) = unsafe { (*as_).dev_fd(fd) } {
+        return match device {
+            crate::devfs::Dev::Fb => fb_ioctl(request, arg),
+            crate::devfs::Dev::Input(index) => input_ioctl(index, request, arg),
+            _ => ENOTTY,
+        };
     }
     if !unsafe { (*as_).is_tty_fd(fd) } {
         return ENOTTY;
@@ -3426,6 +3593,17 @@ fn mmap_rollback_test() {
         "user: mmap rollback leaked frames"
     );
     crate::println!("[user] mmap rollback: partial mapping shot down and freed");
+}
+
+/// Start the framebuffer/input test and wait for it to exit.
+pub fn run_gfx() -> isize {
+    let as_ = load_image(USER_ELF).expect("user: load gfx image");
+    crate::println!("[user] gfx: starting framebuffer test");
+    let task = spawn_user_on(1, "user-gfx", as_, MODE_GFX, PRIO_MED);
+    while !unsafe { (*task).reaped.load(Ordering::Acquire) } {
+        sched::yield_now();
+    }
+    USER_EXIT_CODE.load(Ordering::Acquire) as isize
 }
 
 /// Start `/sbin/init` and wait for it to exit.  Returns the low 8 bits of the

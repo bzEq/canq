@@ -115,6 +115,7 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 crate::timer::handle_expired(now);
                 if this_cpu().id == 0 {
                     crate::console::poll_input();
+                    crate::virtio_input::poll();
                 }
                 this_cpu().need_resched.store(true, Ordering::Relaxed);
             }

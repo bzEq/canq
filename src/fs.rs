@@ -15,6 +15,7 @@ static INITRD_END: AtomicUsize = AtomicUsize::new(0);
 static DTB_SIZE: AtomicUsize = AtomicUsize::new(0);
 static SHELL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static INIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static GFX_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -101,6 +102,9 @@ pub fn init_from_dtb(dtb: usize) -> Option<(usize, usize)> {
                     if bytes.windows(9).any(|w| w == b"canq.init") {
                         INIT_REQUESTED.store(true, Ordering::Release);
                     }
+                    if bytes.windows(8).any(|w| w == b"canq.gfx") {
+                        GFX_REQUESTED.store(true, Ordering::Release);
+                    }
                 }
                 p = p.checked_add((len + 3) & !3)?;
             }
@@ -128,6 +132,10 @@ pub fn shell_requested() -> bool {
 
 pub fn init_requested() -> bool {
     INIT_REQUESTED.load(Ordering::Acquire)
+}
+
+pub fn gfx_requested() -> bool {
+    GFX_REQUESTED.load(Ordering::Acquire)
 }
 
 fn archive() -> &'static [u8] {

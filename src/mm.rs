@@ -1151,6 +1151,18 @@ impl AddressSpace {
         )
     }
 
+    pub fn dev_fd(&self, fd: usize) -> Option<crate::devfs::Dev> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::Dev { node, .. }) => Some(*node),
+            _ => None,
+        }
+    }
+
+    pub fn is_fb_fd(&self, fd: usize) -> bool {
+        self.dev_fd(fd) == Some(crate::devfs::Dev::Fb)
+    }
+
     pub fn is_tty_fd(&self, fd: usize) -> bool {
         let table = self.fds.lock();
         matches!(
@@ -1733,6 +1745,64 @@ impl AddressSpace {
         Ok(start)
     }
 
+    /// Map the ramfb physical pages directly into the first free gap.
+    pub fn mmap_fb(
+        &self,
+        len: usize,
+        prot: usize,
+        offset: usize,
+    ) -> Result<usize, MmapError> {
+        assert!(crate::cpu::irqs_enabled(), "mmap_fb requires IRQs enabled");
+        let _range = self.mmap_lock.lock();
+        let flags = prot_flags(prot)?;
+        if !crate::ramfb::present()
+            || len == 0
+            || !offset.is_multiple_of(PAGE_SIZE)
+            || offset.checked_add(len).map_or(true, |end| end > crate::ramfb::SIZE)
+        {
+            return Err(MmapError::Invalid);
+        }
+        let pages = len.div_ceil(PAGE_SIZE);
+        let size = pages * PAGE_SIZE;
+        if offset.checked_add(size).map_or(true, |end| end > crate::ramfb::SIZE) {
+            return Err(MmapError::Invalid);
+        }
+        let _guard = MM_LOCK.lock();
+        let start = match self.vma_find_gap_locked(pages) {
+            Some(start) => start,
+            None => return Err(MmapError::NoSpace),
+        };
+        let pt = PageTable::from_root(self.root);
+        let mut mem = KernelMem;
+        let mut mapped = 0;
+        while mapped < pages {
+            let va = start + mapped * PAGE_SIZE;
+            let pa = crate::ramfb::phys_base() + offset + mapped * PAGE_SIZE;
+            if pt.map(&mut mem, va, pa, flags).is_err() {
+                let mut i = 0;
+                while i < mapped {
+                    let _ = pt.unmap(&mut mem, start + i * PAGE_SIZE);
+                    i += 1;
+                }
+                return Err(MmapError::NoSpace);
+            }
+            mapped += 1;
+        }
+        if let Err(error) = self.vma_insert_locked(VmRegion {
+            start,
+            pages,
+            flags,
+        }) {
+            let mut i = 0;
+            while i < pages {
+                let _ = pt.unmap(&mut mem, start + i * PAGE_SIZE);
+                i += 1;
+            }
+            return Err(error);
+        }
+        Ok(start)
+    }
+
     /// Map file-backed pages into the first free gap.
     pub fn mmap_file(
         &self,
@@ -2154,11 +2224,13 @@ impl AddressSpace {
             while i < n {
                 if old_ptes[i] != 0 {
                     let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
-                    assert!(
-                        frames::free_frame(frame).is_ok(),
-                        "mmap frame double free: {:#x}",
-                        frame.address()
-                    );
+                    if !crate::ramfb::is_fb_phys(frame.address()) {
+                        assert!(
+                            frames::free_frame(frame).is_ok(),
+                            "mmap frame double free: {:#x}",
+                            frame.address()
+                        );
+                    }
                 }
                 i += 1;
             }
@@ -2347,7 +2419,9 @@ impl AddressSpace {
                 while i < n {
                     if old_ptes[i] != 0 {
                         let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
-                        let _ = frames::free_frame(frame);
+                        if !crate::ramfb::is_fb_phys(frame.address()) {
+                            let _ = frames::free_frame(frame);
+                        }
                     }
                     i += 1;
                 }
@@ -2389,7 +2463,10 @@ impl AddressSpace {
             let mut i = 0;
             while i < n {
                 if old_ptes[i] != 0 {
-                    let _ = frames::free_frame(PhysFrame::from_address(pte_pa(old_ptes[i])));
+                    let frame = PhysFrame::from_address(pte_pa(old_ptes[i]));
+                    if !crate::ramfb::is_fb_phys(frame.address()) {
+                        let _ = frames::free_frame(frame);
+                    }
                 }
                 i += 1;
             }
@@ -2616,11 +2693,13 @@ impl AddressSpace {
                     }
                     assert!(pte_is_leaf(leaf), "non-leaf in L0 table");
                     let frame = PhysFrame::from_address(pte_pa(leaf));
-                    assert!(
-                        frames::free_frame(frame).is_ok(),
-                        "user page double free: {:#x}",
-                        frame.address()
-                    );
+                    if !crate::ramfb::is_fb_phys(frame.address()) {
+                        assert!(
+                            frames::free_frame(frame).is_ok(),
+                            "user page double free: {:#x}",
+                            frame.address()
+                        );
+                    }
                 }
                 let table = PhysFrame::from_address(l0);
                 assert!(

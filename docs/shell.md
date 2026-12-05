@@ -59,6 +59,9 @@ provides `/dev`, `/proc`, tmpfs directories and symlinks, so `ps`, `mount`,
   and symlinks.  `/persist` is a disk-backed store that survives reboots and
   supports the same operations.  See [`docs/vfs.md`](vfs.md) and
   [`docs/persist.md`](persist.md).
+- **Display**: `canq.gfx` starts a ramfb/input test; `CANQ_GFX=1 ./run.sh`
+  exposes QEMU's VNC display and virtio keyboard/tablet.  See
+  [`docs/desktop.md`](desktop.md).
 - **Init**: the `canq.init` boot argument starts `/sbin/init`, which reads
   `/etc/init.conf`, runs `sysinit`/`once` commands through fork/exec/wait,
   starts an interactive shell, and exits with its status.  `/etc` comes from

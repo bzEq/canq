@@ -16,6 +16,7 @@ use crate::paging_core::{
 const UART_BASE: usize = 0x1000_0000;
 const VIRTIO_MMIO_BASE: usize = 0x1000_1000;
 const VIRTIO_MMIO_SIZE: usize = 8 * PAGE_SIZE;
+const FW_CFG_BASE: usize = 0x1010_0000;
 /// SiFive test finisher used by exit_qemu().
 const TEST_BASE: usize = 0x0010_0000;
 
@@ -297,6 +298,14 @@ pub fn init() {
         PteFlags::kernel_rw(),
     )
     .expect("paging: map virtio-mmio");
+    map_range(
+        &pt,
+        &mut mem,
+        FW_CFG_BASE,
+        FW_CFG_BASE + PAGE_SIZE,
+        PteFlags::kernel_rw(),
+    )
+    .expect("paging: map fw_cfg");
 
     let stext = addr_of!(_stext) as usize;
     let etext = addr_of!(_etext) as usize;
