@@ -4,8 +4,11 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use crate::sched::{RunQueue, Task};
 use crate::sync::IrqSpinLock;
 
-/// Keep in sync with MAX_CPUS in asm/boot.S.
+/// Keep in sync with MAX_CPUS in asm/boot.S (RP2350 runs a single core).
+#[cfg(not(rp2350))]
 pub const MAX_CPUS: usize = 4;
+#[cfg(rp2350)]
+pub const MAX_CPUS: usize = 1;
 
 /// Per-hart state. Pointed to by the `tp` register, like Linux/RISC-V
 /// uses `tp` for `current`.
@@ -52,12 +55,15 @@ impl Cpu {
 // All mutation is either per-hart or protected by the runqueue lock.
 unsafe impl Sync for Cpu {}
 
+#[cfg(not(rp2350))]
 pub static CPUS: [Cpu; MAX_CPUS] = [
     Cpu::new(0),
     Cpu::new(1),
     Cpu::new(2),
     Cpu::new(3),
 ];
+#[cfg(rp2350)]
+pub static CPUS: [Cpu; MAX_CPUS] = [Cpu::new(0)];
 
 #[inline(always)]
 pub fn this_cpu() -> &'static Cpu {
@@ -73,7 +79,9 @@ pub fn set_this_cpu(id: usize) {
     CPUS[id].online.store(true, Ordering::Release);
 }
 
-/// Disable supervisor interrupts, returning the old SIE bit (0 or 2).
+// QEMU/OpenSBI runs the kernel in supervisor mode: SIE is sstatus bit 1.
+// The RP2350 bootrom hands off in machine mode: MIE is mstatus bit 3.
+#[cfg(not(rp2350))]
 #[inline(always)]
 pub fn irq_save() -> usize {
     let old: usize;
@@ -81,6 +89,15 @@ pub fn irq_save() -> usize {
     old & 2
 }
 
+#[cfg(rp2350)]
+#[inline(always)]
+pub fn irq_save() -> usize {
+    let old: usize;
+    unsafe { asm!("csrrci {}, mstatus, 8", out(reg) old, options(nomem, nostack)) };
+    old & 8
+}
+
+#[cfg(not(rp2350))]
 #[inline(always)]
 pub fn irq_restore(flags: usize) {
     if flags & 2 != 0 {
@@ -88,6 +105,15 @@ pub fn irq_restore(flags: usize) {
     }
 }
 
+#[cfg(rp2350)]
+#[inline(always)]
+pub fn irq_restore(flags: usize) {
+    if flags & 8 != 0 {
+        unsafe { asm!("csrsi mstatus, 8", options(nomem, nostack)) };
+    }
+}
+
+#[cfg(not(rp2350))]
 #[inline(always)]
 pub fn irqs_enabled() -> bool {
     let sstatus: usize;
@@ -95,14 +121,36 @@ pub fn irqs_enabled() -> bool {
     sstatus & 2 != 0
 }
 
+#[cfg(rp2350)]
+#[inline(always)]
+pub fn irqs_enabled() -> bool {
+    let mstatus: usize;
+    unsafe { asm!("csrr {}, mstatus", out(reg) mstatus, options(nomem, nostack)) };
+    mstatus & 8 != 0
+}
+
+#[cfg(not(rp2350))]
 #[inline(always)]
 pub fn enable_irqs() {
     unsafe { asm!("csrsi sstatus, 2", options(nomem, nostack)) };
 }
 
+#[cfg(rp2350)]
+#[inline(always)]
+pub fn enable_irqs() {
+    unsafe { asm!("csrsi mstatus, 8", options(nomem, nostack)) };
+}
+
+#[cfg(not(rp2350))]
 #[inline(always)]
 pub fn disable_irqs() {
     unsafe { asm!("csrci sstatus, 2", options(nomem, nostack)) };
+}
+
+#[cfg(rp2350)]
+#[inline(always)]
+pub fn disable_irqs() {
+    unsafe { asm!("csrci mstatus, 8", options(nomem, nostack)) };
 }
 
 #[inline(always)]

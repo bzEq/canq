@@ -15,9 +15,14 @@
 
 #![no_std]
 #![no_main]
+// The RP2350 bring-up path keeps the QEMU test/demo machinery compiled but
+// uncalled, which would otherwise light up dead_code warnings.
+#![cfg_attr(rp2350, allow(dead_code))]
 
 mod alloc;
 mod asm;
+#[cfg(rp2350)]
+mod board;
 mod console;
 mod cpu;
 mod demo;
@@ -114,6 +119,18 @@ const ARCH_NAME: &str = "RISC-V64";
 #[cfg(target_arch = "riscv32")]
 const ARCH_NAME: &str = "RISC-V32";
 
+/// RP2350 (Raspberry Pi Pico 2 W) bring-up: board init, banner, blink.
+#[cfg(rp2350)]
+#[no_mangle]
+pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
+    board::init();
+    crate::println!("canq: RP2350 Hazard3 core on Raspberry Pi Pico 2 W");
+    crate::println!("canq: XIP flash @ 0x1000_0000, data/stack/heap @ SRAM 0x2000_0000");
+    crate::println!("canq: milestone 1 - UART0 banner + GP22 LED blink (no IRQs yet)");
+    board::run()
+}
+
+#[cfg(not(rp2350))]
 #[no_mangle]
 pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
     console::init();
@@ -590,16 +607,21 @@ extern "C" fn join_target(_arg: usize) {
     task_exit(); // posts this task's join semaphore
 }
 
-/// QEMU virt has the SiFive test finisher at 0x0010_0000.
+/// QEMU virt has the SiFive test finisher at 0x0010_0000. On RP2350 there
+/// is no finisher (0x0010_0000 is read-only flash), so just park.
 pub fn exit_qemu(code: u32) -> ! {
     cpu::disable_irqs();
-    let value = if code == 0 {
-        0x5555
-    } else {
-        (code << 16) | 0x3333
-    };
-    unsafe {
-        (0x10_0000 as *mut u32).write_volatile(value);
+    let _ = code;
+    #[cfg(not(rp2350))]
+    {
+        let value = if code == 0 {
+            0x5555
+        } else {
+            (code << 16) | 0x3333
+        };
+        unsafe {
+            (0x10_0000 as *mut u32).write_volatile(value);
+        }
     }
     loop {
         core::hint::spin_loop();

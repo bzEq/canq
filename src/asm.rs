@@ -5,8 +5,10 @@ use crate::sched::Task;
 // parameterises on `size_of::<usize>()` / CTX_FRAME_SIZE accordingly.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(include_str!("asm/boot.S"));
-#[cfg(target_arch = "riscv32")]
+#[cfg(all(target_arch = "riscv32", not(rp2350)))]
 core::arch::global_asm!(include_str!("asm/boot32.S"));
+#[cfg(all(target_arch = "riscv32", rp2350))]
+core::arch::global_asm!(include_str!("asm/boot_rp2350.S"));
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(include_str!("asm/trap.S"));
 #[cfg(target_arch = "riscv32")]

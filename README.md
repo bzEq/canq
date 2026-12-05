@@ -316,6 +316,58 @@ The same sources build for `riscv32imac-unknown-none-elf` and run under
   seqlocks are 32-bit; SBI `set_timer` passes the 64-bit deadline as a0/a1
   halves per the SBI calling convention.
 
+## RP2350 bring-up (Raspberry Pi Pico 2 W)
+
+The same sources also build for real hardware: a Raspberry Pi Pico 2 W
+(RP2350, Hazard3 RV32IMAC core) running bare metal in machine mode - no
+OpenSBI, no device tree, no QEMU.
+
+```sh
+./build-rp2350.sh   # build + wrap into target/rp2350/canq-rp2350.uf2
+```
+
+Flashing: hold BOOTSEL while plugging in (or re-plugging) the USB cable,
+then copy the UF2 onto the `RP2350` drive that appears; the board resets
+itself once the copy finishes. Note that canq does not implement USB, so
+after a successful flash the board will *not* show up as a USB device -
+observation is via UART0 and the blink LED below.
+
+Everything RP2350-specific is gated behind `--cfg rp2350` (set via
+RUSTFLAGS by `build-rp2350.sh`; the linker script is selected with
+`CANQ_BOARD=rp2350`), so the QEMU paths are unchanged:
+
+- **`linker_rp2350.ld`** - code and rodata execute in place from QSPI
+  flash (XIP at `0x1000_0000`); `.data` lives in flash and is copied to
+  SRAM at boot; `.bss`, a 64 KiB boot stack and a 64 KiB bump heap sit in
+  the 512 KiB SRAM at `0x2000_0000` (the top 8 KiB is ROM scratch and
+  stays unused).
+- **`src/asm/boot_rp2350.S`** - emits the 32-byte picobin *image
+  definition block* that must start flash so the RP2350 bootrom boots the
+  Hazard3 core (marker `0xffffded3`, IMAGE_TYPE = EXE/RISCV/RP2350,
+  ENTRY_POINT = `_start` + initial SP); then copies `.data`, zeroes
+  `.bss`, parks `mtvec` on a halt loop and tails into `rust_main`.
+- **`src/board.rs`** - clock tree (12 MHz crystal -> CLK_REF -> CLK_SYS
+  -> CLK_PERI, no PLL), UART0 reset release, pin muxing (GP0/GP1 ->
+  UART0, GP22 -> SIO GPIO) and the milestone-1 heartbeat loop.
+- **`src/console.rs`** - PL011-style UART0 at `0x4007_0000`, 115200 8N1
+  from the 12 MHz peripheral clock, instead of the QEMU 16550.
+- **`src/cpu.rs`** - one hart; the IRQ primitives target `mstatus.MIE`
+  (machine mode) instead of `sstatus.SIE`.
+- **`scripts/mkuf2_rp2350.py`** - ELF -> UF2 wrapper mirroring the official
+  MicroPython RP2350 files (RP2XXX_ABSOLUTE filler block, then the
+  RP2350_RISCV family image from `0x10000000`).
+
+Observing milestone 1: UART0 on GP0 (TX) prints a heartbeat line at
+115200 8N1, and GP22 (physical pin 29) toggles for an external LED with a
+series resistor to GND. Note that the Pico 2 W's *onboard* LED is not
+wired to any RP2350 pin - it hangs off the CYW43439 wireless chip - so
+blinking GP25 does nothing on this board.
+
+Current scope on hardware: no interrupts, timers or scheduler yet (the
+QEMU self-test and demo stay compiled out of the boot path). Next:
+Hazard3 machine-mode traps, the on-chip machine timer (`mtime`/`mtimecmp`
+at `0xd000_01b0`/`0xd000_01b8`) and the RP2350 TIMER block.
+
 ## TLA+ model checking
 
 `specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
@@ -389,11 +441,13 @@ tests).
 src/
   asm/boot.S      boot, BSS clearing, HSM secondary entry (RV64)
   asm/boot32.S    RV32 boot (BSS clearing, HSM secondary entry)
+  asm/boot_rp2350.S  RP2350 boot: picobin image def, .data copy, .bss clear
   asm/trap.S      full trap frame save/restore (RV64)
   asm/trap32.S    RV32 trap frame
   asm/switch.S    __switch_to and first_switch (RV64)
   asm/switch32.S  RV32 __switch_to and first_switch
   cpu.rs          per-hart state (tp register), IRQ primitives, RV32 time shadow
+  board.rs        RP2350 board bring-up: clocks, UART0 pins, LED heartbeat
   sched.rs        Task, runqueue, schedule, switch, exit, spawn/join
   sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
   sem.rs          counting semaphore (turnstile wait list, no PI)
@@ -406,13 +460,15 @@ src/
   frames.rs       RAM layout, reservations, task stacks
   paging_core.rs  Sv39/Sv32 PTE/walk/map/unmap/protect (arch independent core)
   paging.rs       kernel address space, W^X, satp, TLB flush (RV64)
-  console.rs      16550 UART
+  console.rs      16550 UART (QEMU) / PL011 UART0 (RP2350)
   demo.rs         application demo on the RTOS API (canq's "hello world")
   main.rs         boot flow and self-tests
 intrusive_heap/   intrusive binary min-heap crate (timer queue building block)
 verify/           Kani proofs for src/frame_alloc.rs and paging_core.rs
+build-rp2350.sh   RP2350 (Pico 2 W) build + ELF->UF2 wrap
 run.sh            RV64 build + QEMU self-test
 run32.sh          RV32 build + QEMU self-test
+scripts/mkuf2_rp2350.py  ELF -> UF2 for drag-and-drop flashing (RP2350)
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
   PageTable.tla   TLA+ model of the abstract Sv39 mapping
