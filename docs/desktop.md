@@ -58,6 +58,14 @@ The smoke waits for `_NET_CURRENT_DESKTOP`, checks that the panel is mapped,
 verifies that `.ICEauthority` contains a cookie, and screenshots the painted
 desktop.  A full run takes about five minutes under emulation.
 
+`make xfce-interactive` covers the input path separately: it starts the
+panel, xfwm4 and xfdesktop directly, opens an xterm titled `CanqTerminal`,
+focuses it with `_NET_ACTIVE_WINDOW`, and uses QMP `sendkey` to type
+`mkdir /tmp/xfcekey` into the shell.  The test checks that the terminal
+window is mapped and reparented (decorated), that it holds the input focus,
+and that the command actually reached the shell.  It takes about four
+minutes and avoids the variable `xfce4-session` startup time.
+
 Kernel limits and interfaces added for the desktop:
 
 - `MAX_VMAS` is 512; GTK applications map hundreds of font, icon and locale
@@ -88,10 +96,12 @@ also replaces the xfwm4 button XPMs with 1x1 placeholders, because glycin
 starts a separate loader process for every image.
 
 Known limitations: there is no system D-Bus, so upower, polkit and ConsoleKit
-proxies are unavailable.  The smoke checks a mapped panel and a painted
-desktop, but does not yet inject input or open a Thunar/terminal window.  A
-late `xfwm4` restart can fail with `EAGAIN` when `xfce4-session` forks from a
-multithreaded process; the initial session is unaffected.  libwnck's embedded
+proxies are unavailable.  The interactive test uses xterm; `xfce4-terminal`
+starts but VTE's PCRE2 JIT reports "no more memory" under emulation and the
+VTE window does not map.  Mouse clicks and Thunar window interaction are
+still untested.  A late `xfwm4` restart can fail with `EAGAIN` when
+`xfce4-session` forks from a multithreaded process; the initial session is
+unaffected.  libwnck's embedded
 16x16 default icon does not survive GIO's memory-stream path through glycin,
 so the image preloads a small `libwnck-shim.so` that retries the image as a
 file and finally returns a generated 16x16 pixbuf.  Icon-heavy applications
@@ -254,9 +264,9 @@ destruction deliberately do not return them to the frame allocator.
 | 0.16.0 | D-Bus, GLib, GTK3, fontconfig, a GTK demo | `make gtk-smoke` passes |
 | 0.17.0 | XFCE session, xfwm4, panel, xfdesktop, xfconf, Thunar | `make xfce-smoke` passes with a session-managed desktop |
 
-After 0.17 the next desktop milestone is interaction: inject pointer and
-keyboard events into an xfce4-terminal or Thunar window, add a system bus and
-the services that expect it, and reduce the glycin loader startup cost.  The
-final desktop still uses software rendering only (no DRM/KMS, GPU acceleration
-or compositor).  PI condvar requeue and edge-triggered epoll remain future
-work.
+After 0.17 the next desktop milestone is broader interaction: xterm
+keyboard input is covered, so the remaining work is Thunar and
+xfce4-terminal windows, pointer clicks, a system bus and the services that
+expect it, and lower glycin loader startup cost.  The final desktop still
+uses software rendering only (no DRM/KMS, GPU acceleration or compositor).
+PI condvar requeue and edge-triggered epoll remain future work.

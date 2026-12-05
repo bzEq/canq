@@ -103,6 +103,7 @@ python3 scripts/display-smoke.py       # headless screenshot + key test
 make xorg-smoke                        # Xorg + xterm + xeyes (external initramfs)
 make gtk-smoke                         # Xorg + D-Bus + GTK3 window/icons (external initramfs)
 make xfce-smoke                        # Xorg + D-Bus + XFCE desktop (external initramfs)
+make xfce-interactive                  # XFCE panel/WM + xterm + QMP keyboard input
 make loom     # Loom permutations for refcount, shootdown, timer and turnstile
 CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh   # interactive BusyBox /bin/sh
 ```
@@ -1127,9 +1128,10 @@ specs/
   glycin loaders decode PNG and SVG icons through a private D-Bus handshake;
   `make gtk-smoke` loads a window icon and runs `gdk-pixbuf-pixdata` over both
   formats.  `make xfce-smoke` boots a session-managed XFCE 4.20 desktop with
-  a 31-pixel panel and xfdesktop.  `/tmp` and `/dev/shm` provide 8 MiB each
-  (32 x 256 KiB slots), `/run` provides 1 MiB, and `/persist` keeps the
-  compatible 1 MiB on-disk layout.  Epoll is level-triggered only;
+  a 31-pixel panel and xfdesktop; `make xfce-interactive` focuses an xterm
+  and types a command into it through QMP.  `/tmp` provides 16 MiB (64 x 256 KiB
+  slots), `/dev/shm` 8 MiB (32 x 256 KiB slots), `/run` 1 MiB, and
+  `/persist` keeps the compatible 1 MiB on-disk layout.  Epoll is level-triggered only;
   `EPOLLET`/`EPOLLONESHOT`, PI-futex requeue
   (`FUTEX_WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`) and general pty line
   discipline semantics are not implemented.

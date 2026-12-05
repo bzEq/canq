@@ -1,8 +1,31 @@
+/* Focus a top-level window by title, including clients reparented by a WM. */
 #include <stdio.h>
 #include <string.h>
 
 typedef struct _XDisplay Display;
 typedef unsigned long Window;
+typedef unsigned long Atom;
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    int send_event;
+    Display *display;
+    Window window;
+    Atom message_type;
+    int format;
+    union {
+        char b[20];
+        short s[10];
+        long l[5];
+    } data;
+} XClientMessageEvent;
+
+typedef union {
+    int type;
+    XClientMessageEvent xclient;
+    long pad[24];
+} XEvent;
 
 extern Display *XOpenDisplay(const char *);
 extern int XDefaultScreen(Display *);
@@ -13,8 +36,37 @@ extern int XFetchName(Display *, Window, char **);
 extern int XFree(void *);
 extern int XSetInputFocus(Display *, Window, int, unsigned long);
 extern int XRaiseWindow(Display *, Window);
+extern Atom XInternAtom(Display *, const char *, int);
+extern int XSendEvent(Display *, Window, int, long, XEvent *);
 extern int XFlush(Display *);
 extern int XCloseDisplay(Display *);
+
+static Window find_named(Display *dpy, Window win, const char *want, int depth) {
+    if (depth > 8) {
+        return 0;
+    }
+    char *name = 0;
+    if (XFetchName(dpy, win, &name) && name) {
+        int match = strstr(name, want) != 0;
+        XFree(name);
+        if (match) {
+            return win;
+        }
+    }
+    Window root_ret, parent_ret, *children = 0;
+    unsigned int count = 0;
+    if (!XQueryTree(dpy, win, &root_ret, &parent_ret, &children, &count)) {
+        return 0;
+    }
+    Window found = 0;
+    for (unsigned int i = 0; i < count && !found; i++) {
+        found = find_named(dpy, children[i], want, depth + 1);
+    }
+    if (children) {
+        XFree(children);
+    }
+    return found;
+}
 
 int main(int argc, char **argv) {
     const char *want = argc > 1 ? argv[1] : "xterm";
@@ -24,34 +76,41 @@ int main(int argc, char **argv) {
         return 1;
     }
     Window root = XRootWindow(dpy, XDefaultScreen(dpy));
-    Window root_ret, parent_ret, *children = 0;
-    unsigned int count = 0;
-    if (!XQueryTree(dpy, root, &root_ret, &parent_ret, &children, &count)) {
-        puts("xfocus-no-tree");
-        return 2;
-    }
-    Window found = 0;
-    for (unsigned int i = 0; i < count; i++) {
-        char *name = 0;
-        if (XFetchName(dpy, children[i], &name) && name) {
-            if (strstr(name, want)) {
-                found = children[i];
-            }
-            XFree(name);
-        }
-        if (found)
-            break;
-    }
-    if (children)
-        XFree(children);
+    printf("xfocus-root:0x%lx\n", root);
+    Window found = find_named(dpy, root, want, 0);
     if (!found) {
         printf("xfocus-missing:%s\n", want);
+        XCloseDisplay(dpy);
         return 3;
     }
+
+    Window root_ret, parent = 0, *children = 0;
+    unsigned int count = 0;
+    if (XQueryTree(dpy, found, &root_ret, &parent, &children, &count)) {
+        if (children) {
+            XFree(children);
+        }
+        printf("xfocus-parent:0x%lx\n", parent);
+        if (parent != root) {
+            puts("xfocus-decorated");
+        }
+    }
+
+    XEvent event;
+    memset(&event, 0, sizeof(event));
+    event.xclient.type = 33; /* ClientMessage */
+    event.xclient.send_event = 1;
+    event.xclient.display = dpy;
+    event.xclient.window = found;
+    event.xclient.message_type = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", 0);
+    event.xclient.format = 32;
+    event.xclient.data.l[0] = 2; /* source indication: pager */
+    XSendEvent(dpy, root, 0, (1L << 20) | (1L << 19), &event);
+
     XSetInputFocus(dpy, found, 2 /* RevertToParent */, 0 /* CurrentTime */);
     XRaiseWindow(dpy, found);
     XFlush(dpy);
-    puts("xfocus-ok");
+    printf("xfocus-ok:0x%lx\n", found);
     XCloseDisplay(dpy);
     return 0;
 }

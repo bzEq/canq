@@ -1,4 +1,4 @@
-.PHONY: build run check tlc race clean heap-test heap-build kani loom verify stress gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke
+.PHONY: build run check tlc race clean heap-test heap-build kani loom verify stress gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -73,6 +73,10 @@ xfce-initramfs:
 
 xfce-smoke: xfce-initramfs
 	python3 scripts/xfce-smoke.py
+
+xfce-interactive: xfce-initramfs
+	CANQ_XFCE_INTERACTIVE=1 CANQ_XFCE_SHOT=/tmp/opencode/xfce-interactive.ppm \
+		python3 scripts/xfce-smoke.py
 
 stress:
 	@for i in $$(seq 1 10); do \

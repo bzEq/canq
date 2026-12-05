@@ -1,0 +1,86 @@
+#!/bin/sh
+# Start Xorg, D-Bus, the panel, xfwm4, xfdesktop and an xterm for the
+# interactive smoke test.  The session-manager path is covered separately by
+# scripts/xfce-rcS.sh.
+echo "xfce-smoke: start"
+mkdir -p /tmp/.X11-unix /run/dbus /tmp/home/.config /tmp/home/.cache /tmp/run
+chmod 700 /tmp/run
+/usr/libexec/Xorg :0 -ac -nolisten tcp -keeptty -nolock -noreset -logfile /tmp/Xorg.0.log -extension GLX -extension MIT-SHM > /tmp/xorg.out 2> /tmp/xorg.err &
+i=0
+while [ $i -lt 20 ]; do
+    if DISPLAY=:0 /usr/bin/xsetroot -solid '#204060'; then
+        echo "xfce-smoke: xorg-ok"
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+export DISPLAY=:0
+export HOME=/tmp/home
+export XDG_CONFIG_HOME=/tmp/home/.config
+export XDG_CACHE_HOME=/tmp/home/.cache
+export XDG_RUNTIME_DIR=/tmp/run
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export NO_AT_BRIDGE=1
+export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
+export GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas
+/usr/bin/dbus-daemon --session --fork --print-address=1 --print-pid=1 > /tmp/dbus.out 2>&1
+export DBUS_SESSION_BUS_ADDRESS=$(sed -n 1p /tmp/dbus.out)
+echo "xfce-smoke: dbus-address=$DBUS_SESSION_BUS_ADDRESS"
+/usr/lib/xfce4/xfconf/xfconfd > /tmp/xfconfd.out 2>&1 &
+sleep 1
+/usr/bin/xfce4-panel > /tmp/panel.out 2>&1 &
+echo "xfce-smoke: panel-pid=$!"
+sleep 2
+/usr/bin/xfwm4 --compositor=off > /tmp/xfwm4.out 2>&1 &
+echo "xfce-smoke: wm-pid=$!"
+i=0
+while [ $i -lt 40 ]; do
+    if /bin/xrootprop 2>/dev/null | grep -q "_NET_CURRENT_DESKTOP: format"; then
+        echo "xfce-smoke: wm-ready"
+        break
+    fi
+    i=$((i + 1))
+    sleep 5
+done
+sleep 5
+echo "xfce-smoke: xviewable:"
+/bin/xviewable
+/usr/bin/xfdesktop > /tmp/desktop.out 2>&1 &
+echo "xfce-smoke: desktop-pid=$!"
+sleep 5
+echo "xfce-smoke: terminal-launch"
+/usr/bin/xterm -geometry 80x24+80+80 -title CanqTerminal > /tmp/terminal.out 2>&1 &
+echo "xfce-smoke: terminal-pid=$!"
+i=0
+while [ $i -lt 60 ]; do
+    if /bin/xfocus CanqTerminal > /tmp/xfocus.out 2>&1; then
+        echo "xfce-smoke: terminal-mapped"
+        break
+    fi
+    i=$((i + 1))
+    sleep 2
+done
+echo "xfce-smoke: xfocus:"
+cat /tmp/xfocus.out
+sleep 2
+/bin/xfocus CanqTerminal > /tmp/xfocus.out 2>&1
+cat /tmp/xfocus.out
+echo "xfce-smoke: terminal-ready"
+i=0
+while [ $i -lt 60 ]; do
+    if [ -d /tmp/xfcekey ]; then
+        echo "xfce-smoke: terminal-key-ok"
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+sleep 2
+echo "xfce-smoke: xviewable-after:"
+/bin/xviewable
+echo "xfce-smoke: terminal-output:"
+cat /tmp/terminal.out
+echo "xfce-smoke: session-output:"
+cat /tmp/xfce-session.out 2>/dev/null
+echo "xfce-smoke: ready"

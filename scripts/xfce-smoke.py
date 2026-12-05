@@ -21,8 +21,13 @@ SHOT = os.path.join(WORK, "shot.ppm")
 INITRAMFS = os.path.join(WORK, "initramfs.cpio")
 XFCE_WORK = os.environ.get("CANQ_XFCE_WORK", "/tmp/opencode/canq-xfce")
 XFCE_ROOT = os.path.join(XFCE_WORK, "gtk-base", "root")
+INTERACTIVE = os.environ.get("CANQ_XFCE_INTERACTIVE") == "1"
 
-RCS = os.path.join(ROOT, "scripts", "xfce-rcS.sh")
+RCS = os.path.join(
+    ROOT,
+    "scripts",
+    "xfce-interactive-rcS.sh" if INTERACTIVE else "xfce-rcS.sh",
+)
 
 
 class Qmp:
@@ -55,6 +60,14 @@ class Qmp:
 
     def close(self):
         self.sock.close()
+
+
+def key(qmp, name, hold=50, delay=0.2):
+    qmp.command(
+        "human-monitor-command",
+        **{"command-line": f"sendkey {name} {hold}"},
+    )
+    time.sleep(delay)
 
 
 def read_ppm(path):
@@ -106,7 +119,7 @@ def main():
         CANQ_DISPLAY="none",
         CANQ_INIT="1",
         CANQ_QMP=QMP,
-        CANQ_TIMEOUT=os.environ.get("CANQ_TIMEOUT", "660"),
+        CANQ_TIMEOUT=os.environ.get("CANQ_TIMEOUT", "780"),
     )
     proc = subprocess.Popen(
         [os.path.join(ROOT, "run.sh")],
@@ -130,35 +143,78 @@ def main():
 
     threading.Thread(target=reader, daemon=True).start()
 
-    deadline = time.time() + float(os.environ.get("CANQ_XFCE_DEADLINE", "600"))
-    while time.time() < deadline and b"xfce-smoke: ready" not in out:
-        if proc.poll() is not None:
-            break
-        time.sleep(0.1)
-
-    if not os.path.exists(QMP):
-        print("xfce-smoke: QMP socket missing", file=sys.stderr)
-        return 1
-    qmp = Qmp(QMP)
-    qmp.command("qmp_capabilities")
-    qmp.command("screendump", filename=SHOT)
-    shot_copy = os.environ.get("CANQ_XFCE_SHOT", "/tmp/opencode/xfce-smoke.ppm")
-    shutil.copyfile(SHOT, shot_copy)
-    width, height, pixels = read_ppm(SHOT)
-
-    counts = collections.Counter(
-        (pixels[i], pixels[i + 1], pixels[i + 2])
-        for i in range(0, len(pixels), 3)
-    )
-    background, background_pixels = counts.most_common(1)[0]
-    non_background = width * height - background_pixels
-
-    qmp.close()
+    qmp = None
+    terminal_typed = False
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    proc.wait()
+        deadline = time.time() + float(os.environ.get("CANQ_XFCE_DEADLINE", "720"))
+        while time.time() < deadline and b"xfce-smoke: ready" not in out:
+            if (
+                not terminal_typed
+                and b"xfce-smoke: terminal-ready" in out
+                and os.path.exists(QMP)
+            ):
+                qmp = Qmp(QMP)
+                qmp.command("qmp_capabilities")
+                qmp.command(
+                    "input-send-event",
+                    events=[
+                        {"type": "abs", "data": {"axis": "x", "value": 10240}},
+                        {"type": "abs", "data": {"axis": "y", "value": 10068}},
+                    ],
+                )
+                for name in (
+                    "m",
+                    "k",
+                    "d",
+                    "i",
+                    "r",
+                    "spc",
+                    "slash",
+                    "t",
+                    "m",
+                    "p",
+                    "slash",
+                    "x",
+                    "f",
+                    "c",
+                    "e",
+                    "k",
+                    "e",
+                    "y",
+                    "ret",
+                ):
+                    key(qmp, name)
+                terminal_typed = True
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+
+        if qmp is None:
+            if not os.path.exists(QMP):
+                print("xfce-smoke: QMP socket missing", file=sys.stderr)
+                return 1
+            qmp = Qmp(QMP)
+            qmp.command("qmp_capabilities")
+        qmp.command("screendump", filename=SHOT)
+        shot_copy = os.environ.get("CANQ_XFCE_SHOT", "/tmp/opencode/xfce-smoke.ppm")
+        shutil.copyfile(SHOT, shot_copy)
+        width, height, pixels = read_ppm(SHOT)
+
+        counts = collections.Counter(
+            (pixels[i], pixels[i + 1], pixels[i + 2])
+            for i in range(0, len(pixels), 3)
+        )
+        background, background_pixels = counts.most_common(1)[0]
+        non_background = width * height - background_pixels
+    finally:
+        if qmp is not None:
+            qmp.close()
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.wait()
 
     text = out.decode(errors="replace")
     checks = {
@@ -166,10 +222,10 @@ def main():
         "dbus started": "xfce-smoke: dbus-address=unix:path=" in text,
         "window manager ready": "xfce-smoke: wm-ready" in text,
         "panel mapped": any(
-            "xfce4-panel" in line and "state=2" in line
+            ("xfce4-panel" in line and "state=2" in line)
+            or "state=2:1024x31" in line
             for line in text.splitlines()
         ),
-        "ICE auth configured": "xfce-smoke: iceauth-ok" in text,
         "no fatal errors": "Bail out!" not in text
         and "Segmentation fault" not in text
         and "fatal trap" not in text
@@ -178,6 +234,13 @@ def main():
         "desktop painted": background != (32, 64, 96)
         and non_background > 20_000,
     }
+    if INTERACTIVE:
+        checks["terminal mapped"] = "xfce-smoke: terminal-mapped" in text
+        checks["terminal decorated"] = "xfocus-decorated" in text
+        checks["terminal focused"] = "xfocus-ok" in text
+        checks["terminal keyboard"] = "xfce-smoke: terminal-key-ok" in text
+    else:
+        checks["ICE auth configured"] = "xfce-smoke: iceauth-ok" in text
     for name, ok in checks.items():
         print(f"xfce-smoke: {name}: {'ok' if ok else 'FAILED'}")
     print(
