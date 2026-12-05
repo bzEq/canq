@@ -129,10 +129,13 @@ pub fn init_trap_vector() {
 pub fn init_timer() {
     #[cfg(rp2350)]
     {
-        // Machine mode, no SBI: enable the platform timer interrupt source
-        // (Hazard3 external source 29), arm the first deadline, then let
-        // machine interrupts run.
+        // Machine mode, no SBI: the platform timer drives the standard
+        // RISC-V machine timer interrupt (mip.MTIP -> mcause 7), armed
+        // here against this core's core-local mtimecmp. Also enable the
+        // inter-processor interrupt (the SIO doorbell, xh3irq source 26
+        // -> mcause 11), then let machine interrupts run.
         crate::board::timer_init();
+        crate::board::ipi_init();
         crate::board::set_mtimecmp(rdtime() + TICK_INTERVAL);
         unsafe {
             asm!("csrsi mstatus, 8", options(nomem, nostack));
@@ -165,17 +168,37 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
     if is_interrupt {
         #[cfg(rp2350)]
         {
-            // Standard RISC-V machine timer interrupt (mcause 7). MTIP is
-            // level-sensitive: re-arming mtimecmp below is what clears it.
-            let cause = scause & 0xff;
-            assert!(cause == 7, "unexpected interrupt: cause={cause:#x}");
-            let now = rdtime();
-            crate::board::set_mtimecmp(now + TICK_INTERVAL);
-            this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
-            // Fire expired kernel timers; callbacks run in this
-            // interrupt context (see timers::on_tick).
-            crate::timers::on_tick(now);
-            this_cpu().need_resched.store(true, Ordering::Relaxed);
+            match scause & 0xff {
+                // Standard RISC-V machine timer interrupt (mcause 7). MTIP
+                // is level-sensitive: re-arming mtimecmp below is what
+                // clears it.
+                7 => {
+                    let now = rdtime();
+                    crate::board::set_mtimecmp(now + TICK_INTERVAL);
+                    this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
+                    // Fire expired kernel timers; callbacks run in this
+                    // interrupt context (see timers::on_tick).
+                    crate::timers::on_tick(now);
+                    this_cpu().need_resched.store(true, Ordering::Relaxed);
+                }
+                // Machine external interrupt (mcause 11) through the
+                // Hazard3 xh3irq array. The only source this kernel enables
+                // is SIO_IRQ_BELL (26): the inter-core doorbell used for IPIs.
+                // Claim it, then turn any pending bell into a reschedule
+                // request - the same effect the supervisor-software IPI has
+                // on QEMU.
+                11 => {
+                    let src = crate::board::ipi_claim();
+                    assert!(
+                        src == crate::board::SIO_IRQ_BELL,
+                        "unexpected external IRQ source: {src}"
+                    );
+                    if crate::board::ipi_take() != 0 {
+                        this_cpu().need_resched.store(true, Ordering::Relaxed);
+                    }
+                }
+                other => panic!("unexpected interrupt: cause={other:#x}"),
+            }
         }
         #[cfg(not(rp2350))]
         {

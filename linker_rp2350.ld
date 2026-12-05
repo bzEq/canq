@@ -9,12 +9,12 @@ ENTRY(_start)
  * stack and the heaps live in SRAM.
  *
  * SRAM layout (512 KiB usable, 0x2000_0000 .. 0x2008_0000):
- *   .data/.bss, then a 64 KiB boot stack, then a 64 KiB bump heap.
- *   The frame pool for task stacks starts at the fixed address
- *   FRAME_POOL_START below, which frames.rs mirrors as MEMORY_START;
- *   the ASSERT keeps the two in sync. The top 8 KiB (0x2008_0000 ..
- *   0x2008_2000) is ROM scratch SRAM (SRAM8/9) and is deliberately
- *   not used.
+ *   .data/.bss, then a 64 KiB boot stack (core 0), a 16 KiB core-1 boot
+ *   stack, then a 64 KiB bump heap. The frame pool for task stacks starts
+ *   at the fixed address FRAME_POOL_START below, which frames.rs mirrors
+ *   as MEMORY_START; the ASSERT keeps the two in sync. The top 8 KiB
+ *   (0x2008_0000 .. 0x2008_2000) is ROM scratch SRAM (SRAM8/9) and is
+ *   deliberately not used.
  */
 
 FLASH_BASE = 0x10000000;
@@ -84,6 +84,17 @@ SECTIONS
         PROVIDE(_stack_bottom = .);
         . += 64K;
         PROVIDE(_estack = .);
+    } >SRAM
+
+    /* Core 1 boot/idle stack (grows down from _estack1). Core 0 launches
+     * core 1 through the bootrom FIFO handshake and hands it this stack
+     * top (board::launch_core1); core1_entry also reloads sp from here so
+     * the entry is self-contained. Not part of the image. */
+    .stack1 (NOLOAD) : ALIGN(16)
+    {
+        PROVIDE(_stack1_bottom = .);
+        . += 16K;
+        PROVIDE(_estack1 = .);
     } >SRAM
 
     /* Bump heap for small kernel objects (alloc.rs). */

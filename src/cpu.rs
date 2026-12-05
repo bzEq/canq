@@ -4,11 +4,13 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use crate::sched::{RunQueue, Task};
 use crate::sync::IrqSpinLock;
 
-/// Keep in sync with MAX_CPUS in asm/boot.S (RP2350 runs a single core).
+/// QEMU virt exposes up to 4 harts (must match MAX_CPUS in asm/boot.S and
+/// asm/boot32.S). The RP2350 has two Hazard3 cores; core 1 is launched by
+/// core 0 through the bootrom FIFO handshake (see board::launch_core1).
 #[cfg(not(rp2350))]
 pub const MAX_CPUS: usize = 4;
 #[cfg(rp2350)]
-pub const MAX_CPUS: usize = 1;
+pub const MAX_CPUS: usize = 2;
 
 /// Per-hart state. Pointed to by the `tp` register, like Linux/RISC-V
 /// uses `tp` for `current`.
@@ -63,7 +65,7 @@ pub static CPUS: [Cpu; MAX_CPUS] = [
     Cpu::new(3),
 ];
 #[cfg(rp2350)]
-pub static CPUS: [Cpu; MAX_CPUS] = [Cpu::new(0)];
+pub static CPUS: [Cpu; MAX_CPUS] = [Cpu::new(0), Cpu::new(1)];
 
 #[inline(always)]
 pub fn this_cpu() -> &'static Cpu {

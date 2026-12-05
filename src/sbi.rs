@@ -39,9 +39,17 @@ pub fn set_timer(time: u64) {
     );
 }
 
+/// Ask the platform to interrupt the harts named by `hart_mask` (base hart
+/// id 0, then a bitmask). On QEMU/OpenSBI this is an SBI IPI ecall; on the
+/// RP2350 there is no SBI, so it rings the SIO inter-core doorbell instead
+/// (see board::ipi_send).
 pub fn send_ipi(hart_mask: usize) {
-    // base hart id 0, mask of harts
-    let _ = sbi_call(EID_IPI, 0, hart_mask, 0, 0);
+    #[cfg(rp2350)]
+    crate::board::ipi_send(hart_mask);
+    #[cfg(not(rp2350))]
+    {
+        let _ = sbi_call(EID_IPI, 0, hart_mask, 0, 0);
+    }
 }
 
 

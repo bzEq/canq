@@ -119,15 +119,23 @@ const ARCH_NAME: &str = "RISC-V64";
 #[cfg(target_arch = "riscv32")]
 const ARCH_NAME: &str = "RISC-V32";
 
+#[cfg(rp2350)]
+extern "C" {
+    // Top of core 1's boot/idle stack (linker_rp2350.ld .stack1). Handed
+    // to the bootrom launch handshake as core 1's initial sp.
+    static _estack1: u8;
+}
+
 /// RP2350 (Raspberry Pi Pico 2 W): full kernel boot - machine-mode timer
-/// tick, scheduler, self-tests and the RTOS demo on hardware.
+/// tick, scheduler, dual-core SMP launch, self-tests and the RTOS demo on
+/// hardware.
 #[cfg(rp2350)]
 #[no_mangle]
 pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
     board::init();
-    crate::println!("canq: RP2350 Hazard3 core on Raspberry Pi Pico 2 W");
+    crate::println!("canq: RP2350 Hazard3 SMP on Raspberry Pi Pico 2 W");
     crate::println!("canq: XIP flash @ 0x1000_0000, data/stack/heap @ SRAM 0x2000_0000");
-    crate::println!("canq: milestone 2 - machine-mode tick + scheduler + self-tests");
+    crate::println!("canq: SMP - core 1 via bootrom FIFO launch + SIO doorbell IPI");
 
     cpu::set_this_cpu(0);
     trap::init_trap_vector();
@@ -139,6 +147,17 @@ pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
     }
     spawn_tests();
     trap::init_timer();
+
+    // The kernel is fully initialized on core 0. Release core 1: the
+    // bootrom parked it in wait_for_vector, so drive the FIFO handshake
+    // that hands it core1_entry and this stack top. core1_entry joins as
+    // hart 1 and spins on KERNEL_READY before entering the scheduler.
+    KERNEL_READY.store(true, Ordering::Release);
+    let sp1 = core::ptr::addr_of!(_estack1) as usize;
+    if !board::launch_core1(asm::core1_entry as usize, sp1) {
+        panic!("core 1 launch handshake failed (no echo from the bootrom wait loop)");
+    }
+    crate::println!("canq: core 1 launched (hart 1)");
 
     crate::println!("canq: entering scheduler on hart 0");
     sched::idle_loop()
@@ -210,16 +229,15 @@ pub extern "C" fn rust_secondary(hartid: usize) -> ! {
 
 fn spawn_tests() {
     // Grab the mutex early and hold it across yields, so the workers are
-    // forced into the turnstile blocking path. On the single-core RP2350
-    // build, strict priority scheduling would run every PRIO_MED worker to
-    // completion before this PRIO_LOW hog ever gets the CPU, leaving the
+    // forced into the turnstile blocking path. The hog spawns at PRIO_MED -
+    // and first, so same-priority FIFO puts it ahead of the workers - which
+    // makes it seize the lock and hold it across its yields while the
+    // workers (on both cores) block on it. Without this a PRIO_LOW hog would
+    // only run after every PRIO_MED worker/spinner had finished, leaving the
     // turnstile uncontended (blocked_total stays 0, failing the blocked>0
-    // check). Spawning the hog at PRIO_MED - and first, so same-priority FIFO
-    // puts it ahead of the workers - makes it seize the lock and hold it
-    // across its yields while the workers block on it, reproducing on one
-    // core what real concurrency gives the multicore build for free. (The hog
-    // must not outrank the workers: a higher-priority hog would simply be
-    // rescheduled after each yield and the workers would still never run.)
+    // check). (The hog must not outrank the workers: a higher-priority hog
+    // would simply be rescheduled after each yield and the workers would
+    // still never run.)
     #[cfg(rp2350)]
     spawn_on(0, "hog", hog, 0, PRIO_MED);
     #[cfg(not(rp2350))]

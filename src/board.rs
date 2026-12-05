@@ -75,6 +75,33 @@ const SIO_MTIMECMP: usize = 0x1b8; // low half; high half at +4
 const MTIME_CTRL_EN: u32 = 1 << 0; // reset 1: the counter already runs
 const MTIME_CTRL_FULLSPEED: u32 = 1 << 1; // tick mtime at clk_sys
 
+// SIO @ 0xd000_0000: inter-processor mailbox FIFO and doorbells
+// (datasheet 3.1.5 / 3.1.6). Each core writes its outgoing FIFO via
+// FIFO_WR and reads its incoming FIFO via FIFO_RD; the two directions are
+// separate 4-deep queues. DOORBELL_OUT_SET raises the *opposite* core's
+// DOORBELL_IN, which asserts that core's SIO_IRQ_BELL interrupt; the
+// receiver acknowledges by writing the bits back to DOORBELL_IN_CLR.
+const SIO_FIFO_ST: usize = 0x50;
+const SIO_FIFO_WR: usize = 0x54;
+const SIO_FIFO_RD: usize = 0x58;
+const SIO_DOORBELL_OUT_SET: usize = 0x180;
+const SIO_DOORBELL_IN_CLR: usize = 0x18c;
+const FIFO_ST_VLD: u32 = 1 << 0; // incoming FIFO holds data
+const FIFO_ST_RDY: u32 = 1 << 1; // outgoing FIFO has room
+
+// Hazard3 xh3irq windowed CSRs (rvcsr.h). Peripheral interrupts arrive as
+// machine external interrupts (mcause 11) once their source is enabled in
+// the MEIEA array (CSR 0xbe0) and mie.MEIE is set. An MEIEA operand carries
+// the 16-source window index in bits [4:0] and that window's enable mask in
+// bits [31:16]. These are custom CSRs, so the addresses appear as inline-asm
+// literals rather than Rust constants. MEINEXT (CSR 0xbe4) reads back the
+// highest-priority active source pre-shifted left by 2, bit 31 set when none
+// is active; reading it with the UPDATE bit (imm 1) also records the IRQ in
+// MEICONTEXT.
+const MIE_MEIE: usize = 1 << 11; // mie.MEIE: global machine-external enable
+/// Inter-core doorbell interrupt source number (intctrl.h SIO_IRQ_BELL).
+pub const SIO_IRQ_BELL: usize = 26;
+
 /// GPIO driving the external blink LED (see module comment).
 pub const LED_PIN: u32 = 22;
 
@@ -221,6 +248,134 @@ pub fn rdtime64() -> u64 {
             return l as u64 | ((h1 as u64) << 32);
         }
     }
+}
+
+/// Enable this core's inter-processor interrupt (the SIO doorbell).
+///
+/// A doorbell rings as the Hazard3 xh3irq external source SIO_IRQ_BELL
+/// (26): enable that source in the MEIEA window array (source 26 lives in
+/// window 1, bit 10, so the operand is `1 | (1 << 10) << 16`) and set
+/// mie.MEIE. The interrupt also needs mstatus.MIE, which the caller sets
+/// right afterwards. Run per core from trap::init_timer.
+pub fn ipi_init() {
+    // MEIEA operand: window index 1 (bits [4:0]) + enable mask 1<<10
+    // (bits [31:16]). csrs matches pico-sdk's hazard3_irqarray_set; the
+    // array resets to zero, so setting is equivalent to writing here.
+    let operand: usize = 1 | ((1usize << 10) << 16);
+    unsafe {
+        asm!("csrs 0xbe0, {}", in(reg) operand, options(nomem, nostack));
+        asm!("csrs mie, {}", in(reg) MIE_MEIE, options(nomem, nostack));
+    }
+}
+
+/// Ring the doorbell of the core(s) named by `mask` (inter-processor
+/// interrupt).
+///
+/// Each set bit is written to DOORBELL_OUT_SET, raising the matching
+/// DOORBELL_IN bit - and therefore SIO_IRQ_BELL - on the *opposite* core.
+/// The receiver (trap.rs, mcause 11) treats any bell as a reschedule hint,
+/// so the bit-to-hart mapping carries no meaning beyond "not me".
+pub fn ipi_send(mask: usize) {
+    write32(SIO_BASE + SIO_DOORBELL_OUT_SET, mask as u32 & 0xff);
+}
+
+/// Claim the pending machine-external interrupt and return its xh3irq
+/// source number.
+///
+/// Reading MEINEXT with the UPDATE bit records the IRQ in MEICONTEXT - the
+/// controller's claim step (pico-sdk crt0_riscv.S does the same). The read
+/// value is the source number shifted left by 2; bit 31 would mean "no
+/// active source", which cannot happen on the mcause-11 path that calls
+/// this.
+pub fn ipi_claim() -> usize {
+    let next: usize;
+    unsafe {
+        asm!("csrrsi {}, 0xbe4, 1", out(reg) next, options(nomem, nostack));
+    }
+    (next >> 2) & 0x1ff
+}
+
+/// Consume this core's pending doorbells: return the asserted IN bits and
+/// clear them (write-1-to-clear), which deasserts SIO_IRQ_BELL. A bell that
+/// arrives after the read stays set, so no wakeup is lost.
+pub fn ipi_take() -> u32 {
+    let v = read32(SIO_BASE + SIO_DOORBELL_IN_CLR);
+    if v != 0 {
+        write32(SIO_BASE + SIO_DOORBELL_IN_CLR, v);
+    }
+    v
+}
+
+/// Launch core 1 through the bootrom's wait_for_vector handshake.
+///
+/// After reset the bootrom parks core 1 in a sleep loop (Hazard3
+/// `h3.block`) that drains its incoming FIFO, echoes a 0 and waits for the
+/// launch sequence {0, 0, 1, mtvec, sp, entry} (datasheet 5.3; the SDK's
+/// multicore_launch_core1_raw drives the same sequence). The decisive
+/// detail: core 1's `h3.block` sleep is roused only by an `h3.unblock`
+/// signal from core 0 - writing the FIFO does *not* wake it - so every push
+/// is followed by an `h3.unblock` (`slt x0, x0, x1`, the Hazard3 xh3power
+/// encoding). Core 1 echoes each word; once the whole sequence is echoed the
+/// bootrom loads core 1's mtvec/sp from it and jumps to `entry`
+/// (core1_entry in boot_rp2350.S).
+///
+/// IRQs are masked for the handshake so a tick cannot interleave, and the
+/// waits are bounded: an unresponsive core 1 yields false instead of hanging
+/// the board. The caller panics on false, because without core 1 the tasks
+/// pinned to cpu 1 would never run.
+pub fn launch_core1(entry: usize, sp: usize) -> bool {
+    let vector_table: usize;
+    unsafe {
+        asm!("csrr {}, mtvec", out(reg) vector_table, options(nomem, nostack));
+    }
+    let seq = [0u32, 0, 1, vector_table as u32, sp as u32, entry as u32];
+
+    // With IRQs off the handshake completes in a few microseconds; a few
+    // million idle iterations is orders of magnitude more than core 1 needs
+    // to wake and echo, yet still short enough to report a missing core.
+    const TIMEOUT: u32 = 2_000_000;
+    let flags = crate::cpu::irq_save();
+    let mut i = 0;
+    let ok = 'outer: loop {
+        while i < seq.len() {
+            let cmd = seq[i];
+            if cmd == 0 {
+                // Drain core 1's echoes before (re)starting the sequence.
+                while read32(SIO_BASE + SIO_FIFO_ST) & FIFO_ST_VLD != 0 {
+                    let _ = read32(SIO_BASE + SIO_FIFO_RD);
+                }
+            }
+            // Push, waiting for room in the outgoing FIFO.
+            let mut t = TIMEOUT;
+            while read32(SIO_BASE + SIO_FIFO_ST) & FIFO_ST_RDY == 0 {
+                if t == 0 {
+                    break 'outer false;
+                }
+                t -= 1;
+                core::hint::spin_loop();
+            }
+            write32(SIO_BASE + SIO_FIFO_WR, cmd);
+            // Wake core 1 from its h3.block sleep so it observes the word
+            // just pushed; a FIFO write alone leaves it asleep.
+            unsafe { asm!("slt x0, x0, x1", options(nostack)) };
+            // Pop the echo.
+            let mut t = TIMEOUT;
+            let resp = loop {
+                if read32(SIO_BASE + SIO_FIFO_ST) & FIFO_ST_VLD != 0 {
+                    break read32(SIO_BASE + SIO_FIFO_RD);
+                }
+                if t == 0 {
+                    break 'outer false;
+                }
+                t -= 1;
+                core::hint::spin_loop();
+            };
+            i = if resp == cmd { i + 1 } else { 0 };
+        }
+        break 'outer true;
+    };
+    crate::cpu::irq_restore(flags);
+    ok
 }
 
 pub fn init() {

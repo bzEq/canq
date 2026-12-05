@@ -28,4 +28,9 @@ extern "C" {
     pub fn __switch_to(prev: *mut Task, next: *mut Task) -> *mut Task;
     /// SBI HSM entry for secondary harts (boot.S).
     pub fn secondary_entry();
+    /// Core 1 launch target on RP2350 (boot_rp2350.S); entered by the
+    /// bootrom's wait_for_vector path after board::launch_core1's
+    /// handshake.
+    #[cfg(rp2350)]
+    pub fn core1_entry();
 }

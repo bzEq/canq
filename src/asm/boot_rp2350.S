@@ -3,7 +3,13 @@
  * The RP2350 bootrom scans flash for an image definition block (the
  * .picobin section below), sees a RISC-V executable for RP2350, switches
  * the boot socket to the Hazard3 core and jumps to _start in machine
- * mode. There is no SBI and no device tree: one hart, bare metal.
+ * mode. There is no SBI and no device tree: bare metal.
+ *
+ * Both sockets run Hazard3: for a RISC-V binary the bootrom resets both
+ * cores and samples them into RISC-V mode (datasheet 3.9.1). Core 1 is
+ * parked by the bootrom in its wait_for_vector sleep loop and is launched
+ * by core 0 over the Secure SIO FIFO handshake (board::launch_core1);
+ * core1_entry below is the launch target.
  *
  * The picobin layout mirrors pico-sdk's embedded_start_block.inc.S:
  *   marker | IMAGE_TYPE item (EXE, RISCV, RP2350) | ENTRY_POINT item
@@ -70,5 +76,23 @@ _start:
     tail rust_main
 
     .section .text
+    /* ---- core 1 entry (launched by core 0 through the bootrom FIFO
+     * handshake; see board::launch_core1) ----
+     *
+     * The bootrom's wait_for_vector path jumps here with sp already set
+     * to the stack top core 0 sent and mtvec set to core 0's trap vector,
+     * with interrupts disabled. gp is left at the bootrom's sentinel
+     * value (-31); this kernel is built with -C relocation-model=static
+     * and never forms gp-relative addresses, so that is harmless. Reload
+     * sp from the linker symbol so the entry is self-contained (la is
+     * PC-relative, so the bogus gp does not matter), then join the
+     * kernel as hart 1. */
+    .globl core1_entry
+core1_entry:
+    la sp, _estack1
+    li a0, 1                       /* hartid: core 1 */
+    li a1, 0                       /* no device tree */
+    tail rust_secondary
+
 .Ltrap_park:
     j .Ltrap_park

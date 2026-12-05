@@ -319,8 +319,10 @@ The same sources build for `riscv32imac-unknown-none-elf` and run under
 ## RP2350 bring-up (Raspberry Pi Pico 2 W)
 
 The same sources also build for real hardware: a Raspberry Pi Pico 2 W
-(RP2350, Hazard3 RV32IMAC core) running bare metal in machine mode - no
-OpenSBI, no device tree, no QEMU.
+(RP2350) running bare metal in machine mode - no OpenSBI, no device tree,
+no QEMU. Both Hazard3 RV32IMAC cores run as a 2-CPU SMP system: the
+bootrom launches core 0, core 0 releases core 1 through the bootrom's FIFO
+handshake, and the cores interrupt each other over the SIO doorbell.
 
 ```sh
 ./build-rp2350.sh   # build + wrap into target/rp2350/canq-rp2350.uf2
@@ -338,14 +340,17 @@ RUSTFLAGS by `build-rp2350.sh`; the linker script is selected with
 
 - **`linker_rp2350.ld`** - code and rodata execute in place from QSPI
   flash (XIP at `0x1000_0000`); `.data` lives in flash and is copied to
-  SRAM at boot; `.bss`, a 64 KiB boot stack and a 64 KiB bump heap sit in
-  the 512 KiB SRAM at `0x2000_0000` (the top 8 KiB is ROM scratch and
-  stays unused).
+  SRAM at boot; `.bss`, a 64 KiB core-0 boot stack, a 16 KiB core-1 stack
+  and a 64 KiB bump heap sit in the 512 KiB SRAM at `0x2000_0000` (the top
+  8 KiB is ROM scratch and stays unused).
 - **`src/asm/boot_rp2350.S`** - emits the 32-byte picobin *image
   definition block* that must start flash so the RP2350 bootrom boots the
   Hazard3 core (marker `0xffffded3`, IMAGE_TYPE = EXE/RISCV/RP2350,
   ENTRY_POINT = `_start` + initial SP); then copies `.data`, zeroes
-  `.bss`, parks `mtvec` on a halt loop and tails into `rust_main`.
+  `.bss`, parks `mtvec` on a halt loop and tails into `rust_main`. It also
+  defines `core1_entry`, where the bootrom lands on core 1 once core 0 has
+  launched it: it reloads `sp` from the core-1 stack top and tails into
+  `rust_secondary` as hart 1.
 - **`src/asm/trap_rp2350.S`** - machine-mode trap vector: saves every
   register plus `mepc`/`mstatus`/`mcause`/`mtval` into a 144-byte frame,
   calls `trap_handler`, restores and `mret`s (the RV32 `trap32.S` mirror
@@ -353,11 +358,15 @@ RUSTFLAGS by `build-rp2350.sh`; the linker script is selected with
 - **`src/board.rs`** - clock tree (12 MHz crystal -> CLK_REF -> CLK_SYS
   -> CLK_PERI, no PLL), UART0 reset release, pin muxing (GP0/GP1 ->
   UART0, GP22 -> SIO GPIO), the platform timer (`mtime`/`mtimecmp` at
-  `0xd000_01b0`/`0xd000_01b8`) and the heartbeat loop.
+  `0xd000_01b0`/`0xd000_01b8`; `mtime` is shared, `mtimecmp` is
+  core-local), the SIO inter-core doorbell used for IPIs
+  (`ipi_init`/`ipi_send`/`ipi_claim`/`ipi_take`) and `launch_core1`, which
+  drives the bootrom's `{0, 0, 1, mtvec, sp, entry}` mailbox-FIFO handshake
+  to release core 1.
 - **`src/console.rs`** - PL011-style UART0 at `0x4007_0000`, 115200 8N1
   from the 12 MHz peripheral clock, instead of the QEMU 16550.
-- **`src/cpu.rs`** - one hart; the IRQ primitives target `mstatus.MIE`
-  (machine mode) instead of `sstatus.SIE`.
+- **`src/cpu.rs`** - two harts (`MAX_CPUS = 2`); the IRQ primitives target
+  `mstatus.MIE` (machine mode) instead of `sstatus.SIE`.
 - **`scripts/mkuf2_rp2350.py`** - ELF -> UF2 wrapper mirroring the official
   MicroPython RP2350 files (RP2XXX_ABSOLUTE filler block, then the
   RP2350_RISCV family image from `0x10000000`).
@@ -368,16 +377,37 @@ series resistor to GND. Note that the Pico 2 W's *onboard* LED is not
 wired to any RP2350 pin - it hangs off the CYW43439 wireless chip - so
 blinking GP25 does nothing on this board.
 
-The full kernel now boots on hardware: the machine-mode trap vector,
-platform-timer tick, preemptive scheduling, turnstile mutexes with
-priority inheritance and the RTOS self-tests plus demo - the on-board run
-ends with `ALL TESTS PASSED` on UART0. The platform-timer compare drives
-the *standard* RISC-V machine timer interrupt (`mip.MTIP` / `mcause` 7,
-enabled through `mie.MTIE`), not the Hazard3 xh3irq external array; an
-earlier attempt routed it via xh3irq source 29 (`mcause` 11) and saw only
-a single spurious edge, never the periodic tick. Scope is still a single
-core: core 1 stays in reset (bare metal has no SBI/HSM to release it), so
-dual-core SMP is a later step.
+The full kernel now boots on hardware on *both* cores: the machine-mode
+trap vector, platform-timer tick, preemptive per-CPU scheduling, turnstile
+mutexes with priority inheritance, inter-processor interrupts and the RTOS
+self-tests plus demo - the on-board run ends with `ALL TESTS PASSED` on
+UART0, with worker/spinner output from both `[cpu0]` and `[cpu1]`.
+
+Two hardware mechanisms stand in for the SBI services the QEMU build uses:
+
+- **Core 1 launch.** After reset the bootrom parks core 1 in a
+  `wait_for_vector` sleep loop (Hazard3 `h3.block`). `board::launch_core1`
+  pushes the launch sequence `{0, 0, 1, mtvec, sp, entry}` over the Secure
+  SIO mailbox FIFO; core 1's sleep is roused only by an `h3.unblock` signal
+  (`slt x0, x0, x1`) from core 0 - a FIFO write alone leaves it asleep - so
+  every push is followed by one. Core 1 echoes each word, then the bootrom
+  loads its `mtvec`/`sp` from the sequence and jumps to `core1_entry`, which
+  joins the kernel as hart 1. A RISC-V image also makes the bootrom sample
+  *both* sockets into RISC-V mode (datasheet 3.9.1), so core 1 is always a
+  Hazard3 here.
+- **Inter-processor interrupt.** With no SBI, `sbi::send_ipi` rings the SIO
+  inter-core doorbell instead: `DOORBELL_OUT_SET` raises the target core's
+  `SIO_IRQ_BELL` (Hazard3 xh3irq external source 26), which arrives as a
+  machine external interrupt (`mcause` 11). The trap handler claims it via
+  `MEINEXT` and turns any pending bell into a `need_resched` request.
+
+The platform-timer compare drives the *standard* RISC-V machine timer
+interrupt (`mip.MTIP` / `mcause` 7, enabled through `mie.MTIE`), not the
+xh3irq external array; `mtime` is shared between the cores while each core
+arms its own core-local `mtimecmp`. (An earlier attempt routed the *timer*
+via xh3irq source 29 and saw only a single spurious edge, never the
+periodic tick - but source 26 is the doorbell, a genuine level-sensitive
+peripheral IRQ, and works through xh3irq as expected.)
 
 ## TLA+ model checking
 
@@ -452,13 +482,13 @@ tests).
 src/
   asm/boot.S      boot, BSS clearing, HSM secondary entry (RV64)
   asm/boot32.S    RV32 boot (BSS clearing, HSM secondary entry)
-  asm/boot_rp2350.S  RP2350 boot: picobin image def, .data copy, .bss clear
+  asm/boot_rp2350.S  RP2350 boot: picobin image def, .data copy, .bss clear, core1_entry
   asm/trap.S      full trap frame save/restore (RV64)
   asm/trap32.S    RV32 trap frame
   asm/switch.S    __switch_to and first_switch (RV64)
   asm/switch32.S  RV32 __switch_to and first_switch
   cpu.rs          per-hart state (tp register), IRQ primitives, RV32 time shadow
-  board.rs        RP2350 board bring-up: clocks, UART0 pins, LED heartbeat
+  board.rs        RP2350 board: clocks, UART0 pins, timer, doorbell IPI, core1 launch
   sched.rs        Task, runqueue, schedule, switch, exit, spawn/join
   sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
   sem.rs          counting semaphore (turnstile wait list, no PI)
