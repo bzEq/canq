@@ -287,13 +287,18 @@ fn archive_dir_entry(dir: &[u8], index: usize) -> Option<DirEntry> {
                     if child.len() > 64 {
                         return None;
                     }
-                    let mut path = [0u8; 64];
+                    let mut path = [0u8; 256];
                     let mut path_len = 0;
                     if !dir.is_empty() {
+                        if dir.len() + 1 + child.len() > path.len() {
+                            return None;
+                        }
                         path[..dir.len()].copy_from_slice(dir);
                         path_len = dir.len();
                         path[path_len] = b'/';
                         path_len += 1;
+                    } else if child.len() > path.len() {
+                        return None;
                     }
                     path[path_len..path_len + child.len()].copy_from_slice(child);
                     let path_len = path_len + child.len();

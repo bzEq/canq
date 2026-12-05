@@ -86,7 +86,7 @@ proc on /proc type proc (rw,relatime)
 ## tmpfs directories, symlinks and hard links
 
 `/tmp` has regular files, explicit empty directories and symlinks in a
-32 x 256 KiB pool (8 MiB total).  `/run` uses 16 x 64 KiB and `/dev/shm`
+64 x 256 KiB pool (16 MiB total).  `/run` uses 16 x 64 KiB and `/dev/shm`
 32 x 256 KiB.  Names may contain `/`, so
 a file such as `a/b` also implies the directory `a`.  The following syscalls
 are implemented:

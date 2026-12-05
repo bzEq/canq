@@ -2,15 +2,15 @@
 //!
 //! Each store owns a fixed maximum backing arena but exposes a smaller
 //! per-instance file count and slot size.  `/persist` keeps the original
-//! 16 x 64 KiB on-disk image (1 MiB data) while `/tmp` and `/dev/shm` use
-//! 32 x 256 KiB slots.  Names are relative to the mount, may contain `/`,
-//! and symlinks store their target in the slot data.
+//! 16 x 64 KiB on-disk image (1 MiB data) while `/tmp` uses 64 x 256 KiB
+//! slots and `/dev/shm` uses 32.  Names are relative to the mount, may
+//! contain `/`, and symlinks store their target in the slot data.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sync::IrqSpinLock;
 
-const MAX_ENTRIES: usize = 32;
+const MAX_ENTRIES: usize = 64;
 const MAX_FILE_CAP: usize = 256 * 1024;
 const MAX_POOL: usize = MAX_ENTRIES * MAX_FILE_CAP;
 const NAME_MAX: usize = 64;
@@ -772,7 +772,7 @@ impl Store {
     }
 }
 
-pub static TMP: Store = Store::new(32, 256 * 1024, b"tmp");
+pub static TMP: Store = Store::new(64, 256 * 1024, b"tmp");
 pub static PERSIST: Store = Store::new(16, 64 * 1024, b"persist");
 pub static RUN: Store = Store::new(16, 64 * 1024, b"run");
 pub static SHM: Store = Store::new(32, 256 * 1024, b"dev/shm");
