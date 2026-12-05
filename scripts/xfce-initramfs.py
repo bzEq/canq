@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Assemble a Canq initramfs with Xorg, D-Bus, GTK3 and XFCE.
+
+The build starts from scripts/gtk-initramfs.py (which already carries Xorg,
+D-Bus, GLib, GTK and the glycin loaders), unpacks the XFCE packages from
+/tmp/opencode/xfce-apks on top and writes an XFCE session rcS.
+
+Populate the caches with scripts/fetch-xorg.sh, scripts/fetch-gtk.sh and
+scripts/fetch-xfce.sh, or point CANQ_*_APKS at other package directories.
+"""
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WORK = os.environ.get("CANQ_XFCE_WORK", "/tmp/opencode/canq-xfce")
+INITRAMFS = os.environ.get(
+    "CANQ_XFCE_INITRAMFS", os.path.join(WORK, "initramfs.cpio")
+)
+BASE_WORK = os.path.join(WORK, "gtk-base")
+XFCE_APK_DIR = os.environ.get("CANQ_XFCE_APKS", "/tmp/opencode/xfce-apks")
+
+PANEL_XML = r"""<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-panel" version="1.0">
+  <property name="configver" type="int" value="2"/>
+  <property name="panels" type="array">
+    <value type="int" value="1"/>
+    <property name="panel-1" type="empty">
+      <property name="position" type="string" value="p=6;x=0;y=0"/>
+      <property name="length" type="uint" value="100"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="size" type="uint" value="30"/>
+      <property name="plugin-ids" type="array">
+        <value type="int" value="1"/>
+        <value type="int" value="2"/>
+      </property>
+    </property>
+  </property>
+  <property name="plugins" type="empty">
+    <property name="plugin-1" type="string" value="separator">
+      <property name="expand" type="bool" value="true"/>
+    </property>
+    <property name="plugin-2" type="string" value="clock"/>
+  </property>
+</channel>
+"""
+
+XFDESKTOP_XML = r"""<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfdesktop" version="1.0">
+  <property name="desktop-icons" type="empty">
+    <property name="file-icons" type="empty">
+      <property name="show-home" type="bool" value="false"/>
+      <property name="show-filesystem" type="bool" value="false"/>
+      <property name="show-trash" type="bool" value="false"/>
+    </property>
+  </property>
+</channel>
+"""
+
+RCS = r"""echo "xfce: start"
+mkdir -p /tmp/.X11-unix /run/dbus
+mkdir -p /tmp/home/.config /tmp/home/.cache /tmp/run
+chmod 700 /tmp/run
+/usr/libexec/Xorg :0 -ac -nolisten tcp -keeptty -nolock -noreset -logfile /tmp/Xorg.0.log -extension GLX -extension MIT-SHM > /tmp/xorg.out 2> /tmp/xorg.err &
+i=0
+while [ $i -lt 20 ]; do
+    if DISPLAY=:0 /usr/bin/xsetroot -solid '#204060'; then
+        echo "xfce: xorg-ok"
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+/usr/bin/dbus-daemon --session --fork --print-address=1 --print-pid=1 > /tmp/dbus.out 2>&1
+export DBUS_SESSION_BUS_ADDRESS=$(sed -n 1p /tmp/dbus.out)
+export DISPLAY=:0
+export HOME=/tmp/home
+export XDG_CONFIG_HOME=/tmp/home/.config
+export XDG_CACHE_HOME=/tmp/home/.cache
+export XDG_RUNTIME_DIR=/tmp/run
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export NO_AT_BRIDGE=1
+export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
+export GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas
+/usr/lib/xfce4/xfconf/xfconfd > /tmp/xfconfd.out 2>&1 &
+echo "xfce: xfconfd-pid=$!"
+sleep 1
+/usr/bin/xfce4-panel > /tmp/panel.out 2>&1 &
+echo "xfce: panel-pid=$!"
+sleep 2
+/usr/bin/xfwm4 --compositor=off > /tmp/xfwm4.out 2>&1 &
+echo "xfce: wm-pid=$!"
+i=0
+while [ $i -lt 30 ]; do
+    if /bin/xrootprop 2>/dev/null | grep -q "_NET_CURRENT_DESKTOP: format"; then
+        echo "xfce: wm-ready"
+        break
+    fi
+    i=$((i + 1))
+    sleep 5
+done
+/usr/bin/xfdesktop > /tmp/desktop.out 2>&1 &
+echo "xfce: desktop-pid=$!"
+sleep 20
+echo "xfce: ready"
+"""
+
+
+def run(*args, **kwargs):
+    subprocess.run(args, check=True, **kwargs)
+
+
+def load_gtk_builder():
+    os.environ["CANQ_GTK_WORK"] = BASE_WORK
+    os.environ["CANQ_GTK_INITRAMFS"] = os.path.join(BASE_WORK, "initramfs.cpio")
+    spec = importlib.util.spec_from_file_location(
+        "gtk_initramfs", os.path.join(ROOT_DIR, "scripts", "gtk-initramfs.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def is_elf(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def unpack_xfce(sysroot, root):
+    if not os.path.isdir(XFCE_APK_DIR):
+        raise SystemExit(f"XFCE APK cache not found: {XFCE_APK_DIR}")
+    for name in sorted(os.listdir(XFCE_APK_DIR)):
+        if not name.endswith(".apk"):
+            continue
+        archive = os.path.join(XFCE_APK_DIR, name)
+        for dest in (sysroot, root):
+            run(
+                "tar",
+                "xzf",
+                archive,
+                "-C",
+                dest,
+                stderr=subprocess.DEVNULL,
+            )
+
+
+def main():
+    gtk = load_gtk_builder()
+    gtk.main()
+    root = gtk.ROOT
+
+    unpack_xfce(gtk.APK, root)
+    # XFCE plugins and helpers are dlopen()ed, so walk every ELF file that
+    # landed in the root and pull its DT_NEEDED closure from the merged
+    # sysroot.  This also covers libraries the GTK helper list never used.
+    elf_paths = []
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.isfile(path) and is_elf(path):
+                elf_paths.append(path)
+    gtk.copy_closure(elf_paths)
+
+    # XFCE adds GSettings schemas, MIME types and icons; regenerate the
+    # caches that gtk-initramfs.py built before these files existed.
+    if shutil.which("glib-compile-schemas"):
+        subprocess.run(
+            [
+                "glib-compile-schemas",
+                os.path.join(root, "usr/share/glib-2.0/schemas"),
+            ],
+            check=True,
+        )
+    if shutil.which("update-mime-database"):
+        subprocess.run(
+            ["update-mime-database", os.path.join(root, "usr/share/mime")],
+            check=True,
+        )
+    if shutil.which("gtk-update-icon-cache"):
+        for theme in ("Adwaita", "hicolor"):
+            path = os.path.join(root, "usr/share/icons", theme)
+            if os.path.isdir(path):
+                subprocess.run(
+                    ["gtk-update-icon-cache", "-f", "-q", "-t", path],
+                    check=False,
+                )
+
+    # A minimal panel (clock + separator) avoids the long icon-theme load
+    # that the stock applications menu and launchers trigger through glycin.
+    panel_cfg = os.path.join(
+        root, "etc/xdg/xfce4/panel/default.xml"
+    )
+    os.makedirs(os.path.dirname(panel_cfg), exist_ok=True)
+    with open(panel_cfg, "w") as f:
+        f.write(PANEL_XML)
+    desktop_cfg = os.path.join(
+        root, "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfdesktop.xml"
+    )
+    os.makedirs(os.path.dirname(desktop_cfg), exist_ok=True)
+    with open(desktop_cfg, "w") as f:
+        f.write(XFDESKTOP_XML)
+
+    # The initramfs VFS keeps only directories that contain a file.
+    for rel in (
+        "run/dbus",
+        "var/cache/fontconfig",
+        "tmp/home/.config",
+        "tmp/home/.cache",
+        "tmp/run",
+    ):
+        path = os.path.join(root, rel)
+        os.makedirs(path, exist_ok=True)
+        keep = os.path.join(path, ".keep")
+        if not os.path.isfile(keep):
+            with open(keep, "w") as f:
+                f.write("")
+
+    rcs = os.environ.get("CANQ_XFCE_RCS")
+    if rcs:
+        shutil.copyfile(rcs, os.path.join(root, "etc", "rcS"))
+        os.chmod(os.path.join(root, "etc", "rcS"), 0o755)
+    else:
+        with open(os.path.join(root, "etc", "rcS"), "w") as f:
+            f.write(RCS)
+        os.chmod(os.path.join(root, "etc", "rcS"), 0o755)
+
+    run(
+        sys.executable,
+        os.path.join(ROOT_DIR, "scripts", "mkinitramfs.py"),
+        root,
+        INITRAMFS,
+    )
+    print("wrote", INITRAMFS)
+    print("root size", subprocess.check_output(["du", "-sh", root], text=True).strip())
+
+
+if __name__ == "__main__":
+    main()

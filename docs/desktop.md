@@ -34,6 +34,47 @@ decoded image required several kernel fixes:
 SVG icon and loads a PNG window icon with `gtk_window_set_icon_from_file`, so
 the loader handshake and the X icon property are covered end to end.
 
+## 0.17.0 (in progress): XFCE 4.20
+
+`scripts/xfce-packages.txt` pins the 60 additional Alpine riscv64 packages
+needed on top of the GTK image (`xfce4-panel`, `xfwm4`, `xfdesktop`,
+`xfce4-session`, `xfce4-settings`, `thunar`, `xfce4-terminal`, `xfconf`,
+`exo`, `garcon`, `vte3` and their runtime libraries).  Populate the cache and
+build the image with:
+
+```sh
+scripts/fetch-xfce.sh                   # or CANQ_ALPINE_MIRROR=https://mirrors.ustc.edu.cn/alpine
+make xfce-initramfs
+make xfce-smoke
+```
+
+`scripts/xfce-packages.py` resolves the dependency closure from the cached
+APKINDEX files; `scripts/fetch-xfce.sh` downloads only packages that the GTK
+cache does not already contain.
+
+`make xfce-smoke` boots Xorg, a session D-Bus, `xfconfd`, a panel with a
+clock and a painted desktop.  It takes about two to three minutes under
+emulation.  Kernel limits raised for the desktop:
+
+- `MAX_VMAS` is 512; GTK applications map hundreds of font, icon and locale
+  regions before their first window.
+- Kernel task stacks are 64 KiB so the VMA and descriptor copies in
+  `execve` have room.
+- `MAX_FDS` is 64 per process; the epoll/eventfd/timerfd/signalfd pools were
+  raised to 32/32/32/16 objects.
+- `faccessat2` is implemented so GIO can query files with
+  `AT_SYMLINK_NOFOLLOW`/`AT_EACCESS` flags.
+
+Startup order matters under emulation: `xfwm4` needs roughly 80 seconds to
+load its theme and publish `_NET_CURRENT_DESKTOP`.  The smoke maps the panel
+first, starts the window manager, waits for that property, and only then
+starts `xfdesktop`.
+
+Known limitations: the full `xfce4-session` starts, but its ICE/session
+authentication handshake is still rejected, so the smoke launches the
+components directly in the same order.  Icon-heavy applications are slow
+because every icon is decoded by a freshly spawned glycin loader process.
+
 ## 0.16.0: D-Bus, GLib and GTK3
 
 The GTK initramfs merges Alpine's `gtk+3.0`, `glib`, `dbus`, `fontconfig`,

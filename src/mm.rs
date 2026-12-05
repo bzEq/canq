@@ -53,7 +53,7 @@ pub const MAX_MMAP_PAGES: usize = 65536;
 // Each dynamic shared object contributes several regions once its RELRO
 // segment is protected.  Xorg with its modules and X libraries needs well
 // over 64, so keep enough headroom for a full desktop client.
-pub(crate) const MAX_VMAS: usize = 256;
+pub(crate) const MAX_VMAS: usize = 512;
 
 const _: () = assert!(USER_BASE == (USER_ROOT_INDEX << 30));
 const _: () = assert!(USER_LIMIT <= ((USER_ROOT_INDEX + 1) << 30));
@@ -88,7 +88,7 @@ impl VmRegion {
     }
 }
 
-const MAX_FDS: usize = 32;
+const MAX_FDS: usize = 64;
 const EBADF: isize = -9;
 const ENOENT: isize = -2;
 const EMFILE: isize = -24;

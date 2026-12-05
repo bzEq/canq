@@ -16,7 +16,9 @@ pub const MEMORY_END: usize = MEMORY_START + MEMORY_SIZE;
 pub const N_FRAMES: usize = MEMORY_SIZE / FRAME_SIZE;
 pub const BITMAP_WORDS: usize = (N_FRAMES + 63) / 64;
 
-pub const STACK_SIZE: usize = 32 * 1024;
+// execve copies the VMA and descriptor tables on the kernel stack; GTK and
+// XFCE clients need more headroom than the embedded test images.
+pub const STACK_SIZE: usize = 64 * 1024;
 pub const STACK_FRAMES: usize = STACK_SIZE / FRAME_SIZE;
 
 extern "C" {

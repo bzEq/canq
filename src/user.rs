@@ -132,6 +132,7 @@ const LINUX_SETGROUPS: usize = 159;
 const LINUX_UMASK: usize = 166;
 const LINUX_SYMLINKAT: usize = 36;
 const LINUX_FACCESSAT: usize = 48;
+const LINUX_FACCESSAT2: usize = 439;
 const LINUX_READLINKAT: usize = 78;
 const LINUX_NANOSLEEP: usize = 101;
 const LINUX_CLOCK_GETTIME: usize = 113;
@@ -1380,6 +1381,7 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_RENAMEAT2
             | LINUX_IOCTL
             | LINUX_FACCESSAT
+            | LINUX_FACCESSAT2
             | LINUX_READLINKAT
             | LINUX_NANOSLEEP
             | LINUX_CLOCK_GETTIME
@@ -1472,7 +1474,9 @@ fn linux_ecall(
         LINUX_RENAMEAT => sys_renameat2(a0, a1, a2, a3, 0),
         LINUX_RENAMEAT2 => sys_renameat2(a0, a1, a2, a3, a4),
         LINUX_IOCTL => sys_ioctl(a0, a1, a2),
-        LINUX_FACCESSAT => sys_faccessat(a0, a1),
+        // GIO uses faccessat2 with AT_SYMLINK_NOFOLLOW/AT_EACCESS.  The
+        // system runs as root, so existence is the only check that matters.
+        LINUX_FACCESSAT | LINUX_FACCESSAT2 => sys_faccessat(a0, a1),
         LINUX_READLINKAT => sys_readlinkat(a0, a1, a2, a3),
         LINUX_NANOSLEEP => sys_nanosleep(a0, a1),
         LINUX_CLOCK_GETTIME => sys_clock_gettime(a1),

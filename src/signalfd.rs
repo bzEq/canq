@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 use crate::sched::current_task;
 use crate::sync::IrqSpinLock;
 
-const MAX_SIGNALFDS: usize = 8;
+const MAX_SIGNALFDS: usize = 16;
 const EBADF: isize = -9;
 const EAGAIN: isize = -11;
 

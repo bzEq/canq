@@ -3,7 +3,7 @@
 use crate::mm::AddressSpace;
 use crate::sync::IrqSpinLock;
 
-const MAX_EPOLLS: usize = 8;
+const MAX_EPOLLS: usize = 32;
 const MAX_INTERESTS: usize = 256;
 const EBADF: isize = -9;
 const EEXIST: isize = -17;

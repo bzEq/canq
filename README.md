@@ -101,6 +101,7 @@ CANQ_GFX=1 ./run.sh                    # VNC desktop on 127.0.0.1:1
 python3 scripts/display-smoke.py       # headless screenshot + key test
 make xorg-smoke                        # Xorg + xterm + xeyes (external initramfs)
 make gtk-smoke                         # Xorg + D-Bus + GTK3 window/icons (external initramfs)
+make xfce-smoke                        # Xorg + D-Bus + XFCE desktop (external initramfs)
 make loom     # Loom permutations for refcount, shootdown, timer and turnstile
 CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh   # interactive BusyBox /bin/sh
 ```
@@ -1119,10 +1120,12 @@ specs/
   a working Xorg fbdev/evdev stack, session D-Bus, GLib and a visible GTK3
   window; there is no DRM/KMS, GPU acceleration, display hotplug, input
   hotplug or compositor.  Xorg, XKB data, fonts, GTK and D-Bus live in
-  optional external initramfs images built by `scripts/xorg-initramfs.py` and
-  `scripts/gtk-initramfs.py`.  gdk-pixbuf's glycin loaders decode PNG and SVG
-  icons through a private D-Bus handshake; `make gtk-smoke` loads a window
-  icon and runs `gdk-pixbuf-pixdata` over both formats.  `/tmp` and `/dev/shm` provide 8 MiB each
+  optional external initramfs images built by `scripts/xorg-initramfs.py`,
+  `scripts/gtk-initramfs.py` and `scripts/xfce-initramfs.py`.  gdk-pixbuf's
+  glycin loaders decode PNG and SVG icons through a private D-Bus handshake;
+  `make gtk-smoke` loads a window icon and runs `gdk-pixbuf-pixdata` over both
+  formats.  `make xfce-smoke` boots XFCE 4.20 with a 31-pixel clock panel on a
+  painted desktop.  `/tmp` and `/dev/shm` provide 8 MiB each
   (32 x 256 KiB slots), `/run` provides 1 MiB, and `/persist` keeps the
   compatible 1 MiB on-disk layout.  Epoll is level-triggered only;
   `EPOLLET`/`EPOLLONESHOT`, PI-futex requeue

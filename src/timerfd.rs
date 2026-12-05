@@ -2,7 +2,7 @@
 
 use crate::sync::IrqSpinLock;
 
-const MAX_TIMERFDS: usize = 16;
+const MAX_TIMERFDS: usize = 32;
 const EAGAIN: isize = -11;
 const EBADF: isize = -9;
 const EINVAL: isize = -22;

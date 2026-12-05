@@ -102,6 +102,8 @@ def build_helpers():
         ("xkey-test.c", "xkey-test"),
         ("xfocus.c", "xfocus"),
         ("xlist.c", "xlist"),
+        ("xviewable.c", "xviewable"),
+        ("xrootprop.c", "xrootprop"),
     ):
         out = os.path.join(ROOT, "bin", binary)
         os.makedirs(os.path.dirname(out), exist_ok=True)
