@@ -196,17 +196,17 @@ ALL TESTS PASSED
   full, and a reader sees EOF when all write ends close.
 - Mounts are fixed at boot (no `mount(2)`); BusyBox `mount` lists
   `/proc/mounts`.  `/tmp` is volatile; `/persist` survives reboots but holds
-  only 16 entries of 64 KiB in a fixed image and has no journal.  Hard links
-  and directory renames are not implemented.  `/proc/<pid>/cwd` and `fd`
-  links are readable only for the current process.
+  only 16 entries of 64 KiB in a fixed image and has no journal.  Directory
+  renames are not implemented.  `/proc/<pid>/cwd` and `fd` links are readable
+  only for the current process.
 - The 256-entry VMA table and 1 GiB user window are the current limits.
 
 ## Next steps
 
 1. Shared signal dispositions and full Linux thread-group lifetime
    (leader zombie until the last thread exits), plus `fork` from threads.
-2. A growable `/persist`, a journal or fsync, hard links and directory
-   renames; a writable overlay for `/etc`.
+2. A growable `/persist`, a journal or fsync, hard links on `/persist` and
+   directory renames; a writable overlay for `/etc`.
 3. Reparent orphans to init and give it full PID-1 lifetime semantics.
 4. `SA_SIGINFO`, `SA_RESTART`, alternate signal stacks and Linux-compatible
    signal frames for more demanding userland.

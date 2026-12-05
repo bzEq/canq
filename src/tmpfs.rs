@@ -62,6 +62,11 @@ struct Entry {
     anon: bool,
     sealable: bool,
     seals: u32,
+    /// Index of the data-owning entry.  A hard link has its own directory
+    /// entry but points at the original slot; the link count tracks how many
+    /// names refer to it.  Unknown inodes keep this equal to the slot index.
+    inode: usize,
+    links: usize,
 }
 
 const EMPTY: Entry = Entry {
@@ -74,6 +79,8 @@ const EMPTY: Entry = Entry {
     anon: false,
     sealable: false,
     seals: 0,
+    inode: 0,
+    links: 0,
 };
 
 #[repr(align(4096))]
@@ -236,6 +243,8 @@ impl Store {
                         anon: false,
                         sealable: false,
                         seals: 0,
+                        inode: i,
+                        links: 1,
                     };
                     let mut j = 0;
                     while j < i {
@@ -325,6 +334,8 @@ impl Store {
             anon: true,
             sealable: true,
             seals: 0,
+            inode: index,
+            links: 0,
         };
         fs.data.0[index * self.file_cap..][..self.file_cap].fill(0);
         Ok(index)
@@ -335,6 +346,7 @@ impl Store {
         if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
+        let index = fs.entries[index].inode;
         if !fs.entries[index].sealable {
             return Err(EINVAL);
         }
@@ -349,6 +361,7 @@ impl Store {
         if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
+        let index = fs.entries[index].inode;
         if !fs.entries[index].sealable {
             return Err(EINVAL);
         }
@@ -383,6 +396,7 @@ impl Store {
         if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
+        let index = fs.entries[index].inode;
         if fs.entries[index].kind != Kind::File || offset > self.file_cap {
             return Err(EINVAL);
         }
@@ -417,7 +431,8 @@ impl Store {
                 if !writable {
                     return Err(EACCES);
                 }
-                fs.entries[index].len = 0;
+                let inode = fs.entries[index].inode;
+                fs.entries[inode].len = 0;
                 self.persist_meta(&fs)?;
             }
             return Ok(index);
@@ -437,6 +452,7 @@ impl Store {
         if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
+        let index = fs.entries[index].inode;
         if fs.entries[index].kind != Kind::File {
             return Err(EISDIR);
         }
@@ -456,6 +472,7 @@ impl Store {
         if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
+        let index = fs.entries[index].inode;
         if fs.entries[index].kind != Kind::File {
             return Err(EISDIR);
         }
@@ -488,6 +505,7 @@ impl Store {
         if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
+        let index = fs.entries[index].inode;
         if fs.entries[index].kind != Kind::Link {
             return Err(EINVAL);
         }
@@ -502,6 +520,7 @@ impl Store {
         if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
+        let index = fs.entries[index].inode;
         let len = fs.entries[index].len;
         if offset >= len {
             return Ok(0);
@@ -516,6 +535,7 @@ impl Store {
         if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
+        let index = fs.entries[index].inode;
         if fs.entries[index].kind != Kind::File {
             return Err(EINVAL);
         }
@@ -559,6 +579,7 @@ impl Store {
         if index >= self.files || !fs.entries[index].used {
             return Err(ENOENT);
         }
+        let index = fs.entries[index].inode;
         if fs.entries[index].kind != Kind::File {
             return Err(EINVAL);
         }
@@ -583,10 +604,20 @@ impl Store {
     pub fn len(&self, index: usize) -> Option<usize> {
         let fs = self.lock.lock();
         if index < self.files && fs.entries[index].used {
+            let index = fs.entries[index].inode;
             Some(fs.entries[index].len)
         } else {
             None
         }
+    }
+
+    /// Inode number shared by every hard link to the same file.
+    pub fn inode(&self, index: usize) -> Result<u64, isize> {
+        let fs = self.lock.lock();
+        if index >= self.files || !fs.entries[index].used {
+            return Err(ENOENT);
+        }
+        Ok(0x1000 + fs.entries[index].inode as u64)
     }
 
     /// Return the `index`-th immediate child of a directory.  `path` may
@@ -621,7 +652,8 @@ impl Store {
                             let full_len = path_len + child.len();
                             if let Some(index) = find(&fs.entries, self.files, &path_buf[..full_len])
                             {
-                                entry.ino = inode(index);
+                                let index = fs.entries[index].inode;
+                                entry.ino = 0x1000 + index as u64;
                                 entry.mode = match fs.entries[index].kind {
                                     Kind::Dir => 0o040755,
                                     Kind::Link => 0o120777,
@@ -661,8 +693,10 @@ impl Store {
             if fs.entries[dst].kind == Kind::Dir {
                 return Err(EISDIR);
             }
-            fs.entries[dst].used = false;
-            fs.entries[dst].len = 0;
+            if fs.entries[dst].inode == fs.entries[src].inode {
+                return Ok(());
+            }
+            remove_name(&mut fs, self.files, dst);
         }
         let mut entry = fs.entries[src];
         entry.name_len = new.len();
@@ -670,6 +704,42 @@ impl Store {
         entry.name[..new.len()].copy_from_slice(new);
         fs.entries[src] = entry;
         self.persist_meta(&fs)
+    }
+
+    /// Create another directory entry for an existing file.
+    pub fn link(&self, old: &[u8], new: &[u8]) -> Result<(), isize> {
+        let old = self.rel(old);
+        let new = self.rel(new);
+        if old.is_empty() || new.is_empty() || old.len() > NAME_MAX || new.len() > NAME_MAX {
+            return Err(EINVAL);
+        }
+        let mut fs = self.lock.lock();
+        let src = find(&fs.entries, self.files, old).ok_or(ENOENT)?;
+        if fs.entries[src].kind == Kind::Dir {
+            return Err(EPERM);
+        }
+        if find(&fs.entries, self.files, new).is_some() {
+            return Err(EEXIST);
+        }
+        if !is_dir_locked(&fs.entries, self.files, parent(new)) {
+            return Err(ENOENT);
+        }
+        let mut index = 0;
+        while index < self.files && fs.entries[index].used {
+            index += 1;
+        }
+        if index == self.files {
+            return Err(ENOSPC);
+        }
+        let inode = fs.entries[src].inode;
+        let mut entry = fs.entries[src];
+        entry.name_len = new.len();
+        entry.name = [0; NAME_MAX];
+        entry.name[..new.len()].copy_from_slice(new);
+        entry.inode = inode;
+        fs.entries[inode].links += 1;
+        fs.entries[index] = entry;
+        Ok(())
     }
 
     pub fn unlink(&self, path: &[u8]) -> Result<(), isize> {
@@ -691,8 +761,7 @@ impl Store {
                 i += 1;
             }
         }
-        fs.entries[index].used = false;
-        fs.entries[index].len = 0;
+        remove_name(&mut fs, self.files, index);
         self.persist_meta(&fs)
     }
 
@@ -720,6 +789,28 @@ fn find(entries: &[Entry; MAX_ENTRIES], files: usize, path: &[u8]) -> Option<usi
         i += 1;
     }
     None
+}
+
+/// Drop one directory entry.  The data slot survives while other hard links
+/// still name it; a nameless canonical entry is freed by its last unlink.
+fn remove_name(fs: &mut TmpFs, files: usize, index: usize) {
+    let inode = fs.entries[index].inode;
+    if inode == index {
+        if fs.entries[index].links > 1 {
+            fs.entries[index].links -= 1;
+            fs.entries[index].name_len = 0;
+            return;
+        }
+        fs.entries[index] = EMPTY;
+        return;
+    }
+    fs.entries[index] = EMPTY;
+    if inode < files && fs.entries[inode].used {
+        fs.entries[inode].links = fs.entries[inode].links.saturating_sub(1);
+        if fs.entries[inode].links == 0 {
+            fs.entries[inode] = EMPTY;
+        }
+    }
 }
 
 fn parent(name: &[u8]) -> &[u8] {
@@ -783,13 +874,11 @@ fn insert(
     entry.name_len = path.len();
     entry.name[..path.len()].copy_from_slice(path);
     entry.len = len;
+    entry.inode = index;
+    entry.links = 1;
     fs.data.0[index * file_cap..][..file_cap].fill(0);
     fs.entries[index] = entry;
     Ok(index)
-}
-
-pub fn inode(index: usize) -> u64 {
-    0x1000 + index as u64
 }
 
 fn child_component<'a>(name: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
@@ -838,6 +927,70 @@ fn child_seen_before(
 /// True when `pa` is inside one of the in-memory stores.
 pub fn is_phys(pa: usize) -> bool {
     TMP.is_phys(pa) || RUN.is_phys(pa) || SHM.is_phys(pa) || PERSIST.is_phys(pa)
+}
+
+/// Exercise the hard-link path before any user task runs.
+pub fn self_test() {
+    let a = b"/tmp/hl-a";
+    let b = b"/tmp/hl-b";
+    let c = b"/tmp/hl-c";
+    let index = TMP
+        .open(a, O_CREAT | O_RDWR | O_TRUNC)
+        .expect("tmpfs: create hard-link source");
+    TMP.write(index, 0, b"one", false)
+        .expect("tmpfs: write hard-link source");
+    TMP.link(a, b).expect("tmpfs: link");
+    let linked = TMP.lookup(b).expect("tmpfs: look up hard link").0;
+    assert!(linked != index, "tmpfs: link reused the source slot");
+    assert_eq!(
+        TMP.inode(index).unwrap(),
+        TMP.inode(linked).unwrap(),
+        "tmpfs: hard links report different inode numbers"
+    );
+    let mut buf = [0u8; 16];
+    let n = TMP.read(linked, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"one", "tmpfs: hard link lost the data");
+    TMP.write(index, 3, b"-two", false)
+        .expect("tmpfs: write through the original name");
+    let n = TMP.read(linked, 0, &mut buf).unwrap();
+    assert_eq!(
+        &buf[..n],
+        b"one-two",
+        "tmpfs: writes are not shared through hard links"
+    );
+    assert_eq!(TMP.link(b, a), Err(EEXIST), "tmpfs: link replaced a name");
+
+    TMP.mkdir(b"/tmp/hl-dir").expect("tmpfs: make link test dir");
+    assert_eq!(
+        TMP.link(b"/tmp/hl-dir", b"/tmp/hl-dir2"),
+        Err(EPERM),
+        "tmpfs: linked a directory"
+    );
+    TMP.unlink(b"/tmp/hl-dir").expect("tmpfs: remove link test dir");
+
+    TMP.unlink(a).expect("tmpfs: unlink the original name");
+    assert!(TMP.lookup(a).is_none(), "tmpfs: original name survived");
+    let n = TMP.read(linked, 0, &mut buf).unwrap();
+    assert_eq!(
+        &buf[..n],
+        b"one-two",
+        "tmpfs: unlinking one name destroyed the data"
+    );
+    TMP.rename(b, c).expect("tmpfs: rename the remaining link");
+    assert!(TMP.lookup(b).is_none(), "tmpfs: old link name survived rename");
+    let renamed = TMP.lookup(c).expect("tmpfs: renamed link missing").0;
+    assert_eq!(
+        TMP.inode(index).unwrap(),
+        TMP.inode(renamed).unwrap(),
+        "tmpfs: rename changed the inode"
+    );
+    TMP.unlink(c).expect("tmpfs: unlink the last name");
+    let again = TMP
+        .open(a, O_CREAT | O_RDWR)
+        .expect("tmpfs: recreate after last unlink");
+    assert_eq!(again, index, "tmpfs: data slot leaked after last unlink");
+    TMP.unlink(a).expect("tmpfs: remove recreated file");
+    crate::println!("[tmpfs] self-test ok: hard links share data and free the slot");
 }
 
 // Compatibility wrappers so existing `/tmp` callers keep using the global

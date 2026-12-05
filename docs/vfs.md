@@ -83,7 +83,7 @@ devtmpfs on /dev type devtmpfs (rw,relatime)
 proc on /proc type proc (rw,relatime)
 ```
 
-## tmpfs directories and symlinks
+## tmpfs directories, symlinks and hard links
 
 `/tmp` has regular files, explicit empty directories and symlinks in a
 32 x 256 KiB pool (8 MiB total).  `/run` uses 16 x 64 KiB and `/dev/shm`
@@ -93,12 +93,17 @@ are implemented:
 
 - `mkdirat` (including `mkdir -p`), `unlinkat` with `AT_REMOVEDIR`;
 - `symlinkat`, `readlinkat`;
+- `linkat` for files and symlinks (directories and `/persist` are rejected);
 - `renameat2` for files and symlinks (renaming directories is not supported).
 
 Relative symlink targets are resolved against the link's directory; absolute
 targets are used as-is.  `ln -s target link`, `cat link`, `cd` into a
-symlinked directory, and executing a symlink all work.  The shell smoke test
-exercises `mkdir -p`, `ln -s`, `cat` through a link, `ls -l`, and `rm -r`.
+symlinked directory, and executing a symlink all work.  Hard links share the
+same data slot and inode number; the data survives until the last name is
+unlinked.  The shell smoke test exercises `mkdir -p`, `ln -s`, `cat` through a
+link, `ls -l`, and `rm -r`.  A boot self-test checks that `linkat` shares
+writes, survives an unlink of either name, and frees the slot after the last
+name is removed.
 
 ## Limitations
 
@@ -108,7 +113,9 @@ exercises `mkdir -p`, `ln -s`, `cat` through a link, `ls -l`, and `rm -r`.
   `mkdir`/`symlink`/`unlink` elsewhere return `EROFS`.  `/persist` remains a
   fixed 16-entry store of 64 KiB files, with write-through metadata and data;
   see [`docs/persist.md`](persist.md).
-- Hard links (`linkat`) and directory renames are not implemented.
+- Hard links are limited to the in-memory `/tmp`, `/run` and `/dev/shm`
+  stores; `/persist` returns `EOPNOTSUPP` and cross-mount links return
+  `EXDEV`.  Directory renames are not implemented.
 - `/proc/<pid>/cwd` and `/proc/<pid>/fd` are only readable for the current
   process; other tasks can be inspected through `stat`/`cmdline`.
 - `stat` does not expose real device numbers (`st_rdev` is zero), so

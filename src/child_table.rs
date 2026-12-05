@@ -7,11 +7,13 @@
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-/// Maximum children a process can have outstanding at once.
-pub const MAX_CHILDREN: usize = 8;
+/// Maximum children a process can have outstanding at once.  A desktop
+/// session keeps a handful of long-lived clients and also spawns short-lived
+/// glycin loaders, so eight slots are not enough.
+pub const MAX_CHILDREN: usize = 32;
 
 /// Return the first free slot in `occupied`, or `None` when all bits are set.
-pub const fn first_free_slot(occupied: u8) -> Option<usize> {
+pub const fn first_free_slot(occupied: u32) -> Option<usize> {
     let mut i = 0;
     while i < MAX_CHILDREN {
         if occupied & (1 << i) == 0 {
@@ -33,8 +35,8 @@ impl<T> ChildTable<T> {
         }
     }
 
-    fn occupied(&self) -> u8 {
-        let mut mask = 0u8;
+    fn occupied(&self) -> u32 {
+        let mut mask = 0u32;
         let mut i = 0;
         while i < MAX_CHILDREN {
             if !self.slots[i].load(Ordering::Acquire).is_null() {

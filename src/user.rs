@@ -52,10 +52,13 @@ const MODE_ARGS: [&[u8]; 28] = [
     b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12", b"13", b"14",
     b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22", b"23", b"24", b"25", b"26", b"27",
 ];
-const MAX_USER_ARGS: usize = 16;
+const MAX_USER_ARGS: usize = 64;
 // argv/envp entries are copied through this kernel stack buffer.  Xorg's
 // popen() of xkbcomp passes the whole command line as one argument.
 const MAX_ARG_LEN: usize = 512;
+// Total bytes for all argv and envp strings of one exec.  The strings share
+// one buffer so that a large environment does not multiply stack usage.
+const MAX_ARG_BYTES: usize = 16 * 1024;
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -976,10 +979,14 @@ fn copy_path(ptr: usize, dst: &mut [u8]) -> Result<usize, isize> {
     Err(ENAMETOOLONG)
 }
 
+/// Copy one NUL-terminated argv/envp vector into `data`, appending at
+/// `used`.  The caller keeps the `(offset, length)` ranges so that
+/// `build_user_stack` can write the strings into the new address space.
 fn copy_user_argv(
     ptr: usize,
-    bufs: &mut [[u8; MAX_ARG_LEN]; MAX_USER_ARGS],
-    lens: &mut [usize; MAX_USER_ARGS],
+    data: &mut [u8],
+    used: &mut usize,
+    ranges: &mut [(usize, usize); MAX_USER_ARGS],
 ) -> Result<usize, isize> {
     if ptr == 0 {
         return Ok(0);
@@ -992,8 +999,22 @@ fn copy_user_argv(
         if item == 0 {
             return Ok(i);
         }
-        let len = copy_path(item, &mut bufs[i])?;
-        lens[i] = len;
+        let start = *used;
+        let mut len = 0;
+        loop {
+            if len == MAX_ARG_LEN || start + len == data.len() {
+                return Err(E2BIG);
+            }
+            let mut byte = [0u8; 1];
+            copy_from_user(item + len, &mut byte)?;
+            if byte[0] == 0 {
+                break;
+            }
+            data[start + len] = byte[0];
+            len += 1;
+        }
+        ranges[i] = (start, len);
+        *used += len;
         i += 1;
     }
     Err(E2BIG)
@@ -1032,15 +1053,15 @@ fn sys_execve(
         Ok(result) => result,
         Err(error) => return error,
     };
-    let mut arg_bufs = [[0u8; MAX_ARG_LEN]; MAX_USER_ARGS];
-    let mut arg_lens = [0usize; MAX_USER_ARGS];
-    let mut argc = match copy_user_argv(argv_ptr, &mut arg_bufs, &mut arg_lens) {
+    let mut data = [0u8; MAX_ARG_BYTES];
+    let mut used = 0;
+    let mut arg_ranges = [(0usize, 0usize); MAX_USER_ARGS];
+    let mut argc = match copy_user_argv(argv_ptr, &mut data, &mut used, &mut arg_ranges) {
         Ok(n) => n,
         Err(error) => return error,
     };
-    let mut env_bufs = [[0u8; MAX_ARG_LEN]; MAX_USER_ARGS];
-    let mut env_lens = [0usize; MAX_USER_ARGS];
-    let envc = match copy_user_argv(envp_ptr, &mut env_bufs, &mut env_lens) {
+    let mut env_ranges = [(0usize, 0usize); MAX_USER_ARGS];
+    let envc = match copy_user_argv(envp_ptr, &mut data, &mut used, &mut env_ranges) {
         Ok(n) => n,
         Err(error) => return error,
     };
@@ -1048,12 +1069,14 @@ fn sys_execve(
     let mut envs: [&[u8]; MAX_USER_ARGS] = [b""; MAX_USER_ARGS];
     let mut i = 0;
     while i < argc {
-        args[i] = &arg_bufs[i][..arg_lens[i]];
+        let (start, len) = arg_ranges[i];
+        args[i] = &data[start..start + len];
         i += 1;
     }
     i = 0;
     while i < envc {
-        envs[i] = &env_bufs[i][..env_lens[i]];
+        let (start, len) = env_ranges[i];
+        envs[i] = &data[start..start + len];
         i += 1;
     }
 
@@ -1462,7 +1485,7 @@ fn linux_ecall(
         LINUX_FCNTL => sys_fcntl(a0, a1, a2),
         LINUX_UNLINKAT => sys_unlinkat(a0, a1, a2),
         LINUX_MKDIRAT => sys_mkdirat(a0, a1),
-        LINUX_LINKAT => ENOSYS,
+        LINUX_LINKAT => sys_linkat(a0, a1, a2, a3, a4),
         LINUX_FCHMOD | LINUX_FCHMODAT | LINUX_FCHOWNAT | LINUX_FCHOWN => 0,
         LINUX_SETREGID | LINUX_SETGID | LINUX_SETREUID | LINUX_SETUID
         | LINUX_SETRESUID | LINUX_SETRESGID | LINUX_SETFSUID | LINUX_SETFSGID
@@ -3913,6 +3936,37 @@ fn sys_mkdirat(dirfd: usize, path_ptr: usize) -> isize {
         Err(error) => return error,
     };
     match crate::vfs::mkdir(&path[..len]) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
+}
+
+fn sys_linkat(
+    olddirfd: usize,
+    old_ptr: usize,
+    newdirfd: usize,
+    new_ptr: usize,
+    flags: usize,
+) -> isize {
+    const AT_SYMLINK_FOLLOW: usize = 0x400;
+    if flags & !AT_SYMLINK_FOLLOW != 0 {
+        return EINVAL;
+    }
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let mut old = [0u8; 128];
+    let old_len = match copy_resolved_path(as_, olddirfd, old_ptr, &mut old) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    let mut new = [0u8; 128];
+    let new_len = match copy_resolved_path(as_, newdirfd, new_ptr, &mut new) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    match crate::vfs::link(&old[..old_len], &new[..new_len]) {
         Ok(()) => 0,
         Err(error) => error,
     }

@@ -195,6 +195,7 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     paging::init();
     paging::enable();
     paging::self_test();
+    tmpfs::self_test();
 
     if ramfb::init() {
         crate::println!("canq: ramfb {}x{} XRGB8888", ramfb::WIDTH, ramfb::HEIGHT);

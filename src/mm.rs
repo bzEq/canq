@@ -1871,7 +1871,7 @@ impl AddressSpace {
             Some(FdKind::Mem { store, index, .. }) => Ok(FdStat {
                 mode: 0o100644,
                 size: store.store().len(*index).ok_or(ENOENT)?,
-                ino: crate::tmpfs::inode(*index),
+                ino: store.store().inode(*index)?,
                 dev: match store {
                     crate::vfs::MemStore::Tmp => 2,
                     crate::vfs::MemStore::Persist => 5,

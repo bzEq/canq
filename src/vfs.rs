@@ -30,6 +30,8 @@ const ENOTDIR: isize = -20;
 const EISDIR: isize = -21;
 const EROFS: isize = -30;
 const EEXIST: isize = -17;
+const EXDEV: isize = -18;
+const EOPNOTSUPP: isize = -95;
 
 const O_WRONLY: u32 = 1;
 const O_RDWR: u32 = 2;
@@ -419,7 +421,7 @@ fn stat_node(node: Node, path: &[u8]) -> Stat {
         Node::MemFile { store, index } => Stat {
             mode: store.store().mode(index),
             size: store.store().len(index).unwrap_or(0),
-            ino: tmpfs::inode(index),
+            ino: store.store().inode(index).unwrap_or(0x1000 + index as u64),
             dev: match store {
                 MemStore::Tmp => 2,
                 MemStore::Persist => 5,
@@ -430,7 +432,7 @@ fn stat_node(node: Node, path: &[u8]) -> Stat {
         Node::MemLink { store, index } => Stat {
             mode: 0o120777,
             size: store.store().len(index).unwrap_or(0),
-            ino: tmpfs::inode(index),
+            ino: store.store().inode(index).unwrap_or(0x1000 + index as u64),
             dev: match store {
                 MemStore::Tmp => 2,
                 MemStore::Persist => 5,
@@ -718,6 +720,28 @@ pub fn unlink(path: &[u8], flags: u32) -> Result<(), isize> {
         return tmpfs::SHM.unlink(path);
     }
     Err(EROFS)
+}
+
+pub fn link(old: &[u8], new: &[u8]) -> Result<(), isize> {
+    let old_tmp = old.strip_prefix(b"/tmp/").is_some();
+    let new_tmp = new.strip_prefix(b"/tmp/").is_some();
+    if old_tmp && new_tmp {
+        return tmpfs::TMP.link(old, new);
+    }
+    let old_run = old.strip_prefix(b"/run/").is_some();
+    let new_run = new.strip_prefix(b"/run/").is_some();
+    if old_run && new_run {
+        return tmpfs::RUN.link(old, new);
+    }
+    let old_shm = old.strip_prefix(b"/dev/shm/").is_some();
+    let new_shm = new.strip_prefix(b"/dev/shm/").is_some();
+    if old_shm && new_shm {
+        return tmpfs::SHM.link(old, new);
+    }
+    if old.strip_prefix(b"/persist/").is_some() && new.strip_prefix(b"/persist/").is_some() {
+        return Err(EOPNOTSUPP);
+    }
+    Err(EXDEV)
 }
 
 pub fn rename(old: &[u8], new: &[u8]) -> Result<(), isize> {
