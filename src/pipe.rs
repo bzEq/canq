@@ -2,7 +2,7 @@
 
 use crate::sync::IrqSpinLock;
 
-const MAX_PIPES: usize = 8;
+const MAX_PIPES: usize = 32;
 const CAPACITY: usize = 4096;
 const EAGAIN: isize = -11;
 const EPIPE: isize = -32;

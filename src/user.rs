@@ -96,6 +96,9 @@ const LINUX_FCHDIR: usize = 50;
 const LINUX_GETDENTS64: usize = 61;
 const LINUX_NEWFSTATAT: usize = 79;
 const LINUX_FSTAT: usize = 80;
+const LINUX_SYNC: usize = 81;
+const LINUX_FSYNC: usize = 82;
+const LINUX_FDATASYNC: usize = 83;
 const LINUX_FTRUNCATE: usize = 46;
 const LINUX_DUP: usize = 23;
 const LINUX_DUP3: usize = 24;
@@ -802,6 +805,7 @@ pub fn spawn_user_argv(
             tgid: 0,
             clear_child_tid: 0,
             signal_parent: core::ptr::null_mut(),
+            vfork_parent: core::ptr::null_mut(),
         },
     )
 }
@@ -1008,6 +1012,7 @@ fn sys_execve(
     if old.is_null() {
         return EFAULT;
     }
+    let vfork_parent = unsafe { (*task).vfork_parent.load(Ordering::Acquire) };
     if unsafe { (*old).refs() } != 1 {
         return EAGAIN;
     }
@@ -1108,6 +1113,14 @@ fn sys_execve(
         unsafe { AddressSpace::destroy(old) };
         crate::mm::note_reaped();
     }
+    if !vfork_parent.is_null() {
+        unsafe {
+            (*task)
+                .vfork_parent
+                .store(core::ptr::null_mut(), Ordering::Release);
+            (*vfork_parent).vfork_done.store(true, Ordering::Release);
+        }
+    }
 
     frame.regs = [0; 32];
     frame.regs[2] = stack;
@@ -1166,6 +1179,11 @@ fn sys_write_fd(fd: usize, ptr: usize, len: usize) -> isize {
             Ok(n) => done += n,
             Err(error) if error == EAGAIN => {
                 if unsafe { (*as_).is_nonblock(fd) } {
+                    // A short write is reported as progress; the caller
+                    // retries from the current offset.
+                    if done > 0 {
+                        return done as isize;
+                    }
                     return EAGAIN;
                 }
                 if crate::signal::pending_unblocked(current_task()) {
@@ -1269,6 +1287,11 @@ fn sys_writev(fd: usize, iov_ptr: usize, count: usize) -> isize {
         if len != 0 {
             let n = sys_write_fd(fd, base, len);
             if n < 0 {
+                // POSIX: once part of the vector has been written, return
+                // the byte count so the caller can retry the remainder.
+                if total > 0 {
+                    return total as isize;
+                }
                 return n;
             }
             total += n as usize;
@@ -1283,6 +1306,9 @@ fn is_linux_syscall(nr: usize) -> bool {
         nr,
         LINUX_OPENAT
             | LINUX_CLOSE
+            | LINUX_SYNC
+            | LINUX_FSYNC
+            | LINUX_FDATASYNC
             | LINUX_LSEEK
             | LINUX_READ
             | LINUX_WRITE
@@ -1412,6 +1438,8 @@ fn linux_ecall(
     let ret = match nr {
         LINUX_OPENAT => sys_openat(a0, a1, a2, a3),
         LINUX_CLOSE => sys_close(a0),
+        LINUX_SYNC => 0,
+        LINUX_FSYNC | LINUX_FDATASYNC => sys_fsync(a0),
         LINUX_LSEEK => sys_lseek(a0, a1 as isize, a2),
         LINUX_READ => sys_read(a0, a1, a2),
         LINUX_WRITE => sys_write_fd(a0, a1, a2),
@@ -1853,6 +1881,10 @@ fn sys_pipe2(ptr: usize, flags: usize) -> isize {
         let _ = unsafe { (*as_).set_nonblock(read_fd, true) };
         let _ = unsafe { (*as_).set_nonblock(write_fd, true) };
     }
+    if flags & O_CLOEXEC != 0 {
+        let _ = unsafe { (*as_).set_fd_cloexec(read_fd, true) };
+        let _ = unsafe { (*as_).set_fd_cloexec(write_fd, true) };
+    }
     let mut raw = [0u8; 8];
     raw[0..4].copy_from_slice(&(read_fd as i32).to_ne_bytes());
     raw[4..8].copy_from_slice(&(write_fd as i32).to_ne_bytes());
@@ -1877,6 +1909,9 @@ fn sys_eventfd2(init: usize, flags: usize) -> isize {
         Ok(fd) => {
             if flags & EFD_NONBLOCK != 0 {
                 let _ = unsafe { (*as_).set_nonblock(fd, true) };
+            }
+            if flags & EFD_CLOEXEC != 0 {
+                let _ = unsafe { (*as_).set_fd_cloexec(fd, true) };
             }
             fd as isize
         }
@@ -1918,6 +1953,9 @@ fn sys_timerfd_create(clockid: usize, flags: usize) -> isize {
         Ok(fd) => {
             if flags & TFD_NONBLOCK != 0 {
                 let _ = unsafe { (*as_).set_nonblock(fd, true) };
+            }
+            if flags & TFD_CLOEXEC != 0 {
+                let _ = unsafe { (*as_).set_fd_cloexec(fd, true) };
             }
             fd as isize
         }
@@ -2013,6 +2051,9 @@ fn sys_signalfd4(fd: usize, mask_ptr: usize, sizemask: usize, flags: usize) -> i
                 if flags & SFD_NONBLOCK != 0 {
                     let _ = unsafe { (*as_).set_nonblock(fd, true) };
                 }
+                if flags & SFD_CLOEXEC != 0 {
+                    let _ = unsafe { (*as_).set_fd_cloexec(fd, true) };
+                }
                 fd as isize
             }
             Err(error) => error,
@@ -2034,7 +2075,12 @@ fn sys_epoll_create1(flags: usize) -> isize {
         return EFAULT;
     }
     match unsafe { (*as_).create_epoll(flags as u32) } {
-        Ok(fd) => fd as isize,
+        Ok(fd) => {
+            if flags & EPOLL_CLOEXEC != 0 {
+                let _ = unsafe { (*as_).set_fd_cloexec(fd, true) };
+            }
+            fd as isize
+        }
         Err(error) => error,
     }
 }
@@ -2196,7 +2242,12 @@ fn sys_memfd_create(name: usize, flags: usize) -> isize {
         return EFAULT;
     }
     match unsafe { (*as_).create_memfd() } {
-        Ok(fd) => fd as isize,
+        Ok(fd) => {
+            if flags & MFD_CLOEXEC != 0 {
+                let _ = unsafe { (*as_).set_fd_cloexec(fd, true) };
+            }
+            fd as isize
+        }
         Err(error) => error,
     }
 }
@@ -2217,6 +2268,9 @@ fn sys_socket(domain: usize, kind: usize, _protocol: usize) -> isize {
         Ok(fd) => {
             if kind & 0x800 != 0 {
                 let _ = unsafe { (*as_).set_nonblock(fd, true) };
+            }
+            if kind & 0x8_0000 != 0 {
+                let _ = unsafe { (*as_).set_fd_cloexec(fd, true) };
             }
             fd as isize
         }
@@ -2250,6 +2304,10 @@ fn sys_socketpair(domain: usize, kind: usize, _protocol: usize, sv: usize) -> is
             return error;
         }
     };
+    if kind & 0x8_0000 != 0 {
+        let _ = unsafe { (*as_).set_fd_cloexec(fa, true) };
+        let _ = unsafe { (*as_).set_fd_cloexec(fb, true) };
+    }
     let mut raw = [0u8; 8];
     raw[0..4].copy_from_slice(&(fa as i32).to_ne_bytes());
     raw[4..8].copy_from_slice(&(fb as i32).to_ne_bytes());
@@ -2313,6 +2371,9 @@ fn sys_accept4(fd: usize, addr: usize, len_ptr: usize, flags: usize) -> isize {
                 };
                 if flags & crate::unix_socket::SOCK_NONBLOCK as usize != 0 {
                     crate::unix_socket::set_nonblock(server, true);
+                }
+                if flags & 0x8_0000 != 0 {
+                    let _ = unsafe { (*as_).set_fd_cloexec(new_fd, true) };
                 }
                 if addr != 0 {
                     if let Some((path, path_len)) = crate::unix_socket::peer_path(server) {
@@ -2519,6 +2580,7 @@ fn sys_getsockopt(fd: usize, level: usize, opt: usize, value: usize, len_ptr: us
     const SO_RCVBUF: usize = 8;
     const SO_PEERCRED: usize = 17;
     const SO_ACCEPTCONN: usize = 30;
+    const SO_PEERPIDFD: usize = 77;
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EFAULT;
@@ -2528,6 +2590,33 @@ fn sys_getsockopt(fd: usize, level: usize, opt: usize, value: usize, len_ptr: us
     };
     if level != SOL_SOCKET {
         return EOPNOTSUPP;
+    }
+    if opt == SO_PEERPIDFD {
+        let (pid, _, _) = crate::unix_socket::peer_cred(index);
+        let pid = if pid == 0 {
+            unsafe { (*current_task()).tgid.load(Ordering::Acquire) }
+        } else {
+            pid
+        };
+        let new_fd = match unsafe { (*as_).install_pidfd(pid) } {
+            Ok(fd) => fd,
+            Err(error) => return error,
+        };
+        if value == 0 {
+            let _ = unsafe { (*as_).close_fd(new_fd) };
+            return EFAULT;
+        }
+        if let Err(error) = copy_to_user(value, &(new_fd as i32).to_ne_bytes()) {
+            let _ = unsafe { (*as_).close_fd(new_fd) };
+            return error;
+        }
+        if len_ptr != 0 {
+            if let Err(error) = copy_to_user(len_ptr, &4u32.to_ne_bytes()) {
+                let _ = unsafe { (*as_).close_fd(new_fd) };
+                return error;
+            }
+        }
+        return 0;
     }
     let mut len = 0u32;
     if len_ptr != 0 {
@@ -2939,7 +3028,12 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> isiz
     };
     let result = unsafe { (*as_).open_path(&path[..len], flags as u32) };
     match result {
-        Ok(fd) => fd as isize,
+        Ok(fd) => {
+            if flags & O_CLOEXEC != 0 {
+                let _ = unsafe { (*as_).set_fd_cloexec(fd, true) };
+            }
+            fd as isize
+        }
         Err(error) => error,
     }
 }
@@ -3612,11 +3706,25 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
         return EBADF;
     }
     match cmd {
-        0 | 1030 => match unsafe { (*as_).dup_fd(fd, arg) } {
-            Ok(fd) => fd as isize,
+        0 => match unsafe { (*as_).dup_fd(fd, arg) } {
+            Ok(new_fd) => new_fd as isize,
             Err(error) => error,
         },
-        1 | 2 => 0, // F_GETFD/F_SETFD
+        1030 => match unsafe { (*as_).dup_fd(fd, arg) } {
+            Ok(new_fd) => {
+                let _ = unsafe { (*as_).set_fd_cloexec(new_fd, true) };
+                new_fd as isize
+            }
+            Err(error) => error,
+        },
+        1 => match unsafe { (*as_).fd_cloexec(fd) } {
+            Ok(cloexec) => cloexec as isize,
+            Err(error) => error,
+        },
+        2 => match unsafe { (*as_).set_fd_cloexec(fd, arg & 1 != 0) } {
+            Ok(()) => 0,
+            Err(error) => error,
+        },
         3 => {
             if unsafe { (*as_).stat_fd(fd) }.is_err() {
                 return EBADF;
@@ -3630,6 +3738,20 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
         4 => match unsafe { (*as_).set_nonblock(fd, arg & 0x800 != 0) } {
             Ok(()) => 0,
             Err(error) => error,
+        },
+        1033 => match unsafe { (*as_).mem_fd(fd) } {
+            Some((store, index)) => match store.store().add_seals(index, arg as u32) {
+                Ok(_) => 0,
+                Err(error) => error,
+            },
+            None => EINVAL,
+        },
+        1034 => match unsafe { (*as_).mem_fd(fd) } {
+            Some((store, index)) => match store.store().get_seals(index) {
+                Ok(seals) => seals as isize,
+                Err(error) => error,
+            },
+            None => EINVAL,
         },
         _ => ENOSYS,
     }
@@ -3673,15 +3795,15 @@ fn sys_linux_clone(
     const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
     if flags & CLONE_THREAD == 0 {
-        // BusyBox and musl's posix_spawn use vfork
-        // (CLONE_VM|CLONE_VFORK|SIGCHLD) even though they only need a child
-        // that immediately execs.  A private copy gives them the same file
-        // descriptors and memory snapshot, and it also works when the parent
-        // has other threads.  Plain fork stays restricted to single-threaded
-        // processes.
+        // posix_spawn uses CLONE_VM|CLONE_VFORK.  The child gets a private
+        // copy and the parent blocks until it execs; this preserves vfork's
+        // ordering without letting child file actions affect the parent.
+        // The custom SYS_FORK above keeps its stricter rule.
         const CLONE_VFORK: usize = 0x0000_4000;
-        let vfork = flags & CLONE_VM != 0 && flags & CLONE_VFORK != 0;
-        return sys_fork(frame, vfork);
+        if flags & CLONE_VM != 0 && flags & CLONE_VFORK != 0 {
+            return sys_vfork(frame, stack);
+        }
+        return sys_fork(frame, true);
     }
     if flags & CLONE_VM == 0 {
         return EINVAL;
@@ -3734,6 +3856,7 @@ fn sys_linux_clone(
                 0
             },
             signal_parent: parent,
+            vfork_parent: core::ptr::null_mut(),
         },
     );
     unsafe { (*child).fpu = (*parent).fpu };
@@ -4570,6 +4693,17 @@ fn sys_setprio(prio: usize) -> isize {
     0
 }
 
+fn sys_fsync(fd: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EBADF;
+    }
+    match unsafe { (*as_).stat_fd(fd) } {
+        Ok(_) => 0,
+        Err(error) => error,
+    }
+}
+
 fn sys_close(fd: usize) -> isize {
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
@@ -4642,8 +4776,71 @@ fn sys_clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
             tgid: 0,
             clear_child_tid: 0,
             signal_parent: t,
+            vfork_parent: core::ptr::null_mut(),
         },
     );
+    unsafe { (*child).id as isize }
+}
+
+/// vfork: fork a child, then block until it execs or exits.  The child
+/// receives its own copy of the address space and descriptor table, so
+/// posix_spawn's file actions cannot disturb the parent.  The wait keeps
+/// vfork's contract that the parent does not run past the call until the
+/// child has committed to its exec.
+fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
+    let parent = current_task();
+    let as_ = unsafe { (*parent).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    if unsafe { (*parent).children.find_free() }.is_none() {
+        return EAGAIN;
+    }
+    unsafe {
+        crate::asm::fpu_save((*parent).fpu.as_mut_ptr());
+        (*parent).vfork_done.store(false, Ordering::Release);
+    }
+    crate::cpu::enable_irqs();
+    let child_as = unsafe { (*as_).fork_copy() };
+    crate::cpu::disable_irqs();
+    let child_as = match child_as {
+        Some(child_as) => child_as,
+        None => return ENOMEM,
+    };
+    let mut child_frame = *frame;
+    if stack != 0 {
+        child_frame.regs[2] = stack;
+    }
+    child_frame.regs[10] = 0;
+    child_frame.sepc = frame.sepc + 4;
+    let child = sched::spawn_user_task(
+        unsafe { (*parent).cpu as usize },
+        "user-vfork",
+        PRIO_MED,
+        child_as,
+        UserContext {
+            kentry: user_entry,
+            entry: 0,
+            sp: 0,
+            arg: 0,
+            parent,
+            frame: Some(child_frame),
+            tgid: 0,
+            clear_child_tid: 0,
+            signal_parent: core::ptr::null_mut(),
+            vfork_parent: parent,
+        },
+    );
+    unsafe { (*child).fpu = (*parent).fpu };
+    crate::cpu::enable_irqs();
+    while !unsafe { (*parent).vfork_done.load(Ordering::Acquire) } {
+        if unsafe { (*child).state.load(Ordering::Acquire) } == TASK_DEAD {
+            break;
+        }
+        sched::yield_now();
+    }
+    crate::cpu::disable_irqs();
+    sched::check_children(parent);
     unsafe { (*child).id as isize }
 }
 
@@ -4694,6 +4891,7 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
             tgid: 0,
             clear_child_tid: 0,
             signal_parent: core::ptr::null_mut(),
+            vfork_parent: core::ptr::null_mut(),
         },
     );
     unsafe { (*child).fpu = (*parent).fpu };

@@ -45,7 +45,12 @@ export DISPLAY=:0
 export HOME=/tmp
 export XDG_CACHE_HOME=/tmp
 export NO_AT_BRIDGE=1
+export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
 export GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas
+/usr/bin/gdk-pixbuf-pixdata /usr/share/icons/hicolor/48x48/apps/gtk3-demo.png /tmp/glycin-png.pixdata
+echo "gtk-smoke: pixdata-png=$?"
+/usr/bin/gdk-pixbuf-pixdata /usr/share/icons/Adwaita/scalable/status/image-missing.svg /tmp/glycin-svg.pixdata
+echo "gtk-smoke: pixdata-svg=$?"
 /bin/gtk-window < /dev/null > /tmp/gtk.out 2>&1 &
 echo "gtk-smoke: gtk-pid=$!"
 sleep 8
@@ -196,6 +201,9 @@ def main():
         "dbus started": "gtk-smoke: dbus-address=unix:path=" in text,
         "dbus replied": "org.freedesktop.DBus" in text,
         "gtk window mapped": "640x480" in text and "Canq GTK3" in text,
+        "gtk icon loaded": "gtk-window: icon-ok" in text,
+        "glycin png loader": "gtk-smoke: pixdata-png=0" in text,
+        "glycin svg loader": "gtk-smoke: pixdata-svg=0" in text,
         "no gtk errors": "Bail out!" not in text and "Gtk-ERROR" not in text,
         "screenshot has a window": non_red > 50_000,
         "window is light": sum(center) > 300,

@@ -248,6 +248,7 @@ def main():
         "gtk3-demo",
         "gtk3-demo-application",
         "gtk3-widget-factory",
+        "gdk-pixbuf-pixdata",
         "dbus-daemon",
         "dbus-send",
         "dbus-run-session",

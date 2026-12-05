@@ -16,6 +16,7 @@ const MAX_POOL: usize = MAX_ENTRIES * MAX_FILE_CAP;
 const NAME_MAX: usize = 64;
 const PAGE_SIZE: usize = 4096;
 
+const EPERM: isize = -1;
 const ENOENT: isize = -2;
 const EACCES: isize = -13;
 const EEXIST: isize = -17;
@@ -24,6 +25,12 @@ const EINVAL: isize = -22;
 const ENOSPC: isize = -28;
 const ENOTEMPTY: isize = -39;
 const ELOOP: isize = -40;
+
+const F_SEAL_SEAL: u32 = 0x1;
+const F_SEAL_SHRINK: u32 = 0x2;
+const F_SEAL_GROW: u32 = 0x4;
+const F_SEAL_WRITE: u32 = 0x8;
+const SEAL_MASK: u32 = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | 0x10;
 
 const O_WRONLY: u32 = 1;
 const O_RDWR: u32 = 2;
@@ -53,6 +60,8 @@ struct Entry {
     len: usize,
     refs: usize,
     anon: bool,
+    sealable: bool,
+    seals: u32,
 }
 
 const EMPTY: Entry = Entry {
@@ -63,6 +72,8 @@ const EMPTY: Entry = Entry {
     len: 0,
     refs: 0,
     anon: false,
+    sealable: false,
+    seals: 0,
 };
 
 #[repr(align(4096))]
@@ -223,6 +234,8 @@ impl Store {
                         len,
                         refs: 0,
                         anon: false,
+                        sealable: false,
+                        seals: 0,
                     };
                     let mut j = 0;
                     while j < i {
@@ -310,9 +323,40 @@ impl Store {
             len: 0,
             refs: 1,
             anon: true,
+            sealable: true,
+            seals: 0,
         };
         fs.data.0[index * self.file_cap..][..self.file_cap].fill(0);
         Ok(index)
+    }
+
+    pub fn get_seals(&self, index: usize) -> Result<u32, isize> {
+        let fs = self.lock.lock();
+        if index >= self.files || !fs.entries[index].used {
+            return Err(ENOENT);
+        }
+        if !fs.entries[index].sealable {
+            return Err(EINVAL);
+        }
+        Ok(fs.entries[index].seals)
+    }
+
+    pub fn add_seals(&self, index: usize, seals: u32) -> Result<u32, isize> {
+        if seals & !SEAL_MASK != 0 {
+            return Err(EINVAL);
+        }
+        let mut fs = self.lock.lock();
+        if index >= self.files || !fs.entries[index].used {
+            return Err(ENOENT);
+        }
+        if !fs.entries[index].sealable {
+            return Err(EINVAL);
+        }
+        if fs.entries[index].seals & F_SEAL_SEAL != 0 && seals != 0 {
+            return Err(EPERM);
+        }
+        fs.entries[index].seals |= seals;
+        Ok(fs.entries[index].seals)
     }
 
     pub fn retain_index(&self, index: usize) {
@@ -475,6 +519,9 @@ impl Store {
         if fs.entries[index].kind != Kind::File {
             return Err(EINVAL);
         }
+        if fs.entries[index].seals & F_SEAL_WRITE != 0 {
+            return Err(EPERM);
+        }
         let start = if append {
             fs.entries[index].len
         } else {
@@ -516,6 +563,12 @@ impl Store {
             return Err(EINVAL);
         }
         let old = fs.entries[index].len;
+        if len > old && fs.entries[index].seals & F_SEAL_GROW != 0 {
+            return Err(EPERM);
+        }
+        if len < old && fs.entries[index].seals & F_SEAL_SHRINK != 0 {
+            return Err(EPERM);
+        }
         let base = index * self.file_cap;
         if len > old {
             fs.data.0[base + old..base + len].fill(0);

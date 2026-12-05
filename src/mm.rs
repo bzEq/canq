@@ -150,16 +150,21 @@ enum FdKind {
     Signal(usize),
     Epoll(usize),
     Socket(usize),
+    Pidfd {
+        pid: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
 struct FdTable {
     entries: [FdKind; MAX_FDS],
+    cloexec: [bool; MAX_FDS],
 }
 
 const fn init_fd_table() -> FdTable {
     let mut table = FdTable {
         entries: [FdKind::Empty; MAX_FDS],
+        cloexec: [false; MAX_FDS],
     };
     table.entries[0] = FdKind::ConsoleIn;
     table.entries[1] = FdKind::ConsoleOut;
@@ -175,6 +180,7 @@ fn retain_entry(entry: &FdKind) {
         FdKind::Signal(index) => crate::signalfd::retain(index),
         FdKind::Epoll(index) => crate::epoll::retain(index),
         FdKind::Socket(index) => crate::unix_socket::retain(index),
+        FdKind::Pidfd { .. } => {}
         FdKind::Dev {
             node: crate::devfs::Dev::PtyMaster(index),
             ..
@@ -201,6 +207,7 @@ fn release_entry(entry: &FdKind) {
         FdKind::Signal(index) => crate::signalfd::release(index),
         FdKind::Epoll(index) => crate::epoll::release(index),
         FdKind::Socket(index) => crate::unix_socket::release(index),
+        FdKind::Pidfd { .. } => {}
         FdKind::Dev {
             node: crate::devfs::Dev::PtyMaster(index),
             ..
@@ -1219,14 +1226,38 @@ impl AddressSpace {
     /// Move the descriptor table across `execve`, retaining shared pipes.
     pub fn inherit_fds(&self, old: &AddressSpace) {
         let table = *old.fds.lock();
-        retain_table(&table);
         let mut dst = self.fds.lock();
         for entry in &mut dst.entries {
             if !matches!(entry, FdKind::Empty) {
                 release_entry(entry);
             }
         }
-        *dst = table;
+        for fd in 0..MAX_FDS {
+            if matches!(table.entries[fd], FdKind::Empty) || table.cloexec[fd] {
+                dst.entries[fd] = FdKind::Empty;
+            } else {
+                retain_entry(&table.entries[fd]);
+                dst.entries[fd] = table.entries[fd];
+            }
+            dst.cloexec[fd] = false;
+        }
+    }
+
+    pub fn fd_cloexec(&self, fd: usize) -> Result<bool, isize> {
+        let table = self.fds.lock();
+        if matches!(table.entries.get(fd), Some(FdKind::Empty) | None) {
+            return Err(EBADF);
+        }
+        Ok(table.cloexec[fd])
+    }
+
+    pub fn set_fd_cloexec(&self, fd: usize, cloexec: bool) -> Result<(), isize> {
+        let mut table = self.fds.lock();
+        if matches!(table.entries.get(fd), Some(FdKind::Empty) | None) {
+            return Err(EBADF);
+        }
+        table.cloexec[fd] = cloexec;
+        Ok(())
     }
 
     pub fn create_pipe(&self) -> Result<(usize, usize), isize> {
@@ -1250,6 +1281,8 @@ impl AddressSpace {
             (Some(read_fd), Some(write_fd)) => {
                 table.entries[read_fd] = FdKind::Pipe { index, read: true };
                 table.entries[write_fd] = FdKind::Pipe { index, read: false };
+                table.cloexec[read_fd] = false;
+                table.cloexec[write_fd] = false;
                 Ok((read_fd, write_fd))
             }
             _ => {
@@ -1268,6 +1301,7 @@ impl AddressSpace {
             .position(|slot| matches!(slot, FdKind::Empty))
             .ok_or(EMFILE)?;
         table.entries[fd] = entry;
+        table.cloexec[fd] = false;
         Ok(fd)
     }
 
@@ -1334,6 +1368,10 @@ impl AddressSpace {
             Some(FdKind::Socket(index)) => Some(*index),
             _ => None,
         }
+    }
+
+    pub fn install_pidfd(&self, pid: u32) -> Result<usize, isize> {
+        self.install_entry(FdKind::Pidfd { pid })
     }
 
     pub fn install_socket(&self, index: usize) -> Result<usize, isize> {
@@ -1522,6 +1560,7 @@ impl AddressSpace {
             | FdKind::Dir { .. }
             | FdKind::Proc { .. } => events & (POLLIN | POLLOUT),
             FdKind::Socket(index) => crate::unix_socket::poll(*index, events),
+            FdKind::Pidfd { .. } => 0,
         };
         // POLLERR/POLLHUP/POLLNVAL are always reported; readiness bits
         // (POLLIN/POLLOUT) only when the caller asked for them.
@@ -1631,6 +1670,26 @@ impl AddressSpace {
             FdKind::Mem { .. } => {
                 buf[..5].copy_from_slice(b"/anon");
                 5
+            }
+            FdKind::Pidfd { pid } => {
+                let mut n = 0;
+                buf[..5].copy_from_slice(b"pidfd");
+                n += 5;
+                let mut value = *pid as u64;
+                let mut tmp = [0u8; 20];
+                let mut i = tmp.len();
+                if value == 0 {
+                    tmp[19] = b'0';
+                    i = 19;
+                }
+                while value != 0 {
+                    i -= 1;
+                    tmp[i] = b'0' + (value % 10) as u8;
+                    value /= 10;
+                }
+                let digits = tmp.len() - i;
+                buf[n..n + digits].copy_from_slice(&tmp[i..]);
+                n + digits
             }
             FdKind::Dir { path, path_len, .. } => {
                 let n = core::cmp::min(*path_len, buf.len());
@@ -1968,6 +2027,7 @@ impl AddressSpace {
             .ok_or(EMFILE)?;
         retain_entry(&entry);
         table.entries[target] = entry;
+        table.cloexec[target] = false;
         Ok(target)
     }
 
@@ -1984,6 +2044,7 @@ impl AddressSpace {
         release_entry(&table.entries[target]);
         retain_entry(&entry);
         table.entries[target] = entry;
+        table.cloexec[target] = false;
         Ok(target)
     }
 
@@ -1993,6 +2054,7 @@ impl AddressSpace {
             Some(entry) if !matches!(entry, FdKind::Empty) => {
                 release_entry(entry);
                 *entry = FdKind::Empty;
+                table.cloexec[fd] = false;
                 Ok(())
             }
             _ => Err(EBADF),
@@ -2374,6 +2436,12 @@ impl AddressSpace {
             crate::cpu::irqs_enabled(),
             "mmap_file requires IRQs enabled"
         );
+        // A read-only MAP_PRIVATE mapping of a tmpfs/memfd file is
+        // observationally equivalent to a read-only shared mapping.  glycin
+        // uses this to inspect its sealed shared-memory buffer.
+        if prot & 0x2 == 0 && self.mem_fd(fd).is_some() {
+            return self.mmap_shared(len, prot, fd, offset);
+        }
         let _range = self.mmap_lock.lock();
         let flags = prot_flags(prot)?;
         if len == 0 || len > MAX_MMAP_PAGES * PAGE_SIZE || !offset.is_multiple_of(PAGE_SIZE) {

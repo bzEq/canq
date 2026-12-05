@@ -1,7 +1,38 @@
 # Desktop roadmap: from ramfb to XFCE
 
 **Status:** 0.16.0 runs a visible GTK3 window on Xorg, with a session D-Bus
-and GLib.  XFCE is next.
+and GLib.  Image and icon loading through glycin now works on the 0.17
+branch.  XFCE is next.
+
+## 0.17.0 (in progress): image and icon loading
+
+gdk-pixbuf 2.44 delegates image decoding to glycin's out-of-process loaders.
+Getting them to start, negotiate over their private D-Bus socket and return a
+decoded image required several kernel fixes:
+
+- `FD_CLOEXEC` is tracked per descriptor and honored across `execve`, so
+  `posix_spawn` can hand exactly the loader socket to the child.  The flag is
+  implemented for `openat`, `pipe2`, `eventfd2`, `timerfd_create`, `signalfd4`,
+  `epoll_create1`, `dup3` and `fcntl(F_DUPFD_CLOEXEC)`.
+- `getsockopt(SO_PEERPIDFD)` returns a pidfd, which zbus uses to identify its
+  peer before accepting the handshake.
+- memfd sealing (`F_ADD_SEALS`/`F_GET_SEALS`, `F_SEAL_SEAL/SHRINK/GROW/WRITE`)
+  is implemented, and a read-only `MAP_PRIVATE` mapping of a memfd is served
+  from the shared pages so glycin can inspect its sealed buffer.
+- `fsync`, `fdatasync` and `sync` succeed for memfd/tmpfs files instead of
+  returning `ENOSYS`.
+- `vfork`/`posix_spawn` gets a private address-space copy and the parent
+  blocks until the child execs; the child's file actions therefore cannot
+  close the parent's descriptors.  The custom `SYS_FORK` keeps its
+  single-threaded rule.
+- A short `writev` now returns the bytes already written instead of `EAGAIN`.
+  XCB retries from that count; the old behaviour resent the completed iovecs,
+  corrupting large X requests such as `_NET_WM_ICON`.
+- The global socket and pipe pools were raised to 64 and 32 entries.
+
+`scripts/gtk-smoke.py` now also runs `gdk-pixbuf-pixdata` over a PNG and an
+SVG icon and loads a PNG window icon with `gtk_window_set_icon_from_file`, so
+the loader handshake and the X icon property are covered end to end.
 
 ## 0.16.0: D-Bus, GLib and GTK3
 
@@ -48,13 +79,6 @@ export DISPLAY=:0
 /bin/gtk-window
 vncviewer 127.0.0.1:5901
 ```
-
-Known limitation: gdk-pixbuf 2.44 delegates image decoding to glycin's
-out-of-process loaders.  The loaders start, but their private D-Bus handshake
-still stalls on Canq's socket/fd layer, so applications that load icons or
-images (including `gtk3-demo`) are not usable yet.  The minimal `gtk-window`
-helper avoids image loading and proves the X11, GLib, GTK and session D-Bus
-stack.  Image/icon loading is the main 0.17 prerequisite for XFCE.
 
 The host needs `clang` with `ld.lld`, `cpio`, `tar`, `readelf`, and the
 GLib/GTK cache tools (`glib-compile-schemas`, `update-mime-database`,

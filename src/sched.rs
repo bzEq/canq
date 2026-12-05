@@ -174,6 +174,10 @@ pub struct Task {
     /// at trap exit and blocking syscall boundaries.
     pub group_exit: AtomicBool,
     pub group_status: AtomicUsize,
+    /// vfork parent waiting for this child to exec or exit.
+    pub vfork_parent: AtomicPtr<Task>,
+    /// Set by a vfork child when it has exec'd or exited.
+    pub vfork_done: AtomicBool,
 }
 
 impl Task {
@@ -479,6 +483,8 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             clear_child_tid: AtomicUsize::new(0),
             group_exit: AtomicBool::new(false),
             group_status: AtomicUsize::new(0),
+            vfork_parent: AtomicPtr::new(core::ptr::null_mut()),
+            vfork_done: AtomicBool::new(false),
         },
     );
     register_task(p);
@@ -568,6 +574,8 @@ pub struct UserContext {
     pub clear_child_tid: usize,
     /// Parent whose signal state and process group ids a thread inherits.
     pub signal_parent: *mut Task,
+    /// Parent to wake when a vfork child execs or exits.
+    pub vfork_parent: *mut Task,
 }
 
 /// Spawn a U-mode task.  Takes ownership of one `mm` reference; the caller
@@ -595,6 +603,11 @@ pub fn spawn_user_task(
         (*t).sp = init_context(stack as usize + crate::frames::STACK_SIZE, ctx.kentry, 0);
         if ctx.tgid != 0 {
             (*t).tgid.store(ctx.tgid, Ordering::Release);
+        }
+        if !ctx.vfork_parent.is_null() {
+            (*t)
+                .vfork_parent
+                .store(ctx.vfork_parent, Ordering::Release);
         }
         (*t).clear_child_tid
             .store(ctx.clear_child_tid, Ordering::Release);
@@ -942,6 +955,10 @@ pub fn task_exit_with_status(status: usize) -> ! {
             }
         }
         (*cur).state.store(TASK_DEAD, Ordering::Release);
+        let vfork_parent = (*cur).vfork_parent.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !vfork_parent.is_null() {
+            (*vfork_parent).vfork_done.store(true, Ordering::Release);
+        }
     }
     schedule();
     unreachable!("a TASK_DEAD task was scheduled again")

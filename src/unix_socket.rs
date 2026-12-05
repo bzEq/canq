@@ -7,7 +7,7 @@
 
 use crate::sync::IrqSpinLock;
 
-const MAX_SOCKETS: usize = 32;
+const MAX_SOCKETS: usize = 64;
 const RING_CAP: usize = 16 * 1024;
 const MAX_BACKLOG: usize = 8;
 const MAX_PACKETS: usize = 8;
