@@ -36,6 +36,8 @@ pub const USER_STACK_TOP: usize = USER_BASE + 0x0100_0000;
 pub const USER_STACK_PAGES: usize = 256;
 /// Scratch VA used by the per-mm shootdown test.
 pub const USER_SCRATCH_VA: usize = USER_BASE + 0x00a0_0000;
+/// Read-execute page containing the `rt_sigreturn` trampoline.
+pub const USER_VDSO_VA: usize = USER_BASE + 0x00e0_0000;
 
 /// Runtime `mmap` window (well above the image and stack).
 pub const USER_MMAP_BASE: usize = USER_BASE + 0x0400_0000;
@@ -1132,6 +1134,23 @@ impl AddressSpace {
     pub fn is_console_in(&self, fd: usize) -> bool {
         let table = self.fds.lock();
         matches!(table.entries.get(fd), Some(FdKind::ConsoleIn))
+    }
+
+    pub fn is_tty_fd(&self, fd: usize) -> bool {
+        let table = self.fds.lock();
+        matches!(
+            table.entries.get(fd),
+            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut)
+        )
+    }
+
+    /// Return the pipe index and direction when `fd` is a pipe end.
+    pub fn pipe_fd(&self, fd: usize) -> Option<(usize, bool)> {
+        let table = self.fds.lock();
+        match table.entries.get(fd) {
+            Some(FdKind::Pipe { index, read }) => Some((*index, *read)),
+            _ => None,
+        }
     }
 
     /// Return the next dirent for an open directory and advance its offset.

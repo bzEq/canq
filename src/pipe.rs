@@ -101,6 +101,26 @@ pub fn read(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
     Ok(n)
 }
 
+/// Readiness for `poll(2)`.  Returns `(ready, peer_gone)`; the caller maps
+/// that to POLLIN/POLLOUT and POLLHUP/POLLERR.
+pub fn poll(index: usize, read: bool) -> (bool, bool) {
+    let pipes = PIPES.lock();
+    if index >= MAX_PIPES || !pipes[index].used {
+        return (false, true);
+    }
+    if read {
+        (
+            pipes[index].count != 0 || pipes[index].writers == 0,
+            pipes[index].writers == 0,
+        )
+    } else {
+        (
+            pipes[index].readers != 0 && pipes[index].count < CAPACITY,
+            pipes[index].readers == 0,
+        )
+    }
+}
+
 pub fn write(index: usize, src: &[u8]) -> Result<usize, isize> {
     let mut pipes = PIPES.lock();
     if index >= MAX_PIPES || !pipes[index].used {

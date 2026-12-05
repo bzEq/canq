@@ -27,15 +27,29 @@ def main():
         stderr=subprocess.STDOUT,
     )
     out = bytearray()
+    # (payload, delay before the next command)
     commands = [
-        b"echo shell-interactive-ok\n",
-        b"cd /tmp\n",
-        b"echo redirection-ok > test.txt\n",
-        b"cat < test.txt\n",
-        b"ls -l /tmp\n",
-        b"echo pipeline-ok | cat\n",
-        b"ls / | grep bin\n",
-        b"exit 0\n",
+        (b"echo shell-interactive-ok\n", 0.9),
+        (b"cd /tmp\n", 0.9),
+        (b"echo redirection-ok > test.txt\n", 0.9),
+        (b"cat < test.txt\n", 0.9),
+        (b"ls -l /tmp\n", 0.9),
+        (b"echo pipeline-ok | cat\n", 0.9),
+        (b"ls / | grep bin\n", 0.9),
+        (b"sleep 100\n", 0.9),
+        (b"\x03", 0.9),
+        (b"echo after-int\n", 0.9),
+        (b"sleep 100\n", 0.9),
+        (b"\x1a", 0.9),
+        (b"bg\n", 0.9),
+        (b"jobs\n", 0.9),
+        (b"fg\n", 0.9),
+        (b"\x03", 1.2),
+        (b"echo after-fg\n", 0.9),
+        (b"/bin/sh -c \"trap 'echo caught-int' INT; sleep 100\"\n", 2.0),
+        (b"\x03", 0.9),
+        (b"echo after-trap\n", 0.9),
+        (b"exit 0\n", 0.9),
     ]
     deadline = time.time() + timeout
     next_command = None
@@ -57,13 +71,14 @@ def main():
                 next_command = time.time() + 1.0
             if next_command is not None and command_index < len(commands):
                 if time.time() >= next_command:
+                    payload, delay = commands[command_index]
                     try:
-                        proc.stdin.write(commands[command_index])
+                        proc.stdin.write(payload)
                         proc.stdin.flush()
                     except BrokenPipeError:
                         break
                     command_index += 1
-                    next_command = time.time() + 0.7
+                    next_command = time.time() + delay
             if proc.poll() is not None:
                 break
     finally:
@@ -78,6 +93,11 @@ def main():
         and "pipeline-ok" in shell_output
         and "-rw-r--r--" in shell_output
         and "\nbin" in shell_output
+        and "Stopped" in shell_output
+        and "after-int" in shell_output
+        and "after-fg" in shell_output
+        and "caught-int" in shell_output
+        and "can't access tty" not in shell_output
         and "interactive /bin/sh exited cleanly" in shell_output
         and "ALL TESTS PASSED" in shell_output
         and proc.returncode == 0

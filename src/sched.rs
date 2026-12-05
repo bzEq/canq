@@ -27,6 +27,7 @@ use crate::child_table::ChildTable;
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
 use crate::mm::AddressSpace;
 use crate::sbi;
+use crate::signal::SigAction;
 use crate::sync::{IrqSpinLock, OwnerAdapter, Turnstile};
 use crate::trap::TrapFrame;
 
@@ -34,6 +35,10 @@ pub const TASK_RUNNING: u8 = 0;
 pub const TASK_RUNNABLE: u8 = 1;
 pub const TASK_BLOCKED: u8 = 2;
 pub const TASK_DEAD: u8 = 3;
+pub const TASK_STOPPED: u8 = 4;
+/// Maximum simultaneously registered tasks (kernel + user).  Reaped tasks
+/// release their slot.
+pub const MAX_TASKS: usize = 256;
 
 /// Static priorities. Higher wins; idle is always runnable last.
 pub const PRIO_IDLE: u8 = 0;
@@ -120,6 +125,19 @@ pub struct Task {
     /// Turnstile this task is blocked on; null when not blocked.
     /// Read lock-free by the PI chain walk.
     pub waiting_on: AtomicPtr<Turnstile>,
+    /// Process group and session ids.  Tasks start as their own leader.
+    pub pgid: AtomicU32,
+    pub sid: AtomicU32,
+    /// Pending/blocked signals and per-signal dispositions.
+    pub pending: AtomicU32,
+    pub blocked: AtomicU32,
+    pub sigactions: [SigAction; 32],
+    /// Non-zero when the task died from a signal (wait4 encodes this).
+    pub term_signal: AtomicU32,
+    /// Stop/continue events for wait4(WUNTRACED|WCONTINUED).
+    pub stop_signal: AtomicU32,
+    pub stop_pending: AtomicBool,
+    pub continued_pending: AtomicBool,
 }
 
 impl Task {
@@ -183,11 +201,74 @@ pub fn current_task() -> *mut Task {
     this_cpu().current.load(Ordering::Relaxed)
 }
 
+static TASKS: IrqSpinLock<[Option<*mut Task>; MAX_TASKS]> = IrqSpinLock::new([None; MAX_TASKS]);
+
+fn register_task(t: *mut Task) {
+    let mut tasks = TASKS.lock();
+    let mut i = 0;
+    while i < MAX_TASKS {
+        if tasks[i].is_none() {
+            tasks[i] = Some(t);
+            return;
+        }
+        i += 1;
+    }
+    panic!("task table full");
+}
+
+fn unregister_task(t: *mut Task) {
+    let mut tasks = TASKS.lock();
+    let mut i = 0;
+    while i < MAX_TASKS {
+        if tasks[i] == Some(t) {
+            tasks[i] = None;
+            return;
+        }
+        i += 1;
+    }
+}
+
+pub fn find_task(id: u32) -> *mut Task {
+    let tasks = TASKS.lock();
+    let mut i = 0;
+    while i < MAX_TASKS {
+        if let Some(t) = tasks[i] {
+            if unsafe { (*t).id == id && (*t).state.load(Ordering::Acquire) != TASK_DEAD } {
+                return t;
+            }
+        }
+        i += 1;
+    }
+    core::ptr::null_mut()
+}
+
+/// Snapshot tasks in a process group.  The task table lock is released before
+/// the caller sends signals, so signal delivery may take scheduler locks.
+pub fn pgrp_tasks(pgid: u32, out: &mut [*mut Task]) -> usize {
+    let tasks = TASKS.lock();
+    let mut n = 0;
+    let mut i = 0;
+    while i < MAX_TASKS && n < out.len() {
+        if let Some(t) = tasks[i] {
+            if unsafe {
+                (*t).pgid.load(Ordering::Acquire) == pgid
+                    && (*t).state.load(Ordering::Acquire) != TASK_DEAD
+            } {
+                out[n] = t;
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
 unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Task {
     let p = alloc::alloc_bytes(
         core::mem::size_of::<Task>(),
         core::mem::align_of::<Task>(),
     ) as *mut Task;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     core::ptr::write(
         p,
         Task {
@@ -195,7 +276,7 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             state: AtomicU8::new(TASK_RUNNABLE),
             on_rq: AtomicBool::new(false),
             cpu: cpu as u32,
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id,
             name,
             kstack: core::ptr::null(),
             mm: core::ptr::null_mut(),
@@ -216,8 +297,18 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             owned: LinkedList::new(OwnerAdapter::new()),
             fpu: FpuState::zero(),
             waiting_on: AtomicPtr::new(core::ptr::null_mut()),
+            pgid: AtomicU32::new(id),
+            sid: AtomicU32::new(id),
+            pending: AtomicU32::new(0),
+            blocked: AtomicU32::new(0),
+            sigactions: [SigAction::default(); 32],
+            term_signal: AtomicU32::new(0),
+            stop_signal: AtomicU32::new(0),
+            stop_pending: AtomicBool::new(false),
+            continued_pending: AtomicBool::new(false),
         },
     );
+    register_task(p);
     p
 }
 
@@ -323,6 +414,13 @@ pub fn spawn_user_task(
     if !ctx.parent.is_null() {
         unsafe {
             (*t).parent.store(ctx.parent, Ordering::Release);
+            (*t).pgid.store(
+                (*ctx.parent).pgid.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            (*t).sid
+                .store((*ctx.parent).sid.load(Ordering::Acquire), Ordering::Release);
+            crate::signal::copy_state(ctx.parent, t);
             let parent = &*ctx.parent;
             parent
                 .children
@@ -356,7 +454,8 @@ pub fn check_children(parent: *mut Task) {
                 state == TASK_RUNNING
                     || state == TASK_RUNNABLE
                     || state == TASK_BLOCKED
-                    || state == TASK_DEAD,
+                    || state == TASK_DEAD
+                    || state == TASK_STOPPED,
                 "invalid child state"
             );
             seen[n] = child;
@@ -381,6 +480,28 @@ unsafe fn activate(t: *mut Task, cpu: usize, prio: u8) {
         if !cur.is_null() && prio > unsafe { (*cur).eprio() } {
             this_cpu().need_resched.store(true, Ordering::Relaxed);
         }
+    } else {
+        sbi::send_ipi(1usize << cpu);
+    }
+    irq_restore(flags);
+}
+
+/// Make a stopped task runnable again (SIGCONT).  Safe to call with IRQs
+/// enabled from syscall context.
+pub fn make_runnable(t: *mut Task) {
+    let flags = irq_save();
+    let cpu = unsafe { (*t).cpu as usize };
+    {
+        let mut rq = CPUS[cpu].rq.lock_raw();
+        unsafe {
+            if (*t).state.load(Ordering::Relaxed) != TASK_DEAD {
+                (*t).state.store(TASK_RUNNABLE, Ordering::Release);
+                enqueue_locked(&mut rq, t);
+            }
+        }
+    }
+    if cpu == this_cpu().id as usize {
+        this_cpu().need_resched.store(true, Ordering::Relaxed);
     } else {
         sbi::send_ipi(1usize << cpu);
     }
@@ -507,6 +628,7 @@ pub(crate) unsafe fn finish_task_switch(last: *mut Task) {
         // space and stack.  We are running on `next`'s satp, so freeing the
         // dead root and user pages is safe.
         (*last).reaped.store(true, Ordering::Relaxed);
+        unregister_task(last);
         let mm = (*last).mm;
         let last_ref = if !mm.is_null() {
             (*last).mm = core::ptr::null_mut();
@@ -602,6 +724,10 @@ pub fn task_exit_with_status(status: usize) -> ! {
         assert!((*cur).owned.is_empty(), "task exited while holding a turnstile");
         orphan_children(cur);
         (*cur).exit_status.store(status, Ordering::Release);
+        let parent = (*cur).parent.load(Ordering::Acquire);
+        if !parent.is_null() {
+            crate::signal::send(parent, crate::signal::SIGCHLD);
+        }
         (*cur).state.store(TASK_DEAD, Ordering::Release);
     }
     schedule();
@@ -622,6 +748,11 @@ pub unsafe fn wake_after_handoff(t: *mut Task) {
     debug_assert!(!irqs_enabled());
     let cpu = (*t).cpu as usize;
     {
+        // A stopped task stays parked even when a timer expires.  SIGCONT
+        // re-enqueues it through make_runnable().
+        if (*t).state.load(Ordering::Relaxed) == TASK_STOPPED {
+            return;
+        }
         let mut rq = CPUS[cpu].rq.lock_raw();
         (*t).state.store(TASK_RUNNABLE, Ordering::Relaxed);
         if !(*t).on_rq.load(Ordering::Relaxed) {

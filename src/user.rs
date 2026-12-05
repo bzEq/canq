@@ -14,7 +14,7 @@ use crate::mm::{self, AddressSpace, MmapError};
 use crate::paging_core::{pte_pa, PagingError, PteFlags, PAGE_SIZE};
 use crate::sched::{
     self, current_task, task_exit, task_exit_with_status, Task, UserContext, MAX_CHILDREN,
-    PRIO_MED, TASK_DEAD,
+    PRIO_MED, TASK_DEAD, TASK_STOPPED,
 };
 use crate::trap::{TrapFrame, SSTATUS_FS_INITIAL, SSTATUS_SPIE, SSTATUS_SUM};
 
@@ -107,6 +107,16 @@ const LINUX_SCHED_GETAFFINITY: usize = 123;
 const LINUX_SIGALTSTACK: usize = 132;
 const LINUX_RT_SIGACTION: usize = 134;
 const LINUX_RT_SIGPROCMASK: usize = 135;
+const LINUX_RT_SIGRETURN: usize = 139;
+const LINUX_KILL: usize = 129;
+const LINUX_TKILL: usize = 130;
+const LINUX_TGKILL: usize = 131;
+const LINUX_SETPGID: usize = 154;
+const LINUX_GETPGID: usize = 155;
+const LINUX_GETSID: usize = 156;
+const LINUX_SETSID: usize = 157;
+const LINUX_GETPPID: usize = 173;
+const LINUX_PPOLL: usize = 73;
 const LINUX_UNAME: usize = 160;
 const LINUX_GETRUSAGE: usize = 165;
 const LINUX_PRCTL: usize = 167;
@@ -135,9 +145,12 @@ const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
 
 const WNOHANG: usize = 1;
+const WUNTRACED: usize = 2;
+const WCONTINUED: usize = 8;
 
 const ECHILD: isize = -10;
 const EAGAIN: isize = -11;
+const EINTR: isize = -4;
 const EFAULT: isize = -14;
 const EINVAL: isize = -22;
 const ENOMEM: isize = -12;
@@ -298,6 +311,28 @@ unsafe fn load_segments(
     Ok(())
 }
 
+/// Map the signal-return trampoline:
+///   li a7, 139
+///   ecall
+unsafe fn map_vdso(as_: *mut AddressSpace) -> Result<(), &'static str> {
+    let frame = frames::alloc_frame().ok_or("out of frames for vdso")?;
+    let pa = frame.address();
+    core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
+    let code = [0x93u8, 0x08, 0xb0, 0x08, 0x73, 0x00, 0x00, 0x00];
+    core::ptr::copy_nonoverlapping(code.as_ptr(), pa as *mut u8, code.len());
+    if (*as_)
+        .map(mm::USER_VDSO_VA, pa, PteFlags::user_rx())
+        .is_err()
+    {
+        let _ = frames::free_frame(frame);
+        return Err("failed to map vdso");
+    }
+    (*as_)
+        .add_region(mm::USER_VDSO_VA, 1, PteFlags::user_rx())
+        .map_err(|_| "too many VMA regions for vdso")?;
+    Ok(())
+}
+
 unsafe fn map_stack(as_: *mut AddressSpace) -> Result<(), &'static str> {
     let top = mm::USER_STACK_TOP;
     let guard = top - (mm::USER_STACK_PAGES + 1) * PAGE_SIZE;
@@ -435,6 +470,11 @@ pub fn load_image(elf: &[u8]) -> Result<*mut AddressSpace, &'static str> {
             break;
         }
         i += 1;
+    }
+
+    if let Err(error) = unsafe { map_vdso(as_) } {
+        unsafe { AddressSpace::destroy(as_) };
+        return Err(error);
     }
 
     if let Err(error) = unsafe { map_stack(as_) } {
@@ -715,7 +755,7 @@ extern "C" fn user_entry(_kernel_arg: usize) {
     unsafe { crate::trap::enter_user(&mut frame) }
 }
 
-fn copy_from_user(ptr: usize, dst: &mut [u8]) -> Result<(), isize> {
+pub(crate) fn copy_from_user(ptr: usize, dst: &mut [u8]) -> Result<(), isize> {
     let len = dst.len();
     let end = ptr.checked_add(len).ok_or(EFAULT)?;
     if ptr < mm::USER_BASE || end > mm::USER_LIMIT {
@@ -753,7 +793,7 @@ fn copy_from_user(ptr: usize, dst: &mut [u8]) -> Result<(), isize> {
     Ok(())
 }
 
-fn copy_to_user(ptr: usize, src: &[u8]) -> Result<(), isize> {
+pub(crate) fn copy_to_user(ptr: usize, src: &[u8]) -> Result<(), isize> {
     let len = src.len();
     let end = ptr.checked_add(len).ok_or(EFAULT)?;
     if ptr < mm::USER_BASE || end > mm::USER_LIMIT {
@@ -895,6 +935,7 @@ fn sys_execve(
         let cwd = (*old).cwd();
         (*new_as).set_cwd(cwd);
         (*new_as).inherit_fds(&*old);
+        crate::signal::reset_on_exec(task);
     }
     let entry = unsafe { (*new_as).entry };
 
@@ -986,9 +1027,16 @@ fn sys_write_fd(fd: usize, ptr: usize, len: usize) -> isize {
             Ok(0) => break,
             Ok(n) => done += n,
             Err(error) if error == EAGAIN => {
+                if crate::signal::pending_unblocked(current_task()) {
+                    return EINTR;
+                }
                 crate::cpu::enable_irqs();
                 sched::yield_now();
                 crate::cpu::disable_irqs();
+            }
+            Err(-32) => {
+                crate::signal::send_current(crate::signal::SIGPIPE);
+                return -32;
             }
             Err(error) => return error,
         }
@@ -1064,6 +1112,15 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_SIGALTSTACK
             | LINUX_RT_SIGACTION
             | LINUX_RT_SIGPROCMASK
+            | LINUX_KILL
+            | LINUX_TKILL
+            | LINUX_TGKILL
+            | LINUX_SETPGID
+            | LINUX_GETPGID
+            | LINUX_GETSID
+            | LINUX_SETSID
+            | LINUX_GETPPID
+            | LINUX_PPOLL
             | LINUX_UNAME
             | LINUX_GETRUSAGE
             | LINUX_PRCTL
@@ -1125,15 +1182,24 @@ fn linux_ecall(
         LINUX_UNLINKAT => sys_unlinkat(a0, a1),
         LINUX_RENAMEAT => sys_renameat2(a0, a1, a2, a3, 0),
         LINUX_RENAMEAT2 => sys_renameat2(a0, a1, a2, a3, a4),
-        LINUX_IOCTL => ENOTTY,
+        LINUX_IOCTL => sys_ioctl(a0, a1, a2),
         LINUX_FACCESSAT => sys_faccessat(a0, a1),
         LINUX_READLINKAT => sys_readlinkat(a0, a1, a2, a3),
-        LINUX_NANOSLEEP => sys_nanosleep(a0),
+        LINUX_NANOSLEEP => sys_nanosleep(a0, a1),
         LINUX_CLOCK_GETTIME => sys_clock_gettime(a1),
         LINUX_SCHED_GETAFFINITY => sys_sched_getaffinity(a1, a2),
         LINUX_SIGALTSTACK => sys_sigaltstack(a1),
-        LINUX_RT_SIGACTION => 0,
-        LINUX_RT_SIGPROCMASK => sys_sigprocmask(a2),
+        LINUX_RT_SIGACTION => sys_rt_sigaction(a0, a1, a2, a3),
+        LINUX_RT_SIGPROCMASK => sys_rt_sigprocmask(a0, a1, a2, a3),
+        LINUX_KILL => sys_kill(a0 as isize, a1),
+        LINUX_TKILL => sys_tkill(a0, a1),
+        LINUX_TGKILL => sys_tgkill(a0, a1, a2),
+        LINUX_SETPGID => sys_setpgid(a0 as isize, a1 as isize),
+        LINUX_GETPGID => sys_getpgid(a0 as isize),
+        LINUX_GETSID => sys_getsid(a0 as isize),
+        LINUX_SETSID => sys_setsid(),
+        LINUX_GETPPID => sys_getppid(),
+        LINUX_PPOLL => sys_ppoll(a0, a1, a2),
         LINUX_UNAME => sys_uname(a0),
         LINUX_GETRUSAGE => sys_zero_user(a1, 144),
         LINUX_PRCTL => 0,
@@ -1551,10 +1617,22 @@ fn sys_read(fd: usize, ptr: usize, len: usize) -> isize {
         if chunk == 0 {
             return 0;
         }
+        let task = current_task();
+        let fg = crate::tty::fg_pgrp();
+        let pgid = unsafe { (*task).pgid.load(Ordering::Acquire) };
+        if fg != 0 && pgid != fg && !crate::signal::ignored_or_blocked(task, crate::signal::SIGTTIN)
+        {
+            crate::signal::send_current(crate::signal::SIGTTIN);
+            return EINTR;
+        }
         let mut buf = [0u8; MAX_USER_READ];
         crate::cpu::enable_irqs();
-        let n = crate::console::read_line(&mut buf[..chunk]);
+        let result = crate::console::read_line(&mut buf[..chunk]);
         crate::cpu::disable_irqs();
+        let n = match result {
+            Ok(n) => n,
+            Err(error) => return error,
+        };
         if n == 0 {
             return 0;
         }
@@ -1570,6 +1648,9 @@ fn sys_read(fd: usize, ptr: usize, len: usize) -> isize {
         let n = match unsafe { (*as_).read_fd(fd, &mut buf[..chunk]) } {
             Ok(n) => n,
             Err(error) if error == EAGAIN => {
+                if crate::signal::pending_unblocked(current_task()) {
+                    return EINTR;
+                }
                 crate::cpu::enable_irqs();
                 sched::yield_now();
                 crate::cpu::disable_irqs();
@@ -1827,6 +1908,103 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize) -> isize {
     }
 }
 
+fn termios_bytes(term: &crate::tty::Termios) -> [u8; 36] {
+    let mut out = [0u8; 36];
+    out[0..4].copy_from_slice(&term.iflag.to_ne_bytes());
+    out[4..8].copy_from_slice(&term.oflag.to_ne_bytes());
+    out[8..12].copy_from_slice(&term.cflag.to_ne_bytes());
+    out[12..16].copy_from_slice(&term.lflag.to_ne_bytes());
+    out[16] = term.c_line;
+    out[17..17 + crate::tty::NCCS].copy_from_slice(&term.c_cc);
+    out
+}
+
+fn termios_from_bytes(raw: &[u8; 36]) -> crate::tty::Termios {
+    let mut term = crate::tty::DEFAULT;
+    term.iflag = u32::from_ne_bytes(raw[0..4].try_into().unwrap());
+    term.oflag = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
+    term.cflag = u32::from_ne_bytes(raw[8..12].try_into().unwrap());
+    term.lflag = u32::from_ne_bytes(raw[12..16].try_into().unwrap());
+    term.c_line = raw[16];
+    term.c_cc.copy_from_slice(&raw[17..17 + crate::tty::NCCS]);
+    term
+}
+
+fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
+    const TCGETS: usize = 0x5401;
+    const TCSETS: usize = 0x5402;
+    const TCSETSW: usize = 0x5403;
+    const TCSETSF: usize = 0x5404;
+    const TIOCGPGRP: usize = 0x540f;
+    const TIOCSPGRP: usize = 0x5410;
+    const TIOCGWINSZ: usize = 0x5413;
+
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    if !unsafe { (*as_).is_tty_fd(fd) } {
+        return ENOTTY;
+    }
+    match request {
+        TCGETS => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let raw = termios_bytes(&crate::tty::termios());
+            match copy_to_user(arg, &raw) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        TCSETS | TCSETSW | TCSETSF => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let mut raw = [0u8; 36];
+            if let Err(error) = copy_from_user(arg, &mut raw) {
+                return error;
+            }
+            crate::tty::set_termios(termios_from_bytes(&raw));
+            0
+        }
+        TIOCGPGRP => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let pgid = crate::tty::fg_pgrp() as u32;
+            match copy_to_user(arg, &pgid.to_ne_bytes()) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        TIOCSPGRP => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let mut raw = [0u8; 4];
+            if let Err(error) = copy_from_user(arg, &mut raw) {
+                return error;
+            }
+            crate::tty::set_fg_pgrp(u32::from_ne_bytes(raw));
+            0
+        }
+        TIOCGWINSZ => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let mut raw = [0u8; 8];
+            raw[0..2].copy_from_slice(&24u16.to_ne_bytes());
+            raw[2..4].copy_from_slice(&80u16.to_ne_bytes());
+            match copy_to_user(arg, &raw) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        _ => ENOTTY,
+    }
+}
+
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
@@ -1922,7 +2100,7 @@ fn sys_renameat2(
     }
 }
 
-fn sys_nanosleep(req: usize) -> isize {
+fn sys_nanosleep(req: usize, rem: usize) -> isize {
     let mut raw = [0u8; 16];
     if let Err(error) = copy_from_user(req, &mut raw) {
         return error;
@@ -1932,8 +2110,36 @@ fn sys_nanosleep(req: usize) -> isize {
     if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
         return EINVAL;
     }
-    let ms = (sec as u64).saturating_mul(1000) + (nsec as u64) / 1_000_000;
-    crate::timer::sleep_ms(ms.min(60_000));
+    let mut left_ns = (sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64);
+    let task = current_task();
+    while left_ns != 0 {
+        if let Some(sig) = crate::signal::take_stop_signal(task) {
+            crate::signal::stop_now(task, sig);
+            continue;
+        }
+        if crate::signal::pending_unblocked(task) {
+            if rem != 0 {
+                let mut out = [0u8; 16];
+                out[0..8].copy_from_slice(&((left_ns / 1_000_000_000) as i64).to_ne_bytes());
+                out[8..16].copy_from_slice(&((left_ns % 1_000_000_000) as i64).to_ne_bytes());
+                if let Err(error) = copy_to_user(rem, &out) {
+                    return error;
+                }
+            }
+            return EINTR;
+        }
+        let step = core::cmp::min(left_ns / 1_000_000, 10);
+        if step != 0 {
+            crate::timer::sleep_ms(step);
+            left_ns -= step * 1_000_000;
+        } else {
+            // Sub-millisecond remainder: round up to one tick.
+            crate::timer::sleep_ms(1);
+            left_ns = 0;
+        }
+    }
     0
 }
 
@@ -2022,13 +2228,289 @@ fn sys_sigaltstack(ptr: usize) -> isize {
     }
 }
 
-fn sys_sigprocmask(ptr: usize) -> isize {
-    if ptr == 0 {
+fn sys_rt_sigaction(sig: usize, act_ptr: usize, old_ptr: usize, sigsetsize: usize) -> isize {
+    if sig == 0 || sig >= 32 || sigsetsize != 8 {
+        return EINVAL;
+    }
+    if (sig == crate::signal::SIGKILL as usize || sig == crate::signal::SIGSTOP as usize)
+        && act_ptr != 0
+    {
+        return EINVAL;
+    }
+    let task = current_task();
+    if old_ptr != 0 {
+        let action = crate::signal::action(task, sig as u32);
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&(action.handler as u64).to_ne_bytes());
+        raw[8..16].copy_from_slice(&(action.flags as u64).to_ne_bytes());
+        raw[16..24].copy_from_slice(&(action.mask as u64).to_ne_bytes());
+        if let Err(error) = copy_to_user(old_ptr, &raw) {
+            return error;
+        }
+    }
+    if act_ptr != 0 {
+        let mut raw = [0u8; 32];
+        if let Err(error) = copy_from_user(act_ptr, &mut raw) {
+            return error;
+        }
+        let action = crate::signal::SigAction {
+            handler: u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize,
+            flags: u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as u32,
+            mask: u64::from_ne_bytes(raw[16..24].try_into().unwrap()) as u32,
+        };
+        crate::signal::set_action(task, sig as u32, action);
+    }
+    0
+}
+
+fn sys_rt_sigprocmask(how: usize, set_ptr: usize, old_ptr: usize, sigsetsize: usize) -> isize {
+    if sigsetsize != 8 {
+        return EINVAL;
+    }
+    let task = current_task();
+    if old_ptr != 0 {
+        let old = crate::signal::blocked(task) as u64;
+        if let Err(error) = copy_to_user(old_ptr, &old.to_ne_bytes()) {
+            return error;
+        }
+    }
+    if set_ptr != 0 {
+        let mut raw = [0u8; 8];
+        if let Err(error) = copy_from_user(set_ptr, &mut raw) {
+            return error;
+        }
+        let set = u64::from_ne_bytes(raw) as u32;
+        if let Err(error) = crate::signal::set_mask(task, how, set) {
+            return error;
+        }
+    }
+    0
+}
+
+fn sys_kill(pid: isize, sig: usize) -> isize {
+    if sig >= 32 {
+        return EINVAL;
+    }
+    if pid == 0 {
+        let pgid = unsafe { (*current_task()).pgid.load(Ordering::Acquire) };
+        return if crate::signal::send_pgrp(pgid, sig as u32) {
+            0
+        } else {
+            -3
+        };
+    }
+    if pid < 0 {
+        return if crate::signal::send_pgrp((-pid) as u32, sig as u32) {
+            0
+        } else {
+            -3
+        };
+    }
+    let target = sched::find_task(pid as u32);
+    if target.is_null() {
+        return -3;
+    }
+    if sig != 0 && !crate::signal::send(target, sig as u32) {
+        return -3;
+    }
+    0
+}
+
+fn sys_tkill(tid: usize, sig: usize) -> isize {
+    sys_kill(tid as isize, sig)
+}
+
+fn sys_tgkill(tgid: usize, tid: usize, sig: usize) -> isize {
+    if tgid != tid && tgid != unsafe { (*current_task()).id as usize } {
+        return EINVAL;
+    }
+    sys_kill(tid as isize, sig)
+}
+
+fn sys_setpgid(pid: isize, pgid: isize) -> isize {
+    let cur = current_task();
+    let target = if pid == 0 {
+        cur
+    } else {
+        sched::find_task(pid as u32)
+    };
+    if target.is_null() {
+        return -3;
+    }
+    let parent = unsafe { (*target).parent.load(Ordering::Acquire) };
+    if target != cur && parent != cur {
+        return -3;
+    }
+    let pgid = if pgid == 0 {
+        unsafe { (*target).id }
+    } else {
+        pgid as u32
+    };
+    unsafe { (*target).pgid.store(pgid, Ordering::Release) };
+    0
+}
+
+fn sys_getpgid(pid: isize) -> isize {
+    let target = if pid == 0 {
+        current_task()
+    } else {
+        sched::find_task(pid as u32)
+    };
+    if target.is_null() {
+        return -3;
+    }
+    unsafe { (*target).pgid.load(Ordering::Acquire) as isize }
+}
+
+fn sys_getsid(pid: isize) -> isize {
+    let target = if pid == 0 {
+        current_task()
+    } else {
+        sched::find_task(pid as u32)
+    };
+    if target.is_null() {
+        return -3;
+    }
+    unsafe { (*target).sid.load(Ordering::Acquire) as isize }
+}
+
+fn sys_setsid() -> isize {
+    let cur = current_task();
+    let id = unsafe { (*cur).id };
+    unsafe {
+        (*cur).pgid.store(id, Ordering::Release);
+        (*cur).sid.store(id, Ordering::Release);
+    }
+    id as isize
+}
+
+fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> isize {
+    const POLLIN: u16 = 0x1;
+    const POLLOUT: u16 = 0x4;
+    const POLLERR: u16 = 0x8;
+    const POLLHUP: u16 = 0x10;
+    const POLLNVAL: u16 = 0x20;
+    if nfds > 32 {
+        return EINVAL;
+    }
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let infinite = timeout_ptr == 0;
+    let mut timeout_ms = 0u64;
+    if !infinite {
+        let mut raw = [0u8; 16];
+        if let Err(error) = copy_from_user(timeout_ptr, &mut raw) {
+            return error;
+        }
+        let sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+        let nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+        if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+            return EINVAL;
+        }
+        timeout_ms = (sec as u64).saturating_mul(1000) + (nsec as u64) / 1_000_000;
+    }
+
+    let scan = |fds_ptr: usize| -> Result<usize, isize> {
+        let mut ready = 0usize;
+        let mut i = 0;
+        while i < nfds {
+            let mut raw = [0u8; 8];
+            if let Err(error) = copy_from_user(fds_ptr + i * 8, &mut raw) {
+                return Err(error);
+            }
+            let fd = i32::from_ne_bytes(raw[0..4].try_into().unwrap()) as isize;
+            let events = u16::from_ne_bytes(raw[4..6].try_into().unwrap());
+            let mut revents = 0u16;
+            if fd >= 0 {
+                let fd = fd as usize;
+                if let Some((index, read)) = unsafe { (*as_).pipe_fd(fd) } {
+                    let (ready, hup) = crate::pipe::poll(index, read);
+                    if read {
+                        if ready {
+                            revents |= POLLIN;
+                        }
+                        if hup {
+                            revents |= POLLHUP;
+                        }
+                    } else {
+                        if ready {
+                            revents |= POLLOUT;
+                        }
+                        if hup {
+                            revents |= POLLERR;
+                        }
+                    }
+                } else if unsafe { (*as_).is_tty_fd(fd) } {
+                    if fd == 0 {
+                        if crate::console::data_ready() {
+                            revents |= POLLIN;
+                        }
+                    } else {
+                        revents |= POLLOUT;
+                    }
+                } else if unsafe { (*as_).stat_fd(fd) }.is_ok() {
+                    revents = events & (POLLIN | POLLOUT);
+                } else {
+                    revents = POLLNVAL;
+                }
+            }
+            if revents != 0 {
+                ready += 1;
+            }
+            raw[6..8].copy_from_slice(&revents.to_ne_bytes());
+            if let Err(error) = copy_to_user(fds_ptr + i * 8, &raw) {
+                return Err(error);
+            }
+            i += 1;
+        }
+        Ok(ready)
+    };
+
+    let ready = match scan(fds_ptr) {
+        Ok(ready) => ready,
+        Err(error) => return error,
+    };
+    if ready != 0 {
+        return ready as isize;
+    }
+    if !infinite && timeout_ms == 0 {
         return 0;
     }
-    match copy_to_user(ptr, &[0u8; 8]) {
-        Ok(()) => 0,
+    let deadline = if infinite {
+        u64::MAX
+    } else {
+        crate::trap::rdtime().saturating_add(timeout_ms * 10_000)
+    };
+    loop {
+        if crate::signal::pending_unblocked(current_task()) {
+            return EINTR;
+        }
+        if crate::trap::rdtime() >= deadline {
+            break;
+        }
+        match scan(fds_ptr) {
+            Ok(0) => {}
+            Ok(ready) => return ready as isize,
+            Err(error) => return error,
+        }
+        crate::cpu::enable_irqs();
+        sched::yield_now();
+        crate::cpu::disable_irqs();
+    }
+    match scan(fds_ptr) {
+        Ok(ready) => ready as isize,
         Err(error) => error,
+    }
+}
+
+fn sys_getppid() -> isize {
+    let parent = unsafe { (*current_task()).parent.load(Ordering::Acquire) };
+    if parent.is_null() {
+        0
+    } else {
+        unsafe { (*parent).id as isize }
     }
 }
 
@@ -2236,7 +2718,7 @@ fn sys_wait(pid: isize) -> isize {
 /// `waitpid(pid, &status, options)`.  This kernel reports the raw 8-bit exit
 /// status; `WNOHANG` returns 0 when a matching child is still running.
 fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool) -> isize {
-    if pid == 0 || pid < -1 || options & !WNOHANG != 0 {
+    if pid == 0 || pid < -1 || options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
         return ECHILD;
     }
     let parent = current_task();
@@ -2253,11 +2735,13 @@ fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool)
                 i += 1;
                 continue;
             }
-            if unsafe { (*child).state.load(Ordering::Acquire) } == TASK_DEAD {
+            let state = unsafe { (*child).state.load(Ordering::Acquire) };
+            if state == TASK_DEAD {
                 let raw = unsafe { (*child).exit_status.load(Ordering::Acquire) } as u32;
+                let term = unsafe { (*child).term_signal.load(Ordering::Acquire) };
                 let status = if linux_status {
-                    if raw == 139 {
-                        11 // killed by SIGSEGV
+                    if term != 0 {
+                        term
                     } else {
                         (raw & 0xff) << 8
                     }
@@ -2274,6 +2758,30 @@ fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool)
                 sched::check_children(parent);
                 return unsafe { (*child).id as isize };
             }
+            if linux_status && state == TASK_STOPPED && options & WUNTRACED != 0 {
+                if unsafe { (*child).stop_pending.swap(false, Ordering::AcqRel) } {
+                    let sig = unsafe { (*child).stop_signal.load(Ordering::Acquire) };
+                    let status = (sig << 8) | 0x7f;
+                    if status_ptr != 0 {
+                        if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
+                            return error;
+                        }
+                    }
+                    return unsafe { (*child).id as isize };
+                }
+            }
+            if linux_status
+                && options & WCONTINUED != 0
+                && unsafe { (*child).continued_pending.swap(false, Ordering::AcqRel) }
+            {
+                let status = 0xffffu32;
+                if status_ptr != 0 {
+                    if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
+                        return error;
+                    }
+                }
+                return unsafe { (*child).id as isize };
+            }
             running = true;
             i += 1;
         }
@@ -2282,6 +2790,9 @@ fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool)
         }
         if options & WNOHANG != 0 {
             return 0;
+        }
+        if linux_status && crate::signal::pending_unblocked(parent) {
+            return EINTR;
         }
         sched::yield_now();
     }
@@ -2307,6 +2818,10 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
     let a4 = frame.regs[14];
     let a5 = frame.regs[15];
 
+    if nr == LINUX_RT_SIGRETURN {
+        crate::signal::rt_sigreturn(frame);
+        return;
+    }
     if is_linux_syscall(nr) {
         linux_ecall(frame, nr, a0, a1, a2, a3, a4, a5);
         return;
@@ -2363,6 +2878,11 @@ pub fn handle_user_fault(frame: &TrapFrame) -> ! {
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     LAST_FAULT_STVAL.store(frame.stval, Ordering::Release);
     USER_DONE.fetch_add(1, Ordering::Release);
+    unsafe {
+        (*current_task())
+            .term_signal
+            .store(crate::signal::SIGSEGV, Ordering::Release);
+    }
     crate::println!(
         "[user] fatal trap: scause={:#x} sepc={:#x} stval={:#x} (task killed)",
         frame.scause,
@@ -2750,6 +3270,7 @@ pub fn run_shell() {
     let as_ = load_image(USER_ELF).expect("user: load interactive shell launcher");
     crate::println!("[user] shell: interactive shell ready");
     let shell = spawn_user_on(2, "user-shell-interactive", as_, MODE_SHELL_INTERACTIVE, PRIO_MED);
+    crate::tty::set_fg_pgrp(unsafe { (*shell).pgid.load(Ordering::Acquire) });
     // Forks and execs inside the shell also reap address spaces, so wait for
     // this specific task rather than for a global reap count.
     while !unsafe { (*shell).reaped.load(Ordering::Acquire) } {

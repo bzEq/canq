@@ -3,19 +3,39 @@
 **Status: implemented.**  The external initramfs boots BusyBox 1.38.0 as a
 dynamically linked riscv64 musl `/bin/sh`.  The shell runs in U-mode with a
 prompt, accepts keyboard input from the 16550 UART, executes BusyBox applets,
-and creates pipelines and redirections.  This is the next milestone after
-Clang; it turns the kernel into a usable interactive target rather than only
-a fixed self-test.
+creates pipelines and redirections, and has working job control.
 
 ## What works
 
-- **Console input**: `read(0)` polls the UART, echoes typed characters,
-  handles backspace, converts CR to newline, handles Ctrl-D as EOF and Ctrl-C
-  as an interrupt line reset.  Input is line-buffered by the kernel.
+- **Terminal**: `ioctl` implements `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF`,
+  `TIOCGPGRP`, `TIOCSPGRP` and `TIOCGWINSZ`.  The line discipline supports
+  canonical and raw modes, `ECHO`, `ECHOE`, `ECHOK`, `ISIG`, `ICRNL`,
+  `VERASE`, `VKILL`, `VEOF`, `VINTR`, `VQUIT` and `VSUSP`.  Software flow
+  control and `VMIN`/`VTIME` are not implemented.  A timer-side
+  input poll keeps Ctrl-C and Ctrl-Z working even when no task is blocked in
+  `read(0)`.  BusyBox's `ESC[6n` cursor query is answered with a fixed
+  top-left position.
+- **Signals**: `rt_sigaction`, `rt_sigprocmask`, `sigaltstack` and
+  `rt_sigreturn`, with a small kernel-installed user trampoline at
+  `USER_VDSO_VA`.  Custom handlers run in U-mode and return through the
+  trampoline; default actions cover terminate, stop, ignore and continue.
+  SIGINT, SIGQUIT, SIGKILL, SIGSEGV, SIGPIPE, SIGCHLD, SIGCONT, SIGSTOP,
+  SIGTSTP, SIGTTIN and SIGTTOU are defined.  Blocking console/pipe reads,
+  `nanosleep`, `ppoll` and `wait4` return `EINTR` so handlers can run;
+  `nanosleep` parks inline on default stop signals so it resumes with the
+  remaining time after `bg`.
+- **Process groups**: `setpgid`, `getpgid`, `setsid`, `getsid`, `getppid`,
+  `kill`, `tkill` and `tgkill`; `kill` accepts positive pids, the caller's
+  group (`0`), and negative process-group ids.  The console tracks its
+  foreground process group and `SIGTTIN` stops background readers.
+- **Console input**: `read(0)` consumes the kernel input queue, echoes typed
+  characters, converts CR to newline, and reports EOF for Ctrl-D.
 - **Processes**: BusyBox `fork`/`vfork` arrive as Linux `clone`; Canq copies
   the address space and starts the child after the `ecall` with `a0 = 0`.
-  `execve` preserves the working directory and inheritable file descriptors.
-  `wait4` reports Linux-encoded exit statuses.
+  `execve` preserves the working directory and inheritable file descriptors,
+  and resets handled signal dispositions.  `wait4` reports Linux-encoded
+  exit, stop (`WUNTRACED`) and continue (`WCONTINUED`) statuses and wakes on
+  SIGCHLD.
 - **Paths**: per-address-space `chdir`/`fchdir`/`getcwd`, relative path
   resolution, `.`/`..`, and `openat`/`fstatat`/`faccessat`/`unlinkat`/
   `renameat2` support with a directory fd.
@@ -24,6 +44,9 @@ a fixed self-test.
   initramfs.  `/bin/sh` is the BusyBox binary itself.
 - **Pipelines**: Linux `pipe2`, `dup`/`dup3`, `F_DUPFD` and a fixed pool of
   eight 4 KiB pipes.  `cmd1 | cmd2` and input/output redirection work.
+- **Job control**: `cmd &`, Ctrl-Z, `jobs`, `fg`, `bg` and `kill %1` work.
+  A stopped job is reported through `wait4` and resumed with SIGCONT; Ctrl-C
+  terminates the foreground group, and shell pipelines get their own group.
 - **Directories**: `getdents64` enumerates archive-implied directories and
   the tmpfs; `ls`, `ls -l`, and `ls / | grep bin` work.
 - **tmpfs**: `/tmp` supports create/truncate/append, write/read, rename,
@@ -54,13 +77,14 @@ CANQ_CLANG_APKS=/tmp/opencode/clang-apks scripts/shell-smoke.sh
 ```
 
 It sends a scripted session and checks the prompt, `cd`, redirection,
-`ls -l`, a pipeline, `grep`, the exit status and `ALL TESTS PASSED`.
+`ls -l`, a pipeline, `grep`, Ctrl-C, Ctrl-Z, `bg`, `jobs`, `fg`, a custom
+SIGINT handler, the exit status and `ALL TESTS PASSED`.
 
 Observed output:
 
 ```text
 [user] shell: interactive shell ready
-sh: can't access tty; job control turned off
+[user] shell: starting interactive /bin/sh
 ~ # echo shell-interactive-ok
 shell-interactive-ok
 ~ # cd /tmp
@@ -76,6 +100,22 @@ total 11
 pipeline-ok
 /tmp # ls / | grep bin
 bin
+/tmp # sleep 100
+^C
+/tmp # echo after-int
+after-int
+/tmp # sleep 100
+^Z
+[1]+  Stopped                    sleep 100
+/tmp # bg
+[1] sleep 100
+/tmp # jobs
+[1]+  Running                    sleep 100
+/tmp # fg
+sleep 100
+^C
+/tmp # echo after-fg
+after-fg
 /tmp # exit 0
 [user] shell: interactive /bin/sh exited cleanly
 ALL TESTS PASSED
@@ -83,14 +123,22 @@ ALL TESTS PASSED
 
 ## Kernel pieces
 
-- `src/console.rs`: UART receive polling and canonical line input.
-- `src/pipe.rs`: fixed pipe pool with reader/writer reference counts.
+- `src/console.rs`: UART receive polling, signal characters, the input queue,
+  canonical/raw line discipline and the terminal-query reply.
+- `src/tty.rs`: termios defaults and the foreground process group.
+- `src/signal.rs`: signal state, delivery, the custom signal frame and
+  `rt_sigreturn`.
+- `src/pipe.rs`: fixed pipe pool with reader/writer reference counts and
+  poll readiness.
 - `src/mm.rs`: directory fds, `getdents64` state, pipe refs, cwd, fd
   duplication/inheritance, and the descriptor table.
 - `src/fs.rs`: archive-implied directory enumeration.
 - `src/tmpfs.rs`: flat `/tmp` files and directory entries.
-- `src/user.rs`: Linux `clone`/`pipe2`/`getdents64`/`chdir`/`wait4` and path
-  resolution, plus the optional interactive-shell launch path.
+- `src/sched.rs`: task registry, process-group ids, stopped-task state,
+  signal dispositions and SIGCHLD generation.
+- `src/user.rs`: Linux syscall dispatch, `ioctl`, signal syscalls,
+  process-group syscalls, `ppoll`, `nanosleep`, `wait4` options, path
+  resolution, and the optional interactive-shell launch path.
 - `run.sh` passes `canq.shell` through QEMU `-append`; `main.rs` starts the
   shell after the self-tests when that boot argument is present.
 
@@ -98,11 +146,15 @@ ALL TESTS PASSED
 
 - The shell is only in the external initramfs; `make verify` uses the small
   embedded archive and skips it.
-- There is no tty ioctl or job control.  BusyBox prints
-  `can't access tty; job control turned off`; background jobs, Ctrl-Z and
-  process groups are not implemented.
-- There is no signal delivery, so Ctrl-C resets the input line instead of
-  sending SIGINT to the foreground process.
+- The signal frame is Canq's compact format, not the Linux `ucontext`; it
+  carries general registers, `sepc`, `sstatus` and the saved mask.  Floating
+  point state is preserved by the scheduler across the handler, but is not
+  placed in the frame.  `SA_SIGINFO`, `SA_RESTART`, `SA_ONSTACK` and
+  `sigaltstack` storage are not implemented.
+- A stopped process that receives SIGTERM keeps the signal pending until it
+  is continued, matching Linux; use `kill -9` to destroy a stopped job.
+  SIGTTOU/TOSTOP is not implemented, so background writes are allowed.
+- There is one global console and termios state; `/dev/tty` does not exist.
 - `clone` with `CLONE_VM`/`CLONE_VFORK` is modelled as a private fork.  That
   is sufficient for BusyBox process spawning but not for shared-mm threads.
 - The fixed pool has eight 4 KiB pipes; a writer blocks/yields when a pipe is
@@ -114,8 +166,9 @@ ALL TESTS PASSED
 
 ## Next steps
 
-1. Terminal `termios` ioctls plus process groups/signals for job control.
-2. `mkdirat`, larger/growable tmpfs and a writable overlay if applets need it.
+1. VFS2: `/dev`, `/proc` and a mount table; `/dev/null`, `/dev/tty` and
+   `/proc/self/exe`.
+2. `mkdirat`, a growable tmpfs and a writable overlay for applets.
 3. `clone` with actual shared memory for threads, and futex support.
-4. `/proc` entries used by BusyBox (`/proc/self/exe`, `/proc/mounts`, ...).
-5. Run a shell script and the BusyBox test suite under the external initramfs.
+4. `SA_SIGINFO`, `SA_RESTART`, alternate signal stacks and Linux-compatible
+   signal frames for more demanding userland.

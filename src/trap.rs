@@ -113,6 +113,9 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 sbi::set_timer(now + TICK_INTERVAL);
                 this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
                 crate::timer::handle_expired(now);
+                if this_cpu().id == 0 {
+                    crate::console::poll_input();
+                }
                 this_cpu().need_resched.store(true, Ordering::Relaxed);
             }
             other => panic!("unexpected interrupt: cause={other:#x}"),
@@ -140,6 +143,13 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 scause, frame.sepc, frame.stval
             );
         }
+    }
+
+    // Deliver pending signals before returning to U-mode.  A handled signal
+    // rewrites the trap frame to enter the user handler; a stop changes the
+    // task state so the scheduler below switches away.
+    if frame.sstatus & SSTATUS_SPP == 0 {
+        crate::signal::deliver_pending(frame);
     }
 
     // Linux-style: preempt at trap exit if needed. schedule() switches

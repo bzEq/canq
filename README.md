@@ -22,11 +22,12 @@ A minimal, runnable SMP RISC-V 64 kernel:
   libraries with file-backed `mmap`, and Clang compiles and links an
   ordinary musl C hello world using `<stdio.h>`, which the kernel then execs
   from tmpfs;
-- **An interactive BusyBox `/bin/sh`** with a UART prompt, canonical line
-  input, external applets, `cd`/relative paths, `|` pipelines, input/output
-  redirection and Linux `wait4` exit statuses.
+- **An interactive BusyBox `/bin/sh`** with a termios-style UART prompt,
+  canonical/raw line input, external applets, `cd`/relative paths, `|`
+  pipelines, input/output redirection, Linux `wait4` statuses, POSIX signals
+  and shell job control (`&`, Ctrl-C, Ctrl-Z, `jobs`, `fg`, `bg`, `kill`).
 
-The v0.8.0 release scope: kernel threads plus user-mode
+The v0.8.0 release scope was: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
 `ecall` ABI (including `clone`, `fork`/`wait`, `execve`, `sleep`, runtime
 `mmap`/`munmap`/`mprotect`, and VA reuse), a sorted per-mm VMA table, recycled
@@ -47,7 +48,9 @@ paging.  The initial file system is a read-only newc initramfs, with a small
 writable tmpfs for compiler output; the dynamic loader, per-process fd table,
 auxiliary vector and Linux generic syscall surface are enough to run Alpine's
 musl Clang, link and run a libc hello world, and host an interactive BusyBox
-shell.
+shell.  The v0.9.0 release adds terminal `termios` ioctls, POSIX signal
+delivery with a user `rt_sigreturn` trampoline, process groups and sessions,
+foreground-process-group tracking, and BusyBox job control.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -269,8 +272,9 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.8.0 gates on `make verify`,
-which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.9.0 gates on `make verify`
+(which runs `./check.sh`, Kani, Loom and ten further QEMU boots) and on the
+external-initramfs shell smoke test for tty signals and job control.
 
 ## Physical memory
 
@@ -469,8 +473,9 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   race two overlapping `munmap` calls, and verify page-table reclamation.
 - Limitations: `fork` requires a single-threaded process, the fixed 64-entry
   VMA table returns ENOMEM when full (mapping rollback is tested), a fixed
-  1 GiB user window, no demand paging or COW, minimal `execve`, and no
-  signals.  Static and dynamic musl TLS is initialized from the auxv, and
+  1 GiB user window, no demand paging or COW, and minimal `execve`.  Signals
+  use Canq's compact frame rather than the Linux `ucontext`; static and
+  dynamic musl TLS is initialized from the auxv, and
   ET_DYN executables, `PT_INTERP` and file-backed shared libraries are
   supported; there is no writable persistent filesystem.  `munmap` is
   restricted to the mmap window;
@@ -501,7 +506,8 @@ which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
   does not create a parent/child wait relationship.  `execve` replaces the
   current image and copies argv/envp to the new stack.  The auxv lets a
   static musl runtime initialize `tp`/TLS itself; the kernel does not create
-  a dynamic TLS block.  There is no signal delivery, and multi-threaded
+  a dynamic TLS block.  Signal delivery belongs to the Linux syscall
+  surface; the legacy Canq ABI has no signal calls, and multi-threaded
   processes cannot `fork`/`exec` yet.
 - `AddressSpace::fork_copy()` is serialized by the per-mm range lock, so a
   concurrent mapping operation cannot change the source page tables during
@@ -843,14 +849,15 @@ in [`docs/clang.md`](docs/clang.md).
 ## Interactive shell
 
 **Implemented.**  The external initramfs can boot BusyBox 1.38.0 as
-dynamically linked `/bin/sh`.  The kernel provides UART line input, `fork`
-via Linux `clone`, `execve` with descriptor inheritance, pipes, redirected
-descriptors, `chdir`/`getcwd`, directory enumeration and Linux `wait4`
-status encoding.  A scripted session looks like:
+dynamically linked `/bin/sh`.  The kernel provides a termios-style UART line
+discipline, `fork` via Linux `clone`, `execve` with descriptor inheritance,
+pipes, redirected descriptors, `chdir`/`getcwd`, directory enumeration,
+Linux `wait4` status encoding, POSIX signals, process groups and job
+control.  A scripted session looks like:
 
 ```text
 [user] shell: interactive shell ready
-sh: can't access tty; job control turned off
+[user] shell: starting interactive /bin/sh
 ~ # echo shell-interactive-ok
 shell-interactive-ok
 ~ # cd /tmp
@@ -866,6 +873,22 @@ total 11
 pipeline-ok
 /tmp # ls / | grep bin
 bin
+/tmp # sleep 100
+^C
+/tmp # echo after-int
+after-int
+/tmp # sleep 100
+^Z
+[1]+  Stopped                    sleep 100
+/tmp # bg
+[1] sleep 100
+/tmp # jobs
+[1]+  Running                    sleep 100
+/tmp # fg
+sleep 100
+^C
+/tmp # echo after-fg
+after-fg
 /tmp # exit 0
 [user] shell: interactive /bin/sh exited cleanly
 ALL TESTS PASSED
@@ -875,8 +898,8 @@ ALL TESTS PASSED
 drives QEMU's stdin/stdout through `scripts/shell-smoke.py`.  The shell is
 requested with the `canq.shell` boot argument (`CANQ_INITRD=... CANQ_SHELL=1
 ./run.sh`).
-Job control, terminal ioctls, signals and a `/proc` file system are not
-implemented yet, so BusyBox reports that it cannot access a tty.
+Job control, terminal ioctls and signal delivery are implemented; a `/proc`
+file system, `/dev/tty` and shared-mm threads are not.
 See [`docs/shell.md`](docs/shell.md).
 
 ## Layout
@@ -905,8 +928,10 @@ src/
   fs.rs           newc initramfs parser, DTB initrd and file lookup
   tmpfs.rs        small writable pool for /tmp and compiler output
   pipe.rs         fixed-pool pipes for shell pipelines
+  tty.rs          termios defaults and foreground process group
+  signal.rs       signal state, delivery, signal frame and rt_sigreturn
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
-  console.rs      16550 UART + canonical line input
+  console.rs      16550 UART, line discipline and input polling
   main.rs         boot flow and self-tests
 user/             freestanding init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
@@ -937,15 +962,17 @@ specs/
   `fork`/`wait`/`waitpid`/exit status exist, but only for single-threaded
   processes.  `execve` is minimal; static and dynamic musl initialize TLS
   from the auxv, and ET_DYN/PT_INTERP plus file-backed shared libraries are
-  supported.  There is no signal delivery and no per-thread exit status.
-  Orphaned children are reaped by a kernel task, not reparented to a
+  supported.  There is no per-thread exit status.  Signals use a compact
+  custom frame and do not implement `SA_SIGINFO`, `SA_RESTART` or alternate
+  stacks.  Orphaned children are reaped by a kernel task, not reparented to a
   user-space init.  `clone` remains the shared-mm thread primitive.
 - The user ABI is deliberately small (`write`, `exit`, `yield`, `getpid`,
   `mmap`, `munmap`, `mprotect`, `clone`, `sleep`, `fork`, `wait`,
   `waitpid`, the read-only initramfs `openat`/`read`/`close`/`lseek` set,
   writable tmpfs files, `brk`, PROT_NONE reservations, file-backed `mmap`
-  and the Linux numbers listed above).  There is no demand paging, no COW,
-  no persistent writable filesystem, and no signal delivery; the image,
+  and the Linux numbers listed above).  Signals, process groups and terminal
+  job control are present, with a compact non-Linux signal frame.  There is
+  no demand paging, no COW, no persistent writable filesystem; the image,
   stack, heap, tmpfs and anonymous mappings are fully resident.  The tmpfs
   pool is 1 MiB total (four 256 KiB files), which is enough for the Clang
   smoke-test object and executable but not for general linking.
@@ -956,11 +983,12 @@ specs/
 - The interactive shell is BusyBox from the external initramfs; the embedded
   `make verify` archive does not include it.  Linux `clone` is modelled with
   a private address-space copy, which is enough for BusyBox `vfork`/`fork`
-  but not for shared-mm threads.  There is no tty ioctl/job control, signal
-  delivery, terminal process-group management, `mkdir`, or `/proc`; shell
-  pipelines use eight fixed 4 KiB pipes and `wait4` statuses are encoded for
-  normal exits and SIGSEGV.  `ps`, `mkdir`, `mount` and other applets that
-  need those facilities will not work.
+  but not for shared-mm threads.  There is no `mkdir`, `/proc`, `/dev/tty`
+  or per-terminal state; shell pipelines use eight fixed 4 KiB pipes.
+  Signal support covers the common POSIX set with a compact custom frame;
+  `SA_SIGINFO`, `SA_RESTART`, alternate stacks, SIGTTOU/TOSTOP and
+  Linux-compatible `ucontext` frames are not implemented.  `ps`, `mkdir`,
+  `mount` and other applets that need those facilities will not work.
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the

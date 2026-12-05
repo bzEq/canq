@@ -34,10 +34,12 @@ mod panic;
 mod refcount;
 mod sbi;
 mod sched;
+mod signal;
 mod sync;
 mod timer;
 mod tmpfs;
 mod trap;
+mod tty;
 mod user;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
