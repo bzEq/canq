@@ -302,18 +302,17 @@ fn archive_dir_entry(dir: &[u8], index: usize) -> Option<DirEntry> {
         }
         off = align4(align4(name_end).saturating_add(filesize));
     }
-    // `/tmp` exists as a virtual directory on the writable tmpfs.
-    if dir.is_empty() && ordinal == index {
-        let mut entry = DirEntry {
-            name: [0; 64],
-            name_len: 3,
-            ino: 0x2000,
-            mode: 0o040755,
-        };
-        entry.name[..3].copy_from_slice(b"tmp");
-        return Some(entry);
-    }
     None
+}
+
+/// Number of archived entries in a directory.  The VFS appends its mount
+/// points after these entries when listing `/`.
+pub fn dir_entry_count(path: &[u8]) -> usize {
+    let mut n = 0;
+    while dir_entry(path, n).is_some() {
+        n += 1;
+    }
+    n
 }
 
 /// Return the `index`-th immediate child of an archive directory.

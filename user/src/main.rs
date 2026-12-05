@@ -1095,6 +1095,30 @@ fn fs_test() -> ! {
         exit(146);
     }
     write(b"[user] fs test: initramfs file read\n");
+
+    // VFS pseudo filesystems: procfs and devfs are mounted at /proc and /dev.
+    let fd = openat(b"/proc/version\0", 0);
+    if fd < 3 {
+        exit(147);
+    }
+    let n = read_fd(fd, &mut buf);
+    if n <= 0 || &buf[..14] != b"Linux version " {
+        exit(148);
+    }
+    if close_fd(fd) != 0 {
+        exit(149);
+    }
+    let fd = openat(b"/dev/null\0", 0);
+    if fd < 3 {
+        exit(150);
+    }
+    if read_fd(fd, &mut buf) != 0 {
+        exit(151);
+    }
+    if close_fd(fd) != 0 {
+        exit(152);
+    }
+    write(b"[user] fs test: procfs and devfs read\n");
     exit(0);
 }
 

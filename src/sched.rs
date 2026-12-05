@@ -40,6 +40,31 @@ pub const TASK_STOPPED: u8 = 4;
 /// release their slot.
 pub const MAX_TASKS: usize = 256;
 
+/// Last `execve` path, exposed through `/proc/<pid>/exe` and `cmdline`.
+pub struct TaskPath {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl TaskPath {
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+
+    pub fn set(&mut self, path: &[u8]) {
+        let len = core::cmp::min(path.len(), self.bytes.len());
+        self.bytes[..len].copy_from_slice(&path[..len]);
+        self.len = len;
+    }
+
+    pub fn get(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 /// Static priorities. Higher wins; idle is always runnable last.
 pub const PRIO_IDLE: u8 = 0;
 pub const PRIO_LOW: u8 = 8;
@@ -138,6 +163,9 @@ pub struct Task {
     pub stop_signal: AtomicU32,
     pub stop_pending: AtomicBool,
     pub continued_pending: AtomicBool,
+    /// Last exec path; separate from `mm` so procfs can read it without
+    /// racing an in-flight exec on another hart.
+    pub exec_path: IrqSpinLock<TaskPath>,
 }
 
 impl Task {
@@ -242,6 +270,45 @@ pub fn find_task(id: u32) -> *mut Task {
     core::ptr::null_mut()
 }
 
+/// Run `f` on a live user task (one with an address space) while the task
+/// table lock is held.  Callers must not touch the task's `mm` from `f`.
+pub fn with_user_task<R>(id: u32, f: impl FnOnce(&Task) -> R) -> Option<R> {
+    let tasks = TASKS.lock();
+    let mut i = 0;
+    while i < MAX_TASKS {
+        if let Some(t) = tasks[i] {
+            if unsafe {
+                (*t).id == id
+                    && (*t).state.load(Ordering::Acquire) != TASK_DEAD
+                    && !(*t).mm.is_null()
+            } {
+                return Some(f(unsafe { &*t }));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Snapshot live user pids for procfs directory listings.
+pub fn user_pids(out: &mut [u32]) -> usize {
+    let tasks = TASKS.lock();
+    let mut n = 0;
+    let mut i = 0;
+    while i < MAX_TASKS && n < out.len() {
+        if let Some(t) = tasks[i] {
+            if unsafe {
+                (*t).state.load(Ordering::Acquire) != TASK_DEAD && !(*t).mm.is_null()
+            } {
+                out[n] = unsafe { (*t).id };
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
 /// Snapshot tasks in a process group.  The task table lock is released before
 /// the caller sends signals, so signal delivery may take scheduler locks.
 pub fn pgrp_tasks(pgid: u32, out: &mut [*mut Task]) -> usize {
@@ -306,6 +373,7 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             stop_signal: AtomicU32::new(0),
             stop_pending: AtomicBool::new(false),
             continued_pending: AtomicBool::new(false),
+            exec_path: IrqSpinLock::new(TaskPath::new()),
         },
     );
     register_task(p);
@@ -368,6 +436,9 @@ pub fn spawn_with_mm(
     unsafe {
         (*t).kstack = stack;
         (*t).mm = mm;
+        if !mm.is_null() {
+            (*t).exec_path.lock().set((*mm).exec_path());
+        }
         (*t).sp = init_context(stack as usize + crate::frames::STACK_SIZE, entry, arg);
     }
     unsafe { activate(t, cpu, prio) };
@@ -405,6 +476,7 @@ pub fn spawn_user_task(
     unsafe {
         (*t).kstack = stack;
         (*t).mm = mm;
+        (*t).exec_path.lock().set((*mm).exec_path());
         (*t).user_entry = ctx.entry;
         (*t).user_sp = ctx.sp;
         (*t).user_arg = ctx.arg;

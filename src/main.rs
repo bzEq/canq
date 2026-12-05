@@ -23,6 +23,7 @@ mod asm;
 mod child_table;
 mod console;
 mod cpu;
+mod devfs;
 mod frame_alloc;
 mod frames;
 mod fs;
@@ -31,6 +32,7 @@ mod paging;
 mod paging_core;
 mod pipe;
 mod panic;
+mod procfs;
 mod refcount;
 mod sbi;
 mod sched;
@@ -41,6 +43,7 @@ mod tmpfs;
 mod trap;
 mod tty;
 mod user;
+mod vfs;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 

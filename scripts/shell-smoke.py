@@ -49,6 +49,22 @@ def main():
         (b"/bin/sh -c \"trap 'echo caught-int' INT; sleep 100\"\n", 2.0),
         (b"\x03", 0.9),
         (b"echo after-trap\n", 0.9),
+        (b"cat /proc/version\n", 0.9),
+        (b"cat /proc/mounts\n", 0.9),
+        (b"ls /dev\n", 0.9),
+        (b"ps\n", 1.5),
+        (b"mkdir /tmp/vfsdir\n", 0.9),
+        (b"cd /tmp/vfsdir\n", 0.9),
+        (b"pwd\n", 0.9),
+        (b"cd /tmp\n", 0.9),
+        (b"echo link-content > /tmp/link-target\n", 0.9),
+        (b"ln -s link-target /tmp/link\n", 0.9),
+        (b"cat /tmp/link\n", 0.9),
+        (b"ls -l /tmp/link\n", 0.9),
+        (b"rm /tmp/link /tmp/link-target\n", 0.9),
+        (b"rmdir /tmp/vfsdir\n", 0.9),
+        (b"echo write-full > /dev/full\n", 0.9),
+        (b"mount\n", 0.9),
         (b"exit 0\n", 0.9),
     ]
     deadline = time.time() + timeout
@@ -97,6 +113,16 @@ def main():
         and "after-int" in shell_output
         and "after-fg" in shell_output
         and "caught-int" in shell_output
+        and "Linux version" in shell_output
+        and "proc /proc proc" in shell_output
+        and "console" in shell_output
+        and "PID" in shell_output
+        and "/bin/ps" in shell_output
+        and "/tmp/vfsdir" in shell_output
+        and "link-content" in shell_output
+        and "-> link-target" in shell_output
+        and "No space left on device" in shell_output
+        and "/dev/root on / type initramfs" in shell_output
         and "can't access tty" not in shell_output
         and "interactive /bin/sh exited cleanly" in shell_output
         and "ALL TESTS PASSED" in shell_output

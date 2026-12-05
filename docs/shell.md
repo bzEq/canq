@@ -3,7 +3,9 @@
 **Status: implemented.**  The external initramfs boots BusyBox 1.38.0 as a
 dynamically linked riscv64 musl `/bin/sh`.  The shell runs in U-mode with a
 prompt, accepts keyboard input from the 16550 UART, executes BusyBox applets,
-creates pipelines and redirections, and has working job control.
+creates pipelines and redirections, and has working job control.  The VFS
+provides `/dev`, `/proc`, tmpfs directories and symlinks, so `ps`, `mount`,
+`mkdir -p` and `ln -s` also work.
 
 ## What works
 
@@ -44,6 +46,13 @@ creates pipelines and redirections, and has working job control.
   initramfs.  `/bin/sh` is the BusyBox binary itself.
 - **Pipelines**: Linux `pipe2`, `dup`/`dup3`, `F_DUPFD` and a fixed pool of
   eight 4 KiB pipes.  `cmd1 | cmd2` and input/output redirection work.
+- **Virtual filesystems**: `/dev/null`, `/dev/zero`, `/dev/full`,
+  `/dev/console`, `/dev/tty`, `/dev/random` and `/dev/urandom`; generated
+  `/proc/{version,cpuinfo,meminfo,mounts,stat,uptime}` and per-pid
+  `stat`/`cmdline`/`status`/`comm`, `exe`/`cwd`/`fd` symlinks and
+  `task/<pid>` mirrors.  `mkdirat`, `unlinkat`, `symlinkat` and `readlinkat`
+  operate on a tmpfs with explicit directories and symlinks.  See
+  [`docs/vfs.md`](vfs.md).
 - **Job control**: `cmd &`, Ctrl-Z, `jobs`, `fg`, `bg` and `kill %1` work.
   A stopped job is reported through `wait4` and resumed with SIGCONT; Ctrl-C
   terminates the foreground group, and shell pipelines get their own group.
@@ -133,7 +142,10 @@ ALL TESTS PASSED
 - `src/mm.rs`: directory fds, `getdents64` state, pipe refs, cwd, fd
   duplication/inheritance, and the descriptor table.
 - `src/fs.rs`: archive-implied directory enumeration.
-- `src/tmpfs.rs`: flat `/tmp` files and directory entries.
+- `src/tmpfs.rs`: 16-entry tmpfs with files, directories and symlinks.
+- `src/vfs.rs`: mount dispatch, path normalization, symlink following.
+- `src/devfs.rs`: `/dev` device nodes.
+- `src/procfs.rs`: generated `/proc` system and per-pid files.
 - `src/sched.rs`: task registry, process-group ids, stopped-task state,
   signal dispositions and SIGCHLD generation.
 - `src/user.rs`: Linux syscall dispatch, `ioctl`, signal syscalls,
@@ -154,21 +166,23 @@ ALL TESTS PASSED
 - A stopped process that receives SIGTERM keeps the signal pending until it
   is continued, matching Linux; use `kill -9` to destroy a stopped job.
   SIGTTOU/TOSTOP is not implemented, so background writes are allowed.
-- There is one global console and termios state; `/dev/tty` does not exist.
+- There is one global console and termios state.  `console`/`tty` opens use
+  the same line discipline as fd 0..2, including `O_RDWR`.
 - `clone` with `CLONE_VM`/`CLONE_VFORK` is modelled as a private fork.  That
   is sufficient for BusyBox process spawning but not for shared-mm threads.
 - The fixed pool has eight 4 KiB pipes; a writer blocks/yields when a pipe is
   full, and a reader sees EOF when all write ends close.
-- `mkdir`, `mount`, `/proc` and applets that need them (`ps`, `top`, ...) are
-  not supported.  The root initramfs is read-only; `/tmp` is flat and is lost
-  on reboot.
+- Mounts are fixed at boot (no `mount(2)`); BusyBox `mount` lists
+  `/proc/mounts`.  Only `/tmp` is writable.  Hard links and directory renames
+  are not implemented; the tmpfs pool is 16 entries of 64 KiB and `/tmp` is
+  lost on reboot.  `/proc/<pid>/cwd` and `fd` links are readable only for the
+  current process.
 - The 64-entry VMA table and 1 GiB user window are unchanged limits.
 
 ## Next steps
 
-1. VFS2: `/dev`, `/proc` and a mount table; `/dev/null`, `/dev/tty` and
-   `/proc/self/exe`.
-2. `mkdirat`, a growable tmpfs and a writable overlay for applets.
-3. `clone` with actual shared memory for threads, and futex support.
+1. `clone` with actual shared memory for threads, and futex support.
+2. A growable tmpfs, hard links and directory renames; a writable overlay.
+3. Persistent storage and an init process (`/sbin/init`, `/etc`).
 4. `SA_SIGINFO`, `SA_RESTART`, alternate signal stacks and Linux-compatible
    signal frames for more demanding userland.

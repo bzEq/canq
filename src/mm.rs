@@ -19,7 +19,6 @@ use crate::asid_alloc::{AsidAllocator, MAX_WORDS};
 use crate::cpu::this_cpu;
 use crate::frame_alloc::PhysFrame;
 use crate::frames;
-use crate::fs;
 use crate::paging::{self, KernelMem};
 use crate::paging_core::{
     pte_flags, pte_is_leaf, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE,
@@ -93,6 +92,8 @@ const EMFILE: isize = -24;
 const EINVAL: isize = -22;
 const ESPIPE: isize = -29;
 const EISDIR: isize = -21;
+const EACCES: isize = -13;
+const ELOOP: isize = -40;
 
 pub struct FdStat {
     pub mode: u32,
@@ -106,6 +107,7 @@ enum FdKind {
     Empty,
     ConsoleIn,
     ConsoleOut,
+    ConsoleRw,
     File {
         data: &'static [u8],
         offset: usize,
@@ -121,11 +123,19 @@ enum FdKind {
         path: [u8; 64],
         path_len: usize,
         index: usize,
-        tmp: bool,
+        kind: crate::vfs::DirKind,
     },
     Pipe {
         index: usize,
         read: bool,
+    },
+    Dev {
+        node: crate::devfs::Dev,
+        offset: usize,
+    },
+    Proc {
+        file: crate::procfs::File,
+        offset: usize,
     },
 }
 
@@ -994,57 +1004,38 @@ impl AddressSpace {
         }
     }
 
-    /// Open an initramfs file or a tmpfs output file.
+    /// Open a path through the VFS and install a descriptor.
     pub fn open_path(&self, path: &[u8], flags: u32) -> Result<usize, isize> {
-        const O_WRONLY: u32 = 1;
-        const O_RDWR: u32 = 2;
-        const O_CREAT: u32 = 0x40;
-        let writable = flags & (O_WRONLY | O_RDWR) != 0;
-        let wants_create = flags & O_CREAT != 0;
-        if !writable && !wants_create && (fs::is_dir(path) || crate::tmpfs::is_dir(path)) {
-            let mut dir_path = [0u8; 64];
-            let len = core::cmp::min(path.len(), dir_path.len());
-            dir_path[..len].copy_from_slice(&path[..len]);
-            let entry = FdKind::Dir {
-                path: dir_path,
-                path_len: len,
-                index: 0,
-                tmp: crate::tmpfs::is_dir(path),
-            };
-            let mut table = self.fds.lock();
-            let fd = table
-                .entries
-                .iter()
-                .position(|entry| matches!(entry, FdKind::Empty))
-                .ok_or(EMFILE)?;
-            table.entries[fd] = entry;
-            return Ok(fd);
-        }
-        let entry = if !writable && !wants_create {
-            match fs::lookup_full(path) {
-                Some((data, ino, mode)) => FdKind::File {
-                    data,
-                    offset: 0,
-                    ino,
-                    mode,
-                },
-                None if crate::tmpfs::exists(path) => {
-                    let index = crate::tmpfs::open(path, flags)?;
-                    FdKind::Tmp {
-                        index,
-                        offset: 0,
-                        append: flags & 0x400 != 0,
-                    }
-                }
-                None => return Err(ENOENT),
-            }
-        } else {
-            let index = crate::tmpfs::open(path, flags)?;
-            FdKind::Tmp {
+        let opened = crate::vfs::open(path, flags)?;
+        let node = opened.node;
+        let entry = match node {
+            crate::vfs::Node::InitFile { data, ino, mode } => FdKind::File {
+                data,
+                offset: 0,
+                ino,
+                mode,
+            },
+            crate::vfs::Node::TmpFile(index) => FdKind::Tmp {
                 index,
                 offset: 0,
                 append: flags & 0x400 != 0,
-            }
+            },
+            crate::vfs::Node::Dir(kind) => FdKind::Dir {
+                path: opened.path,
+                path_len: opened.path_len,
+                index: 0,
+                kind,
+            },
+            crate::vfs::Node::Dev(node) => match node {
+                crate::devfs::Dev::Console | crate::devfs::Dev::Tty => match flags & 0x3 {
+                    0x0 => FdKind::ConsoleIn,
+                    0x1 => FdKind::ConsoleOut,
+                    _ => FdKind::ConsoleRw,
+                },
+                _ => FdKind::Dev { node, offset: 0 },
+            },
+            crate::vfs::Node::ProcFile(file) => FdKind::Proc { file, offset: 0 },
+            crate::vfs::Node::TmpLink(_) | crate::vfs::Node::ProcLink(_) => return Err(ELOOP),
         };
         let mut table = self.fds.lock();
         let fd = table
@@ -1074,7 +1065,7 @@ impl AddressSpace {
                 }
                 Ok(n)
             }
-            Some(FdKind::ConsoleOut) => {
+            Some(FdKind::ConsoleOut) | Some(FdKind::ConsoleRw) => {
                 crate::console::write_bytes(src);
                 Ok(src.len())
             }
@@ -1082,6 +1073,8 @@ impl AddressSpace {
             Some(FdKind::Dir { .. }) => Err(EISDIR),
             Some(FdKind::Pipe { index, read: false }) => crate::pipe::write(*index, src),
             Some(FdKind::Pipe { read: true, .. }) => Err(EBADF),
+            Some(FdKind::Dev { node, .. }) => crate::devfs::write(*node, src),
+            Some(FdKind::Proc { .. }) => Err(EACCES),
             Some(FdKind::ConsoleIn) => Err(EINVAL),
             _ => Err(EBADF),
         }
@@ -1133,14 +1126,25 @@ impl AddressSpace {
 
     pub fn is_console_in(&self, fd: usize) -> bool {
         let table = self.fds.lock();
-        matches!(table.entries.get(fd), Some(FdKind::ConsoleIn))
+        matches!(
+            table.entries.get(fd),
+            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleRw)
+        )
+    }
+
+    pub fn is_console_out(&self, fd: usize) -> bool {
+        let table = self.fds.lock();
+        matches!(
+            table.entries.get(fd),
+            Some(FdKind::ConsoleOut) | Some(FdKind::ConsoleRw)
+        )
     }
 
     pub fn is_tty_fd(&self, fd: usize) -> bool {
         let table = self.fds.lock();
         matches!(
             table.entries.get(fd),
-            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut)
+            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) | Some(FdKind::ConsoleRw)
         )
     }
 
@@ -1155,26 +1159,112 @@ impl AddressSpace {
 
     /// Return the next dirent for an open directory and advance its offset.
     pub fn read_dir_entry(&self, fd: usize) -> Result<Option<crate::fs::DirEntry>, isize> {
-        let mut table = self.fds.lock();
-        match table.entries.get_mut(fd) {
-            Some(FdKind::Dir {
-                path,
-                path_len,
-                index,
-                tmp,
-            }) => {
-                let entry = if *tmp {
-                    crate::tmpfs::dir_entry(&path[..*path_len], *index)
-                } else {
-                    crate::fs::dir_entry(&path[..*path_len], *index)
-                };
-                if entry.is_some() {
-                    *index += 1;
+        let (path, path_len, mut index, kind) = {
+            let table = self.fds.lock();
+            match table.entries.get(fd) {
+                Some(FdKind::Dir {
+                    path,
+                    path_len,
+                    index,
+                    kind,
+                }) => {
+                    let mut out = [0u8; 64];
+                    out[..*path_len].copy_from_slice(&path[..*path_len]);
+                    (out, *path_len, *index, *kind)
                 }
-                Ok(entry)
+                _ => return Err(EBADF),
             }
-            _ => Err(EBADF),
+        };
+        let entry = crate::vfs::dir_entry(&path[..path_len], kind, index);
+        if entry.is_some() {
+            index += 1;
+            let mut table = self.fds.lock();
+            if let Some(FdKind::Dir {
+                index: slot,
+                kind: slot_kind,
+                ..
+            }) = table.entries.get_mut(fd)
+            {
+                if *slot_kind == kind {
+                    *slot = index;
+                }
+            }
         }
+        Ok(entry)
+    }
+
+    /// Return the nth open descriptor, for `/proc/<pid>/fd` listings.
+    pub fn nth_fd(&self, index: usize) -> Option<usize> {
+        let table = self.fds.lock();
+        let mut n = 0;
+        let mut fd = 0;
+        while fd < MAX_FDS {
+            if !matches!(table.entries[fd], FdKind::Empty) {
+                if n == index {
+                    return Some(fd);
+                }
+                n += 1;
+            }
+            fd += 1;
+        }
+        None
+    }
+
+    /// Format a symlink target for `/proc/<pid>/fd/<n>`.
+    pub fn fd_link(&self, fd: usize, out: &mut [u8]) -> Option<usize> {
+        let table = self.fds.lock();
+        let entry = table.entries.get(fd)?;
+        let mut buf = [0u8; 64];
+        let len = match entry {
+            FdKind::Empty => return None,
+            FdKind::ConsoleIn | FdKind::ConsoleOut | FdKind::ConsoleRw => {
+                buf[..12].copy_from_slice(b"/dev/console");
+                12
+            }
+            FdKind::File { .. } | FdKind::Tmp { .. } => {
+                buf[..5].copy_from_slice(b"/anon");
+                5
+            }
+            FdKind::Dir { path, path_len, .. } => {
+                let n = core::cmp::min(*path_len, buf.len());
+                buf[..n].copy_from_slice(&path[..n]);
+                n
+            }
+            FdKind::Pipe { index, .. } => {
+                let mut n = 0;
+                buf[..5].copy_from_slice(b"pipe:");
+                n += 5;
+                let mut value = *index as u64;
+                let mut tmp = [0u8; 20];
+                let mut i = tmp.len();
+                if value == 0 {
+                    tmp[19] = b'0';
+                    i = 19;
+                }
+                while value != 0 {
+                    i -= 1;
+                    tmp[i] = b'0' + (value % 10) as u8;
+                    value /= 10;
+                }
+                let digits = 20 - i;
+                buf[n..n + digits].copy_from_slice(&tmp[i..]);
+                n += digits;
+                n
+            }
+            FdKind::Dev { node, .. } => {
+                buf[..5].copy_from_slice(b"/dev/");
+                let name = crate::devfs::name(*node);
+                buf[5..5 + name.len()].copy_from_slice(name);
+                5 + name.len()
+            }
+            FdKind::Proc { .. } => {
+                buf[..5].copy_from_slice(b"proc:");
+                5
+            }
+        };
+        let n = core::cmp::min(out.len(), len);
+        out[..n].copy_from_slice(&buf[..n]);
+        Some(n)
     }
 
     pub fn rewind_dir_entry(&self, fd: usize) -> Result<(), isize> {
@@ -1205,7 +1295,13 @@ impl AddressSpace {
             Some(FdKind::Dir { .. }) => Err(EISDIR),
             Some(FdKind::Pipe { index, read: true }) => crate::pipe::read(*index, dst),
             Some(FdKind::Pipe { read: false, .. }) => Err(EBADF),
-            Some(FdKind::ConsoleIn) => Ok(0),
+            Some(FdKind::Dev { node, .. }) => crate::devfs::read(*node, 0, dst),
+            Some(FdKind::Proc { file, offset }) => {
+                let n = crate::procfs::read(*file, *offset, dst)?;
+                *offset += n;
+                Ok(n)
+            }
+            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleRw) => Ok(0),
             Some(FdKind::ConsoleOut) => Err(EINVAL),
             _ => Err(EBADF),
         }
@@ -1224,7 +1320,10 @@ impl AddressSpace {
             Some(FdKind::File { .. }) => Err(EINVAL),
             Some(FdKind::Dir { .. }) => Err(EISDIR),
             Some(FdKind::Pipe { .. }) => Err(EINVAL),
-            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Err(EINVAL),
+            Some(FdKind::Dev { .. }) | Some(FdKind::Proc { .. }) => Err(EINVAL),
+            Some(FdKind::ConsoleIn)
+            | Some(FdKind::ConsoleOut)
+            | Some(FdKind::ConsoleRw) => Err(EINVAL),
             _ => Err(EBADF),
         }
     }
@@ -1258,7 +1357,21 @@ impl AddressSpace {
                 ino: 0x3000 + *index as u64,
                 dev: 0,
             }),
-            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Ok(FdStat {
+            Some(FdKind::Dev { node, .. }) => Ok(FdStat {
+                mode: crate::devfs::mode(*node),
+                size: 0,
+                ino: crate::devfs::inode(*node),
+                dev: 3,
+            }),
+            Some(FdKind::Proc { file, .. }) => Ok(FdStat {
+                mode: 0o100444,
+                size: crate::procfs::len(*file),
+                ino: crate::procfs::inode(*file),
+                dev: 4,
+            }),
+            Some(FdKind::ConsoleIn)
+            | Some(FdKind::ConsoleOut)
+            | Some(FdKind::ConsoleRw) => Ok(FdStat {
                 mode: 0o020666,
                 size: 0,
                 ino: 0,
@@ -1283,7 +1396,10 @@ impl AddressSpace {
             Some(FdKind::Tmp { .. }) => Err(EINVAL),
             Some(FdKind::Dir { .. }) => Err(EISDIR),
             Some(FdKind::Pipe { .. }) => Err(EINVAL),
-            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleOut) => Err(EINVAL),
+            Some(FdKind::Dev { .. }) | Some(FdKind::Proc { .. }) => Err(EINVAL),
+            Some(FdKind::ConsoleIn)
+            | Some(FdKind::ConsoleOut)
+            | Some(FdKind::ConsoleRw) => Err(EINVAL),
             _ => Err(EBADF),
         }
     }
@@ -1304,7 +1420,9 @@ impl AddressSpace {
             Some(FdKind::Dir { .. }) => Err(EISDIR),
             Some(FdKind::Pipe { index, read: true }) => crate::pipe::read(*index, dst),
             Some(FdKind::Pipe { read: false, .. }) => Err(EBADF),
-            Some(FdKind::ConsoleIn) => Ok(0),
+            Some(FdKind::Dev { node, .. }) => crate::devfs::read(*node, offset, dst),
+            Some(FdKind::Proc { file, .. }) => crate::procfs::read(*file, offset, dst),
+            Some(FdKind::ConsoleIn) | Some(FdKind::ConsoleRw) => Ok(0),
             Some(FdKind::ConsoleOut) => Err(EINVAL),
             _ => Err(EBADF),
         }
@@ -1409,6 +1527,38 @@ impl AddressSpace {
                 }
                 *pos = new as usize;
                 *append = false;
+                Ok(new as usize)
+            }
+            Some(FdKind::Dev { offset: pos, .. }) => {
+                let base = match whence {
+                    0 => 0isize,
+                    1 => *pos as isize,
+                    2 => *pos as isize,
+                    _ => return Err(EINVAL),
+                };
+                let new = base.checked_add(offset).ok_or(EINVAL)?;
+                if new < 0 {
+                    return Err(EINVAL);
+                }
+                *pos = new as usize;
+                Ok(new as usize)
+            }
+            Some(FdKind::Proc {
+                file,
+                offset: pos,
+            }) => {
+                let len = crate::procfs::len(*file);
+                let base = match whence {
+                    0 => 0isize,
+                    1 => *pos as isize,
+                    2 => len as isize,
+                    _ => return Err(EINVAL),
+                };
+                let new = base.checked_add(offset).ok_or(EINVAL)?;
+                if new < 0 || new as usize > len {
+                    return Err(EINVAL);
+                }
+                *pos = new as usize;
                 Ok(new as usize)
             }
             Some(FdKind::Empty) | None => Err(EBADF),

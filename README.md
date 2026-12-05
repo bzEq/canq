@@ -25,7 +25,10 @@ A minimal, runnable SMP RISC-V 64 kernel:
 - **An interactive BusyBox `/bin/sh`** with a termios-style UART prompt,
   canonical/raw line input, external applets, `cd`/relative paths, `|`
   pipelines, input/output redirection, Linux `wait4` statuses, POSIX signals
-  and shell job control (`&`, Ctrl-C, Ctrl-Z, `jobs`, `fg`, `bg`, `kill`).
+  and shell job control (`&`, Ctrl-C, Ctrl-Z, `jobs`, `fg`, `bg`, `kill`);
+- **A small VFS** with devtmpfs (`/dev/null`, `/dev/zero`, `/dev/tty`, ...),
+  procfs (`/proc/version`, `/proc/cpuinfo`, `/proc/<pid>/stat`, ...), tmpfs
+  directories, symlinks and a working BusyBox `ps`/`mount`.
 
 The v0.8.0 release scope was: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
@@ -48,9 +51,12 @@ paging.  The initial file system is a read-only newc initramfs, with a small
 writable tmpfs for compiler output; the dynamic loader, per-process fd table,
 auxiliary vector and Linux generic syscall surface are enough to run Alpine's
 musl Clang, link and run a libc hello world, and host an interactive BusyBox
-shell.  The v0.9.0 release adds terminal `termios` ioctls, POSIX signal
+shell.  The v0.9.0 release added terminal `termios` ioctls, POSIX signal
 delivery with a user `rt_sigreturn` trampoline, process groups and sessions,
-foreground-process-group tracking, and BusyBox job control.
+foreground-process-group tracking, and BusyBox job control.  The v0.10.0
+release adds a VFS mount dispatcher, devfs, a generated procfs, tmpfs
+directories and symlinks, and makes `ps`, `mount`, `mkdir -p` and `ln -s`
+usable in the shell.
 Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
 wakeups.
 
@@ -272,9 +278,10 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.9.0 gates on `make verify`
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.10.0 gates on `make verify`
 (which runs `./check.sh`, Kani, Loom and ten further QEMU boots) and on the
-external-initramfs shell smoke test for tty signals and job control.
+external-initramfs shell smoke test for tty signals, job control and VFS
+behaviour.
 
 ## Physical memory
 
@@ -898,9 +905,9 @@ ALL TESTS PASSED
 drives QEMU's stdin/stdout through `scripts/shell-smoke.py`.  The shell is
 requested with the `canq.shell` boot argument (`CANQ_INITRD=... CANQ_SHELL=1
 ./run.sh`).
-Job control, terminal ioctls and signal delivery are implemented; a `/proc`
-file system, `/dev/tty` and shared-mm threads are not.
-See [`docs/shell.md`](docs/shell.md).
+Job control, terminal ioctls and signal delivery are implemented.  The VFS
+section below covers `/dev`, `/proc`, tmpfs directories and symlinks.
+See [`docs/shell.md`](docs/shell.md) and [`docs/vfs.md`](docs/vfs.md).
 
 ## Layout
 
@@ -928,6 +935,9 @@ src/
   fs.rs           newc initramfs parser, DTB initrd and file lookup
   tmpfs.rs        small writable pool for /tmp and compiler output
   pipe.rs         fixed-pool pipes for shell pipelines
+  vfs.rs          mount dispatch, path resolution, symlink following
+  devfs.rs        /dev null, zero, full, console, random
+  procfs.rs       generated /proc system and per-pid files
   tty.rs          termios defaults and foreground process group
   signal.rs       signal state, delivery, signal frame and rt_sigreturn
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
@@ -974,8 +984,8 @@ specs/
   job control are present, with a compact non-Linux signal frame.  There is
   no demand paging, no COW, no persistent writable filesystem; the image,
   stack, heap, tmpfs and anonymous mappings are fully resident.  The tmpfs
-  pool is 1 MiB total (four 256 KiB files), which is enough for the Clang
-  smoke-test object and executable but not for general linking.
+  pool is 1 MiB total (16 entries of 64 KiB), enough for the Clang smoke-test
+  object and executable but not for general linking.
   Empty page-table subtrees are reclaimed immediately when local, or on the
   last remote switch-out.  A fixed 64-entry VMA table bounds the number of
   distinct regions per process; a full table returns ENOMEM and `mmap`
@@ -983,12 +993,14 @@ specs/
 - The interactive shell is BusyBox from the external initramfs; the embedded
   `make verify` archive does not include it.  Linux `clone` is modelled with
   a private address-space copy, which is enough for BusyBox `vfork`/`fork`
-  but not for shared-mm threads.  There is no `mkdir`, `/proc`, `/dev/tty`
-  or per-terminal state; shell pipelines use eight fixed 4 KiB pipes.
-  Signal support covers the common POSIX set with a compact custom frame;
+  but not for shared-mm threads.  `/dev`, `/proc` and tmpfs directories are
+  implemented; mounts are fixed at boot, hard links and directory renames are
+  missing, and there is one global console/termios state.  Shell pipelines
+  use eight fixed 4 KiB pipes.  Signal support covers the common POSIX set
+  with a compact custom frame;
   `SA_SIGINFO`, `SA_RESTART`, alternate stacks, SIGTTOU/TOSTOP and
-  Linux-compatible `ucontext` frames are not implemented.  `ps`, `mkdir`,
-  `mount` and other applets that need those facilities will not work.
+  Linux-compatible `ucontext` frames are not implemented.  Applets that need
+  hard links, directory renames or a writable `/proc` still have limits.
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
 - The user window is the fixed 1 GiB root entry 4 (4 GiB .. 5 GiB); the
