@@ -944,10 +944,10 @@ fn clang_compile_test() -> ! {
         b"-o\0".as_ptr(),
         b"/tmp/hello.o\0".as_ptr(),
         b"-fPIE\0".as_ptr(),
-        b"-ffreestanding\0".as_ptr(),
         b"-fno-stack-protector\0".as_ptr(),
-        b"-fno-builtin\0".as_ptr(),
         b"-mno-relax\0".as_ptr(),
+        b"-isystem\0".as_ptr(),
+        b"/usr/include\0".as_ptr(),
         b"-fintegrated-as\0".as_ptr(),
         b"-fintegrated-cc1\0".as_ptr(),
         b"-resource-dir\0".as_ptr(),
@@ -967,18 +967,24 @@ fn clang_compile_test() -> ! {
 }
 
 fn clang_link_test() -> ! {
-    write(b"[user] clang link test: ld.lld -pie /tmp/hello.o -o /tmp/hello\n");
+    write(b"[user] clang link test: ld.lld libc hello world\n");
     let path = b"/bin/ld.lld\0";
     let argv = [
         b"ld.lld\0".as_ptr(),
         b"-pie\0".as_ptr(),
-        b"-e\0".as_ptr(),
-        b"_start\0".as_ptr(),
         b"--no-relax\0".as_ptr(),
         b"--threads=1\0".as_ptr(),
+        b"-dynamic-linker\0".as_ptr(),
+        b"/lib/ld-musl-riscv64.so.1\0".as_ptr(),
         b"-o\0".as_ptr(),
         b"/tmp/hello\0".as_ptr(),
+        b"/usr/lib/Scrt1.o\0".as_ptr(),
+        b"/usr/lib/crti.o\0".as_ptr(),
         b"/tmp/hello.o\0".as_ptr(),
+        b"-L/lib\0".as_ptr(),
+        b"-lc\0".as_ptr(),
+        b"/usr/lib/libclang_rt.builtins-riscv64.a\0".as_ptr(),
+        b"/usr/lib/crtn.o\0".as_ptr(),
         core::ptr::null(),
     ];
     let envp = [

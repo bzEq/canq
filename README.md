@@ -19,10 +19,11 @@ A minimal, runnable SMP RISC-V 64 kernel:
   invariants, allocation/IPI fault injection, and a fixed-seed syscall fuzzer;
 - **A real Clang 23.1.6** running as a dynamically linked riscv64 musl
   process: the kernel loads `ET_DYN` binaries and `PT_INTERP`, maps shared
-  libraries with file-backed `mmap`, and Clang compiles and links a
-  freestanding C hello world, which the kernel then execs from tmpfs.
+  libraries with file-backed `mmap`, and Clang compiles and links an
+  ordinary musl C hello world using `<stdio.h>`, which the kernel then execs
+  from tmpfs.
 
-The v0.7.1 release scope: kernel threads plus user-mode
+The v0.7.2 release scope: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an
 `ecall` ABI (including `clone`, `fork`/`wait`, `execve`, `sleep`, runtime
 `mmap`/`munmap`/`mprotect`, and VA reuse), a sorted per-mm VMA table, recycled
@@ -96,7 +97,7 @@ canq: hart 1 start -> 0
 [user] page-table reclaim: empty L0/L1 subtree released
 [user] overlapping munmap: serialized, one winner
 [user] mmap rollback: partial mapping shot down and freed
-[user] embedded user ELF: 35016 bytes; testing U-mode on CPUs 1 and 2
+[user] embedded user ELF: 35240 bytes; testing U-mode on CPUs 1 and 2
 [user] hello from U-mode
 [user] syscalls, stack, .bss and usercopy checks passed
 [user] exit code=0
@@ -263,7 +264,7 @@ wakes eight concurrent sleepers and checks that early expiry leaves a timer
 armed while duplicate expiry wakes once.  The shootdown test drops one IPI
 and duplicates another; both must still collect one ack per target.
 
-Fifteen consecutive 0.5.0 QEMU runs passed; 0.7.1 gates on `make verify`,
+Fifteen consecutive 0.5.0 QEMU runs passed; 0.7.2 gates on `make verify`,
 which runs `./check.sh`, Kani, Loom and ten further QEMU boots.
 
 ## Physical memory
@@ -817,17 +818,17 @@ Target: riscv64-alpine-linux-musl
 Thread model: posix
 [user] clang: --version exited cleanly
 [user] clang compile test: -c /hello_world.c -o /tmp/hello.o
-[user] clang: -c wrote a 1504-byte ELF object
-[user] clang link test: ld.lld -pie /tmp/hello.o -o /tmp/hello
-[user] clang: ld.lld wrote a 2464-byte executable
+[user] clang: -c wrote a 1736-byte ELF object
+[user] clang link test: ld.lld libc hello world
+[user] clang: ld.lld wrote a 8664-byte executable
 [user] clang run test: exec /tmp/hello
-hello from clang on canq
+hello from libc on canq
 [user] clang: hello_world ran from tmpfs
 ```
 
 `scripts/clang-smoke.sh` extracts the pinned Alpine packages (including
-`ld.lld`) fetched by `scripts/fetch-clang.sh`, builds a ~236 MiB external
-newc archive with
+`ld.lld`, `musl-dev`, `compiler-rt` and `linux-headers`) fetched by
+`scripts/fetch-clang.sh`, builds a ~236 MiB external newc archive with
 `scripts/mkinitramfs.py`, and boots QEMU with `-initrd` (the kernel reads the
 range from the DTB and reserves it).  The normal `make verify` gate uses the
 small embedded initramfs and skips the optional Clang phase, so it needs no

@@ -2,18 +2,20 @@
 
 **Status: the first Clang milestone is implemented.**  Canq boots Alpine's
 riscv64 musl Clang 23.1.6 and `ld.lld` 23.1.6 as dynamically linked user
-processes, runs `clang --version`, compiles a freestanding C file into an
-object, links it into an executable with `ld.lld`, and execs that executable
-from the writable tmpfs.  This document records the staged path and the
-remaining work towards a self-hosting toolchain.
+processes, runs `clang --version`, compiles an ordinary C file that includes
+`<stdio.h>` into an object, links it against musl with `ld.lld`, and execs
+the resulting dynamically linked executable from the writable tmpfs.  This
+document records the staged path and the remaining work towards a
+self-hosting toolchain.
 
 ## Target
 
 1. Run a `riscv64` Clang built for musl.
 2. Run `clang --version`.
 3. Run `clang -c hello.c -o /tmp/hello.o` with `-fintegrated-as`.
-4. Link the object with `ld.lld`, exec it, and print the hello message.
-5. Later: grow a libc/header/resource tree and move towards a self-hosting
+4. Link the object against musl with `ld.lld`, exec it, and print the hello
+   message.
+5. Later: grow the header/resource tree and move towards a self-hosting
    toolchain.
 
 Signals, threads and a full Linux `/proc` are not required for this
@@ -88,6 +90,9 @@ kernel or a larger user VA layout remains future work.
 - `src/tmpfs.rs` provides a small writable pool (four 256 KiB files) for
   `/tmp`, with `O_CREAT`/`O_TRUNC`/`O_APPEND`, `ftruncate`, `renameat2` and
   `unlinkat`.  `execve` can load an image directly from tmpfs.
+- The external archive also carries musl's `/usr/include`, the
+  `Scrt1.o`/`crti.o`/`crtn.o` startup objects, `libclang_rt.builtins` and the
+  dynamic musl libc, so normal `#include <stdio.h>` programs can be built.
 - File-backed `mmap` maps initramfs bytes; `MAP_FIXED` replaces a previous
   reservation/mapping for the dynamic loader.
 - `execve` still resets the fd table; close-on-exec inheritance is future
@@ -130,15 +135,17 @@ Still to do:
 
 1. fetches pinned Alpine riscv64 packages with `scripts/fetch-clang.sh`
    (Clang, `ld.lld`, `libclang-cpp`, `libLLVM`, `liblld*`, `libscudo`,
-   libstdc++, libgcc, musl, libffi, zlib, zstd, libxml2 and xz);
+   `musl-dev`, `compiler-rt`, `linux-headers`, libstdc++, libgcc, musl,
+   libffi, zlib, zstd, libxml2 and xz);
 2. extracts them into a staging tree together with the embedded test files;
 3. writes a newc archive with `scripts/mkinitramfs.py`;
 4. boots QEMU with `CANQ_INITRD` so the kernel reserves and parses the
    external archive;
-5. runs `clang --version`, compiles a freestanding `hello_world.c` to
-   `/tmp/hello.o` with `-fPIE -ffreestanding -mno-relax`, links it with
-   `ld.lld -pie -e _start --no-relax --threads=1`, checks both ELF headers,
-   then execs `/tmp/hello` from tmpfs.
+5. runs `clang --version`, compiles a libc `hello_world.c` to
+   `/tmp/hello.o` with `-fPIE -isystem /usr/include`, links it with
+   `ld.lld -pie -dynamic-linker /lib/ld-musl-riscv64.so.1` plus musl's
+   startup objects and libc, checks both ELF headers, then execs
+   `/tmp/hello` from tmpfs.
 
 Observed output:
 
@@ -149,11 +156,11 @@ Target: riscv64-alpine-linux-musl
 Thread model: posix
 [user] clang: --version exited cleanly
 [user] clang compile test: -c /hello_world.c -o /tmp/hello.o
-[user] clang: -c wrote a 1504-byte ELF object
-[user] clang link test: ld.lld -pie /tmp/hello.o -o /tmp/hello
-[user] clang: ld.lld wrote a 2464-byte executable
+[user] clang: -c wrote a 1736-byte ELF object
+[user] clang link test: ld.lld libc hello world
+[user] clang: ld.lld wrote a 8664-byte executable
 [user] clang run test: exec /tmp/hello
-hello from clang on canq
+hello from libc on canq
 [user] clang: hello_world ran from tmpfs
 ```
 
@@ -177,8 +184,8 @@ embedded archive and skips the optional Clang phase.
   shared-library load.
 - The external-initramfs smoke test covers `clang --version`, `-c`, linking
   with `ld.lld`, and exec'ing the linked program from tmpfs.
-- The next verification step is to use a real libc/headers and compile a
-  dynamically linked hello world with `printf`.
+- The next verification step is to build a larger C program that uses
+  `malloc`, formatted `printf`, file I/O and multiple translation units.
 
 ## Non-goals for the first Clang milestone
 

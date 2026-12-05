@@ -142,6 +142,9 @@ const ERANGE: isize = -34;
 
 const MAX_USER_WRITE: usize = 4096;
 const MAX_USER_READ: usize = 4096;
+/// Bound one read/write syscall while still allowing large file I/O; the
+/// actual copy is chunked through the small stack buffers above.
+const MAX_USER_IO: usize = 16 * 1024 * 1024;
 
 static USER_DONE: AtomicUsize = AtomicUsize::new(0);
 static USER_ECALLS: AtomicUsize = AtomicUsize::new(0);
@@ -921,41 +924,58 @@ fn sys_execve(
 }
 
 fn sys_write(ptr: usize, len: usize) -> isize {
-    if len == 0 {
-        return 0;
-    }
-    if len > MAX_USER_WRITE {
+    if len > MAX_USER_IO {
         return EINVAL;
     }
     let mut buf = [0u8; MAX_USER_WRITE];
-    match copy_from_user(ptr, &mut buf[..len]) {
-        Ok(()) => {
-            console::write_bytes(&buf[..len]);
-            len as isize
+    let mut done = 0;
+    while done < len {
+        let chunk = core::cmp::min(MAX_USER_WRITE, len - done);
+        let dst = match ptr.checked_add(done) {
+            Some(dst) => dst,
+            None => return EFAULT,
+        };
+        if let Err(error) = copy_from_user(dst, &mut buf[..chunk]) {
+            return error;
         }
-        Err(e) => e,
+        console::write_bytes(&buf[..chunk]);
+        done += chunk;
     }
+    done as isize
 }
 
 fn sys_write_fd(fd: usize, ptr: usize, len: usize) -> isize {
     if fd == 1 || fd == 2 {
         return sys_write(ptr, len);
     }
-    if fd == 0 || len > MAX_USER_WRITE {
-        return if fd == 0 { EINVAL } else { EBADF };
+    if fd == 0 {
+        return EINVAL;
+    }
+    if len > MAX_USER_IO {
+        return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EFAULT;
     }
     let mut buf = [0u8; MAX_USER_WRITE];
-    if let Err(error) = copy_from_user(ptr, &mut buf[..len]) {
-        return error;
+    let mut done = 0;
+    while done < len {
+        let chunk = core::cmp::min(MAX_USER_WRITE, len - done);
+        let src = match ptr.checked_add(done) {
+            Some(src) => src,
+            None => return EFAULT,
+        };
+        if let Err(error) = copy_from_user(src, &mut buf[..chunk]) {
+            return error;
+        }
+        match unsafe { (*as_).write_fd(fd, &buf[..chunk]) } {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(error) => return error,
+        }
     }
-    match unsafe { (*as_).write_fd(fd, &buf[..len]) } {
-        Ok(n) => n as isize,
-        Err(error) => error,
-    }
+    done as isize
 }
 
 fn sys_writev(fd: usize, iov_ptr: usize, count: usize) -> isize {
@@ -974,7 +994,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, count: usize) -> isize {
         }
         let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
         let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
-        if len > MAX_USER_WRITE {
+        if len > MAX_USER_IO || total.saturating_add(len) > MAX_USER_IO {
             return EINVAL;
         }
         if len != 0 {
@@ -1331,7 +1351,7 @@ fn sys_openat(_dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> isi
 }
 
 fn sys_read(fd: usize, ptr: usize, len: usize) -> isize {
-    if len > MAX_USER_READ {
+    if len > MAX_USER_IO {
         return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
@@ -1339,18 +1359,30 @@ fn sys_read(fd: usize, ptr: usize, len: usize) -> isize {
         return EFAULT;
     }
     let mut buf = [0u8; MAX_USER_READ];
-    let n = match unsafe { (*as_).read_fd(fd, &mut buf[..len]) } {
-        Ok(n) => n,
-        Err(error) => return error,
-    };
-    match copy_to_user(ptr, &buf[..n]) {
-        Ok(()) => n as isize,
-        Err(error) => error,
+    let mut done = 0;
+    while done < len {
+        let chunk = core::cmp::min(MAX_USER_READ, len - done);
+        let n = match unsafe { (*as_).read_fd(fd, &mut buf[..chunk]) } {
+            Ok(n) => n,
+            Err(error) => return error,
+        };
+        if n == 0 {
+            break;
+        }
+        let dst = match ptr.checked_add(done) {
+            Some(dst) => dst,
+            None => return EFAULT,
+        };
+        if let Err(error) = copy_to_user(dst, &buf[..n]) {
+            return error;
+        }
+        done += n;
     }
+    done as isize
 }
 
 fn sys_pread64(fd: usize, ptr: usize, len: usize, offset: usize) -> isize {
-    if len > MAX_USER_READ {
+    if len > MAX_USER_IO {
         return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
@@ -1358,14 +1390,30 @@ fn sys_pread64(fd: usize, ptr: usize, len: usize, offset: usize) -> isize {
         return EFAULT;
     }
     let mut buf = [0u8; MAX_USER_READ];
-    let n = match unsafe { (*as_).pread_fd(fd, offset, &mut buf[..len]) } {
-        Ok(n) => n,
-        Err(error) => return error,
-    };
-    match copy_to_user(ptr, &buf[..n]) {
-        Ok(()) => n as isize,
-        Err(error) => error,
+    let mut done = 0;
+    while done < len {
+        let chunk = core::cmp::min(MAX_USER_READ, len - done);
+        let pos = match offset.checked_add(done) {
+            Some(pos) => pos,
+            None => return EFAULT,
+        };
+        let n = match unsafe { (*as_).pread_fd(fd, pos, &mut buf[..chunk]) } {
+            Ok(n) => n,
+            Err(error) => return error,
+        };
+        if n == 0 {
+            break;
+        }
+        let dst = match ptr.checked_add(done) {
+            Some(dst) => dst,
+            None => return EFAULT,
+        };
+        if let Err(error) = copy_to_user(dst, &buf[..n]) {
+            return error;
+        }
+        done += n;
     }
+    done as isize
 }
 
 /// Linux `struct stat` for riscv64 (128 bytes).

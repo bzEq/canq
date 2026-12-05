@@ -68,27 +68,27 @@ cp "$musl" "$root/lib/ld-musl-riscv64.so.1"
 cp "$musl" "$root/lib/libc.so"
 cp "$musl" "$root/lib/libc.musl-riscv64.so.1"
 
+# libc development files: headers, startup objects and compiler builtins.
+mkdir -p "$root/usr/include" "$root/usr/lib"
+cp -a "$work/apk/usr/include/." "$root/usr/include/"
+for object in Scrt1.o crti.o crtn.o crt1.o; do
+    cp "$work/apk/usr/lib/$object" "$root/usr/lib/$object"
+done
+builtins="$work/apk/usr/lib/llvm23/lib/clang/23/lib/riscv64-alpine-linux-musl/libclang_rt.builtins-riscv64.a"
+test -f "$builtins"
+cp "$builtins" "$root/usr/lib/libclang_rt.builtins-riscv64.a"
+
 include_dir=$(find "$work/apk" -maxdepth 6 -type d -path "*/lib/clang/23/include" | head -1)
 if [ -n "$include_dir" ]; then
     mkdir -p "$root/usr/lib/clang/23"
     cp -a "$include_dir" "$root/usr/lib/clang/23/"
 fi
 cat > "$root/hello_world.c" <<'EOF'
-static long syscall3(long nr, long a0, long a1, long a2) {
-    register long x10 asm("a0") = a0;
-    register long x11 asm("a1") = a1;
-    register long x12 asm("a2") = a2;
-    register long x17 asm("a7") = nr;
-    asm volatile("ecall" : "+r"(x10) : "r"(x11), "r"(x12), "r"(x17) : "memory");
-    return x10;
-}
+#include <stdio.h>
 
-void _start(void) {
-    static const char msg[] = "hello from clang on canq\n";
-    syscall3(64, 1, (long)msg, sizeof(msg) - 1);
-    syscall3(93, 0, 0, 0);
-    for (;;) {
-    }
+int main(void) {
+    printf("hello from libc on canq\n");
+    return 0;
 }
 EOF
 

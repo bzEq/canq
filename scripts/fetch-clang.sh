@@ -22,6 +22,9 @@ packages=(
     lld23-23.1.6-r0.apk
     lld23-libs-23.1.6-r0.apk
     scudo-malloc-23.1.6-r0.apk
+    musl-dev-1.2.6-r7.apk
+    compiler-rt-23.1.6-r0.apk
+    linux-headers-7.3.7-r0.apk
 )
 
 for package in "${packages[@]}"; do
