@@ -25,6 +25,8 @@ mod asm;
 mod board;
 mod console;
 mod cpu;
+#[cfg(rp2350)]
+mod cyw43;
 mod demo;
 mod frame_alloc;
 mod frames;
@@ -137,6 +139,11 @@ pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
     crate::println!("canq: XIP flash @ 0x1000_0000, data/stack/heap @ SRAM 0x2000_0000");
     crate::println!("canq: SMP - core 1 via bootrom FIFO launch + SIO doorbell IPI");
 
+    // Power the on-board CYW43439 radio early (GPIO idle state + REG_ON);
+    // the bus bring-up and firmware download follow in later milestone-4
+    // steps. Safe to run here: it only touches the four Wi-Fi pins.
+    cyw43::init();
+
     cpu::set_this_cpu(0);
     trap::init_trap_vector();
     frames::init();
@@ -146,6 +153,7 @@ pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
         sched::create_idle(c);
     }
     spawn_tests();
+    cyw43::spawn_led();
     trap::init_timer();
 
     // The kernel is fully initialized on core 0. Release core 1: the
@@ -384,13 +392,20 @@ extern "C" fn test_main(_arg: usize) {
 
     if value == EXPECTED && blocked > 0 && pi_ok && rtos_ok && demo_ok {
         crate::println!("ALL TESTS PASSED");
+        #[cfg(not(rp2350))]
         exit_qemu(0);
     } else {
         crate::println!(
             "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok}"
         );
+        #[cfg(not(rp2350))]
         exit_qemu(1);
     }
+
+    // On the Pico the kernel keeps running: the Wi-Fi LED task owns the
+    // board from here on, so the checker simply retires.
+    #[cfg(rp2350)]
+    task_exit();
 }
 
 /// Low-priority lock holder in the PI scenario.

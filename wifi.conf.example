@@ -1,0 +1,4 @@
+# Copy this file to wifi.conf (repo root) and fill in your network.
+# wifi.conf is git-ignored; without it the firmware builds but skips the join.
+ssid=YourNetwork
+pass=REPLACE_ME

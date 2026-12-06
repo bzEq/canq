@@ -16,4 +16,12 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
     println!("cargo:rerun-if-changed=linker_rp2350.ld");
     println!("cargo:rerun-if-env-changed=CANQ_BOARD");
+
+    // Wi-Fi credentials live in a git-ignored wifi.conf at the repo root.
+    // Generate a copy for include_str!; a missing file yields an empty
+    // config, so a fresh checkout still builds and simply skips the join.
+    let conf = std::fs::read_to_string(format!("{dir}/wifi.conf")).unwrap_or_default();
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/wifi.conf"), conf).unwrap();
+    println!("cargo:rerun-if-changed=wifi.conf");
 }

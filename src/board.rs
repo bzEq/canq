@@ -174,8 +174,9 @@ fn uart0_reset_release() {
 
 /// Mirror of pico-sdk gpio_set_function: pads get input enable on, output
 /// driver not disabled and isolation off (the isolation bit is
-/// RP2350-only), then IO_BANK0 routes the pad to the peripheral.
-fn pin_setup(pin: u32, func: u32) {
+/// RP2350-only), then IO_BANK0 routes the pad to the peripheral. Shared with
+/// the CYW43 driver, which routes its Wi-Fi pins to the SIO function.
+pub(crate) fn pin_setup(pin: u32, func: u32) {
     let pads = PADS_BANK0_BASE + PADS_IO_BASE + 4 * pin as usize;
     let v = read32(pads);
     write32(pads, (v & !(PADS_IE_BIT | PADS_OD_BIT | PADS_ISO_BIT)) | PADS_IE_BIT);

@@ -26,7 +26,13 @@ pub const MEMORY_END: usize = MEMORY_START + MEMORY_SIZE;
 pub const N_FRAMES: usize = MEMORY_SIZE / FRAME_SIZE;
 pub const BITMAP_WORDS: usize = (N_FRAMES + 63) / 64;
 
+/// Task stacks are 32 KiB on QEMU. The RP2350 frame pool is only 320 KiB
+/// and the test suite alone creates ten tasks, so 16 KiB keeps enough
+/// headroom for the Wi-Fi LED task.
+#[cfg(not(rp2350))]
 pub const STACK_SIZE: usize = 32 * 1024;
+#[cfg(rp2350)]
+pub const STACK_SIZE: usize = 16 * 1024;
 pub const STACK_FRAMES: usize = STACK_SIZE / FRAME_SIZE;
 
 #[cfg(not(rp2350))]
@@ -80,7 +86,7 @@ pub fn free_frame(frame: PhysFrame) -> Result<(), FrameError> {
     ALLOC.lock().free(frame)
 }
 
-/// Allocate a task stack (8 contiguous frames, identity mapped).
+/// Allocate a task stack (`STACK_FRAMES` contiguous frames, identity mapped).
 pub fn alloc_stack() -> *mut u8 {
     let frame = ALLOC
         .lock()
