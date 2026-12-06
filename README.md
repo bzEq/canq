@@ -118,8 +118,11 @@ Five consecutive release runs passed, including the PI assertions.
   bitmaps), then manages the rest. `init()` must run on the boot hart
   before any task is created.
 - Task stacks (8 contiguous frames) now come from the frame allocator;
-  `finish_task_switch()` frees a dead task's stack. Small kernel objects
-  still use the bump allocator in `alloc.rs`.
+  `finish_task_switch()` frees a dead task's stack. Task structs come from
+  `task_slab.rs`, which carves 16-object slabs out of the bump heap and
+  reuses a joined task's slot. Other small kernel objects still use the
+  bump allocator in `alloc.rs`; a task with no joiner keeps its slot until
+  reboot.
 - `frames::self_test()` runs at boot and checks double free, reserved-frame
   rejection, accounting and contiguous allocation/free.
 - Verified two ways: `specs/FrameAlloc.tla` (TLC) and the Kani proofs in
@@ -491,7 +494,7 @@ commands:
   net        DHCP address, gateway and DNS
   wifi       SSID, join state and CYW43 event IRQs
   tasks      per-CPU current task and runqueue depth
-  mem        bump heap and frame allocator
+  mem        bump heap, task slab and frame allocator
   work       deferred work queue counters
   uart       UART IRQ, RX/TX byte and drop counts
   uptime     kernel ticks since boot
@@ -594,6 +597,7 @@ src/
   trap.rs         timer / SSIP (IPI) / exceptions, timer dispatch
   sbi.rs          TIME / IPI / HSM
   alloc.rs        bump allocator (small kernel objects)
+  task_slab.rs    task-struct slab and free list
   frame_alloc.rs  bitmap physical frame allocator (arch independent)
   frames.rs       RAM layout, reservations, task stacks
   paging_core.rs  Sv39/Sv32 PTE/walk/map/unmap/protect (arch independent core)
@@ -631,8 +635,9 @@ specs/
   system calls.
 - Tasks are pinned to CPUs with no load balancing or migration; next: work
   stealing or push/pull balancing.
-- Task stacks are freed on task exit, but kernel objects are still bump
-  allocated and never freed; a slab/free-list allocator is future work.
+- Task stacks are freed on task exit, and joined task structs are recycled
+  through the slab in `task_slab.rs`. A task with no joiner keeps its struct
+  until reboot, and other kernel objects still use the bump allocator.
 - Sv39 is kernel-only with a single identity-mapped address space: no
   per-task page tables, user-mode mappings, huge pages or ASIDs yet.
   TLB shootdown covers this single address space with one outstanding
@@ -641,7 +646,8 @@ specs/
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
 - RTOS layer: semaphores have no priority inheritance; `task_join` supports
-  a single joiner per task; timer callbacks run in interrupt context under
+  a single joiner per task and frees the task struct, so the pointer is
+  invalid after it returns; timer callbacks run in interrupt context under
   the timer lock (no blocking, no timer API calls); `task_sleep` granularity
   is one tick (10 ms); the timer pool is a fixed 16 slots. Next: POSIX-ish
   timer IDs with cancellation from callbacks, message queues with sizes

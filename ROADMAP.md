@@ -8,8 +8,8 @@ milestone lands or its acceptance criteria change.
 
 - Kernel: SMP scheduling, turnstiles with priority inheritance, Sv39 paging,
   frame allocator, TLA+ models.
-- RTOS layer: semaphores, bounded queues, timers, task spawn/join, and
-  lock-free per-priority deferred work queues.
+- RTOS layer: semaphores, bounded queues, timers, task spawn/join with a
+  recycling task slab, and lock-free per-priority deferred work queues.
 - RP2350: dual-core boot, platform timer, SIO doorbell IPI, full self-test.
 - Async layer: priority executors, Embassy compatibility, upstream `cyw43`
   0.7 driver with firmware download, CLM, WPA2 join and LED control.
@@ -21,10 +21,10 @@ milestone lands or its acceptance criteria change.
   GP24 host-wake IRQs drive the CYW43 event wait, with a one-tick fallback.
 - Console: line-oriented UART shell with `net`, `wifi`, `tasks`, `mem`,
   `work`, `uart` and `uptime` commands; RX and TX are interrupt-driven.
-- Last verified hardware run: `[stress] ... ok`, `ALL TESTS PASSED`,
-  workqueue self-test and `work` counters, Wi-Fi joined, DHCP lease acquired,
-  ping replies, TCP echo round-trip, interactive shell commands, LED
-  blinking.
+- Last verified hardware run: `[stress] ... ok`, `[slab] ... ok`,
+  `ALL TESTS PASSED`, workqueue self-test and `work` counters, Wi-Fi joined,
+  DHCP lease acquired, ping replies, TCP echo round-trip, interactive shell
+  commands, LED blinking.
 
 ## Milestones
 
@@ -182,10 +182,22 @@ Status: in progress.
 
    DHCP, ping and TCP echo still work after the stress run; the shell `work`
    counters remained 1/1/2.
-2. Slab/free-list allocator for kernel objects. Task structs are currently
-   bump-allocated and never freed. Acceptance: repeated spawn/exit reuses
-   task structs rather than growing the heap, SMP alloc/free stress shows no
-   leak, and frame/task accounting returns to baseline.
+2. Slab/free-list allocator for task structs (done). `task_slab.rs` carves
+   16-object slabs from the bump heap and recycles a slot once its single
+   joiner returns. A task with no joiner keeps its slot until reboot.
+   Acceptance: 8+8 sequential spawn/join rounds reuse slots without heap or
+   frame growth, and two CPUs each run 32 concurrent spawn/join rounds with
+   slab, heap and frame accounting returning to baseline. QEMU evidence:
+
+   ```text
+   RV32:   [slab] free=12 allocated=36 slabs=3 bytes=3456 stress_iters=32 ok
+   RV64:   [slab] free=9 allocated=39 slabs=3 bytes=6144 stress_iters=32 ok
+   RP2350: [slab] free=6 allocated=26 slabs=2 bytes=2304 stress_iters=32 ok
+   ```
+
+   All runs printed `ALL TESTS PASSED`. On hardware the shell `mem`
+   command reported the same slab counters with `frames: free=68
+   allocated=12 reserved=0`; Wi-Fi, DHCP, ping and TCP echo still worked.
 3. Cancellable timer IDs.
 4. Binary-semaphore PI or a priority-ceiling mutex. Decide the shape first:
    add a real binary semaphore with an owner, or add owner tracking to the
@@ -224,6 +236,9 @@ This is a large, separate branch; do not mix it with driver work.
   `TXIM` at or below the trigger did not reliably re-interrupt on this PL011
   integration. A sustained burst larger than the 2 KiB ring drops bytes;
   `tx_drops` makes that visible.
+- Only joined tasks return their struct to the slab; detached tasks keep
+  their slot until reboot. A `Task` pointer is invalid after `task_join`
+  returns.
 - Workqueue callbacks run on the band's single consumer and must not block.
   The fixed 32-item pool drops posts when full; the stress campaign exercises
   that path instead of treating it as a panic.

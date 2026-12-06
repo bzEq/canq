@@ -468,7 +468,15 @@ fn print_tasks() {
 fn print_mem() {
     let (heap_used, heap_total) = crate::alloc::stats();
     let (free, allocated, reserved) = crate::frames::stats();
+    let slab = crate::task_slab::stats();
     crate::println!("heap: {heap_used}/{heap_total} bytes");
+    crate::println!(
+        "slab: free={} allocated={} slabs={} bytes={}",
+        slab.free,
+        slab.allocated,
+        slab.slabs,
+        slab.slab_bytes
+    );
     crate::println!("frames: free={free} allocated={allocated} reserved={reserved}");
 }
 

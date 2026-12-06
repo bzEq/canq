@@ -18,12 +18,12 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, UnsafeRef};
 
-use crate::alloc;
 use crate::asm::{first_switch, __switch_to};
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS, MAX_CPUS};
 use crate::sbi;
 use crate::sem::Semaphore;
 use crate::sync::Turnstile;
+use crate::task_slab;
 
 pub const TASK_RUNNING: u8 = 0;
 pub const TASK_RUNNABLE: u8 = 1;
@@ -62,6 +62,9 @@ pub struct Task {
     /// Number of times this task blocked on a turnstile.
     pub blocks: AtomicU32,
     pub reaped: AtomicBool,
+    /// Set by the single joiner; prevents a second join from racing the
+    /// slab free.
+    pub join_claimed: AtomicBool,
     /// Static priority, fixed at spawn time.
     pub base_prio: u8,
     /// Effective priority (base + inherited donations).
@@ -69,8 +72,8 @@ pub struct Task {
     /// Turnstile this task is blocked on; null when not blocked.
     /// Read lock-free by the PI chain walk.
     pub waiting_on: AtomicPtr<Turnstile>,
-    /// Posted by `task_exit`; a single joiner blocks on it in
-    /// `task_join`. Limitation: one joiner per task.
+    /// Posted by `task_exit`; the single joiner wakes in `task_join`
+    /// and then releases this task's slab slot.
     pub joined: Semaphore,
 }
 
@@ -82,6 +85,11 @@ intrusive_adapter!(pub WaitAdapter = UnsafeRef<Task>: Task { wait_link => Linked
 pub struct RunQueue {
     pub tasks: LinkedList<RqAdapter>,
     pub nr: usize,
+    /// Cached description of `Cpu::current`, updated under this lock when
+    /// the scheduler switches. `snapshot()` reads it instead of
+    /// dereferencing a task that may have been recycled.
+    pub current_name: &'static str,
+    pub current_prio: u8,
 }
 
 impl RunQueue {
@@ -89,6 +97,8 @@ impl RunQueue {
         Self {
             tasks: LinkedList::new(RqAdapter::new()),
             nr: 0,
+            current_name: "none",
+            current_prio: 0,
         }
     }
 }
@@ -115,14 +125,9 @@ pub struct CpuSnapshot {
 
 pub fn snapshot(cpu: usize) -> CpuSnapshot {
     let c = &CPUS[cpu];
-    let cur = c.current.load(Ordering::Acquire);
-    let (current, prio) = if cur.is_null() {
-        ("none", 0)
-    } else {
-        // Task structs are never freed, so the name and eprio stay valid.
-        unsafe { ((*cur).name, (*cur).eprio.load(Ordering::Relaxed)) }
-    };
-    let queued = c.rq.lock().nr;
+    let rq = c.rq.lock();
+    let (current, prio, queued) = (rq.current_name, rq.current_prio, rq.nr);
+    drop(rq);
     CpuSnapshot {
         id: c.id,
         online: c.online.load(Ordering::Acquire),
@@ -134,10 +139,7 @@ pub fn snapshot(cpu: usize) -> CpuSnapshot {
 }
 
 unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Task {
-    let p = alloc::alloc_bytes(
-        core::mem::size_of::<Task>(),
-        core::mem::align_of::<Task>(),
-    ) as *mut Task;
+    let p = task_slab::alloc();
     core::ptr::write(
         p,
         Task {
@@ -152,6 +154,7 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             wait_link: LinkedListLink::new(),
             blocks: AtomicU32::new(0),
             reaped: AtomicBool::new(false),
+            join_claimed: AtomicBool::new(false),
             base_prio: prio,
             eprio: AtomicU8::new(prio),
             waiting_on: AtomicPtr::new(core::ptr::null_mut()),
@@ -187,6 +190,9 @@ pub fn create_idle(cpu: usize) -> *mut Task {
         let c = &CPUS[cpu];
         c.idle.store(t, Ordering::Relaxed);
         c.current.store(t, Ordering::Relaxed);
+        let mut rq = c.rq.lock();
+        rq.current_name = (*t).name;
+        rq.current_prio = PRIO_IDLE;
     }
     t
 }
@@ -239,14 +245,27 @@ pub fn task_spawn(
     spawn_on(cpu, name, entry, arg, prio)
 }
 
-/// Block until `t` has exited.
+/// Block until `t` has exited, then release its task slot.
 ///
 /// Limitation: a task supports a single joiner; joining the same task
-/// twice, or joining a task that never exits, blocks forever.
+/// twice, or joining a task that never exits, blocks forever. The pointer
+/// is invalid after this returns.
 pub fn task_join(t: *mut Task) {
-    // SAFETY: `t` comes from task_spawn()/spawn_on(); task structs are
-    // never freed, so the embedded join semaphore stays valid.
-    unsafe { (*t).joined.wait() };
+    // SAFETY: `t` comes from task_spawn()/spawn_on(). The joiner keeps the
+    // task struct alive until it returns it to the slab below.
+    unsafe {
+        if (*t).join_claimed.swap(true, Ordering::AcqRel) {
+            panic!("task_join: task already joined");
+        }
+        (*t).joined.wait();
+        // The dying task posts `joined` before scheduling out. Its stack
+        // and the final scheduler references are released by the task that
+        // switches away from it.
+        while !(*t).reaped.load(Ordering::Acquire) {
+            yield_now();
+        }
+        crate::task_slab::free(t);
+    }
 }
 
 /// Must be called with IRQs disabled and the target rq lock held.
@@ -334,6 +353,8 @@ pub fn schedule() {
             if n == prev {
                 return;
             }
+            rq.current_name = (*n).name;
+            rq.current_prio = (*n).eprio.load(Ordering::Relaxed);
             cpu.current.store(n, Ordering::Relaxed);
             next = n;
         }
@@ -351,13 +372,14 @@ pub(crate) unsafe fn finish_task_switch(last: *mut Task) {
         return;
     }
     if (*last).state.load(Ordering::Relaxed) == TASK_DEAD {
-        // The task is off-CPU and will never run again: release its stack.
-        (*last).reaped.store(true, Ordering::Relaxed);
+        // The task is off-CPU and will never run again: release its stack
+        // before publishing `reaped`, which lets a joiner free this struct.
         let kstack = (*last).kstack;
         if !kstack.is_null() {
             crate::frames::free_stack(kstack);
             (*last).kstack = core::ptr::null();
         }
+        (*last).reaped.store(true, Ordering::Release);
     }
 }
 
@@ -386,8 +408,8 @@ pub fn task_exit() -> ! {
         let cur = current_task();
         debug_assert!((*cur).waiting_on.load(Ordering::Relaxed).is_null());
         (*cur).state.store(TASK_DEAD, Ordering::Relaxed);
-        // Wake a single joiner blocked in task_join(), if any. The task
-        // struct (with its join semaphore) is never freed.
+        // Wake a single joiner blocked in task_join(), if any. The joiner
+        // frees this struct after the dead task has been switched out.
         (*cur).joined.post();
     }
     schedule();
@@ -407,6 +429,10 @@ pub fn idle_loop() -> ! {
 pub unsafe fn wake_after_handoff(t: *mut Task) {
     debug_assert!(!irqs_enabled());
     let cpu = (*t).cpu as usize;
+    // Read the priority before publishing the task: once it is queued it
+    // may run, exit and be recycled on the other CPU, so `t` must not be
+    // dereferenced after the runqueue lock is dropped.
+    let prio = (*t).eprio.load(Ordering::Relaxed);
     {
         let mut rq = CPUS[cpu].rq.lock_raw();
         (*t).state.store(TASK_RUNNABLE, Ordering::Relaxed);
@@ -417,8 +443,7 @@ pub unsafe fn wake_after_handoff(t: *mut Task) {
     if cpu == this_cpu().id as usize {
         // The woken task may outrank whatever is running right now.
         let cur = current_task();
-        if !cur.is_null() && (*t).eprio.load(Ordering::Relaxed) > (*cur).eprio.load(Ordering::Relaxed)
-        {
+        if !cur.is_null() && prio > (*cur).eprio.load(Ordering::Relaxed) {
             this_cpu().need_resched.store(true, Ordering::Release);
         }
     } else {

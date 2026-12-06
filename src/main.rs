@@ -44,6 +44,7 @@ mod sched;
 mod sem;
 mod stress;
 mod sync;
+mod task_slab;
 mod timers;
 mod trap;
 #[cfg(rp2350)]
@@ -426,6 +427,9 @@ extern "C" fn test_main(_arg: usize) {
         false
     };
 
+    // ---- Task slab ----
+    let slab_ok = slab_test();
+
     if value == EXPECTED
         && blocked > 0
         && pi_ok
@@ -435,13 +439,14 @@ extern "C" fn test_main(_arg: usize) {
         && embassy_ok
         && work_ok
         && stress_ok
+        && slab_ok
     {
         crate::println!("ALL TESTS PASSED");
         #[cfg(not(rp2350))]
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok} embassy_ok={embassy_ok} work_ok={work_ok} stress_ok={stress_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok} embassy_ok={embassy_ok} work_ok={work_ok} stress_ok={stress_ok} slab_ok={slab_ok}"
         );
         #[cfg(not(rp2350))]
         exit_qemu(1);
@@ -578,6 +583,75 @@ fn onoff(b: bool) -> &'static str {
     } else {
         "FAIL"
     }
+}
+
+extern "C" fn slab_task(_arg: usize) {
+    task_exit();
+}
+
+const SLAB_STRESS_ITERS: usize = 32;
+
+/// One CPU's half of the concurrent alloc/free stress: every iteration
+/// spawns and joins a child on the same CPU.
+extern "C" fn slab_parent(cpu: usize) {
+    for _ in 0..SLAB_STRESS_ITERS {
+        let t = spawn_on(cpu, "slab-child", slab_task, 0, PRIO_MED);
+        task_join(t);
+    }
+    task_exit();
+}
+
+/// Spawn and join two rounds of short tasks. The first round may grow the
+/// slab; the second must reuse those slots without touching the heap.
+/// Two parents then allocate and free concurrently on both CPUs.
+fn slab_test() -> bool {
+    for _ in 0..8 {
+        let t = task_spawn("slab-task", slab_task, 0, PRIO_MED);
+        task_join(t);
+    }
+    let first = crate::task_slab::stats();
+    let heap_first = crate::alloc::stats().0;
+    let frames_first = crate::frames::stats();
+
+    for _ in 0..8 {
+        let t = task_spawn("slab-task", slab_task, 0, PRIO_MED);
+        task_join(t);
+    }
+    let second = crate::task_slab::stats();
+    let heap_second = crate::alloc::stats().0;
+    let frames_second = crate::frames::stats();
+
+    let before = crate::task_slab::stats();
+    let heap_before = crate::alloc::stats().0;
+    let frames_before = crate::frames::stats();
+    let p0 = spawn_on(0, "slab-parent", slab_parent, 0, PRIO_MED);
+    let p1 = spawn_on(1, "slab-parent", slab_parent, 1, PRIO_MED);
+    task_join(p0);
+    task_join(p1);
+    let after = crate::task_slab::stats();
+    let heap_after = crate::alloc::stats().0;
+    let frames_after = crate::frames::stats();
+
+    let ok = first.free == second.free
+        && first.allocated == second.allocated
+        && first.slab_bytes == second.slab_bytes
+        && heap_first == heap_second
+        && frames_first == frames_second
+        && before.free == after.free
+        && before.allocated == after.allocated
+        && before.slab_bytes == after.slab_bytes
+        && heap_before == heap_after
+        && frames_before == frames_after;
+    crate::println!(
+        "[slab] free={} allocated={} slabs={} bytes={} stress_iters={} {}",
+        after.free,
+        after.allocated,
+        after.slabs,
+        after.slab_bytes,
+        SLAB_STRESS_ITERS,
+        onoff(ok)
+    );
+    ok
 }
 
 /// Counting semaphore: initial-count accounting, then two producer

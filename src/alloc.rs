@@ -1,5 +1,6 @@
 //! Bump allocator over the heap region carved out by linker.ld.
-//! Freeing is not implemented (tasks are never destroyed in v0).
+//! Freeing is not implemented. Task structs have their own recycling slab
+//! (`task_slab.rs`); the remaining allocations are long-lived.
 
 use core::ptr::addr_of;
 use core::sync::atomic::{AtomicUsize, Ordering};
