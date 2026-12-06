@@ -39,6 +39,7 @@
 mod async_driver;
 
 pub use async_driver::start as start_async;
+pub use async_driver::status as wifi_status;
 
 // Wi-Fi bus pins (see module comment).
 const PIN_REG_ON: u32 = 23;

@@ -7,17 +7,33 @@
 
 use embassy_net::driver::Driver;
 use embassy_net::tcp::TcpSocket;
-use embassy_net::{Config, Runner, Stack, StackResources};
+use embassy_net::{Config, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources};
 use embassy_time::Timer;
 use embedded_io_async::Write;
 
 use crate::exec::AsyncTask;
 use crate::sched::PRIO_HIGH;
+use crate::sync::IrqSpinLock;
 
 const TCP_ECHO_PORT: u16 = 1234;
 const SOCKETS: usize = 4;
 const TCP_BUF: usize = 2048;
 const ECHO_BUF: usize = 2048;
+
+/// Cached DHCP result for the shell; the `Stack` itself stays on the HIGH
+/// executor and is never touched by the console task.
+#[derive(Clone, Copy)]
+pub struct NetInfo {
+    pub address: Ipv4Cidr,
+    pub gateway: Option<Ipv4Address>,
+    pub dns: Option<Ipv4Address>,
+}
+
+static INFO: IrqSpinLock<Option<NetInfo>> = IrqSpinLock::new(None);
+
+pub fn info() -> Option<NetInfo> {
+    *INFO.lock()
+}
 
 // `StackResources` is single-threaded state. `start` is called once and all
 // users (the runner, status and echo tasks) live on the HIGH executor, which
@@ -72,12 +88,18 @@ async fn net_runner<D: Driver>(mut runner: Runner<'static, D>) {
 async fn net_status(stack: Stack<'static>) {
     stack.wait_config_up().await;
     if let Some(config) = stack.config_v4() {
+        let info = NetInfo {
+            address: config.address,
+            gateway: config.gateway,
+            dns: config.dns_servers.first().copied(),
+        };
+        *INFO.lock() = Some(info);
         crate::println!(
             "canq: net DHCP up ip={} gw={:?}",
             config.address,
             config.gateway
         );
-        if let Some(dns) = config.dns_servers.first() {
+        if let Some(dns) = info.dns {
             crate::println!("canq: net DNS {dns}");
         }
     }

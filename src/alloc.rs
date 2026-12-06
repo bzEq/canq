@@ -14,6 +14,19 @@ extern "C" {
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
+/// (used, capacity) in bytes; approximate while another CPU allocates.
+pub fn stats() -> (usize, usize) {
+    let start = addr_of!(_heap_start) as usize;
+    let end = addr_of!(_heap_end) as usize;
+    let next = NEXT.load(Ordering::Relaxed);
+    let used = if next == 0 {
+        0
+    } else {
+        next.saturating_sub(start)
+    };
+    (used, end - start)
+}
+
 pub fn alloc_bytes(size: usize, align: usize) -> *mut u8 {
     assert!(align.is_power_of_two());
     let _guard = LOCK.lock();

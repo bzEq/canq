@@ -102,6 +102,37 @@ pub fn current_task() -> *mut Task {
     this_cpu().current.load(Ordering::Relaxed)
 }
 
+/// Read-only per-CPU view for the `tasks` shell command.
+#[derive(Clone, Copy)]
+pub struct CpuSnapshot {
+    pub id: u32,
+    pub online: bool,
+    pub current: &'static str,
+    pub prio: u8,
+    pub queued: usize,
+    pub ticks: u32,
+}
+
+pub fn snapshot(cpu: usize) -> CpuSnapshot {
+    let c = &CPUS[cpu];
+    let cur = c.current.load(Ordering::Acquire);
+    let (current, prio) = if cur.is_null() {
+        ("none", 0)
+    } else {
+        // Task structs are never freed, so the name and eprio stay valid.
+        unsafe { ((*cur).name, (*cur).eprio.load(Ordering::Relaxed)) }
+    };
+    let queued = c.rq.lock().nr;
+    CpuSnapshot {
+        id: c.id,
+        online: c.online.load(Ordering::Acquire),
+        current,
+        prio,
+        queued,
+        ticks: c.ticks.load(Ordering::Relaxed),
+    }
+}
+
 unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Task {
     let p = alloc::alloc_bytes(
         core::mem::size_of::<Task>(),

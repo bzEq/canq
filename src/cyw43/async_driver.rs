@@ -70,6 +70,7 @@ fn ensure_bus_pins() {
 /// for the runner.
 static EVENT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static EVENT_IRQS: AtomicU32 = AtomicU32::new(0);
+static WIFI_JOINED: AtomicBool = AtomicBool::new(false);
 
 fn event_irq_handler() {
     if super::event_irq_pending() {
@@ -198,6 +199,15 @@ fn credentials() -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// SSID, join state and event-IRQ count for the `wifi` shell command.
+pub fn status() -> (Option<&'static str>, bool, u32) {
+    (
+        credentials().map(|(ssid, _)| ssid),
+        WIFI_JOINED.load(Ordering::Acquire),
+        EVENT_IRQS.load(Ordering::Relaxed),
+    )
+}
+
 /// Set up the PIO bus and queue the async firmware/join task. Called once
 /// during platform boot, after `exec::init()` and before the scheduler runs.
 pub fn start() {
@@ -252,6 +262,7 @@ async fn init_task() {
             crate::println!("canq: cyw43 async join '{ssid}' attempt {attempt}/3");
             match control.join(ssid, options.clone()).await {
                 Ok(()) => {
+                    WIFI_JOINED.store(true, Ordering::Release);
                     crate::println!("canq: cyw43 async joined '{ssid}'");
                     break;
                 }
