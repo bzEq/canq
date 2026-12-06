@@ -8,8 +8,9 @@ milestone lands or its acceptance criteria change.
 
 - Kernel: SMP scheduling, turnstiles with priority inheritance, Sv39 paging,
   frame allocator, TLA+ models.
-- RTOS layer: semaphores, bounded queues, timers, task spawn/join with a
-  recycling task slab, and lock-free per-priority deferred work queues.
+- RTOS layer: semaphores, bounded queues, generation-tagged timers with a
+  CPU0 bottom half, task spawn/join with a recycling task slab, and lock-free
+  per-priority deferred work queues.
 - RP2350: dual-core boot, platform timer, SIO doorbell IPI, full self-test.
 - Async layer: priority executors, Embassy compatibility, upstream `cyw43`
   0.7 driver with firmware download, CLM, WPA2 join and LED control.
@@ -22,9 +23,9 @@ milestone lands or its acceptance criteria change.
 - Console: line-oriented UART shell with `net`, `wifi`, `tasks`, `mem`,
   `work`, `uart` and `uptime` commands; RX and TX are interrupt-driven.
 - Last verified hardware run: `[stress] ... ok`, `[slab] ... ok`,
-  `ALL TESTS PASSED`, workqueue self-test and `work` counters, Wi-Fi joined,
-  DHCP lease acquired, ping replies, TCP echo round-trip, interactive shell
-  commands, LED blinking.
+  `[timer] ... ok`, `ALL TESTS PASSED`, workqueue self-test and `work`
+  counters, Wi-Fi joined, DHCP lease acquired, ping replies, TCP echo
+  round-trip, interactive shell commands, LED blinking.
 
 ## Milestones
 
@@ -198,7 +199,32 @@ Status: in progress.
    All runs printed `ALL TESTS PASSED`. On hardware the shell `mem`
    command reported the same slab counters with `frames: free=68
    allocated=12 reserved=0`; Wi-Fi, DHCP, ping and TCP echo still worked.
-3. Cancellable timer IDs.
+3. Cancellable timer IDs with deferred callbacks (done). `timer_start()`
+   returns a generation-tagged `TimerId`; slots are
+   `FREE/ARMED/PENDING/RUNNING/CANCELLED`. The tick handler moves expired
+   timers to a 32-entry due queue, and a CPU0 bottom-half task at
+   `PRIO_TIMER` (20, between MED workers and HIGH I/O) runs the callbacks in
+   task context without the timer lock, so callbacks may call the timer API.
+   `task_sleep` keeps an inline wake path in the tick IRQ so sleep latency
+   does not depend on the bottom half. Cancel/rearm apply immediately to
+   ARMED/PENDING timers and after the callback to RUNNING timers; cancel
+   wins over a concurrent rearm. A blocking callback stalls later deferred
+   timers; the due queue applies backpressure by leaving expired timers in
+   the heap rather than dropping them.
+
+   The self-test rejects a stale ID after slot reuse and re-arms a timer
+   from its own callback:
+
+   ```text
+   RV32:   [timer] stale_id=rejected self_rearm=3 ok
+   RV64:   [timer] stale_id=rejected self_rearm=3 ok
+   RP2350: [timer] stale_id=rejected self_rearm=3 ok
+   ```
+
+   All runs printed `ALL TESTS PASSED`; hardware also printed
+   `[exec] sleep: elapsed=2 ticks`. The timer bottom half consumes one task
+   slot and one 16 KiB stack, reflected by the shell:
+   `slab: free=5 allocated=27` and `frames: free=64 allocated=16`.
 4. Binary-semaphore PI or a priority-ceiling mutex. Decide the shape first:
    add a real binary semaphore with an owner, or add owner tracking to the
    existing counting semaphore and enable PI only when the count is one.
@@ -239,6 +265,13 @@ This is a large, separate branch; do not mix it with driver work.
 - Only joined tasks return their struct to the slab; detached tasks keep
   their slot until reboot. A `Task` pointer is invalid after `task_join`
   returns.
+- Deferred timer callbacks share one CPU0 bottom-half task (priority 20).
+  A blocking callback stalls later deferred timers; `task_sleep` wakeups are
+  inline and unaffected. The 32-entry due queue leaves expired timers in the
+  heap when full, so none are dropped.
+- Timer generations are 32-bit; a slot must be reused 4,294,967,296 times
+  before a stale `TimerId` could alias. A system expected to run longer
+  should widen the generation counter.
 - Workqueue callbacks run on the band's single consumer and must not block.
   The fixed 32-item pool drops posts when full; the stress campaign exercises
   that path instead of treating it as a panic.

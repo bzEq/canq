@@ -10,8 +10,9 @@ layer on top:
   with direct ownership handoff and priority inheritance, so a waiter observes
   `owner == self` when `schedule()` returns;
 - **RTOS services**: counting semaphores, a bounded message queue with
-  blocking send/recv, intrusive-heap timers with `task_sleep`, and
-  `task_spawn` / `task_join` (see "RTOS services" below);
+  blocking send/recv, generation-tagged intrusive-heap timers with a
+  bottom-half callback task and `task_sleep`, and `task_spawn` /
+  `task_join` (see "RTOS services" below);
 - **Lock-free deferred work**: per-priority MPSC Treiber stacks with one
   consumer task per band, a static item pool and lazy cancellation;
 - **RV32 support**: the same sources build for `riscv32imac` and run with
@@ -62,10 +63,11 @@ canq: hart 1 start -> 0
 [test] frames: free=28004 allocated=4764 reserved=4685
 [paging] TLB shootdown ok: 3 acks
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
+[timer] stale_id=rejected self_rearm=3 ok
 [rtos] sem=ok queue=ok sleep=ok timers=ok join=ok
 [demo] canq RTOS demo: 5 heartbeats, 6 queued messages, 1 alarm
 [demo] heartbeat 1/5
-[demo] alarm fired: IRQ-context callback posted the semaphore
+[demo] alarm fired: timer bottom-half callback posted the semaphore
 [demo] heartbeat 2/5
 [demo] heartbeat 3/5
 [demo] heartbeat 4/5
@@ -96,14 +98,15 @@ The test (4 CPUs):
 - RTOS service self-tests: a counting semaphore (initial-count accounting +
   blocking consumption by two producers), a bounded message queue (FIFO order
   plus blocking send and recv), `task_sleep` (timer-driven wake of the
-  calling task), the timer pool (cancel before expiry, re-arm, slot reuse,
-  and a chain of one-shots re-armed by a refiller task), and `task_join`;
+  calling task), the timer pool (cancel before expiry, re-arm, slot reuse
+  with stale-ID rejection, a chain of one-shots re-armed by a refiller task,
+  and a callback that re-arms itself), and `task_join`;
 - a demo application (`src/demo.rs`) written against the public RTOS API
   only — canq's "hello world": tasks spawned round-robin and reaped with
   `task_join`, `task_sleep`-paced heartbeats, a one-shot timer alarm whose
-  interrupt-context callback posts a semaphore, and a blocking
-  producer/consumer pair over a bounded message queue. Its `[demo] complete`
-  line is part of the final verdict.
+  bottom-half callback posts a semaphore, and a blocking producer/consumer
+  pair over a bounded message queue. Its `[demo] complete` line is part of
+  the final verdict.
 
 Five consecutive release runs passed, including the PI assertions.
 
@@ -278,16 +281,18 @@ A minimal RTOS layer on top of the scheduler, all in task-visible APIs:
   `send`/`recv` block exactly when full/empty with no deadlock path.
 - **Timers** (`src/timers.rs`): built on the `intrusive_heap` crate (an
   intrusive binary min-heap, O(log n) insert/erase, no allocation). A fixed
-  pool of 16 `TimerSlot`s plus the heap live behind a single `IrqSpinLock`.
-  The timer IRQ handler calls `timers::on_tick(now)`, which pops every timer
-  whose deadline has passed and runs its callback **in interrupt context
-  under the timer lock** — callbacks must be short, must not block, and must
-  not call other timer APIs. `task_sleep(ticks)` arms a one-shot timer whose
-  callback wakes the sleeper; granularity is one tick (10 ms). Periodic
-  behaviour is expressed by re-arming: `timer_rearm` changes an armed
-  deadline in place (erase → rewrite the key while unlinked → insert, the
-  pattern the heap crate documents), and the self-test uses a low-rate
-  "refiller" task because callbacks must not touch the timer lock.
+  pool of 16 `TimerSlot`s, a 32-entry due queue and their state are protected
+  by IRQ-safe locks. `timer_start()` returns a generation-tagged `TimerId`,
+  so a stale handle cannot cancel or rearm a reused slot. The tick handler
+  moves expired deferred timers to the due queue; a CPU0 bottom-half task at
+  `PRIO_TIMER` (20, between MED workers and HIGH I/O) runs their callbacks in
+  task context with no timer lock held, so callbacks may call the timer API.
+  They must not block: one blocking callback stalls every later deferred
+  timer. `task_sleep(ticks)` uses an inline timer whose wake callback runs
+  directly in the tick IRQ, keeping sleep wakeup latency independent of the
+  bottom half; granularity is one tick (10 ms). Cancel/rearm apply
+  immediately to ARMED and PENDING timers; on RUNNING timers they take effect
+  when the callback returns, and cancel wins over a concurrent rearm.
 - **Task lifecycle**: `task_spawn()` picks the next CPU round-robin
   (`spawn_on()` remains for affinity-sensitive tasks); `task_join()` blocks
   on a per-task join semaphore (`Task::joined`) that `task_exit()` posts —
@@ -593,7 +598,7 @@ src/
   sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
   sem.rs          counting semaphore (turnstile wait list, no PI)
   queue.rs        bounded message queue (blocking send/recv)
-  timers.rs       intrusive-heap timer pool, task_sleep
+  timers.rs       intrusive-heap timer pool, deferred callbacks, task_sleep
   trap.rs         timer / SSIP (IPI) / exceptions, timer dispatch
   sbi.rs          TIME / IPI / HSM
   alloc.rs        bump allocator (small kernel objects)
@@ -647,11 +652,15 @@ specs/
   an unbounded Solaris-style chain are future work.
 - RTOS layer: semaphores have no priority inheritance; `task_join` supports
   a single joiner per task and frees the task struct, so the pointer is
-  invalid after it returns; timer callbacks run in interrupt context under
-  the timer lock (no blocking, no timer API calls); `task_sleep` granularity
-  is one tick (10 ms); the timer pool is a fixed 16 slots. Next: POSIX-ish
-  timer IDs with cancellation from callbacks, message queues with sizes
-  other than `usize`, and priority-ceiling/PI semaphores.
+  invalid after it returns; deferred timer callbacks share one bottom-half
+  task and must not block; `task_sleep` wakeups stay inline in the tick IRQ
+  with one-tick granularity; the timer pool is a fixed 16 slots. Next:
+  message queues with sizes other than `usize`, and priority-ceiling/PI
+  semaphores.
+- Timer callbacks share one CPU0 bottom-half task (priority 20); a blocking
+  callback delays every later deferred timer. `task_sleep` wakeups are inline
+  and unaffected. The 32-entry due queue applies backpressure by leaving
+  expired timers in the heap, so none are dropped.
 - Deferred work queues use a fixed 32-item pool and support lazy
   cancellation only. The seeded multi-hart campaign is in
   `scripts/workqueue_stress.py`; arbitrary removal is still future work.

@@ -34,6 +34,8 @@ pub const TASK_DEAD: u8 = 3;
 pub const PRIO_IDLE: u8 = 0;
 pub const PRIO_LOW: u8 = 8;
 pub const PRIO_MED: u8 = 16;
+/// Kernel timer bottom half: above MED workers, below HIGH I/O.
+pub const PRIO_TIMER: u8 = 20;
 pub const PRIO_HIGH: u8 = 24;
 pub const PRIO_MAX: u8 = 31;
 

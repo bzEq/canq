@@ -182,8 +182,9 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                     let now = rdtime();
                     crate::board::set_mtimecmp(now + TICK_INTERVAL);
                     this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
-                    // Fire expired kernel timers; callbacks run in this
-                    // interrupt context (see timers::on_tick).
+                    // Fire expired kernel timers: deferred callbacks are
+                    // queued for the bottom half, task_sleep wakeups run
+                    // inline here (see timers::on_tick).
                     crate::timers::on_tick(now);
                     crate::embassy_compat::on_tick();
                     this_cpu().need_resched.store(true, Ordering::Relaxed);
@@ -227,8 +228,9 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                     let now = rdtime();
                     sbi::set_timer(now + TICK_INTERVAL);
                     this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
-                    // Fire expired kernel timers; callbacks run in this
-                    // interrupt context (see timers::on_tick).
+                    // Fire expired kernel timers: deferred callbacks are
+                    // queued for the bottom half, task_sleep wakeups run
+                    // inline here (see timers::on_tick).
                     crate::timers::on_tick(now);
                     crate::embassy_compat::on_tick();
                     this_cpu().need_resched.store(true, Ordering::Relaxed);

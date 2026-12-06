@@ -17,9 +17,9 @@
 //!   behaved, and the boot self-test folds that into its verdict.
 //!
 //! Printing: every `println!` takes the console lock, so concurrent
-//! output from several tasks stays line-atomic. Timer callbacks must not
-//! print (they run under the timer lock), so the alarm is only *reported*
-//! by the task that waited on the semaphore.
+//! output from several tasks stays line-atomic. Timer callbacks must stay
+//! short (they run on the timer bottom half), so the alarm is only
+//! *reported* by the task that waited on the semaphore.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -62,15 +62,15 @@ pub fn run() -> bool {
     let producer = task_spawn("demo-prod", producer_task, 0, PRIO_MED);
     let consumer = task_spawn("demo-cons", consumer_task, 0, PRIO_MED);
 
-    // Arm the alarm one-shot. Its callback runs in interrupt context and
-    // only posts the semaphore (callbacks must not print or block).
+    // Arm the alarm one-shot. Its callback runs on the timer bottom half
+    // and only posts the semaphore (callbacks must not print or block).
     let deadline = rdtime() + u64::from(ALARM_TICKS) * TICK_INTERVAL;
     timers::timer_start(deadline, alarm_cb, 0).expect("demo: alarm slot");
 
     // Wait for the alarm, then reap all three tasks.
     ALARM.wait();
     ALARM_N.fetch_add(1, Ordering::Relaxed);
-    crate::println!("[demo] alarm fired: IRQ-context callback posted the semaphore");
+    crate::println!("[demo] alarm fired: timer bottom-half callback posted the semaphore");
 
     task_join(blinker);
     task_join(producer);
@@ -121,7 +121,7 @@ extern "C" fn consumer_task(_arg: usize) {
     task_exit();
 }
 
-/// Timer callback: interrupt context under the timer lock — short and
+/// Timer callback: task context on the timer bottom half — short and
 /// non-blocking; posting the semaphore is exactly what it is for.
 fn alarm_cb(_slot: &TimerSlot) {
     ALARM.post();

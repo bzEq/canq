@@ -112,6 +112,8 @@ const RTOS_SLEEP_WANT: u32 = 3;
 
 static RTOS_TIMER_FIRES: AtomicU32 = AtomicU32::new(0);
 static RTOS_TIMER_BAD: AtomicBool = AtomicBool::new(false);
+static TIMER_SELF_FIRES: AtomicU32 = AtomicU32::new(0);
+static TIMER_SELF_BAD: AtomicBool = AtomicBool::new(false);
 const RTOS_TIMER_WANT: u32 = 5;
 
 static RTOS_JOIN_WORK: AtomicBool = AtomicBool::new(false);
@@ -160,6 +162,7 @@ pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
     spawn_tests();
     exec::init();
     workqueue::init();
+    timers::init();
     trap::init_timer();
 
     // The kernel is fully initialized on core 0. Release core 1: the
@@ -210,6 +213,7 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     spawn_tests();
     exec::init();
     workqueue::init();
+    timers::init();
 
     trap::init_timer();
 
@@ -720,8 +724,9 @@ fn rtos_sleep_test() -> bool {
     elapsed >= RTOS_SLEEP_WANT && elapsed < 1000
 }
 
-/// Timers: cancel before expiry, slot reuse, and a chain of one-shots
-/// re-armed by a low-rate refiller task.
+/// Timers: cancel before expiry, stale-ID rejection, slot reuse, a chain of
+/// one-shots re-armed by a low-rate refiller, and a callback that re-arms
+/// itself from task context.
 fn rtos_timer_test() -> bool {
     RTOS_TIMER_FIRES.store(0, Ordering::Relaxed);
     RTOS_TIMER_BAD.store(false, Ordering::Relaxed);
@@ -738,18 +743,45 @@ fn rtos_timer_test() -> bool {
         return false;
     }
     let id2 = timers::timer_start(far, timer_never, 0).expect("timer: slot reuse");
-    timers::timer_cancel(id2);
+    // The old handle must not cancel or rearm the reused slot.
+    let stale_rejected = !timers::timer_cancel(id) && !timers::timer_rearm(id, near);
+    if !timers::timer_cancel(id2) || !stale_rejected {
+        return false;
+    }
 
     // Chain: one initial shot plus RTOS_TIMER_WANT-1 refills.
     let first = trap::rdtime() + trap::TICK_INTERVAL;
     timers::timer_start(first, timer_tick_cb, 0).expect("timer: slot");
     task_spawn("timer-refill", timer_refiller, 0, PRIO_LOW);
 
-    while RTOS_TIMER_FIRES.load(Ordering::Acquire) < RTOS_TIMER_WANT {
+    let chain_limit = trap::rdtime() + 200 * trap::TICK_INTERVAL;
+    while RTOS_TIMER_FIRES.load(Ordering::Acquire) < RTOS_TIMER_WANT
+        && trap::rdtime() < chain_limit
+    {
         yield_now();
     }
-    !RTOS_TIMER_BAD.load(Ordering::Relaxed)
-        && RTOS_TIMER_FIRES.load(Ordering::Relaxed) == RTOS_TIMER_WANT
+    let chain_ok = !RTOS_TIMER_BAD.load(Ordering::Relaxed)
+        && RTOS_TIMER_FIRES.load(Ordering::Relaxed) == RTOS_TIMER_WANT;
+
+    // Deferred callbacks run in task context and may re-arm their own timer.
+    TIMER_SELF_FIRES.store(0, Ordering::Relaxed);
+    TIMER_SELF_BAD.store(false, Ordering::Relaxed);
+    let self_deadline = trap::rdtime() + trap::TICK_INTERVAL;
+    timers::timer_start(self_deadline, timer_rearm_cb, 0).expect("timer: self-rearm");
+    let self_limit = trap::rdtime() + 100 * trap::TICK_INTERVAL;
+    while TIMER_SELF_FIRES.load(Ordering::Acquire) < 3 && trap::rdtime() < self_limit {
+        yield_now();
+    }
+    let self_ok = TIMER_SELF_FIRES.load(Ordering::Acquire) == 3
+        && !TIMER_SELF_BAD.load(Ordering::Acquire);
+
+    crate::println!(
+        "[timer] stale_id={} self_rearm={} {}",
+        if stale_rejected { "rejected" } else { "FAIL" },
+        TIMER_SELF_FIRES.load(Ordering::Relaxed),
+        onoff(chain_ok && self_ok)
+    );
+    chain_ok && self_ok
 }
 
 fn timer_never(_slot: &timers::TimerSlot) {
@@ -759,6 +791,16 @@ fn timer_never(_slot: &timers::TimerSlot) {
 
 fn timer_tick_cb(_slot: &timers::TimerSlot) {
     RTOS_TIMER_FIRES.fetch_add(1, Ordering::Relaxed);
+}
+
+fn timer_rearm_cb(slot: &timers::TimerSlot) {
+    let n = TIMER_SELF_FIRES.fetch_add(1, Ordering::AcqRel) + 1;
+    if n < 3 {
+        let next = trap::rdtime() + trap::TICK_INTERVAL;
+        if !timers::timer_rearm(slot.id(), next) {
+            TIMER_SELF_BAD.store(true, Ordering::Release);
+        }
+    }
 }
 
 extern "C" fn timer_refiller(_arg: usize) {
