@@ -38,12 +38,14 @@ See [ROADMAP.md](ROADMAP.md) for the current milestone plan.
 make build32  # RV32-only build (cargo build --release --target riscv32imac-...)
 make stress   # 10 x 10k workqueue stress campaign on RV32 QEMU
 make coverage-host  # host-only line coverage for arch-independent modules
+make miri-host      # run the host suites under Miri (nightly, slow)
 ```
 
 Dependencies (already prepared under `tools/` in this workspace):
 
 - Rust targets `riscv64gc-unknown-none-elf` and `riscv32imac-unknown-none-elf`
 - `llvm-tools` rustup component for `make coverage-host`
+- `miri` rustup component for `make miri-host` (nightly)
 - `qemu-system-riscv64` / `qemu-system-riscv32` + matching OpenSBI firmware
   (locally unpacked in `tools/sysroot`)
 - JDK 21 and `tla2tools.jar` (`tools/jdk`, `tools/tla2tools.jar`)
@@ -136,6 +138,21 @@ The bare-metal kernel is not instrumented: the target toolchain lacks the
 `profiler_builtins` runtime, and the kernel has no profile dump path (for
 example via QEMU semihosting). Kernel paths stay covered by the QEMU
 self-test, TLC models and Kani harnesses. See `scripts/host_coverage.sh`.
+
+## Host Miri
+
+`make miri-host` runs the same host suites under Miri, which checks the
+unsafe pointer and aliasing rules in `intrusive_heap` plus the pure
+allocator and page-table code:
+
+- `intrusive_heap`: 9 unit tests + 1 doctest;
+- `host-tests`: 10 tests for `frame_alloc` and `paging_core`.
+
+Miri needs a nightly toolchain and the `miri` component. It takes about two
+minutes for `intrusive_heap`, so it is not part of `check.sh` and is not run
+in the normal QEMU/coverage loop. The bare-metal kernel is not
+Miri-testable because it needs RISC-V asm, `tp`, MMIO and hardware
+initialization.
 
 ## Physical memory
 

@@ -1,8 +1,9 @@
-.PHONY: build build32 run run32 check coverage-host tlc race stress stress-replay clean
+.PHONY: build build32 run run32 check coverage-host miri-host tlc race stress stress-replay clean
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
 TLC = $(JAVA) -XX:+UseParallelGC -jar $(TLA_TOOLS) -deadlock -cleanup -workers 4
+HOST_TRIPLE = $(shell rustc -vV | sed -n 's/^host: //p')
 
 build:
 	cargo build --release
@@ -40,6 +41,10 @@ check:
 
 coverage-host:
 	./scripts/host_coverage.sh
+
+miri-host:
+	cd intrusive_heap && cargo miri test --target $(HOST_TRIPLE)
+	cd host-tests && cargo miri test --target $(HOST_TRIPLE)
 
 stress:
 	python3 scripts/workqueue_stress.py --runs 10 --iters 10000
