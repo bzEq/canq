@@ -26,10 +26,12 @@ mod cpu;
 mod devfs;
 mod epoll;
 mod eventfd;
+mod exec;
 mod frame_alloc;
 mod frames;
 mod fs;
 mod futex;
+mod irq;
 mod mm;
 mod paging;
 mod paging_core;
@@ -41,6 +43,7 @@ mod pty;
 mod refcount;
 mod sbi;
 mod sched;
+mod sem;
 mod signal;
 mod signalfd;
 mod sync;
@@ -196,6 +199,10 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     paging::init();
     paging::enable();
     paging::self_test();
+
+    // The PLIC lives in device MMIO, so it is reachable only after paging.
+    irq::init();
+    irq::init_local();
     tmpfs::self_test();
 
     if ramfb::init() {
@@ -249,12 +256,14 @@ pub extern "C" fn rust_secondary(hartid: usize) -> ! {
     trap::init_trap_vector();
     paging::enable();
     trap::init_timer();
+    irq::init_local();
     sched::idle_loop()
 }
 
 fn spawn_tests() {
     // The reaper owns children whose parent exited before reaping them.
     spawn_on(0, "reaper", sched::reaper_main, 0, PRIO_IDLE + 1);
+    exec::init();
 
     if crate::fs::gfx_requested() {
         spawn_on(0, "gfx-boot", gfx_boot, 0, PRIO_CHECKER);
@@ -540,6 +549,11 @@ extern "C" fn test_main(_arg: usize) {
     assert_eq!(timer::pending(), 0, "timer queue not empty after probe");
     crate::println!("[test] timer: early expiry ignored, duplicate expiry woke once");
 
+    // ---- interrupt controller, top halves and async bottom halves ----
+    let plic_ok = irq::tests();
+    let exec_ok = exec::tests();
+    let irq_ok = plic_ok && exec_ok;
+
     // ---- user mode, address spaces, syscalls, per-mm shootdown ----
     user::run_tests();
 
@@ -548,12 +562,12 @@ extern "C" fn test_main(_arg: usize) {
         user::run_shell();
     }
 
-    if value == EXPECTED && blocked > 0 && pi_ok {
+    if value == EXPECTED && blocked > 0 && pi_ok && irq_ok {
         crate::println!("ALL TESTS PASSED");
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} irq_ok={irq_ok}"
         );
         exit_qemu(1);
     }

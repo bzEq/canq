@@ -107,6 +107,9 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 crate::paging::handle_shootdown_ipi();
                 this_cpu().need_resched.store(true, Ordering::Relaxed);
             },
+            // Supervisor external interrupt: claim from the PLIC, run the
+            // top half, complete.
+            9 => crate::irq::dispatch(),
             // Supervisor timer interrupt.
             5 => {
                 let now = rdtime();

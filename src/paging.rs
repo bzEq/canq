@@ -14,6 +14,8 @@ use crate::paging_core::{
 };
 
 const UART_BASE: usize = 0x1000_0000;
+const PLIC_BASE: usize = crate::irq::PLIC_BASE;
+const PLIC_SIZE: usize = crate::irq::PLIC_SIZE;
 const VIRTIO_MMIO_BASE: usize = 0x1000_1000;
 const VIRTIO_MMIO_SIZE: usize = 8 * PAGE_SIZE;
 const FW_CFG_BASE: usize = 0x1010_0000;
@@ -290,6 +292,14 @@ pub fn init() {
         PteFlags::kernel_rw(),
     )
     .expect("paging: map UART");
+    map_range(
+        &pt,
+        &mut mem,
+        PLIC_BASE,
+        PLIC_BASE + PLIC_SIZE,
+        PteFlags::kernel_rw(),
+    )
+    .expect("paging: map PLIC");
     map_range(
         &pt,
         &mut mem,

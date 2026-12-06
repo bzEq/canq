@@ -252,7 +252,7 @@ pub struct MutexGuard<'a, T> {
 
 /// Pop the highest-eprio waiter, FIFO among equals, preserving the order
 /// of the remaining waiters.
-fn take_highest_waiter(list: &mut LinkedList<WaitAdapter>) -> Option<*mut Task> {
+pub(crate) fn take_highest_waiter(list: &mut LinkedList<WaitAdapter>) -> Option<*mut Task> {
     if list.is_empty() {
         return None;
     }

@@ -86,9 +86,10 @@ priority-inheriting PI futexes.  The v0.15.0 release adds a working Xorg
 fbdev/evdev stack, XKB, fonts, pseudo-terminals and a visible xterm/xeyes
 smoke test.  The v0.16.0 release adds a session D-Bus, GLib, GTK3 and a
 visible GTK window smoke test.  The v0.17.0 release adds glycin image/icon
-loading and a session-managed XFCE 4.20 desktop.
-Four harts run on QEMU `virt`, with a polled 16550 UART and timer + SBI IPI
-wakeups.
+loading and a session-managed XFCE 4.20 desktop.  The v0.18.0 release adds a
+PLIC top-half path and priority-band async bottom halves.
+Four harts run on QEMU `virt`, with a PLIC for external device interrupts,
+a still-polled 16550 UART, and timer + SBI IPI wakeups.
 
 ## Quick start
 
@@ -621,6 +622,27 @@ blocked in futex and checks that the address space is reaped.
 - The legacy Canq `SYS_CLONE` also shares the address space but keeps the
   old independent-task semantics, so a fault in one such thread does not
   kill its peers.
+
+## Interrupts and async bottom halves
+
+- `src/irq.rs` drives the QEMU `virt` PLIC (`0xc000000`, 95 sources, one
+  S-mode context per hart) and keeps a static `IrqDesc` per source with one
+  top-half handler, an enable flag and a hit counter.
+- Cause 9 claims one source, runs its handler and completes it.  An
+  unhandled source is disabled rather than completed forever.  The boot
+  self-test reads back PLIC priority/enable state, checks an idle claim, and
+  exercises a real UART0 THRE interrupt through cause 9.
+- `src/exec.rs` provides three executor tasks pinned to hart 0
+  (`PRIO_HIGH`/`PRIO_MED`/`PRIO_LOW`).  Static `AsyncTask<N>` nodes hold
+  inline futures, so interrupt top halves can wake bottom halves without
+  allocating.  Wakes that arrive before the first poll or during a poll are
+  latched.  `wait_for_wake()` parks a future and `yield_now()` yields FIFO
+  within a band.
+- Top halves stay short: acknowledge the device, latch state and wake a
+  future.  `src/irq.rs`, `src/exec.rs` and `src/sem.rs` describe the intended
+  driver pattern; the UART console itself is still polled.  Executors are
+  pinned to hart 0, and there is no MSI-X or interrupt affinity control yet.
+  See [`docs/irq.md`](docs/irq.md).
 
 ## Intrusive timer heap
 
