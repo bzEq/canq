@@ -8,7 +8,8 @@ milestone lands or its acceptance criteria change.
 
 - Kernel: SMP scheduling, turnstiles with priority inheritance, Sv39 paging,
   frame allocator, TLA+ models.
-- RTOS layer: semaphores, bounded queues, timers, task spawn/join.
+- RTOS layer: semaphores, bounded queues, timers, task spawn/join, and
+  lock-free per-priority deferred work queues.
 - RP2350: dual-core boot, platform timer, SIO doorbell IPI, full self-test.
 - Async layer: priority executors, Embassy compatibility, upstream `cyw43`
   0.7 driver with firmware download, CLM, WPA2 join and LED control.
@@ -19,10 +20,11 @@ milestone lands or its acceptance criteria change.
   service; all network tasks share the HIGH executor with the CYW43 driver.
   GP24 host-wake IRQs drive the CYW43 event wait, with a one-tick fallback.
 - Console: line-oriented UART shell with `net`, `wifi`, `tasks`, `mem`,
-  `uart` and `uptime` commands; RX is interrupt-driven.
-- Last verified hardware run: `ALL TESTS PASSED`, Wi-Fi joined, DHCP lease
-  acquired, ping replies, TCP echo round-trip at ~48-54 KiB/s, interactive
-  shell commands, LED blinking.
+  `work`, `uart` and `uptime` commands; RX is interrupt-driven.
+- Last verified hardware run: `[stress] ... ok`, `ALL TESTS PASSED`,
+  workqueue self-test and `work` counters, Wi-Fi joined, DHCP lease acquired,
+  ping replies, TCP echo round-trip, interactive shell commands, LED
+  blinking.
 
 ## Milestones
 
@@ -36,7 +38,7 @@ milestone lands or its acceptance criteria change.
 | M5 | UART0 RX IRQ + Hazard3 interrupt-context fix | Done |
 | P0 | `embassy-net`: DHCP, ICMP ping, TCP echo | Done |
 | P1 | UART console/shell and a proper async UART driver | Done |
-| P2 | RTOS hardening: slab allocator, semaphore PI, timer IDs, load balancing | Planned |
+| P2 | RTOS hardening: workqueue stress, slab allocator, timer IDs, PI, load balancing | In progress |
 | P3 | User mode, syscalls, per-task address spaces | Planned |
 | P4 | Hardware-in-loop CI, watchdog, runtime Wi-Fi provisioning | Planned |
 
@@ -102,6 +104,7 @@ Done:
 - Overrun/framing/parity/break counters in the RX top half.
 - Lock-free per-priority deferred work queues (`workqueue.rs`): MPSC Treiber
   stack, static item pool, lazy cancellation, one consumer per priority.
+  See P2 for the seeded stress campaign and its results.
 
 The console lock already keeps each formatted log line atomic, so a separate
 non-blocking TX ring is deferred until log volume makes the polled TX path a
@@ -132,10 +135,26 @@ work over the CH340 console without rebuilding.
 
 ## P2: RTOS hardening
 
-- Slab/free-list allocator for kernel objects.
-- Priority inheritance for semaphores.
-- Cancellable timer IDs.
-- Work stealing or push/pull balancing across CPUs.
+Status: in progress.
+
+1. Workqueue stress campaign (done): multi-hart producers, cancellation
+   races and pool exhaustion, with deterministic seeds and replay logs. This
+   ports the QEMU harness pattern from `main`'s syscall fuzzer
+   (`scripts/fuzz.py`) without the user-mode syscall layer. The campaign
+   exposed a stale-`WorkId` cancellation race: generation and state were
+   separate atomics, so an old handle could cancel a reused slot.
+   `WorkItem::state` is now one tagged `(generation, state)` word and
+   `cancel()` is a single CAS. Results: RV32 50 seeds x 20k iterations per
+   producer and RV64 20 seeds x 10k, all passed; a 200k-iteration run posted
+   651,826 items. RP2350 hardware (seed 6840143425043995324, 64 iterations):
+   `[stress] ... posted=240 ran=232 cancelled=8 full=8 errors=0 ok`,
+   `ALL TESTS PASSED`, `work` counters 1/1/2, DHCP/ping/TCP echo OK.
+2. Slab/free-list allocator for kernel objects.
+3. Cancellable timer IDs.
+4. Binary-semaphore PI or a priority-ceiling mutex. Counting semaphores have
+   no unique owner, so classic priority inheritance does not apply.
+5. Work stealing or push/pull balancing across CPUs. Do this last: it
+   interacts with PI chains and the current pinned-task model.
 
 ## P3: user mode
 
@@ -162,6 +181,9 @@ This is a large, separate branch; do not mix it with driver work.
   otherwise leave CLM/join stuck.
 - External interrupts are non-preemptive. UART and network share the same
   path, so watch latency under load.
+- Workqueue callbacks run on the band's single consumer and must not block.
+  The fixed 32-item pool drops posts when full; the stress campaign exercises
+  that path instead of treating it as a panic.
 - Wi-Fi credentials stay in the build-time `wifi.conf` and must never be
   committed.
 

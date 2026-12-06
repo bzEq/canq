@@ -1,4 +1,4 @@
-.PHONY: build build32 run run32 check tlc race clean
+.PHONY: build build32 run run32 check tlc race stress stress-replay clean
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -37,6 +37,13 @@ race:
 
 check:
 	./check.sh
+
+stress:
+	python3 scripts/workqueue_stress.py --runs 10 --iters 10000
+
+stress-replay:
+	@test -n "$(SEED)" || (echo "usage: make stress-replay SEED=<seed> [ITERS=<n>]" >&2; exit 2)
+	python3 scripts/workqueue_stress.py --replay --seed $(SEED) --iters $(or $(ITERS),10000)
 
 clean:
 	cargo clean

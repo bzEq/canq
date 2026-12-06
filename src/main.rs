@@ -42,6 +42,7 @@ mod queue;
 mod sbi;
 mod sched;
 mod sem;
+mod stress;
 mod sync;
 mod timers;
 mod trap;
@@ -181,7 +182,7 @@ pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
 
 #[cfg(not(rp2350))]
 #[no_mangle]
-pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
+pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     console::init();
     crate::println!();
     crate::println!("canq: {ARCH_NAME} multicore kernel");
@@ -193,6 +194,7 @@ pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
 
     assert!(hartid < MAX_CPUS, "hartid out of range");
     cpu::set_this_cpu(hartid);
+    stress::init(dtb);
     trap::init_trap_vector();
 
     // Physical memory first: task stacks are allocated from here.
@@ -246,6 +248,12 @@ pub extern "C" fn rust_secondary(hartid: usize) -> ! {
 }
 
 fn spawn_tests() {
+    #[cfg(not(rp2350))]
+    if stress::requested() {
+        spawn_on(0, "stress-boot", stress::boot, 0, PRIO_CHECKER);
+        return;
+    }
+
     // Grab the mutex early and hold it across yields, so the workers are
     // forced into the turnstile blocking path. The hog spawns at PRIO_MED -
     // and first, so same-priority FIFO puts it ahead of the workers - which
@@ -407,7 +415,16 @@ extern "C" fn test_main(_arg: usize) {
     let embassy_ok = embassy_compat::tests();
 
     // ---- Deferred work queues ----
-    let work_ok = workqueue::tests();
+    // Exercise the cross-hart stress path first, then reset the diagnostic
+    // queue counters so the `work` shell command shows only the deterministic
+    // smoke test below.
+    let stress_ok = workqueue::stress(0x5eed_1234_5678_9abc, 64);
+    let work_ok = if stress_ok {
+        workqueue::reset_stats();
+        workqueue::tests()
+    } else {
+        false
+    };
 
     if value == EXPECTED
         && blocked > 0
@@ -417,13 +434,14 @@ extern "C" fn test_main(_arg: usize) {
         && exec_ok
         && embassy_ok
         && work_ok
+        && stress_ok
     {
         crate::println!("ALL TESTS PASSED");
         #[cfg(not(rp2350))]
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok} embassy_ok={embassy_ok} work_ok={work_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok} embassy_ok={embassy_ok} work_ok={work_ok} stress_ok={stress_ok}"
         );
         #[cfg(not(rp2350))]
         exit_qemu(1);

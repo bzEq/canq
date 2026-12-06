@@ -34,6 +34,7 @@ See [ROADMAP.md](ROADMAP.md) for the current milestone plan.
 ./run32.sh    # RV32: the same self-test on qemu-system-riscv32 + RV32 OpenSBI
 ./check.sh    # kernel self-test + TLC safety/liveness + race reachability witness
 make build32  # RV32-only build (cargo build --release --target riscv32imac-...)
+make stress   # 10 x 10k workqueue stress campaign on RV32 QEMU
 ```
 
 Dependencies (already prepared under `tools/` in this workspace):
@@ -466,7 +467,20 @@ the stack and runs the callback. Callbacks must not block, because they run
 on that band's single consumer. Cancellation is lazy: a cancelled item is
 marked and skipped when popped. There are no backlinks, tombstones or heap
 allocations, and a slot is not reused until its state returns to free. The
-`work` shell command reports posted/completed/cancelled/rejected counts.
+generation and state share one tagged word, so cancelling a stale `WorkId`
+cannot hit a reused slot. The `work` shell command reports
+posted/completed/cancelled/rejected counts.
+
+`python3 scripts/workqueue_stress.py --runs 10 --iters 10000` boots QEMU with
+`canq.stress=<seed> canq.stress_iters=<n>`, runs four producers across both
+cores and checks `WORKQUEUE STRESS PASSED`. A failure is replayed once and
+written with a replay script under `stress-out/`. `make stress` is the
+RV32 shortcut; `--script run.sh` runs the campaign on RV64. The stress
+mode replaces the normal boot self-test. A normal boot also runs a
+64-iteration cross-hart stress, then resets the diagnostic queue counters so
+`work` shows only the deterministic smoke test. On RP2350 that boot stress
+and the reset were verified over the CH340 console; network and shell
+behavior did not regress.
 
 The UART0 console is a line-oriented shell at 115200 8N1:
 
@@ -583,6 +597,7 @@ src/
   console.rs      16550 UART (QEMU) / PL011 UART0 (RP2350)
   uart_rx.rs      UART0 RX IRQ, async read API and line shell
   workqueue.rs    lock-free per-priority deferred work queues
+  stress.rs       QEMU bootargs parser and stress-mode boot task
   cyw43/mod.rs    RP2350 CYW43439 gSPI PIO/pin hardware layer
   cyw43/async_driver.rs  async cyw43 firmware/join/LED tasks
   net.rs          embassy-net DHCP/ICMP/TCP stack and echo service
@@ -595,6 +610,7 @@ build-rp2350.sh   RP2350 (Pico 2 W) build + ELF->UF2 wrap
 run.sh            RV64 build + QEMU self-test
 run32.sh          RV32 build + QEMU self-test
 scripts/mkuf2_rp2350.py  ELF -> UF2 for drag-and-drop flashing (RP2350)
+scripts/workqueue_stress.py  seeded QEMU workqueue stress campaign
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
   PageTable.tla   TLA+ model of the abstract Sv39 mapping
@@ -627,8 +643,11 @@ specs/
   timer IDs with cancellation from callbacks, message queues with sizes
   other than `usize`, and priority-ceiling/PI semaphores.
 - Deferred work queues use a fixed 32-item pool and support lazy
-  cancellation only; the boot test is single-producer. Next: a multi-hart
-  stress test and arbitrary removal if drivers need it.
+  cancellation only. The seeded multi-hart campaign is in
+  `scripts/workqueue_stress.py`; arbitrary removal is still future work.
+- On RV32 the tagged work-item state leaves 29 generation bits; a slot must
+  be reused about 536 million times before a stale `WorkId` could alias. A
+  longer-running system should widen the counter.
 - RV32 runs with the MMU off (no paging); enabling an identity-mapped Sv32
   kernel is possible but out of scope. The RV32 time shadow trails mtime by
   at most one tick of refresh latency.
