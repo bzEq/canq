@@ -272,6 +272,18 @@ vncviewer 127.0.0.1:5901
 `CANQ_DISPLAY=none` keeps the serial console only; `CANQ_DISPLAY=gtk` or
 `sdl` works with QEMU builds that include those frontends.
 
+Human XFCE demo:
+
+```sh
+scripts/xfce-demo.sh
+vncviewer 127.0.0.1:1
+```
+
+The script builds a separate demo initramfs under
+`/tmp/opencode/canq-xfce-demo`, boots the session, and opens Thunar and a
+terminal with a few sample files.  Set `CANQ_DEMO_DISPLAY=gtk` for a local
+QEMU window or `CANQ_DEMO_VNC=127.0.0.1:2` to change the VNC endpoint.
+
 The framebuffer is 3 MiB (1024x768x4) and is mapped into the kernel's BSS;
 user mappings point at those physical pages, so `munmap`/address-space
 destruction deliberately do not return them to the frame allocator.

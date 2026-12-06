@@ -104,6 +104,7 @@ make xorg-smoke                        # Xorg + xterm + xeyes (external initramf
 make gtk-smoke                         # Xorg + D-Bus + GTK3 window/icons (external initramfs)
 make xfce-smoke                        # Xorg + D-Bus + XFCE desktop (external initramfs)
 make xfce-interactive                  # XFCE panel/WM + xfce4-terminal + QMP keys
+scripts/xfce-demo.sh                   # interactive XFCE demo (VNC + Thunar/terminal)
 make loom     # Loom permutations for refcount, shootdown, timer and turnstile
 CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh   # interactive BusyBox /bin/sh
 ```
