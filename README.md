@@ -690,6 +690,12 @@ blocked in futex and checks that the address space is reaped.
   task woken early (for example by `exit_group`) unlinks its still-pending
   timer before returning, so the node never outlives its kernel stack; wake
   paths only enqueue tasks that are actually blocked.
+- Callback timers use 32 static slots and a generation-tagged `TimerId`.
+  `timer::start(deadline, callback, arg)` returns an id; `timer::cancel(id)`
+  erases the slot and rejects stale ids after reuse.  Expiry frees the slot
+  and calls the callback after releasing the heap lock, so callbacks may arm
+  or cancel other timers but must not block.  The boot test covers cancel
+  before expiry, expiry before cancel, stale ids and slot reuse.
 - The timer interrupt test runs two tasks sleeping 20 ms and 100 ms,
   verifies the shorter sleep wakes first and that the queue drains to empty.
   User mode also implements `sleep(ms)`.
@@ -937,8 +943,9 @@ paths are backed by six layers:
   `src/refcount.rs` and `src/shootdown.rs` with Loom atomics, so those tests
   explore preemptions, duplicate acknowledgements and last-release
   uniqueness on the kernel's own slot/seqlock code.  The timer and turnstile
-  models remain protocol mirrors for insert/expire, lost wakeups, direct
-  handoff and priority-ordered mutual exclusion.
+  models remain protocol mirrors; the timer model adds callback-timer
+  cancel/expire exclusivity and stale-generation reuse, and the turnstile
+  model covers direct handoff and priority-ordered mutual exclusion.
 - **Runtime invariants**: `sched::check_children` validates parent links and
   duplicate child slots after fork/wait; the timer asserts that a sleep can
   only return unblocked and that a deadline never fires for a dead task; the

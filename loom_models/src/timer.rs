@@ -4,7 +4,8 @@
 //! queue lock.  A timer tick pops due entries under the same lock and wakes
 //! the task only after the lock is released.  Loom checks the two dangerous
 //! interleavings: an expiry that runs before the insertion (must be retried
-//! on the next tick) and duplicate expiry (only one wake).
+//! on the next tick) and duplicate expiry (only one wake).  The callback-id
+//! section models cancel/expire exclusivity and generation reuse.
 
 use loom::sync::atomic::{AtomicUsize, Ordering};
 use loom::sync::{Arc, Mutex};
@@ -128,5 +129,86 @@ fn early_expiry_leaves_the_timer_armed() {
         expire(&queue, &state, 20, &wakes);
         assert_eq!(wakes.load(Ordering::Acquire), 1);
         assert_eq!(state.load(Ordering::Acquire), RUNNABLE);
+    });
+}
+
+/// State for the callback-timer id model.  The real timer queue and slot
+/// fields share one lock, so one mutex is enough to model start/cancel/expire.
+#[derive(Default)]
+struct IdState {
+    slot: Option<(u32, u64)>,
+    generation: u32,
+}
+
+fn id_start(state: &Mutex<IdState>, deadline: u64) -> u32 {
+    let mut state = state.lock().unwrap();
+    state.generation = state.generation.wrapping_add(1);
+    if state.generation == 0 {
+        state.generation = 1;
+    }
+    state.slot = Some((state.generation, deadline));
+    state.generation
+}
+
+fn id_cancel(state: &Mutex<IdState>, generation: u32) -> bool {
+    let mut state = state.lock().unwrap();
+    if state.slot.map(|(g, _)| g) == Some(generation) {
+        state.slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+fn id_expire(state: &Mutex<IdState>, now: u64) -> bool {
+    let mut state = state.lock().unwrap();
+    if state.slot.is_some_and(|(_, deadline)| deadline <= now) {
+        state.slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+#[test]
+fn cancel_and_expire_are_exclusive() {
+    model(|| {
+        let state = Arc::new(Mutex::new(IdState::default()));
+        let generation = id_start(&state, 10);
+
+        let cancel_state = state.clone();
+        let cancel = thread::spawn(move || id_cancel(&cancel_state, generation));
+        let expire_state = state.clone();
+        let expire = thread::spawn(move || id_expire(&expire_state, 10));
+
+        let cancelled = cancel.join().unwrap();
+        let expired = expire.join().unwrap();
+        assert!(cancelled ^ expired, "cancel and expiry both won");
+        assert!(state.lock().unwrap().slot.is_none());
+    });
+}
+
+#[test]
+fn stale_generation_cannot_cancel_reused_slot() {
+    model(|| {
+        let state = Mutex::new(IdState::default());
+        let first = id_start(&state, 10);
+        assert!(id_cancel(&state, first));
+        let second = id_start(&state, 20);
+        assert_ne!(first, second);
+        assert!(!id_cancel(&state, first));
+        assert!(id_cancel(&state, second));
+    });
+}
+
+#[test]
+fn early_expiry_keeps_the_slot_live() {
+    model(|| {
+        let state = Mutex::new(IdState::default());
+        let generation = id_start(&state, 20);
+        assert!(!id_expire(&state, 10));
+        assert!(state.lock().unwrap().slot.is_some());
+        assert!(id_cancel(&state, generation));
+        assert!(state.lock().unwrap().slot.is_none());
     });
 }

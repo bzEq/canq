@@ -7,8 +7,9 @@ Host-only permutation models for Canq's lock-free protocols:
 - `shootdown.rs` — compiles the real `src/shootdown.rs` slot implementation
   and checks publication, per-hart generation acknowledgements, duplicate
   acks and pending drain;
-- `timer.rs` — protocol mirror for insert/block versus expiry, early ticks
-  and duplicate expiry;
+- `timer.rs` — protocol mirror for insert/block versus expiry, early ticks,
+  duplicate expiry, callback-timer cancel/expire exclusivity and stale
+  generation reuse;
 - `turnstile.rs` — protocol mirror for direct ownership handoff,
   priority-ordered waiters and mutual exclusion.
 

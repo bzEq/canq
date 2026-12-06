@@ -584,6 +584,7 @@ extern "C" fn test_main(_arg: usize) {
     );
     assert_eq!(timer::pending(), 0, "timer queue not empty after probe");
     crate::println!("[test] timer: early expiry ignored, duplicate expiry woke once");
+    let timer_ids_ok = timer::tests();
 
     // ---- interrupt controller, top halves and async bottom halves ----
     let plic_ok = irq::tests();
@@ -605,12 +606,12 @@ extern "C" fn test_main(_arg: usize) {
         crate::trace::dump();
     }
 
-    if value == EXPECTED && blocked > 0 && pi_ok && irq_ok && slab_ok {
+    if value == EXPECTED && blocked > 0 && pi_ok && irq_ok && slab_ok && timer_ids_ok {
         crate::println!("ALL TESTS PASSED");
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} irq_ok={irq_ok} slab_ok={slab_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} irq_ok={irq_ok} slab_ok={slab_ok} timer_ids_ok={timer_ids_ok}"
         );
         exit_qemu(1);
     }
