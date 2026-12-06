@@ -64,7 +64,8 @@ every copy allocation point, and repeated QEMU runs gate the result.  Loom
 models cover the refcount, shootdown slot, timer and turnstile handshakes;
 IPI loss/duplication is injected with a bounded retry path; and a fixed-seed
 10,000-operation syscall fuzzer exercises mmap/munmap/mprotect, fork/wait and
-sleep.  Tasks are still pinned to CPUs; there is no load balancing or demand
+sleep, followed by a raw syscall phase.  `make fuzz` runs the same fuzzer
+with host-selected seeds and records replayable failures.  Tasks are still pinned to CPUs; there is no load balancing or demand
 paging.  The initial file system is a read-only newc initramfs, with a small
 writable tmpfs for compiler output; the dynamic loader, per-process fd table,
 auxiliary vector and Linux generic syscall surface are enough to run Alpine's
@@ -108,6 +109,8 @@ make gtk-smoke                         # Xorg + D-Bus + GTK3 window/icons (exter
 make xfce-smoke                        # Xorg + D-Bus + XFCE desktop (external initramfs)
 make xfce-interactive                  # XFCE panel/WM + xfce4-terminal + QMP keys
 scripts/xfce-demo.sh                   # interactive XFCE demo (VNC + Thunar/terminal)
+make fuzz                              # randomized in-guest syscall fuzzing
+make fuzz-replay SEED=<seed> ITERS=<n> # replay one fuzz input
 make loom     # Loom permutations for refcount, shootdown, timer and turnstile
 CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh   # interactive BusyBox /bin/sh
 ```
@@ -178,8 +181,9 @@ canq: hart 1 start -> 0
 [user] fork test: child status 42, parent page unchanged
 [user] exit code=0
 [user] fork/wait test: child status 42, private address space
-[user] syscall fuzz: 10000 seeded operations
-[user] syscall fuzz: mappings cleaned
+[user] syscall fuzz: seed=841540765408843384 iters=10000
+[user] syscall fuzz: mappings cleaned; raw phase
+[user] syscall fuzz: raw phase done
 [user] syscall fuzz: 10k operations, parent and four children reaped
 [user] mprotect test: changing protections
 [user] mprotect test: split/merge and validation passed
@@ -275,9 +279,9 @@ The test (4 CPUs):
   6. a `fork`/`wait` test: the child gets a private copy of the address
      space, writes to a mapped page, exits with status 42, and the parent's
      `wait(pid)` returns 42 while the parent's copy of the page is unchanged;
-  7. a fixed-seed syscall fuzz: 10,000
+  7. a fixed-seed syscall fuzz: 10,000 model operations over
      `mmap`/`munmap`/`mprotect`/read/write/invalid argument/`sleep`/`yield`
-     operations plus four `fork`/`wait` rounds;
+     plus four `fork`/`wait` rounds, then a randomized raw syscall phase;
   8. an `mprotect` test: split a four-page mapping, change a subrange to
      read-only, merge it back, reject W|X/unaligned/unmapped ranges, and
      verify the VMA table;
@@ -945,12 +949,15 @@ paths are backed by five layers:
   test checks that the source is untouched and no frames leak.  Separately,
   the next shootdown IPI can be dropped or duplicated: the bounded retry path
   must still collect exactly one acknowledgement per target.
-- **Fixed-seed syscall fuzz**: the user program runs 10,000 deterministic
-  operations over `mmap`/`munmap`/`mprotect` (including split/merge,
+- **Syscall fuzzing**: the kernel self-test runs a fixed-seed 10,000
+  operation fuzz over `mmap`/`munmap`/`mprotect` (including split/merge,
   partial unmaps and VA reuse), page reads/writes, invalid arguments,
-  `sleep`, `yield` and four `fork`/`wait` rounds.  The kernel checks that
-  all parent/child address spaces are reaped and frame accounting returns to
-  baseline.
+  `sleep`, `yield` and four `fork`/`wait` rounds.  The default boot also has
+  a raw syscall phase that drives path lookup, descriptors, copy-to/from-user
+  and socket/event/timer interfaces with random arguments and invalid
+  pointers.  `make fuzz` boots only the fuzzer with host-selected seeds;
+  `make fuzz-replay` reruns one seed.  Failures are logged with a replay
+  script under `fuzz-out/`.  See [`docs/fuzzing.md`](docs/fuzzing.md).
 
 `make verify` runs `check.sh` (QEMU, heap, Loom, TLC), Kani, and ten further
 QEMU boots.  The kernel self-test also performs 32 randomized
@@ -1213,8 +1220,9 @@ specs/
   TX non-polled and add per-hart interrupt affinity.
 - Verification is bounded/evidence-based: Kani harnesses have explicit
   bounds, fork-copy equivalence and IPI fault injection run only when tests
-  enable them, and the syscall fuzzer is fixed-seed rather than
-  coverage-guided.  The Loom models mirror the protocols but do not compile
+  enable them, and syscall fuzzing is seed-based rather than
+  coverage-guided.  A fuzz failure is replayed from its seed and iteration
+  count, not from a captured coverage corpus.  The Loom models mirror the protocols but do not compile
   the kernel's atomics directly; the TLA+ models are protocol-level
   abstractions.  There is no mechanized refinement proof between any model
   and the Rust code.

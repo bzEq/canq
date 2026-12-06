@@ -273,6 +273,17 @@ fn spawn_tests() {
     spawn_on(0, "reaper", sched::reaper_main, 0, PRIO_IDLE + 1);
     exec::init();
 
+    if crate::fs::fuzz_requested() {
+        spawn_on(
+            0,
+            "fuzz-boot",
+            fuzz_boot,
+            crate::fs::fuzz_seed() as usize,
+            PRIO_CHECKER,
+        );
+        return;
+    }
+
     if crate::fs::gfx_requested() {
         spawn_on(0, "gfx-boot", gfx_boot, 0, PRIO_CHECKER);
         return;
@@ -303,6 +314,18 @@ fn spawn_tests() {
     }
 
     spawn_on(0, "test-main", test_main, 0, PRIO_CHECKER);
+}
+
+extern "C" fn fuzz_boot(arg: usize) {
+    let seed = arg as u64;
+    let status = user::run_fuzz(seed, crate::fs::fuzz_iters());
+    if status == 0 {
+        crate::println!("FUZZ PASSED seed={seed}");
+        exit_qemu(0);
+    } else {
+        crate::println!("FUZZ FAILED seed={seed} status={status}");
+        exit_qemu(1);
+    }
 }
 
 extern "C" fn gfx_boot(_arg: usize) {

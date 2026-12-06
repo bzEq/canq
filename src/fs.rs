@@ -16,8 +16,11 @@ static DTB_SIZE: AtomicUsize = AtomicUsize::new(0);
 static SHELL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static INIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static GFX_REQUESTED: AtomicBool = AtomicBool::new(false);
+static FUZZ_REQUESTED: AtomicBool = AtomicBool::new(false);
+static FUZZ_SEED: AtomicU64 = AtomicU64::new(0);
+static FUZZ_ITERS: AtomicUsize = AtomicUsize::new(0);
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::IrqSpinLock;
 
@@ -55,6 +58,59 @@ fn be_value(base: usize, len: usize) -> Option<usize> {
             Some((hi << 32) | lo)
         }
         _ => None,
+    }
+}
+
+/// Parse the boot command line.  Tokens are whitespace (or NUL) separated;
+/// unknown arguments are ignored.
+fn parse_bootargs(bytes: &[u8]) {
+    fn separator(b: u8) -> bool {
+        matches!(b, 0 | b' ' | b'\t' | b'\n' | b'\r')
+    }
+
+    fn decimal(bytes: &[u8]) -> Option<u64> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut value = 0u64;
+        for &byte in bytes {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            value = value.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
+        }
+        Some(value)
+    }
+
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && separator(bytes[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && !separator(bytes[i]) {
+            i += 1;
+        }
+        let token = &bytes[start..i];
+        if token == b"canq.shell" {
+            SHELL_REQUESTED.store(true, Ordering::Release);
+        } else if token == b"canq.init" {
+            INIT_REQUESTED.store(true, Ordering::Release);
+        } else if token == b"canq.gfx" {
+            GFX_REQUESTED.store(true, Ordering::Release);
+        } else if let Some(value) = token.strip_prefix(b"canq.fuzz=") {
+            if let Some(seed) = decimal(value) {
+                FUZZ_SEED.store(seed, Ordering::Release);
+                FUZZ_REQUESTED.store(true, Ordering::Release);
+            }
+        } else if let Some(value) = token.strip_prefix(b"canq.fuzz_iters=") {
+            if let Some(iters) = decimal(value) {
+                let iters = core::cmp::min(iters, 1_000_000) as usize;
+                if iters != 0 {
+                    FUZZ_ITERS.store(iters, Ordering::Release);
+                }
+            }
+        }
     }
 }
 
@@ -98,15 +154,7 @@ pub fn init_from_dtb(dtb: usize) -> Option<(usize, usize)> {
                     initrd_end = be_value(p, len);
                 } else if name == b"bootargs" && len != 0 {
                     let bytes = unsafe { core::slice::from_raw_parts(p as *const u8, len) };
-                    if bytes.windows(10).any(|w| w == b"canq.shell") {
-                        SHELL_REQUESTED.store(true, Ordering::Release);
-                    }
-                    if bytes.windows(9).any(|w| w == b"canq.init") {
-                        INIT_REQUESTED.store(true, Ordering::Release);
-                    }
-                    if bytes.windows(8).any(|w| w == b"canq.gfx") {
-                        GFX_REQUESTED.store(true, Ordering::Release);
-                    }
+                    parse_bootargs(bytes);
                 }
                 p = p.checked_add((len + 3) & !3)?;
             }
@@ -138,6 +186,21 @@ pub fn init_requested() -> bool {
 
 pub fn gfx_requested() -> bool {
     GFX_REQUESTED.load(Ordering::Acquire)
+}
+
+pub fn fuzz_requested() -> bool {
+    FUZZ_REQUESTED.load(Ordering::Acquire)
+}
+
+pub fn fuzz_seed() -> u64 {
+    FUZZ_SEED.load(Ordering::Acquire)
+}
+
+pub fn fuzz_iters() -> usize {
+    match FUZZ_ITERS.load(Ordering::Acquire) {
+        0 => 10_000,
+        iters => iters,
+    }
 }
 
 fn archive() -> &'static [u8] {

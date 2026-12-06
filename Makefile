@@ -1,4 +1,4 @@
-.PHONY: build run check tlc race clean heap-test heap-build kani loom verify stress gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check tlc race clean heap-test heap-build kani loom verify stress fuzz fuzz-replay gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -38,6 +38,13 @@ race:
 
 check:
 	./check.sh
+
+fuzz:
+	python3 scripts/fuzz.py --runs 10 --iters 10000
+
+fuzz-replay:
+	@test -n "$(SEED)" || (echo "usage: make fuzz-replay SEED=<seed> [ITERS=<n>]" >&2; exit 2)
+	python3 scripts/fuzz.py --replay --seed $(SEED) --iters $(or $(ITERS),10000)
 
 # Engineering-confidence gate: check.sh (QEMU, heap, Loom, TLC) + Kani + stress.
 verify: check kani

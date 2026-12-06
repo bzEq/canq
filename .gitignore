@@ -6,3 +6,4 @@
 /intrusive_heap/target/
 /loom_models/target/
 /scripts/__pycache__/
+/fuzz-out/

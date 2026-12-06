@@ -70,12 +70,70 @@ const PROT_WRITE: usize = 2;
 const PROT_EXEC: usize = 4;
 const PAGE_SIZE: usize = 4096;
 
+const AT_FDCWD: usize = (-100isize) as usize;
+const O_RDONLY: usize = 0;
+const O_DIRECTORY: usize = 0x1_0000;
+const O_NONBLOCK: usize = 0x800;
+const O_CLOEXEC: usize = 0x8_0000;
+
+const LINUX_GETCWD: usize = 17;
+const LINUX_EVENTFD2: usize = 19;
+const LINUX_OPENAT: usize = 56;
+const LINUX_CLOSE: usize = 57;
+const LINUX_LSEEK: usize = 62;
+const LINUX_READ: usize = 63;
+const LINUX_WRITE: usize = 64;
+const LINUX_PREAD64: usize = 67;
+const LINUX_EPOLL_CREATE1: usize = 20;
+const LINUX_DUP: usize = 23;
+const LINUX_DUP3: usize = 24;
+const LINUX_FCNTL: usize = 25;
+const LINUX_UNLINKAT: usize = 35;
+const LINUX_PIPE2: usize = 59;
+const LINUX_GETDENTS64: usize = 61;
+const LINUX_READLINKAT: usize = 78;
+const LINUX_NEWFSTATAT: usize = 79;
+const LINUX_FSTAT: usize = 80;
+const LINUX_TIMERFD_CREATE: usize = 85;
+const LINUX_NANOSLEEP: usize = 101;
+const LINUX_CLOCK_GETTIME: usize = 113;
+const LINUX_SCHED_GETAFFINITY: usize = 123;
+const LINUX_UNAME: usize = 160;
+const LINUX_GETRUSAGE: usize = 165;
+const LINUX_GETTIMEOFDAY: usize = 169;
+const LINUX_GETPID: usize = 172;
+const LINUX_GETPPID: usize = 173;
+const LINUX_GETTID: usize = 178;
+const LINUX_SOCKET: usize = 198;
+const LINUX_SOCKETPAIR: usize = 199;
+const LINUX_MUNMAP: usize = 215;
+const LINUX_MMAP: usize = 222;
+const LINUX_MPROTECT: usize = 226;
+const LINUX_MADVISE: usize = 233;
+const LINUX_GETRANDOM: usize = 278;
+const LINUX_MEMFD_CREATE: usize = 279;
+const LINUX_FACCESSAT2: usize = 439;
+
+const MAP_PRIVATE: usize = 0x02;
+const MAP_ANONYMOUS: usize = 0x20;
+
 /// Must match `mm::USER_SCRATCH_VA` in the kernel.
 const SCRATCH_VA: usize = 0x1_00a0_0000;
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
 static mut BSS: [u64; 16] = [0; 16];
 static DATA: AtomicU64 = AtomicU64::new(0xC0FF_EE00_1234_5678);
+static mut FUZZ_BUF: [u8; 512] = [0; 512];
+static FUZZ_PATHS: [&[u8]; 8] = [
+    b"/dev/null\0",
+    b"/dev/zero\0",
+    b"/hello.txt\0",
+    b"/tmp/canq-fuzz-file\0",
+    b"/tmp\0",
+    b"/\0",
+    b"/does-not-exist\0",
+    b".\0",
+];
 
 // Shared by the main thread and the clone()d helper thread.
 static THREAD_TOUCHED: AtomicUsize = AtomicUsize::new(0);
@@ -720,35 +778,358 @@ fn fork_test() -> ! {
     exit(0);
 }
 
-/// Deterministic syscall fuzzer.  The seed is fixed so a failure is
-/// reproducible; the operation mix covers mapping reuse, partial unmaps,
-/// invalid arguments, sleeps, yields and fork/wait.
-fn fuzz_test() -> ! {
-    const ITERS: usize = 10_000;
-    const SLOTS: usize = 8;
-    const FORKS: usize = 4;
-    const SLEEPS: usize = 10;
-    const FORK_STEP: usize = ITERS / (FORKS + 1);
-    const SLEEP_STEP: usize = ITERS / (SLEEPS + 1);
+struct Rng(u64);
 
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            self.0
-        }
-
-        fn below(&mut self, n: usize) -> usize {
-            (self.next() as usize) % n
-        }
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0
     }
 
-    write(b"[user] syscall fuzz: 10000 seeded operations\n");
-    let mut rng = Rng(0x0bad_c0de_1234_5678);
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+}
+
+fn write_dec(mut value: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    write(&buf[i..]);
+}
+
+fn fuzz_ptr(rng: &mut Rng, valid: usize, len: usize) -> usize {
+    match rng.below(8) {
+        0 => 0,
+        1 => 1,
+        2 => 0x8000_0000,
+        3 => usize::MAX.wrapping_sub(len),
+        4 => 0x1_0000_0000_0000,
+        5 => 0xdead_beef,
+        _ => valid,
+    }
+}
+
+fn fuzz_path(rng: &mut Rng) -> (&'static [u8], usize) {
+    let path = FUZZ_PATHS[rng.below(FUZZ_PATHS.len())];
+    (path, path.as_ptr() as usize)
+}
+
+fn open_random(rng: &mut Rng) -> isize {
+    let (path, ptr) = fuzz_path(rng);
+    let flags = match rng.below(5) {
+        0 => O_RDONLY,
+        1 => O_RDWR,
+        2 => O_WRONLY,
+        3 => O_RDONLY | O_NONBLOCK,
+        _ => O_RDONLY | O_CLOEXEC,
+    };
+    let ptr = fuzz_ptr(rng, ptr, path.len());
+    syscall4(LINUX_OPENAT, AT_FDCWD, ptr, flags, 0)
+}
+
+/// Random syscall arguments over a safe allowlist.  The goal is to drive
+/// copy_from_user/copy_to_user, path lookup, descriptor lookup and mapping
+/// validation with invalid pointers and unusual values.  Operations that
+/// could kill or block the fuzzer forever (exit, execve, kill, futex, clone
+/// and unbounded reads on the console) are deliberately excluded.
+fn raw_syscall_fuzz(rng: &mut Rng, iters: usize) {
+    let buf = core::ptr::addr_of_mut!(FUZZ_BUF) as usize;
+    let mut timespec = [0u8; 16];
+    let mut clock_buf = [0u8; 16];
+    let mut timeval = [0u8; 16];
+    let mut stat = [0u8; 256];
+    let mut dirbuf = [0u8; 512];
+    let mut mask = [0u8; 16];
+    let mut pipefd = [0u8; 8];
+    let mut sv = [0u8; 8];
+
+    let mut i = 0;
+    while i < iters {
+        let valid = |rng: &mut Rng, len: usize| fuzz_ptr(rng, buf, len);
+        match rng.below(25) {
+            0 => {
+                let len = 1 + rng.below(256);
+                let ptr = valid(rng, len);
+                let _ = syscall3(LINUX_GETCWD, ptr, len, 0);
+            }
+            1 => {
+                let ptr = valid(rng, 512);
+                let _ = syscall3(LINUX_UNAME, ptr, 0, 0);
+            }
+            2 => {
+                let tv = fuzz_ptr(rng, timeval.as_mut_ptr() as usize, 16);
+                let tz = fuzz_ptr(rng, 0, 0);
+                let _ = syscall3(LINUX_GETTIMEOFDAY, tv, tz, 0);
+            }
+            3 => {
+                let clock = rng.below(8);
+                let ts = fuzz_ptr(rng, clock_buf.as_mut_ptr() as usize, 16);
+                let _ = syscall3(LINUX_CLOCK_GETTIME, clock, ts, 0);
+            }
+            4 => {
+                let st = fuzz_ptr(rng, stat.as_mut_ptr() as usize, stat.len());
+                let _ = syscall3(LINUX_GETRUSAGE, rng.below(4), st, 0);
+            }
+            5 => {
+                let m = fuzz_ptr(rng, mask.as_mut_ptr() as usize, mask.len());
+                let _ = syscall3(LINUX_SCHED_GETAFFINITY, 0, mask.len(), m);
+            }
+            6 | 7 | 8 => {
+                let fd = open_random(rng);
+                if fd >= 0 {
+                    let len = 1 + rng.below(256);
+                    let ptr = valid(rng, len);
+                    match rng.below(3) {
+                        0 => {
+                            let _ = syscall3(LINUX_READ, fd as usize, ptr, len);
+                        }
+                        1 => {
+                            let _ = syscall3(LINUX_WRITE, fd as usize, ptr, len);
+                        }
+                        _ => {
+                            let off = rng.next() as usize;
+                            let _ = syscall4(LINUX_PREAD64, fd as usize, ptr, len, off);
+                        }
+                    }
+                    let _ = syscall3(LINUX_CLOSE, fd as usize, 0, 0);
+                }
+            }
+            9 => {
+                let fd = open_random(rng);
+                if fd >= 0 {
+                    let whence = rng.below(4);
+                    let off = rng.next() as usize;
+                    let _ = syscall3(LINUX_LSEEK, fd as usize, off, whence);
+                    let _ = syscall3(LINUX_CLOSE, fd as usize, 0, 0);
+                }
+            }
+            10 => {
+                let fd = open_random(rng);
+                if fd >= 0 {
+                    let st = fuzz_ptr(rng, stat.as_mut_ptr() as usize, stat.len());
+                    let _ = syscall3(LINUX_FSTAT, fd as usize, st, 0);
+                    let _ = syscall3(LINUX_CLOSE, fd as usize, 0, 0);
+                }
+            }
+            11 => {
+                let (path, ptr) = fuzz_path(rng);
+                let ptr = fuzz_ptr(rng, ptr, path.len());
+                let st = fuzz_ptr(rng, stat.as_mut_ptr() as usize, stat.len());
+                let flags = rng.below(2) << 8;
+                let _ = syscall4(LINUX_NEWFSTATAT, AT_FDCWD, ptr, st, flags);
+            }
+            12 => {
+                let (path, ptr) = fuzz_path(rng);
+                let ptr = fuzz_ptr(rng, ptr, path.len());
+                let fd = syscall4(
+                    LINUX_OPENAT,
+                    AT_FDCWD,
+                    ptr,
+                    O_RDONLY | O_CLOEXEC,
+                    0,
+                );
+                if fd >= 0 {
+                    let _ = syscall3(LINUX_CLOSE, fd as usize, 0, 0);
+                }
+            }
+            13 => {
+                let (path, ptr) = fuzz_path(rng);
+                let ptr = fuzz_ptr(rng, ptr, path.len());
+                let len = rng.below(256);
+                let out = valid(rng, len);
+                let _ = syscall4(LINUX_READLINKAT, AT_FDCWD, ptr, out, len);
+            }
+            14 => {
+                let (path, ptr) = fuzz_path(rng);
+                let ptr = fuzz_ptr(rng, ptr, path.len());
+                let _ = syscall4(
+                    LINUX_FACCESSAT2,
+                    AT_FDCWD,
+                    ptr,
+                    rng.below(8),
+                    rng.below(4),
+                );
+            }
+            15 => {
+                let fd = syscall4(
+                    LINUX_OPENAT,
+                    AT_FDCWD,
+                    b"/\0".as_ptr() as usize,
+                    O_RDONLY | O_DIRECTORY,
+                    0,
+                );
+                if fd >= 0 {
+                    let len = 1 + rng.below(256);
+                    let out = fuzz_ptr(rng, dirbuf.as_mut_ptr() as usize, len);
+                    let _ = syscall3(LINUX_GETDENTS64, fd as usize, out, len);
+                    let _ = syscall3(LINUX_CLOSE, fd as usize, 0, 0);
+                }
+            }
+            16 => {
+                let r = syscall3(
+                    LINUX_PIPE2,
+                    pipefd.as_mut_ptr() as usize,
+                    if rng.below(2) == 0 { O_CLOEXEC } else { 0 },
+                    0,
+                );
+                if r == 0 {
+                    let a = u32::from_ne_bytes(pipefd[0..4].try_into().unwrap()) as isize;
+                    let b = u32::from_ne_bytes(pipefd[4..8].try_into().unwrap()) as isize;
+                    let _ = syscall3(LINUX_CLOSE, a as usize, 0, 0);
+                    let _ = syscall3(LINUX_CLOSE, b as usize, 0, 0);
+                }
+            }
+            17 => {
+                let fd = match rng.below(4) {
+                    0 => syscall3(LINUX_EVENTFD2, rng.below(4), rng.below(2) << 11, 0),
+                    1 => syscall3(LINUX_TIMERFD_CREATE, rng.below(8), rng.below(2) << 11, 0),
+                    2 => syscall3(LINUX_EPOLL_CREATE1, rng.below(2) << 19, 0, 0),
+                    _ => syscall3(
+                        LINUX_MEMFD_CREATE,
+                        b"fuzz\0".as_ptr() as usize,
+                        rng.below(4),
+                        0,
+                    ),
+                };
+                if fd >= 0 {
+                    let _ = syscall3(LINUX_CLOSE, fd as usize, 0, 0);
+                }
+            }
+            18 => {
+                let fd = open_random(rng);
+                if fd >= 0 {
+                    let _ = syscall3(
+                        LINUX_FCNTL,
+                        fd as usize,
+                        rng.below(6),
+                        rng.below(64),
+                    );
+                    let dup = if rng.below(2) == 0 {
+                        syscall3(LINUX_DUP, fd as usize, 0, 0)
+                    } else {
+                        syscall3(LINUX_DUP3, fd as usize, 63, 0)
+                    };
+                    if dup >= 0 {
+                        let _ = syscall3(LINUX_CLOSE, dup as usize, 0, 0);
+                    }
+                    let _ = syscall3(LINUX_CLOSE, fd as usize, 0, 0);
+                }
+            }
+            19 => {
+                if rng.below(2) == 0 {
+                    let fd = syscall3(
+                        LINUX_SOCKET,
+                        1 + rng.below(2),
+                        rng.below(3),
+                        rng.below(2),
+                    );
+                    if fd >= 0 {
+                        let _ = syscall3(LINUX_CLOSE, fd as usize, 0, 0);
+                    }
+                } else {
+                    let r = syscall4(
+                        LINUX_SOCKETPAIR,
+                        1,
+                        rng.below(2),
+                        0,
+                        sv.as_mut_ptr() as usize,
+                    );
+                    if r == 0 {
+                        let a = u32::from_ne_bytes(sv[0..4].try_into().unwrap()) as isize;
+                        let b = u32::from_ne_bytes(sv[4..8].try_into().unwrap()) as isize;
+                        let _ = syscall3(LINUX_CLOSE, a as usize, 0, 0);
+                        let _ = syscall3(LINUX_CLOSE, b as usize, 0, 0);
+                    }
+                }
+            }
+            20 => {
+                let len = PAGE_SIZE * (1 + rng.below(4));
+                let prot = (rng.next() as usize) & 0xf;
+                let addr = syscall6(
+                    LINUX_MMAP,
+                    0,
+                    len,
+                    prot,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    usize::MAX,
+                    0,
+                );
+                if addr > 0 {
+                    let addr = addr as usize;
+                    let _ = syscall3(LINUX_MPROTECT, addr, len, rng.next() as usize & 0xf);
+                    let _ = syscall3(LINUX_MADVISE, addr, len, rng.below(30));
+                    let _ = syscall3(LINUX_MUNMAP, addr, len, 0);
+                }
+            }
+            21 => {
+                let ns = rng.below(200_000) as u64;
+                timespec = [0u8; 16];
+                timespec[8..16].copy_from_slice(&ns.to_ne_bytes());
+                let req = timespec.as_mut_ptr() as usize;
+                let _ = syscall3(LINUX_NANOSLEEP, req, 0, 0);
+            }
+            22 => {
+                let len = 1 + rng.below(256);
+                let out = valid(rng, len);
+                let _ = syscall3(LINUX_GETRANDOM, out, len, rng.below(4));
+            }
+            23 => {
+                let _ = syscall3(LINUX_GETPID, rng.next() as usize, 0, 0);
+                let _ = syscall3(LINUX_GETPPID, rng.next() as usize, 0, 0);
+                let _ = syscall3(LINUX_GETTID, rng.next() as usize, 0, 0);
+            }
+            _ => {
+                let _ = syscall6(
+                    1000 + rng.below(1000),
+                    rng.next() as usize,
+                    rng.next() as usize,
+                    rng.next() as usize,
+                    rng.next() as usize,
+                    rng.next() as usize,
+                    rng.next() as usize,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let _ = syscall3(
+        LINUX_UNLINKAT,
+        AT_FDCWD,
+        b"/tmp/canq-fuzz-file\0".as_ptr() as usize,
+        0,
+    );
+}
+
+/// Deterministic syscall fuzzer.  The seed and iteration count come from the
+/// kernel boot command line; the fixed-seed self-test uses the defaults.
+fn fuzz_test(seed: u64, iters: usize) -> ! {
+    const SLOTS: usize = 8;
+    let iters = core::cmp::min(iters, 1_000_000);
+    const FORKS: usize = 4;
+    const SLEEPS: usize = 10;
+    let model_iters = core::cmp::max(iters, 100);
+    let raw_iters = core::cmp::max(500, iters / 2);
+    let fork_step = core::cmp::max(model_iters / (FORKS + 1), 1);
+    let sleep_step = core::cmp::max(model_iters / (SLEEPS + 1), 1);
+
+    write(b"[user] syscall fuzz: seed=");
+    write_dec(seed);
+    write(b" iters=");
+    write_dec(iters as u64);
+    write(b"\n");
+    let mut rng = Rng(seed);
     let mut va = [0usize; SLOTS];
     let mut pages = [0usize; SLOTS];
     let mut pat = [0u64; SLOTS];
@@ -757,7 +1138,7 @@ fn fuzz_test() -> ! {
     let mut forks = 0;
     let mut sleeps = 0;
 
-    while iter < ITERS {
+    while iter < model_iters {
         // Periodically flip a writable mapping to read-only and back, so the
         // fuzzer exercises mprotect and its per-mm shootdown.
         if iter % 257 == 128 {
@@ -787,13 +1168,13 @@ fn fuzz_test() -> ! {
 
         // Kernel-visible timing and process-lifecycle operations at fixed
         // points, independent of the random opcode stream.
-        if iter != 0 && iter % SLEEP_STEP == SLEEP_STEP / 2 && sleeps < SLEEPS {
+        if iter != 0 && iter % sleep_step == sleep_step / 2 && sleeps < SLEEPS {
             if sleep(rng.below(10)) != 0 {
                 exit(73);
             }
             sleeps += 1;
         }
-        if iter != 0 && iter % FORK_STEP == FORK_STEP - 1 && forks < FORKS {
+        if iter != 0 && iter % fork_step == fork_step - 1 && forks < FORKS {
             let status = 1 + rng.below(120);
             let pid = fork();
             if pid < 0 {
@@ -920,7 +1301,9 @@ fn fuzz_test() -> ! {
         }
         s += 1;
     }
-    write(b"[user] syscall fuzz: mappings cleaned\n");
+    write(b"[user] syscall fuzz: mappings cleaned; raw phase\n");
+    raw_syscall_fuzz(&mut rng, raw_iters);
+    write(b"[user] syscall fuzz: raw phase done\n");
     exit(0)
 }
 
@@ -1922,10 +2305,45 @@ unsafe fn entry_mode(argv: *const *const u8) -> usize {
     10
 }
 
+unsafe fn argv_str<'a>(argc: usize, argv: *const *const u8, index: usize) -> Option<&'a [u8]> {
+    if argv.is_null() || index >= argc {
+        return None;
+    }
+    let ptr = *argv.add(index);
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0;
+    while len < 64 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    Some(core::slice::from_raw_parts(ptr, len))
+}
+
+fn parse_dec(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u64;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
+    }
+    Some(value)
+}
+
+unsafe fn argv_dec(argc: usize, argv: *const *const u8, index: usize) -> Option<u64> {
+    parse_dec(argv_str(argc, argv, index)?)
+}
+
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[no_mangle]
-pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
+pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     let mode = unsafe { entry_mode(argv) };
+    let fuzz_seed = unsafe { argv_dec(argc, argv, 2) }.unwrap_or(0x0bad_c0de_1234_5678);
+    let fuzz_iters = unsafe { argv_dec(argc, argv, 3) }.unwrap_or(10_000) as usize;
     match mode {
         0 => normal(),
         1 => fault_test(),
@@ -1933,7 +2351,7 @@ pub extern "C" fn _start(_argc: usize, argv: *const *const u8) -> ! {
         3 => mmap_test(),
         4 => thread_test(),
         5 => fork_test(),
-        MODE_FUZZ => fuzz_test(),
+        MODE_FUZZ => fuzz_test(fuzz_seed, fuzz_iters),
         MODE_MPROTECT => mprotect_test(),
         MODE_MPROTECT_FAULT => mprotect_fault_test(),
         MODE_WAITPID => waitpid_test(),

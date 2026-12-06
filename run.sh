@@ -25,6 +25,12 @@ fi
 if [ -n "${CANQ_GFX:-}" ]; then
     appendix+=("canq.gfx")
 fi
+if [ -n "${CANQ_FUZZ_SEED:-}" ]; then
+    appendix+=("canq.fuzz=$CANQ_FUZZ_SEED")
+fi
+if [ -n "${CANQ_FUZZ_ITERS:-}" ]; then
+    appendix+=("canq.fuzz_iters=$CANQ_FUZZ_ITERS")
+fi
 append=()
 if [ ${#appendix[@]} -ne 0 ]; then
     append=(-append "${appendix[*]}")

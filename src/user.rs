@@ -5592,6 +5592,75 @@ fn mmap_rollback_test() {
     crate::println!("[user] mmap rollback: partial mapping shot down and freed");
 }
 
+fn format_dec(mut value: u64, buf: &mut [u8; 20]) -> usize {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let len = buf.len() - i;
+    buf.copy_within(i.., 0);
+    len
+}
+
+/// Run the randomized syscall fuzzer once and verify that its address spaces
+/// and frames are fully reclaimed.
+pub fn run_fuzz(seed: u64, iters: usize) -> isize {
+    let before = frames::stats();
+    let reaped_before = mm::reaped_count();
+    USER_DONE.store(0, Ordering::Release);
+    USER_FAULTS.store(0, Ordering::Release);
+    USER_EXIT_CODE.store(usize::MAX, Ordering::Release);
+
+    let as_ = load_image(USER_ELF).expect("user: load fuzz image");
+    let mut seed_buf = [0u8; 20];
+    let seed_len = format_dec(seed, &mut seed_buf);
+    let mut iter_buf = [0u8; 20];
+    let iter_len = format_dec(iters as u64, &mut iter_buf);
+    crate::println!("[user] fuzz: seed={seed} iters={iters}");
+    let task = spawn_user_argv(
+        1,
+        "user-fuzz",
+        as_,
+        &[
+            b"/bin/canq-user",
+            b"6",
+            &seed_buf[..seed_len],
+            &iter_buf[..iter_len],
+        ],
+        &[],
+        PRIO_MED,
+    );
+    while !unsafe { (*task).reaped.load(Ordering::Acquire) } {
+        sched::yield_now();
+    }
+    // The fuzzer forks four children.  Each child's address space and stack
+    // are released by finish_task_switch on its own hart, so wait for all
+    // five mms before comparing frame accounting.
+    while mm::reaped_count() < reaped_before + 5 {
+        sched::yield_now();
+    }
+
+    if USER_FAULTS.load(Ordering::Acquire) != 0 {
+        return 1;
+    }
+    let exit = USER_EXIT_CODE.load(Ordering::Acquire) as isize;
+    if exit != 0 {
+        return exit;
+    }
+    assert_eq!(
+        frames::stats(),
+        before,
+        "user: syscall fuzz leaked frames"
+    );
+    crate::paging::check_idle_slots();
+    0
+}
+
 /// Start the framebuffer/input test and wait for it to exit.
 pub fn run_gfx() -> isize {
     let as_ = load_image(USER_ELF).expect("user: load gfx image");
