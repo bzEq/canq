@@ -352,9 +352,12 @@ RUSTFLAGS by `build-rp2350.sh`; the linker script is selected with
   launched it: it reloads `sp` from the core-1 stack top and tails into
   `rust_secondary` as hart 1.
 - **`src/asm/trap_rp2350.S`** - machine-mode trap vector: saves every
-  register plus `mepc`/`mstatus`/`mcause`/`mtval` into a 144-byte frame,
-  calls `trap_handler`, restores and `mret`s (the RV32 `trap32.S` mirror
-  with machine CSRs).
+  register plus `mepc`/`mstatus`/`mcause`/`mtval` and Hazard3's
+  `meicontext` into a 160-byte frame, calls `trap_handler`, restores and
+  `mret`s (the RV32 `trap32.S` mirror with machine CSRs). Restoring
+  `meicontext` is required: the `MEINEXT` claim rewrites it, and without
+  the saved copy `mret` no longer restores the external-interrupt
+  preemption stack, so after the first UART IRQ all later ones are masked.
 - **`src/board.rs`** - clock tree (12 MHz crystal -> CLK_REF -> CLK_SYS
   -> CLK_PERI, no PLL), UART0 reset release, pin muxing (GP0/GP1 ->
   UART0, GP22 -> SIO GPIO), the platform timer (`mtime`/`mtimecmp` at
@@ -429,6 +432,14 @@ before `ALL TESTS PASSED`. The time driver has 10 ms scheduling resolution
 64-waker table. `critical-section` excludes interrupts on the current hart;
 data shared between both RP2350 cores still needs an inter-processor lock
 such as `sync::IrqSpinLock`.
+
+The RP2350 build uses this layer for the CYW43439: `src/cyw43/async_driver.rs`
+wraps the existing PIO gSPI engine in `cyw43::SpiBusCyw43`, then runs the
+upstream `cyw43` 0.7 firmware download, CLM load, WPA2 join and `gpioout` LED
+control on the HIGH priority executor. Wi-Fi starts after the deterministic
+boot tests, and the runner polls the chip once per 10 ms tick instead of
+spinning. The LED is currently a 500 ms blink; restoring the software-PWM
+breathing effect is a separate task. `embassy-net`/DHCP is not connected yet.
 
 ## TLA+ model checking
 
@@ -523,6 +534,9 @@ src/
   paging_core.rs  Sv39/Sv32 PTE/walk/map/unmap/protect (arch independent core)
   paging.rs       kernel address space, W^X, satp, TLB flush (RV64)
   console.rs      16550 UART (QEMU) / PL011 UART0 (RP2350)
+  uart_rx.rs      UART0 RX IRQ top half + async bottom half
+  cyw43/mod.rs    RP2350 CYW43439 gSPI PIO/pin hardware layer
+  cyw43/async_driver.rs  async cyw43 firmware/join/LED tasks
   demo.rs         application demo on the RTOS API (canq's "hello world")
   embassy_compat.rs  critical-section + embassy-time driver + compat self-test
   main.rs         boot flow and self-tests

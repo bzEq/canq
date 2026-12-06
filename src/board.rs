@@ -55,6 +55,7 @@ const IO_BANK0_CTRL_OFFSET: usize = 4;
 const IO_BANK0_FUNCSEL_MASK: u32 = 0x1f;
 const FUNC_UART: u32 = 2;
 const FUNC_SIO: u32 = 5;
+const FUNC_NULL: u32 = 0x1f;
 
 // PADS_BANK0 @ 0x4003_8000: per-pin control @ 4 + 4n.
 const PADS_IO_BASE: usize = 0x04;
@@ -184,8 +185,10 @@ pub(crate) fn pin_setup(pin: u32, func: u32) {
     write32(pads, (v & !(PADS_IE_BIT | PADS_OD_BIT | PADS_ISO_BIT)) | PADS_IE_BIT);
 
     let ctrl = IO_BANK0_BASE + IO_BANK0_CTRL_STRIDE * pin as usize + IO_BANK0_CTRL_OFFSET;
-    let v = read32(ctrl);
-    write32(ctrl, (v & !IO_BANK0_FUNCSEL_MASK) | func);
+    // Write FUNCSEL and clear INOVER/OEOVER/OUTOVER/IRQOVER. The bootrom can
+    // leave overrides on a pin; a read-modify-write would preserve them and
+    // make the UART input ignore the pad.
+    write32(ctrl, func & IO_BANK0_FUNCSEL_MASK);
 }
 
 /// Set a pad's internal pull resistors.
@@ -201,10 +204,26 @@ fn pin_pull(pin: u32, up: bool, down: bool) {
     write32(pads, v);
 }
 
+/// UART0 pins. RP2350 ORs every GPIO selected for the same peripheral
+/// input, so all alternate RX and TX pins are explicitly parked at NULL.
+/// GP0/GP1 are the Pico's usual console pins.
+const UART_TX_PIN: u32 = 0;
+const UART_RX_PIN: u32 = 1;
+const UART_TX_ALTERNATES: [u32; 5] = [12, 14, 16, 18, 28];
+const UART_RX_ALTERNATES: [u32; 6] = [3, 13, 15, 17, 19, 29];
+
 fn pins_init() {
-    pin_setup(0, FUNC_UART); // GP0: UART0 TX
-    pin_setup(1, FUNC_UART); // GP1: UART0 RX
-    pin_pull(1, true, false); // idle-high RX when the adapter TX is absent
+    // RP2350 also routes UART0 RX through FUNCSEL 11 (UART_AUX) on GP3,
+    // GP15 and GP19; park every alternate input before selecting GP1.
+    for pin in UART_TX_ALTERNATES {
+        pin_setup(pin, FUNC_NULL);
+    }
+    for pin in UART_RX_ALTERNATES {
+        pin_setup(pin, FUNC_NULL);
+    }
+    pin_setup(UART_TX_PIN, FUNC_UART);
+    pin_setup(UART_RX_PIN, FUNC_UART);
+    pin_pull(UART_RX_PIN, true, false); // idle-high RX when the adapter TX is absent
     pin_setup(LED_PIN, FUNC_SIO);
 
     // LED: drive low first, then enable the output driver via SIO.

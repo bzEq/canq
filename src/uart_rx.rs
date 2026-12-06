@@ -18,6 +18,7 @@ const UART0: usize = 0x4007_0000;
 const UART_DR: usize = 0x00;
 const UART_FR: usize = 0x18;
 const UART_CR: usize = 0x30;
+const UART_IFLS: usize = 0x34;
 const UART_IMSC: usize = 0x38;
 const UART_MIS: usize = 0x40;
 const UART_ICR: usize = 0x44;
@@ -146,12 +147,13 @@ pub fn init() {
         .spawn(bottom_half(), PRIO_MED)
         .expect("uart: spawn bottom half");
 
-    // Drop any bytes already sitting in the FIFO, then enable RX-trigger
-    // and RX-timeout interrupts.
+    // Drain the FIFO and clear every PL011 interrupt source before arming
+    // RX and RX-timeout interrupts.
     while read(UART_FR) & FR_RXFE == 0 {
         let _ = read(UART_DR);
     }
-    write(UART_ICR, RXIC | RTIC);
+    write(UART_ICR, 0x7ff);
+    write(UART_IFLS, 0); // 1/8 RX trigger; a single byte also trips RTIM
     write(UART_IMSC, RXIM | RTIM);
     irq::enable(UART0_IRQ);
     crate::println!(

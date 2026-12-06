@@ -8,14 +8,21 @@
  *   mstatus      at 132
  *   mcause       at 136
  *   mtval        at 140
- * Total 144 bytes.
+ *   meicontext   at 144 (Hazard3 external-interrupt context)
+ * Total 160 bytes; the last 12 bytes are alignment padding.
+ *
+ * Hazard3 only restores the external-interrupt preemption stack on mret
+ * while meicontext.mreteirq is set. Updating meinext (the claim step in
+ * board::ipi_claim) rewrites meicontext, so the entry value must be saved
+ * and restored around the handler, exactly as pico-sdk's crt0 does.
  */
 
-.equ TF_SIZE,   144
-.equ TF_MEPC,   128
-.equ TF_MSTATUS,132
-.equ TF_MCAUSE, 136
-.equ TF_MTVAL,  140
+.equ TF_SIZE,       160
+.equ TF_MEPC,       128
+.equ TF_MSTATUS,    132
+.equ TF_MCAUSE,     136
+.equ TF_MTVAL,      140
+.equ TF_MEICONTEXT, 144
 
 .section .text
 .align 4
@@ -65,10 +72,14 @@ trap_entry:
     sw t0, TF_MCAUSE(sp)
     csrr t0, mtval
     sw t0, TF_MTVAL(sp)
+    csrr t0, 0xbe5              /* meicontext */
+    sw t0, TF_MEICONTEXT(sp)
 
     mv a0, sp
     call trap_handler
 
+    lw t0, TF_MEICONTEXT(sp)
+    csrw 0xbe5, t0
     lw t0, TF_MEPC(sp)
     csrw mepc, t0
     lw t0, TF_MSTATUS(sp)
