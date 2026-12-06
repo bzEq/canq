@@ -75,6 +75,13 @@ def main():
         (b"cat /etc/rcS\n", 0.8),
         (b"echo persist-one > /persist/boot.txt\n", 0.8),
         (b"cat /persist/boot.txt\n", 0.8),
+        # Exercise the UART RX interrupt's signal path through the
+        # foreground process group.
+        (b"sleep 100\n", 1.5),
+        (b"\x03", 0.8),
+        # The command line echoes the expression, not the result; checking
+        # after-42 proves the shell actually ran the post-interrupt command.
+        (b"echo after-$((6*7))\n", 0.8),
         (b"exit 0\n", 1.0),
     ]
     second = [
@@ -96,6 +103,7 @@ def main():
         and "canq init: rcS" in text1
         and "init-shell-ok" in text1
         and "persist-one" in text1
+        and "after-42" in text1
         and "persist-one" in text2
         and "second-boot-ok" in text2
         and "ALL TESTS PASSED" in text1

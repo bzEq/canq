@@ -1,5 +1,9 @@
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::irq;
+use crate::sched::PRIO_HIGH;
+use crate::sem::Semaphore;
 use crate::sync::IrqSpinLock;
 
 const UART0: usize = 0x1000_0000;
@@ -8,15 +12,44 @@ const UART_THR: usize = 0;
 const UART_IER: usize = 1;
 const UART_FCR: usize = 2;
 const UART_LCR: usize = 3;
+const UART_MCR: usize = 4;
 const UART_LSR: usize = 5;
 const LSR_DR: u8 = 0x01;
 const LSR_THRE: u8 = 0x20;
+const IER_RX: u8 = 0x01;
+const MCR_LOOP: u8 = 1 << 4;
+pub const UART0_SOURCE: usize = 10;
 const LINE_MAX: usize = 256;
 const REPLY_MAX: usize = 64;
 const INPUT_MAX: usize = 512;
+const RX_RING_MAX: usize = 256;
+const RX_BATCH: usize = 64;
 
 static CONSOLE_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
-static INPUT_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+static RX_IRQ_READY: AtomicBool = AtomicBool::new(false);
+/// Process group of the most recent console reader.  Signal characters are
+/// handled by the console thread, where `current_task()` is the thread, so
+/// the `fg_pgrp() == 0` fallback must not use the current task.
+static LAST_READER_PGRP: AtomicU32 = AtomicU32::new(0);
+
+struct RxRing {
+    buf: [u8; RX_RING_MAX],
+    head: usize,
+    len: usize,
+    overruns: u64,
+}
+
+static RX_RING: IrqSpinLock<RxRing> = IrqSpinLock::new(RxRing {
+    buf: [0; RX_RING_MAX],
+    head: 0,
+    len: 0,
+    overruns: 0,
+});
+
+/// UART RX is drained by the top half and the termios work runs in this
+/// dedicated kernel thread.  The top half posts the semaphore directly, so
+/// console input does not take an executor hop.
+static CONSOLE_RX_WAKE: Semaphore = Semaphore::new(0);
 
 struct ReplyQueue {
     buf: [u8; REPLY_MAX],
@@ -100,6 +133,83 @@ pub fn init() {
     }
 }
 
+/// Register UART0's RX interrupt and enable it.  Must run after `irq::init`;
+/// the console thread is spawned before the source is enabled.
+pub fn init_rx_irq() -> bool {
+    if RX_IRQ_READY.load(Ordering::Acquire) {
+        return true;
+    }
+    if RX_IRQ_READY.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    crate::sched::spawn_on(0, "console-rx", console_rx_thread, 0, PRIO_HIGH);
+    if irq::register(UART0_SOURCE, uart_rx_top_half).is_err() {
+        RX_IRQ_READY.store(false, Ordering::Release);
+        return false;
+    }
+    irq::enable(UART0_SOURCE);
+    unsafe { (UART0 as *mut u8).add(UART_IER).write_volatile(IER_RX) };
+    true
+}
+
+/// Top half: drain the 16550 FIFO into the software ring and wake the
+/// console-rx kernel thread.  No echo or signal work runs here.
+fn uart_rx_top_half(_source: usize) {
+    let mut queued = false;
+    {
+        let mut ring = RX_RING.lock();
+        loop {
+            let byte = unsafe {
+                let uart = UART0 as *const u8;
+                if uart.add(UART_LSR).read_volatile() & LSR_DR == 0 {
+                    None
+                } else {
+                    Some(uart.add(UART_RBR).read_volatile())
+                }
+            };
+            let Some(byte) = byte else {
+                break;
+            };
+            if ring.len == RX_RING_MAX {
+                ring.overruns += 1;
+            } else {
+                let pos = (ring.head + ring.len) % RX_RING_MAX;
+                ring.buf[pos] = byte;
+                ring.len += 1;
+                queued = true;
+            }
+        }
+    }
+    if queued {
+        CONSOLE_RX_WAKE.post();
+    }
+}
+
+extern "C" fn console_rx_thread(_arg: usize) {
+    loop {
+        CONSOLE_RX_WAKE.wait();
+        let mut processed = 0;
+        while processed < RX_BATCH {
+            let byte = {
+                let mut ring = RX_RING.lock();
+                if ring.len == 0 {
+                    break;
+                }
+                let byte = ring.buf[ring.head];
+                ring.head = (ring.head + 1) % RX_RING_MAX;
+                ring.len -= 1;
+                byte
+            };
+            process_input_byte(byte);
+            processed += 1;
+        }
+        if processed == RX_BATCH && RX_RING.lock().len != 0 {
+            // The thread will consume its own token and run another batch.
+            CONSOLE_RX_WAKE.post();
+        }
+    }
+}
+
 fn putc(c: u8) {
     unsafe {
         let uart = UART0 as *mut u8;
@@ -131,74 +241,60 @@ pub fn _print(args: fmt::Arguments) {
 }
 
 fn send_signal(sig: u32) {
+    // This runs in the console thread, where `current_task()` is the thread.
+    // Prefer the terminal's foreground group; fall back to the group of the
+    // last console reader, never to the thread itself.
     let fg = crate::tty::fg_pgrp();
-    if fg == 0 {
-        crate::signal::send_current(sig);
+    let pgid = if fg != 0 {
+        fg
     } else {
-        crate::signal::send_pgrp(fg, sig);
+        LAST_READER_PGRP.load(Ordering::Acquire)
+    };
+    if pgid != 0 {
+        crate::signal::send_pgrp(pgid, sig);
     }
 }
 
-/// Consume all bytes currently in the UART FIFO.  The timer interrupt calls
-/// this so Ctrl-C/Ctrl-Z work even when no process is blocked in read(0).
-/// The whole drain is serialized: reading a byte and queueing it must not be
-/// split across CPUs, otherwise two pollers can enqueue bytes out of order.
-pub fn poll_input() {
-    let _guard = INPUT_LOCK.lock();
-    loop {
-        let byte = unsafe {
-            let uart = UART0 as *const u8;
-            if uart.add(UART_LSR).read_volatile() & LSR_DR == 0 {
-                None
-            } else {
-                Some(uart.add(UART_RBR).read_volatile())
-            }
-        };
-        let Some(byte) = byte else {
-            break;
-        };
-        let term = crate::tty::termios();
-        let isig = term.lflag & crate::tty::ISIG != 0;
-        if isig && byte == term.c_cc[crate::tty::VINTR] {
-            send_signal(crate::signal::SIGINT);
-            if term.lflag & crate::tty::ECHO != 0 {
-                echo_byte(b'^');
-                echo_byte(b'C');
-                echo_byte(b'\r');
-                echo_byte(b'\n');
-            }
-            continue;
+/// Apply the minimal termios line discipline to one received byte.  This is
+/// called only by the console thread, so signal characters work even when no
+/// process is blocked in read(0), and bytes reach the input queue in order.
+fn process_input_byte(byte: u8) {
+    let term = crate::tty::termios();
+    let isig = term.lflag & crate::tty::ISIG != 0;
+    if isig && byte == term.c_cc[crate::tty::VINTR] {
+        send_signal(crate::signal::SIGINT);
+        if term.lflag & crate::tty::ECHO != 0 {
+            echo_byte(b'^');
+            echo_byte(b'C');
+            echo_byte(b'\r');
+            echo_byte(b'\n');
         }
-        if isig && byte == term.c_cc[crate::tty::VQUIT] {
-            send_signal(crate::signal::SIGQUIT);
-            continue;
-        }
-        if isig && byte == term.c_cc[crate::tty::VSUSP] {
-            send_signal(crate::signal::SIGTSTP);
-            if term.lflag & crate::tty::ECHO != 0 {
-                echo_byte(b'^');
-                echo_byte(b'Z');
-                echo_byte(b'\r');
-                echo_byte(b'\n');
-            }
-            continue;
-        }
-        queue_input(byte);
+        return;
     }
+    if isig && byte == term.c_cc[crate::tty::VQUIT] {
+        send_signal(crate::signal::SIGQUIT);
+        return;
+    }
+    if isig && byte == term.c_cc[crate::tty::VSUSP] {
+        send_signal(crate::signal::SIGTSTP);
+        if term.lflag & crate::tty::ECHO != 0 {
+            echo_byte(b'^');
+            echo_byte(b'Z');
+            echo_byte(b'\r');
+            echo_byte(b'\n');
+        }
+        return;
+    }
+    queue_input(byte);
 }
 
-/// Poll the 16550 receive buffer without consuming a byte.
+/// Check the processed input and terminal-reply queues without consuming.
 pub fn data_ready() -> bool {
-    poll_input();
-    if REPLIES.lock().len != 0 || input_pending() {
-        return true;
-    }
-    false
+    REPLIES.lock().len != 0 || input_pending()
 }
 
-/// Poll the 16550 receive buffer.
+/// Pop one processed byte (terminal reply first, then user input).
 pub fn try_read_byte() -> Option<u8> {
-    poll_input();
     if let Some(byte) = pop_reply() {
         return Some(byte);
     }
@@ -210,13 +306,98 @@ fn echo_byte(byte: u8) {
     putc(byte);
 }
 
-/// Read one canonical input line from the UART.  The kernel implements the
-/// minimal terminal line discipline BusyBox needs: echo, erase/kill and
-/// signal characters.  IRQs must be enabled by the caller.
+/// Number of bytes dropped because the software RX ring was full.
+pub fn rx_overruns() -> u64 {
+    RX_RING.lock().overruns
+}
+
+/// Drive one byte through the real UART RX path using the 16550 loopback
+/// mode.  The byte is ordinary printable input, so the line discipline only
+/// queues it; no echo can loop back into the receiver.
+pub fn irq_test() -> bool {
+    if !RX_IRQ_READY.load(Ordering::Acquire) {
+        return false;
+    }
+    {
+        let mut queue = INPUT_QUEUE.lock();
+        queue.head = 0;
+        queue.len = 0;
+    }
+    REPLIES.lock().len = 0;
+    {
+        let mut ring = RX_RING.lock();
+        ring.head = 0;
+        ring.len = 0;
+    }
+
+    let (mcr, ier) = unsafe {
+        let uart = UART0 as *const u8;
+        (
+            uart.add(UART_MCR).read_volatile(),
+            uart.add(UART_IER).read_volatile(),
+        )
+    };
+    unsafe {
+        let uart = UART0 as *mut u8;
+        uart.add(UART_IER).write_volatile(IER_RX);
+        uart.add(UART_MCR).write_volatile(mcr | MCR_LOOP);
+        while uart.add(UART_LSR).read_volatile() & LSR_THRE == 0 {
+            core::hint::spin_loop();
+        }
+        uart.add(UART_THR).write_volatile(b'A');
+    }
+
+    let mut waited = 0u64;
+    let mut got = None;
+    while waited < 300 {
+        if let Some(byte) = try_read_byte() {
+            got = Some(byte);
+            break;
+        }
+        crate::timer::sleep_ms(10);
+        waited += 10;
+    }
+
+    unsafe {
+        let uart = UART0 as *mut u8;
+        uart.add(UART_MCR).write_volatile(mcr);
+        uart.add(UART_IER).write_volatile(ier | IER_RX);
+    }
+
+    let ok = got == Some(b'A');
+    if !ok {
+        // Do not leave a late byte for the shell.
+        let mut ring = RX_RING.lock();
+        ring.head = 0;
+        ring.len = 0;
+        drop(ring);
+        let _ = try_read_byte();
+    }
+    crate::println!(
+        "[console] UART0 RX loopback: got={:?} waited={waited}ms overruns={}: {}",
+        got,
+        rx_overruns(),
+        if ok { "ok" } else { "FAILED" }
+    );
+    ok
+}
+
+/// Read one canonical input line from the UART.  RX bytes are queued by the
+/// console thread; this loop yields until a line is ready.  The
+/// kernel implements the minimal terminal line discipline BusyBox needs:
+/// echo, erase/kill and signal characters.  IRQs must be enabled by the
+/// caller.
 pub fn read_line(dst: &mut [u8]) -> Result<usize, isize> {
     const EINTR: isize = -4;
     if dst.is_empty() {
         return Ok(0);
+    }
+    let task = crate::sched::current_task();
+    if !task.is_null() {
+        LAST_READER_PGRP.store(
+            unsafe { (*task).pgid.load(Ordering::Acquire) },
+            Ordering::Release,
+        );
     }
     let mut line = [0u8; LINE_MAX];
     let mut len = 0usize;
@@ -233,30 +414,9 @@ pub fn read_line(dst: &mut [u8]) -> Result<usize, isize> {
             }
             crate::sched::yield_now();
         };
+        // Signal characters are consumed by the console thread, so a
+        // reader only sees ordinary input and terminal replies here.
         let term = crate::tty::termios();
-        let isig = term.lflag & crate::tty::ISIG != 0;
-
-        if isig && byte == term.c_cc[crate::tty::VINTR] {
-            send_signal(crate::signal::SIGINT);
-            echo_byte(b'^');
-            echo_byte(b'C');
-            echo_byte(b'\r');
-            echo_byte(b'\n');
-            return Err(EINTR);
-        }
-        if isig && byte == term.c_cc[crate::tty::VQUIT] {
-            send_signal(crate::signal::SIGQUIT);
-            return Err(EINTR);
-        }
-        if isig && byte == term.c_cc[crate::tty::VSUSP] {
-            send_signal(crate::signal::SIGTSTP);
-            echo_byte(b'^');
-            echo_byte(b'Z');
-            echo_byte(b'\r');
-            echo_byte(b'\n');
-            return Err(EINTR);
-        }
-
         if term.lflag & crate::tty::ICANON == 0 {
             let out = if byte == b'\r' && term.iflag & crate::tty::ICRNL != 0 {
                 b'\n'

@@ -203,6 +203,11 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     // The PLIC lives in device MMIO, so it is reachable only after paging.
     irq::init();
     irq::init_local();
+    assert!(
+        console::init_rx_irq(),
+        "console: UART0 RX interrupt registration failed"
+    );
+    crate::println!("canq: UART0 RX interrupt enabled (PLIC source 10)");
     tmpfs::self_test();
 
     if ramfb::init() {
@@ -241,6 +246,9 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
             crate::println!("canq: hart {h} start -> {err}");
         }
     }
+    // OpenSBI's warm init may have cleared this hart's S-mode PLIC enables
+    // and SEIE while starting the others; re-arm after the HSM calls.
+    irq::init_local();
 
     crate::println!("canq: entering scheduler on hart {hartid}");
     sched::idle_loop()

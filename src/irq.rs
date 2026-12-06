@@ -9,7 +9,7 @@
 //! S-mode context per hart (`2 * hart + 1`).  Source 10 is UART0 and
 //! source 11 is the goldfish RTC; virtio-mmio sources are 1 through 8.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::cpu::this_cpu;
 use crate::sync::IrqSpinLock;
@@ -25,10 +25,6 @@ const ENABLE: usize = 0x0020_00;
 const ENABLE_STRIDE: usize = 0x80;
 const CONTEXT_BASE: usize = 0x20_0000;
 const CONTEXT_STRIDE: usize = 0x1000;
-
-const UART0: usize = 0x1000_0000;
-const UART_IER: usize = 1;
-const UART_IIR: usize = 2;
 
 /// A top half receives its PLIC source number.
 pub type IrqHandler = fn(usize);
@@ -62,6 +58,8 @@ impl IrqDesc {
 static DESCS: [IrqDesc; MAX_IRQ] = [const { IrqDesc::new() }; MAX_IRQ];
 /// Serializes the read-modify-write of the shared PLIC enable registers.
 static PLIC_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+/// Bit per hart that has completed its local re-arm.
+static LOCAL_READY: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum IrqError {
@@ -108,16 +106,32 @@ pub fn init() {
     }
 }
 
-/// Per-hart setup: threshold 0 and supervisor external interrupts enabled.
+/// Per-hart setup: threshold 0, re-enable registered sources for this hart
+/// and enable supervisor external interrupts.
+///
+/// OpenSBI's warm init clears the S-mode PLIC enables when it starts a hart,
+/// so every hart must call this after `sbi::hart_start` has released it and
+/// after the boot hart has enabled the initial sources.
 pub fn init_local() {
+    let hart = this_cpu().id as usize;
     {
         let _guard = PLIC_LOCK.lock();
-        write(context_threshold(this_cpu().id as usize), 0);
+        write(context_threshold(hart), 0);
+        let context = 2 * hart + 1;
+        for source in 1..MAX_IRQ {
+            if !DESCS[source].enabled.load(Ordering::Acquire) {
+                continue;
+            }
+            let offset = ENABLE + ENABLE_STRIDE * context + 4 * (source / 32);
+            let bit = 1u32 << (source % 32);
+            write(offset, read(offset) | bit);
+        }
     }
     // SEIE (bit 9) is the only interrupt source this module delivers.
     unsafe {
         core::arch::asm!("csrs sie, {}", in(reg) 1usize << 9, options(nomem, nostack));
     }
+    LOCAL_READY.fetch_or(1u32 << hart, Ordering::Release);
 }
 
 /// Set priority 1 and enable `source` on every hart's S-mode context.
@@ -202,36 +216,28 @@ pub fn dispatch() {
 
 // ---- self-tests ---------------------------------------------------------
 
-static TEST_HITS: AtomicU32 = AtomicU32::new(0);
-static TEST_BH: AtomicU32 = AtomicU32::new(0);
-static TEST_PHASE: AtomicU8 = AtomicU8::new(0);
-
-static UART_BH: crate::exec::AsyncTask<64> = crate::exec::AsyncTask::new();
-
-fn uart_top_half(_source: usize) {
-    // Disarm THRE first; reading IIR would only clear it until the next THR
-    // write, and QEMU re-raises while IER.THRI is still set.
-    unsafe {
-        let uart = UART0 as *mut u8;
-        uart.add(UART_IER).write_volatile(0);
-        let _ = uart.add(UART_IIR).read_volatile();
-    }
-    let phase = TEST_PHASE.load(Ordering::Acquire);
-    TEST_HITS.fetch_add(1, Ordering::Release);
-    if phase == 1 {
-        UART_BH.wake();
-    }
-}
-
-async fn uart_bottom_half() {
-    TEST_BH.fetch_add(1, Ordering::Release);
-    loop {
-        crate::exec::wait_for_wake().await;
-        TEST_BH.fetch_add(1, Ordering::Release);
-    }
-}
-
 fn dummy_handler(_source: usize) {}
+
+fn wait_local_ready() -> bool {
+    let want = (1u32 << crate::cpu::MAX_CPUS) - 1;
+    let mut waited = 0u64;
+    while LOCAL_READY.load(Ordering::Acquire) != want && waited < 300 {
+        crate::timer::sleep_ms(10);
+        waited += 10;
+    }
+    LOCAL_READY.load(Ordering::Acquire) == want
+}
+
+fn source_enabled_on_all_harts(source: usize) -> bool {
+    let bit = 1u32 << (source % 32);
+    for hart in 0..crate::cpu::MAX_CPUS {
+        let offset = ENABLE + ENABLE_STRIDE * (2 * hart + 1) + 4 * (source / 32);
+        if read(offset) & bit == 0 {
+            return false;
+        }
+    }
+    true
+}
 
 fn plic_registers_test() -> bool {
     const FREE_SOURCE: usize = 40;
@@ -249,61 +255,18 @@ fn plic_registers_test() -> bool {
     ok &= unregister(FREE_SOURCE).is_ok();
     ok &= desc(FREE_SOURCE).map(|d| d.hits()).unwrap_or(1) == 0;
 
-    // With every real source disabled, a claim on this hart must find
-    // nothing pending.
-    ok &= claim(0) == 0;
-
+    // Every hart must have re-armed its S-mode context after OpenSBI's warm
+    // init, and the console's source must be enabled on all of them.
+    let ready = wait_local_ready();
+    let uart_enabled = source_enabled_on_all_harts(crate::console::UART0_SOURCE);
     crate::println!(
-        "[irq] PLIC priority/enable/claim: {}",
-        if ok { "ok" } else { "FAILED" }
+        "[irq] per-hart re-arm: ready={ready} uart0={uart_enabled}: {}",
+        if ready && uart_enabled { "ok" } else { "FAILED" }
     );
-    ok
-}
+    ok &= ready && uart_enabled;
 
-/// Exercise the full path: UART0 THRE -> PLIC -> trap cause 9 -> top half ->
-/// async bottom half in the MED band.
-fn uart_irq_test() -> bool {
-    TEST_HITS.store(0, Ordering::Release);
-    TEST_BH.store(0, Ordering::Release);
-    TEST_PHASE.store(1, Ordering::Release);
-
-    // Spawn before enabling the interrupt; the executor latches a wake that
-    // arrives before the bottom half's first poll.
-    if UART_BH
-        .spawn(uart_bottom_half(), crate::sched::PRIO_MED)
-        .is_err()
-    {
-        TEST_PHASE.store(0, Ordering::Release);
-        return false;
-    }
-    if register(10, uart_top_half).is_err() {
-        TEST_PHASE.store(0, Ordering::Release);
-        return false;
-    }
-    enable(10);
-
-    // IER.THRI: QEMU asserts while the transmit holding register is empty.
-    unsafe { (UART0 as *mut u8).add(UART_IER).write_volatile(0x02) };
-
-    let mut waited = 0u64;
-    while (TEST_HITS.load(Ordering::Acquire) == 0 || TEST_BH.load(Ordering::Acquire) < 2)
-        && waited < 300
-    {
-        crate::timer::sleep_ms(10);
-        waited += 10;
-    }
-
-    // Always disarm before printing, even on timeout.
-    unsafe { (UART0 as *mut u8).add(UART_IER).write_volatile(0) };
-    disable(10);
-    let _ = unregister(10);
-    TEST_PHASE.store(0, Ordering::Release);
-
-    let hits = TEST_HITS.load(Ordering::Acquire);
-    let bh = TEST_BH.load(Ordering::Acquire);
-    let ok = hits >= 1 && bh >= 2;
     crate::println!(
-        "[irq] UART0 source 10: hits={hits} bottom_half={bh} waited={waited}ms: {}",
+        "[irq] PLIC priority/enable: {}",
         if ok { "ok" } else { "FAILED" }
     );
     ok
@@ -311,6 +274,6 @@ fn uart_irq_test() -> bool {
 
 pub fn tests() -> bool {
     let mut ok = plic_registers_test();
-    ok &= uart_irq_test();
+    ok &= crate::console::irq_test();
     ok
 }

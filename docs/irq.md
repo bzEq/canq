@@ -1,10 +1,12 @@
 # Interrupts and async bottom halves (0.18.0)
 
-This layer turns a device interrupt into a short top half plus a prioritized
-bottom-half future.  It is intentionally smaller than the Solaris or Linux
-interrupt subsystems: there is no blockable interrupt thread, no per-priority
-interrupt pool, and no SPL.  The top half runs in the external-interrupt trap
-with interrupts disabled; it acknowledges the device and wakes a future.
+This layer turns a device interrupt into a short top half plus a bottom half.
+A bottom half is normally a prioritized async future; latency-critical input
+can use a dedicated kernel thread instead.  It is intentionally smaller than
+the Solaris or Linux interrupt subsystems: there is no blockable interrupt
+thread, no per-priority interrupt pool, and no SPL.  The top half runs in the
+external-interrupt trap with interrupts disabled; it acknowledges the device
+and wakes its bottom half.
 
 ## PLIC
 
@@ -13,7 +15,11 @@ maps the 6 MiB register window during `paging::init()` and uses the S-mode
 context of each hart (`2 * hart + 1`).
 
 - `irq::init()` sets every context threshold to 0.
-- `irq::init_local()` runs on each hart and enables `sie.SEIE`.
+- `irq::init_local()` sets the local threshold, re-enables every enabled
+  source for this hart's context and enables `sie.SEIE`.  OpenSBI's warm init
+  clears the S-mode PLIC enables and sets the threshold to 7 while starting
+  a hart, so each hart calls this after it is released; the boot hart calls
+  it again after the HSM starts.
 - `irq::register(source, handler)` installs one top half per source.
 - `irq::enable(source)` sets priority 1 and the enable bit on every hart's
   S-mode context.
@@ -21,7 +27,7 @@ context of each hart (`2 * hart + 1`).
   A source without a handler is disabled instead of completed repeatedly.
 
 Cause 9 in `trap_handler()` is the supervisor external interrupt and calls
-`irq::dispatch()`.
+`irq::dispatch()`.  Source 10 is owned by the UART console.
 
 Known source numbers on QEMU `virt` are virtio-mmio 1..8, UART0 10 and the
 goldfish RTC 11.
@@ -54,31 +60,59 @@ bottom half.
 latch the device event (for example in a ring buffer), because wakes are
 coalesced.  `yield_now()` moves the future to the back of its band.
 
+The UART console deliberately does not use a future: its top half posts a
+semaphore for a dedicated kernel thread, so input takes no executor hop.
+
+## UART console RX
+
+`console::init_rx_irq()` registers source 10 and enables `IER.RX`.  The UART
+top half only drains the 16550 FIFO into a 256-byte software ring and posts
+the console semaphore; it does not echo or send signals.  A dedicated
+`console-rx` kernel thread at `PRIO_HIGH` applies termios, handles
+Ctrl-C/Ctrl-Z/SIGQUIT, and queues ordinary bytes for `read_line()`.  It drains
+at most 64 bytes per wake and posts its own semaphore again when the ring
+still has data.
+
+Signal characters are processed in the console thread, where
+`current_task()` is the thread, not the console reader.  `console.rs`
+therefore signals the terminal's foreground group, falling back to the
+process group of the most recent `read_line()` caller; it never signals the
+thread.  The timer no longer polls UART input.  Console output remains polled
+on `LSR.THRE`, and blocked readers still yield until a complete line is
+available.
+
 ## Test path
 
 The boot self-test exercises the real QEMU path:
 
-1. spawn a UART0 bottom half in the medium band;
-2. register the top half for PLIC source 10 and enable the source;
-3. arm `IER.THRI`; the 16550 asserts an interrupt;
-4. trap cause 9 claims source 10, the top half disarms the UART and calls
-   `AsyncTask::wake`;
-5. the medium-band executor runs the bottom half.
+1. the console registers source 10 during boot and enables `IER.RX`;
+2. the test switches the 16550 to loopback (`MCR.LOOP`) and writes `A` to
+   the transmit holding register;
+3. the looped byte raises PLIC source 10; trap cause 9 drains it into the
+   software ring and wakes the `console-rx` kernel thread;
+4. the HIGH-priority thread applies termios and queues `A`;
+5. the test pops it from the input queue.
 
-The test also reads back PLIC priority/enable state and checks that a claim
-with no pending source returns zero.  The normal console remains polled; this
-test does not change the UART driver model.
+The test also reads back PLIC priority/enable state and waits for every hart's
+`irq::init_local()` to re-enable source 10, which catches an OpenSBI warm-init
+regression.  The interactive `init-smoke` path sends real bytes over QEMU
+stdio and Ctrl-C to a foreground `sleep`, checking that the shell recovers.
+Ctrl-Z, `bg` and `fg` were also exercised against the same path in an
+interactive shell session.
 
 ## Limits
 
 - Executors and their futures are pinned to hart 0.  A wake from another
   hart sends an SBI IPI to hart 0; the woken future runs when its band
-  outranks the running task or at the next schedule point.
+  outranks the running task or at the next schedule point.  The console-rx
+  thread is pinned to hart 0 too.
 - One handler per source: no shared interrupt lines and no per-registration
   argument (the handler receives only the source number).
 - No MSI-X, no interrupt affinity control and no threaded/blockable top
   halves.
-- The PLIC has no software-pending register; tests use a real UART interrupt.
+- The PLIC has no software-pending register; tests use the UART loopback.
+- UART console TX is polled and `read_line()` yields until a line is ready;
+  there is no console wait queue yet.
 
 ## Future work: per-hart executors
 
@@ -97,7 +131,9 @@ per priority band on every hart:
 - Single-queue devices are pinned to the hart that consumes their events;
   multi-queue devices can get one bottom half per queue and hart.
 - The UART self-test should move to hart 1 and assert that both the top half
-  and the bottom half ran there.
+  and the console thread ran there; source 10 should be enabled only on that
+  hart once per-source affinity exists.  The console thread follows the same
+  placement rule as an executor.
 
 This does not require scheduler load balancing: each executor remains a
 pinned kernel thread, and a future never migrates after spawn.

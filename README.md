@@ -87,9 +87,11 @@ fbdev/evdev stack, XKB, fonts, pseudo-terminals and a visible xterm/xeyes
 smoke test.  The v0.16.0 release adds a session D-Bus, GLib, GTK3 and a
 visible GTK window smoke test.  The v0.17.0 release adds glycin image/icon
 loading and a session-managed XFCE 4.20 desktop.  The v0.18.0 release adds a
-PLIC top-half path and priority-band async bottom halves.
+PLIC top-half path, priority-band async bottom halves and an interrupt-driven
+UART console RX.
 Four harts run on QEMU `virt`, with a PLIC for external device interrupts,
-a still-polled 16550 UART, and timer + SBI IPI wakeups.
+a 16550 UART with interrupt-driven RX and polled TX, and timer + SBI IPI
+wakeups.
 
 ## Quick start
 
@@ -629,20 +631,23 @@ blocked in futex and checks that the address space is reaped.
   S-mode context per hart) and keeps a static `IrqDesc` per source with one
   top-half handler, an enable flag and a hit counter.
 - Cause 9 claims one source, runs its handler and completes it.  An
-  unhandled source is disabled rather than completed forever.  The boot
-  self-test reads back PLIC priority/enable state, checks an idle claim, and
-  exercises a real UART0 THRE interrupt through cause 9.
+  unhandled source is disabled rather than completed forever.
 - `src/exec.rs` provides three executor tasks pinned to hart 0
   (`PRIO_HIGH`/`PRIO_MED`/`PRIO_LOW`).  Static `AsyncTask<N>` nodes hold
   inline futures, so interrupt top halves can wake bottom halves without
   allocating.  Wakes that arrive before the first poll or during a poll are
   latched.  `wait_for_wake()` parks a future and `yield_now()` yields FIFO
   within a band.
-- Top halves stay short: acknowledge the device, latch state and wake a
-  future.  `src/irq.rs`, `src/exec.rs` and `src/sem.rs` describe the intended
-  driver pattern; the UART console itself is still polled.  Executors are
-  pinned to hart 0, and there is no MSI-X or interrupt affinity control yet.
-  See [`docs/irq.md`](docs/irq.md).
+- UART0 RX is the first real user: the top half drains the 16550 FIFO into a
+  256-byte ring and posts a semaphore for a dedicated HIGH-priority
+  `console-rx` kernel thread.  Signal characters, echo and the input queue
+  are handled there, so Ctrl-C/Ctrl-Z work without a reader and the input
+  path takes no executor hop.  TX remains polled.
+- The boot self-test drives a byte through the real UART RX path with the
+  16550 loopback mode and checks that every hart re-armed its S-mode PLIC
+  enables after OpenSBI's warm start.  Executors are still pinned to hart 0,
+  and there is no MSI-X or interrupt affinity control yet.  See
+  [`docs/irq.md`](docs/irq.md).
 
 ## Intrusive timer heap
 
@@ -1076,7 +1081,7 @@ src/
   tty.rs          termios defaults and foreground process group
   signal.rs       signal state, delivery, signal frame and rt_sigreturn
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
-  console.rs      16550 UART, line discipline and input polling
+  console.rs      16550 UART RX interrupts, line discipline and polled TX
   main.rs         boot flow and self-tests
 user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
@@ -1196,7 +1201,8 @@ specs/
   lazy TLB is not.
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
-- Only a polled UART; next: PLIC external interrupts and block devices.
+- UART console RX is interrupt-driven but TX is still polled; virtio input
+  and virtio-blk still poll.  Next: wire those devices to PLIC sources.
 - Verification is bounded/evidence-based: Kani harnesses have explicit
   bounds, fork-copy equivalence and IPI fault injection run only when tests
   enable them, and the syscall fuzzer is fixed-seed rather than

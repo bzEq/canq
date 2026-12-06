@@ -151,8 +151,10 @@ ALL TESTS PASSED
 
 ## Kernel pieces
 
-- `src/console.rs`: UART receive polling, signal characters, the input queue,
-  canonical/raw line discipline and the terminal-query reply.
+- `src/console.rs`: UART RX top half and software ring, a HIGH-priority
+  `console-rx` kernel thread for termios and signal characters, the input
+  queue, canonical/raw line discipline, polled TX and the terminal-query
+  reply.
 - `src/tty.rs`: termios defaults and the foreground process group.
 - `src/signal.rs`: signal state, delivery, the custom signal frame and
   `rt_sigreturn`.
