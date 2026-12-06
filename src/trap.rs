@@ -182,19 +182,17 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                     this_cpu().need_resched.store(true, Ordering::Relaxed);
                 }
                 // Machine external interrupt (mcause 11) through the
-                // Hazard3 xh3irq array. The only source this kernel enables
-                // is SIO_IRQ_BELL (26): the inter-core doorbell used for IPIs.
-                // Claim it, then turn any pending bell into a reschedule
-                // request - the same effect the supervisor-software IPI has
-                // on QEMU.
+                // Hazard3 xh3irq array. The doorbell is handled inline; any
+                // other source goes through the IRQ registry, whose handler
+                // must clear the device.
                 11 => {
                     let src = crate::board::ipi_claim();
-                    assert!(
-                        src == crate::board::SIO_IRQ_BELL,
-                        "unexpected external IRQ source: {src}"
-                    );
-                    if crate::board::ipi_take() != 0 {
-                        this_cpu().need_resched.store(true, Ordering::Relaxed);
+                    if src == crate::board::SIO_IRQ_BELL {
+                        if crate::board::ipi_take() != 0 {
+                            this_cpu().need_resched.store(true, Ordering::Relaxed);
+                        }
+                    } else if !crate::irq::dispatch(src) {
+                        panic!("unhandled external IRQ source: {src}");
                     }
                 }
                 other => panic!("unexpected interrupt: cause={other:#x}"),

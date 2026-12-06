@@ -58,6 +58,13 @@ const UNLINKED: TimerSlot = TimerSlot {
     link: HeapLink::new(),
 };
 
+impl TimerSlot {
+    /// Caller argument passed to [`timer_start`]; available to callbacks.
+    pub fn arg(&self) -> usize {
+        self.arg
+    }
+}
+
 // SAFETY: slots live in a pinned static array and every access happens
 // under the timer lock (`HEAP`); the heap itself stores raw pointers
 // but never touches a slot outside that lock.

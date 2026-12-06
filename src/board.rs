@@ -269,6 +269,20 @@ pub fn ipi_init() {
     }
 }
 
+/// Enable an arbitrary Hazard3 external interrupt source on this core.
+///
+/// `source` is the xh3irq source number (0..512); the MEIEA array is
+/// windowed in groups of 16. The source's device handler still has to be
+/// registered with `crate::irq` and must clear the device condition.
+pub fn irq_enable(source: usize) {
+    let window = source / 16;
+    let bit = source % 16;
+    let operand: usize = window | ((1usize << bit) << 16);
+    unsafe {
+        asm!("csrs 0xbe0, {}", in(reg) operand, options(nomem, nostack));
+    }
+}
+
 /// Ring the doorbell of the core(s) named by `mask` (inter-processor
 /// interrupt).
 ///

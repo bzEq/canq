@@ -28,8 +28,10 @@ mod cpu;
 #[cfg(rp2350)]
 mod cyw43;
 mod demo;
+mod exec;
 mod frame_alloc;
 mod frames;
+mod irq;
 mod paging;
 mod paging_core;
 mod panic;
@@ -153,6 +155,7 @@ pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
         sched::create_idle(c);
     }
     spawn_tests();
+    exec::init();
     cyw43::spawn_led();
     trap::init_timer();
 
@@ -197,6 +200,7 @@ pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
     }
 
     spawn_tests();
+    exec::init();
 
     trap::init_timer();
 
@@ -390,13 +394,16 @@ extern "C" fn test_main(_arg: usize) {
     // ---- Demo application on top of the RTOS API ----
     let demo_ok = demo::run();
 
-    if value == EXPECTED && blocked > 0 && pi_ok && rtos_ok && demo_ok {
+    // ---- Priority async executor: IRQ bottom halves ----
+    let exec_ok = exec::tests();
+
+    if value == EXPECTED && blocked > 0 && pi_ok && rtos_ok && demo_ok && exec_ok {
         crate::println!("ALL TESTS PASSED");
         #[cfg(not(rp2350))]
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok}"
         );
         #[cfg(not(rp2350))]
         exit_qemu(1);
