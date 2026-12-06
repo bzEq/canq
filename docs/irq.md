@@ -79,3 +79,32 @@ test does not change the UART driver model.
 - No MSI-X, no interrupt affinity control and no threaded/blockable top
   halves.
 - The PLIC has no software-pending register; tests use a real UART interrupt.
+
+## Future work: per-hart executors
+
+The executor workers are already kernel threads (`mm == NULL`); they are
+pinned to hart 0 by `exec::init()`.  The planned next step runs one executor
+per priority band on every hart:
+
+- `EXECUTORS` becomes `[Executor; MAX_CPUS * 3]`; `init()` spawns
+  `exec-{high,med,low}-{cpu}` on each CPU.
+- `AsyncTask::spawn_on(cpu, future, prio)` binds a future to that CPU's
+  executor.  The existing `spawn()` keeps hart 0 as the default.
+- `irq::enable_on(source, cpu)` enables a PLIC source only in that hart's
+  S-mode context.  `enable()` remains "all harts".
+- An interrupt taken on hart N wakes the bottom half on hart N, so the
+  handoff needs no IPI and keeps the device state in that hart's cache.
+- Single-queue devices are pinned to the hart that consumes their events;
+  multi-queue devices can get one bottom half per queue and hart.
+- The UART self-test should move to hart 1 and assert that both the top half
+  and the bottom half ran there.
+
+This does not require scheduler load balancing: each executor remains a
+pinned kernel thread, and a future never migrates after spawn.
+
+A migratable executor pool is deferred.  It would require changing
+`Task::cpu` into an affinity mask, adding cross-CPU runqueue migration and a
+wake-CPU selection policy.  That is the right shape for a
+throughput-oriented background workqueue, not for IRQ bottom halves: the
+interrupt is already on a hart, and moving its bottom half adds an IPI and
+cold-cache latency.
