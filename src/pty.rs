@@ -69,6 +69,7 @@ struct Pty {
     to_slave: Ring,
     to_master: Ring,
     termios: Termios,
+    packet: bool,
     rows: u16,
     cols: u16,
     xpix: u16,
@@ -83,6 +84,7 @@ const EMPTY_PTY: Pty = Pty {
     to_slave: EMPTY_RING,
     to_master: EMPTY_RING,
     termios: tty::DEFAULT,
+    packet: false,
     rows: 24,
     cols: 80,
     xpix: 0,
@@ -175,7 +177,17 @@ pub fn exists(index: usize) -> bool {
 
 pub fn read_master(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
     with(index, |pty| {
+        if dst.is_empty() {
+            return Ok(0);
+        }
         if pty.to_master.ready() {
+            if pty.packet {
+                // TIOCPKT mode prefixes every read with a status byte; VTE
+                // uses this for flow-control notifications.  We only emit
+                // TIOCPKT_DATA (0) because the line discipline is minimal.
+                dst[0] = 0;
+                return Ok(1 + pty.to_master.read(&mut dst[1..]));
+            }
             return Ok(pty.to_master.read(dst));
         }
         if pty.slave_refs == 0 {
@@ -278,6 +290,16 @@ pub fn poll_slave(index: usize, events: u16) -> u16 {
 pub fn termios(index: usize) -> Termios {
     let table = PTYS.lock();
     table.get(index).map_or(tty::DEFAULT, |pty| pty.termios)
+}
+
+pub fn set_packet(index: usize, packet: bool) -> Result<(), isize> {
+    let mut table = PTYS.lock();
+    let pty = table.get_mut(index).ok_or(ENOENT)?;
+    if !pty.used {
+        return Err(ENOENT);
+    }
+    pty.packet = packet;
+    Ok(())
 }
 
 pub fn set_termios(index: usize, term: Termios) {

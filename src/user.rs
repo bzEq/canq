@@ -2773,6 +2773,27 @@ fn read_msghdr(ptr: usize) -> Result<[u8; 56], isize> {
     Ok(raw)
 }
 
+/// Sum the lengths of a user iovec without touching the buffers.
+///
+/// Receive paths use this so they can cap a single read at the kernel's
+/// staging buffer; a stream socket may legally return fewer bytes than the
+/// vector could hold, and the caller will issue another receive.
+fn iov_total(iov_ptr: usize, iov_len: usize) -> Result<usize, isize> {
+    if iov_len > 8 || (iov_ptr == 0 && iov_len != 0) {
+        return Err(EINVAL);
+    }
+    let mut total = 0usize;
+    let mut i = 0;
+    while i < iov_len {
+        let mut raw = [0u8; 16];
+        copy_from_user(iov_ptr + i * 16, &mut raw)?;
+        let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
+        total = total.checked_add(len).ok_or(EINVAL)?;
+        i += 1;
+    }
+    Ok(total)
+}
+
 fn gather_iov(iov_ptr: usize, iov_len: usize, dst: &mut [u8]) -> Result<usize, isize> {
     if iov_len > 8 || (iov_ptr == 0 && iov_len != 0) {
         return Err(EINVAL);
@@ -2908,10 +2929,11 @@ fn sys_recvmsg(fd: usize, msg_ptr: usize, _flags: usize) -> isize {
     let control = u64::from_ne_bytes(hdr[32..40].try_into().unwrap()) as usize;
     let control_len = u64::from_ne_bytes(hdr[40..48].try_into().unwrap()) as usize;
     let mut data = [0u8; MAX_USER_READ];
-    let capacity = match gather_iov(iov, iov_len, &mut data) {
+    let total = match iov_total(iov, iov_len) {
         Ok(n) => n,
         Err(error) => return error,
     };
+    let capacity = core::cmp::min(total, data.len());
     let mut tokens = [0usize; 4];
     loop {
         match crate::unix_socket::recv(index, &mut data[..capacity], &mut tokens) {
@@ -3510,7 +3532,7 @@ fn input_ioctl(index: usize, request: usize, arg: usize) -> isize {
     }
 }
 
-fn pty_ioctl(index: usize, request: usize, arg: usize) -> isize {
+fn pty_ioctl(index: usize, master: bool, request: usize, arg: usize) -> isize {
     const TCGETS: usize = 0x5401;
     const TCSETS: usize = 0x5402;
     const TCSETSW: usize = 0x5403;
@@ -3524,6 +3546,7 @@ fn pty_ioctl(index: usize, request: usize, arg: usize) -> isize {
     const TIOCNOTTY: usize = 0x5422;
     const TIOCGPTN: usize = 0x8004_5430;
     const TIOCSPTLCK: usize = 0x4004_5431;
+    const TIOCPKT: usize = 0x5420;
 
     match request {
         TCGETS => {
@@ -3617,6 +3640,19 @@ fn pty_ioctl(index: usize, request: usize, arg: usize) -> isize {
             }
             0
         }
+        TIOCPKT if master => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            let mut raw = [0u8; 4];
+            if let Err(error) = copy_from_user(arg, &mut raw) {
+                return error;
+            }
+            match crate::pty::set_packet(index, u32::from_ne_bytes(raw) != 0) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
         TIOCSPTLCK | TIOCNOTTY | TCFLSH => 0,
         _ => ENOTTY,
     }
@@ -3658,9 +3694,8 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
     if let Some(device) = unsafe { (*as_).dev_fd(fd) } {
         return match device {
             crate::devfs::Dev::Fb => fb_ioctl(request, arg),
-            crate::devfs::Dev::PtyMaster(index) | crate::devfs::Dev::PtySlave(index) => {
-                pty_ioctl(index, request, arg)
-            }
+            crate::devfs::Dev::PtyMaster(index) => pty_ioctl(index, true, request, arg),
+            crate::devfs::Dev::PtySlave(index) => pty_ioctl(index, false, request, arg),
             crate::devfs::Dev::Input(index) => input_ioctl(index, request, arg),
             _ => ENOTTY,
         };

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Start Xorg, D-Bus, the panel, xfwm4, xfdesktop and an xterm for the
+# Start Xorg, D-Bus, the panel, xfwm4, xfdesktop and xfce4-terminal for the
 # interactive smoke test.  The session-manager path is covered separately by
 # scripts/xfce-rcS.sh.
 echo "xfce-smoke: start"
@@ -48,9 +48,11 @@ echo "xfce-smoke: xviewable:"
 /bin/xviewable
 /usr/bin/xfdesktop > /tmp/desktop.out 2>&1 &
 echo "xfce-smoke: desktop-pid=$!"
-sleep 5
+# xfdesktop loads its settings and icons through D-Bus; give it time to
+# paint the root window before the terminal adds load to the session.
+sleep 20
 echo "xfce-smoke: terminal-launch"
-/usr/bin/xterm -geometry 80x24+80+80 -title CanqTerminal > /tmp/terminal.out 2>&1 &
+/usr/bin/xfce4-terminal --disable-server --title=CanqTerminal --geometry=80x24+80+80 > /tmp/terminal.out 2>&1 &
 echo "xfce-smoke: terminal-pid=$!"
 i=0
 while [ $i -lt 60 ]; do
@@ -81,6 +83,8 @@ echo "xfce-smoke: xviewable-after:"
 /bin/xviewable
 echo "xfce-smoke: terminal-output:"
 cat /tmp/terminal.out
+echo "xfce-smoke: desktop-output:"
+cat /tmp/desktop.out
 echo "xfce-smoke: session-output:"
 cat /tmp/xfce-session.out 2>/dev/null
 echo "xfce-smoke: ready"

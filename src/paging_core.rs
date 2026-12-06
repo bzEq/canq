@@ -86,6 +86,11 @@ impl PteFlags {
         Self(PTE_V | PTE_R | PTE_U | PTE_A | PTE_D)
     }
 
+    /// Writable and executable user mapping for an anonymous JIT region.
+    pub const fn user_rwx() -> Self {
+        Self(PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D)
+    }
+
     /// Reserve a user range without installing a leaf PTE.
     pub const fn user_none() -> Self {
         Self(PTE_U | PTE_SW_NONE)
@@ -144,13 +149,37 @@ impl PageTable {
         pa: usize,
         flags: PteFlags,
     ) -> Result<(), PagingError> {
+        self.map_inner(mem, va, pa, flags, false)
+    }
+
+    /// Map one page for an anonymous JIT region.  SLJIT and similar
+    /// compilers ask mmap for one writable and executable address; file
+    /// mappings and mprotect still enforce W^X.
+    pub fn map_jit<M: PageTableMemory>(
+        &self,
+        mem: &mut M,
+        va: usize,
+        pa: usize,
+        flags: PteFlags,
+    ) -> Result<(), PagingError> {
+        self.map_inner(mem, va, pa, flags, true)
+    }
+
+    fn map_inner<M: PageTableMemory>(
+        &self,
+        mem: &mut M,
+        va: usize,
+        pa: usize,
+        flags: PteFlags,
+        allow_wx: bool,
+    ) -> Result<(), PagingError> {
         if !is_canonical(va) || va % PAGE_SIZE != 0 {
             return Err(PagingError::InvalidAddress);
         }
         if pa >= PHYS_MAX || pa % PAGE_SIZE != 0 {
             return Err(PagingError::InvalidAddress);
         }
-        if !valid_flags(flags) {
+        if !valid_flags(flags, allow_wx) {
             return Err(PagingError::InvalidFlags);
         }
 
@@ -193,7 +222,9 @@ impl PageTable {
         if !pte_is_leaf(src_pte) {
             return Err(PagingError::NotMapped);
         }
-        self.map(mem, va, new_pa, pte_flags(src_pte))
+        // Preserve JIT mappings with W+X; ordinary PTEs have already
+        // passed the W^X check in map/protect.
+        self.map_inner(mem, va, new_pa, pte_flags(src_pte), true)
     }
 
     /// Remove a leaf mapping, returning the old PTE.
@@ -220,7 +251,7 @@ impl PageTable {
         if !is_canonical(va) || va % PAGE_SIZE != 0 {
             return Err(PagingError::InvalidAddress);
         }
-        if !valid_flags(flags) {
+        if !valid_flags(flags, false) {
             return Err(PagingError::InvalidFlags);
         }
         let (table, idx, pte) = self.walk_leaf(mem, va)?;
@@ -301,7 +332,7 @@ pub fn pte_is_leaf(pte: u64) -> bool {
     (pte & PTE_V != 0) && (pte & (PTE_R | PTE_W | PTE_X) != 0)
 }
 
-fn valid_flags(flags: PteFlags) -> bool {
+fn valid_flags(flags: PteFlags, allow_wx: bool) -> bool {
     let f = flags.0;
     if f & !(PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_G | PTE_A | PTE_D) != 0 {
         return false;
@@ -313,8 +344,8 @@ fn valid_flags(flags: PteFlags) -> bool {
     if f & PTE_W != 0 && f & PTE_R == 0 {
         return false;
     }
-    // W^X.
-    if f & PTE_W != 0 && f & PTE_X != 0 {
+    // W^X, except for anonymous JIT mappings.
+    if !allow_wx && f & PTE_W != 0 && f & PTE_X != 0 {
         return false;
     }
     true

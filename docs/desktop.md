@@ -59,11 +59,11 @@ verifies that `.ICEauthority` contains a cookie, and screenshots the painted
 desktop.  A full run takes about five minutes under emulation.
 
 `make xfce-interactive` covers the input path separately: it starts the
-panel, xfwm4 and xfdesktop directly, opens an xterm titled `CanqTerminal`,
-focuses it with `_NET_ACTIVE_WINDOW`, and uses QMP `sendkey` to type
-`mkdir /tmp/xfcekey` into the shell.  The test checks that the terminal
-window is mapped and reparented (decorated), that it holds the input focus,
-and that the command actually reached the shell.  It takes about four
+panel, xfwm4 and xfdesktop directly, opens an xfce4-terminal window titled
+`CanqTerminal`, focuses it with `_NET_ACTIVE_WINDOW`, and uses QMP `sendkey`
+to type `mkdir /tmp/xfcekey` into the shell.  The test checks that the
+terminal window is mapped and reparented (decorated), that it holds the input
+focus, and that the command actually reached the shell.  It takes about four
 minutes and avoids the variable `xfce4-session` startup time.
 
 Kernel limits and interfaces added for the desktop:
@@ -96,9 +96,7 @@ also replaces the xfwm4 button XPMs with 1x1 placeholders, because glycin
 starts a separate loader process for every image.
 
 Known limitations: there is no system D-Bus, so upower, polkit and ConsoleKit
-proxies are unavailable.  The interactive test uses xterm; `xfce4-terminal`
-starts but VTE's PCRE2 JIT reports "no more memory" under emulation and the
-VTE window does not map.  Mouse clicks and Thunar window interaction are
+proxies are unavailable.  Mouse clicks and Thunar window interaction are
 still untested.  A late `xfwm4` restart can fail with `EAGAIN` when
 `xfce4-session` forks from a multithreaded process; the initial session is
 unaffected.  libwnck's embedded
@@ -174,6 +172,14 @@ Kernel support added for this milestone:
   `POLLOUT` bits.
 - `readv`/`writev`, `prlimit64(RLIMIT_NOFILE)`, `TIOCGPTN`/`TIOCSPTLCK`,
   `pselect6`, and a minimal pseudo-terminal pair let xterm and its shell run.
+  `TIOCPKT` packet mode prefixes master reads with a status byte, which VTE
+  requires before it opens a terminal.
+- `recvmsg` caps a single receive at the 16 KiB staging buffer and returns a
+  short count for larger iovecs; returning `EMSGSIZE` made Xorg close large
+  clients, including xfce4-terminal while it set its window icon.
+- Anonymous `mmap` may be writable and executable at once for JIT backends;
+  PCRE2's SLJIT needs a single RWX address.  File mappings and `mprotect`
+  keep the W^X rule.
 - The per-process VMA table is 256 entries; `read`/`readv` use a 16 KiB
   buffer and return partial reads for devices, pipes and sockets.
 - The legacy virtio input queue now republishes `avail.idx` after re-arming
@@ -264,9 +270,9 @@ destruction deliberately do not return them to the frame allocator.
 | 0.16.0 | D-Bus, GLib, GTK3, fontconfig, a GTK demo | `make gtk-smoke` passes |
 | 0.17.0 | XFCE session, xfwm4, panel, xfdesktop, xfconf, Thunar | `make xfce-smoke` passes with a session-managed desktop |
 
-After 0.17 the next desktop milestone is broader interaction: xterm
-keyboard input is covered, so the remaining work is Thunar and
-xfce4-terminal windows, pointer clicks, a system bus and the services that
+After 0.17 the next desktop milestone is broader interaction: xterm and
+xfce4-terminal keyboard input are covered, so the remaining work is Thunar
+window interaction, pointer clicks, a system bus and the services that
 expect it, and lower glycin loader startup cost.  The final desktop still
 uses software rendering only (no DRM/KMS, GPU acceleration or compositor).
 PI condvar requeue and edge-triggered epoll remain future work.

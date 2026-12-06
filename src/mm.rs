@@ -314,6 +314,19 @@ fn prot_flags(prot: usize) -> Result<PteFlags, MmapError> {
     }
 }
 
+/// Anonymous mappings may request one writable and executable address.  JIT
+/// compilers such as PCRE2's SLJIT receive a single pointer from mmap and
+/// write code through it; file mappings and mprotect keep the W^X rule.
+fn prot_flags_jit(prot: usize) -> Result<PteFlags, MmapError> {
+    if prot & !0x7 != 0 {
+        return Err(MmapError::Invalid);
+    }
+    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+        return Ok(PteFlags::user_rwx());
+    }
+    prot_flags(prot)
+}
+
 /// ASID 0 is reserved for the shared kernel address space.  Freed ASIDs are
 /// reusable because every hart flushes a non-zero ASID when it switches away
 /// from that address space, and `destroy` asserts that no hart has it active.
@@ -2220,7 +2233,7 @@ impl AddressSpace {
             "mmap requires IRQs enabled for rollback"
         );
         let _range = self.mmap_lock.lock();
-        let flags = prot_flags(prot)?;
+        let flags = prot_flags_jit(prot)?;
         if len == 0 || len > MAX_MMAP_PAGES * PAGE_SIZE {
             return Err(MmapError::Invalid);
         }
@@ -2270,7 +2283,12 @@ impl AddressSpace {
             unsafe {
                 core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
             }
-            if pt.map(&mut mem, va, pa, flags).is_err() {
+            let mapped_page = if flags.writable() && flags.executable() {
+                pt.map_jit(&mut mem, va, pa, flags)
+            } else {
+                pt.map(&mut mem, va, pa, flags)
+            };
+            if mapped_page.is_err() {
                 let _ = frames::free_frame(frame);
                 error = Some(MmapError::NoSpace);
                 break;

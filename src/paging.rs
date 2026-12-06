@@ -599,8 +599,29 @@ pub fn self_test() {
         Err(PagingError::InvalidFlags)
     );
 
+    // Anonymous JIT clients such as SLJIT need one writable and executable
+    // address; map_jit permits that without relaxing map() or mprotect().
+    pt.map_jit(
+        &mut mem,
+        va + PAGE_SIZE,
+        frame.address(),
+        PteFlags::user_rwx(),
+    )
+    .expect("paging self-test: map jit");
+    flush_tlb();
+    let (got, flags) = pt
+        .translate(&mem, va + PAGE_SIZE)
+        .expect("paging self-test: jit mapping missing");
+    assert_eq!(got, frame.address());
+    assert!(flags.user() && flags.writable() && flags.executable());
+    let old = pt
+        .unmap(&mut mem, va + PAGE_SIZE)
+        .expect("paging self-test: unmap jit");
+    assert_eq!(pte_pa(old), frame.address());
+    flush_tlb();
+
     frames::free_frame(frame).expect("paging self-test: free scratch frame");
     assert!(is_canonical(va));
 
-    crate::println!("[paging] self-test ok: Sv39 enabled, W^X + map/unmap verified");
+    crate::println!("[paging] self-test ok: Sv39 enabled, W^X + JIT mapping verified");
 }

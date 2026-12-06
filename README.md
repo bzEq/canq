@@ -103,7 +103,7 @@ python3 scripts/display-smoke.py       # headless screenshot + key test
 make xorg-smoke                        # Xorg + xterm + xeyes (external initramfs)
 make gtk-smoke                         # Xorg + D-Bus + GTK3 window/icons (external initramfs)
 make xfce-smoke                        # Xorg + D-Bus + XFCE desktop (external initramfs)
-make xfce-interactive                  # XFCE panel/WM + xterm + QMP keyboard input
+make xfce-interactive                  # XFCE panel/WM + xfce4-terminal + QMP keys
 make loom     # Loom permutations for refcount, shootdown, timer and turnstile
 CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh   # interactive BusyBox /bin/sh
 ```
@@ -359,7 +359,11 @@ GTK3 window path.
   are not used yet.
 - `satp` is set to Sv39/ASID 0 on the kernel root on every hart.  The boot
   self-test translates known text/data/device ranges, then maps, touches,
-  protects and unmaps a scratch page, and rejects a W|X mapping.
+  protects and unmaps a scratch page, and rejects a W|X kernel mapping.
+- Anonymous `mmap` accepts one read/write/execute mapping so JIT compilers
+  such as PCRE2's SLJIT can write and run generated code.  File-backed
+  mappings and `mprotect` still enforce W^X; `PageTable::map_jit` preserves
+  the RWX leaf across fork.
 - Runtime unmapping uses a batched, concurrent TLB shootdown: update the
   PTEs, `fence`, publish `{gen, start, pages, asid, target mask}` in one of
   eight slots under a per-slot seqlock, IPI every target hart, and wait for
@@ -1128,9 +1132,10 @@ specs/
   glycin loaders decode PNG and SVG icons through a private D-Bus handshake;
   `make gtk-smoke` loads a window icon and runs `gdk-pixbuf-pixdata` over both
   formats.  `make xfce-smoke` boots a session-managed XFCE 4.20 desktop with
-  a 31-pixel panel and xfdesktop; `make xfce-interactive` focuses an xterm
-  and types a command into it through QMP.  `/tmp` provides 16 MiB (64 x 256 KiB
-  slots), `/dev/shm` 8 MiB (32 x 256 KiB slots), `/run` 1 MiB, and
+  a 31-pixel panel and xfdesktop; `make xfce-interactive` focuses an
+  xfce4-terminal window and types a command into it through QMP.  `/tmp`
+  provides 16 MiB (64 x 256 KiB slots), `/dev/shm` 8 MiB (32 x 256 KiB
+  slots), `/run` 1 MiB, and
   `/persist` keeps the compatible 1 MiB on-disk layout.  Epoll is level-triggered only;
   `EPOLLET`/`EPOLLONESHOT`, PI-futex requeue
   (`FUTEX_WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`) and general pty line

@@ -402,10 +402,19 @@ fn normal() -> ! {
         exit(6);
     }
 
-    // mmap rejects W|X and zero length; munmap rejects addresses outside the
-    // mmap window.
-    if mmap(PAGE_SIZE, PROT_READ | PROT_WRITE | 4) >= 0 {
+    // Anonymous mappings may be W|X for a JIT; mprotect still rejects W|X.
+    // The zero-length and out-of-range checks remain below.
+    let jit = mmap(PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC);
+    if jit < 0 {
         exit(15);
+    }
+    let code = jit as *mut u32;
+    unsafe { code.write_volatile(0x0000_8067) }; // ret
+    unsafe { core::arch::asm!("fence.i") };
+    let jit_fn: extern "C" fn() = unsafe { core::mem::transmute(jit as usize) };
+    jit_fn();
+    if munmap(jit as usize, PAGE_SIZE) != 0 {
+        exit(20);
     }
     if mmap(0, PROT_READ) >= 0 {
         exit(16);
@@ -892,7 +901,7 @@ fn fuzz_test() -> ! {
             if mmap(0, PROT_READ) >= 0 {
                 exit(69);
             }
-            if mmap(PAGE_SIZE, PROT_READ | PROT_WRITE | 4) >= 0 {
+            if mmap(PAGE_SIZE, PROT_READ | PROT_WRITE | 8) >= 0 {
                 exit(70);
             }
             if munmap(0, PAGE_SIZE) >= 0 {
@@ -2509,6 +2518,68 @@ fn ipc_test() -> ! {
     let _ = close_fd(got_fd as isize);
     let _ = close_fd(sv[0] as isize);
     let _ = close_fd(sv[1] as isize);
+
+    // recvmsg with an iovec larger than the kernel staging buffer must
+    // return the queued bytes instead of failing with EMSGSIZE.
+    let mut sv = [0i32; 2];
+    if syscall4(199, AF_UNIX, SOCK_STREAM, 0, sv.as_mut_ptr() as usize) != 0 {
+        exit(324);
+    }
+    if write_fd(sv[0] as isize, b"large-iov") != 9 {
+        exit(325);
+    }
+    let mut big = [0u8; 20_000];
+    let mut big_iov = [0u8; 16];
+    big_iov[0..8].copy_from_slice(&(big.as_mut_ptr() as usize as u64).to_ne_bytes());
+    big_iov[8..16].copy_from_slice(&(big.len() as u64).to_ne_bytes());
+    let mut big_hdr = [0u8; 56];
+    big_hdr[16..24].copy_from_slice(&(big_iov.as_ptr() as usize as u64).to_ne_bytes());
+    big_hdr[24..32].copy_from_slice(&1u64.to_ne_bytes());
+    if syscall3(212, sv[1] as usize, big_hdr.as_ptr() as usize, 0) != 9 {
+        exit(326);
+    }
+    if &big[..9] != b"large-iov" {
+        exit(327);
+    }
+    let _ = close_fd(sv[0] as isize);
+    let _ = close_fd(sv[1] as isize);
+
+    // PTY packet mode: VTE enables TIOCPKT and expects a status byte in
+    // front of every master read.
+    let master = openat(b"/dev/ptmx\0", O_RDWR | 0x100);
+    if master < 3 {
+        exit(328);
+    }
+    let mut ptyno = u32::MAX;
+    if ioctl(master, 0x8004_5430, &mut ptyno as *mut u32 as usize) != 0 || ptyno >= 4 {
+        exit(329);
+    }
+    let unlock = 0u32;
+    if ioctl(master, 0x4004_5431, &unlock as *const u32 as usize) != 0 {
+        exit(330);
+    }
+    let mut name = [0u8; 16];
+    name[..9].copy_from_slice(b"/dev/pts/");
+    name[9] = b'0' + ptyno as u8;
+    name[10] = 0;
+    let slave = openat(&name[..11], O_RDWR | 0x100);
+    if slave < 3 {
+        exit(331);
+    }
+    let one = 1u32;
+    if ioctl(master, 0x5420, &one as *const u32 as usize) != 0 {
+        exit(332);
+    }
+    if write_fd(slave, b"pty") != 3 {
+        exit(333);
+    }
+    let mut packet = [0u8; 8];
+    let n = read_fd(master, &mut packet);
+    if n != 4 || packet[0] != 0 || &packet[1..4] != b"pty" {
+        exit(334);
+    }
+    let _ = close_fd(master);
+    let _ = close_fd(slave);
 
     // Priority-inheritance futex: low owns, high waits, medium spins.
     PI_WORD.store(0, Ordering::Release);
