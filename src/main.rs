@@ -160,6 +160,11 @@ static WS_GO: AtomicBool = AtomicBool::new(false);
 static WS_DONE: AtomicUsize = AtomicUsize::new(0);
 static WS_MASK: AtomicUsize = AtomicUsize::new(0);
 
+// Task struct reclamation test.
+const RECLAIM_BATCH: usize = 64;
+const RECLAIM_ROUNDS: usize = 4;
+static RECLAIM_DONE: AtomicUsize = AtomicUsize::new(0);
+
 // TLB shootdown test state.
 const SHOOT_VA: usize = 0x5000_0000;
 const SHOOT2_VA: [usize; MAX_CPUS] = [
@@ -458,6 +463,81 @@ extern "C" fn test_main(_arg: usize) {
         "[test] work stealing: cpus={ws_cpus:#x} steals={ws_steals} {}",
         if ws_ok { "ok" } else { "FAILED" }
     );
+
+    // ---- Task struct reclamation: repeated spawn/exit must reuse blocks ----
+    let task_size = core::mem::size_of::<sched::Task>();
+    let task_align = core::mem::align_of::<sched::Task>();
+
+    // Let tasks left over from the earlier tests finish reaping so the
+    // baseline is stable.  A system task that allocates a Task block in the
+    // middle of the measurement would make the chunk count noisy.
+    let mut last_freed = sched::task_reclaimed_count();
+    let mut stable = 0;
+    let mut spins = 0;
+    while stable < 1000 {
+        yield_now();
+        let now = sched::task_reclaimed_count();
+        if now == last_freed {
+            stable += 1;
+        } else {
+            last_freed = now;
+            stable = 0;
+        }
+        spins += 1;
+        assert!(spins < 1_000_000, "task reclamation drain stalled");
+    }
+
+    let reclaim_before = sched::task_reclaimed_count();
+    let task_in_use_before = crate::slab_kernel::in_use_for(task_size, task_align);
+    RECLAIM_DONE.store(0, Ordering::Relaxed);
+    let mut chunks_after_first = 0;
+    let mut chunks_last = 0;
+    let mut round = 0;
+    while round < RECLAIM_ROUNDS {
+        let mut n = 0;
+        while n < RECLAIM_BATCH {
+            spawn_on(0, "reclaim", reclaim_worker, 0, PRIO_MED);
+            n += 1;
+        }
+        let done_target = (round + 1) * RECLAIM_BATCH;
+        let freed_target = reclaim_before + done_target;
+        let mut spins = 0;
+        while RECLAIM_DONE.load(Ordering::Acquire) < done_target {
+            yield_now();
+            spins += 1;
+            assert!(spins < 1_000_000, "task reclamation stalled (done)");
+        }
+        while sched::task_reclaimed_count() < freed_target
+            || crate::slab_kernel::in_use_for(task_size, task_align) > task_in_use_before
+        {
+            yield_now();
+            spins += 1;
+            assert!(spins < 1_000_000, "task reclamation stalled (free)");
+        }
+        chunks_last = crate::slab_kernel::chunks_for(task_size, task_align);
+        if round == 0 {
+            chunks_after_first = chunks_last;
+        }
+        round += 1;
+    }
+    let task_in_use_after = crate::slab_kernel::in_use_for(task_size, task_align);
+    // `chunks` is the high-water mark for concurrent Task structs; it may
+    // grow once if the final batches overlap a leftover task, but live
+    // blocks must return to the baseline.  The free counter proves the
+    // structs were returned to the slab rather than leaked.
+    let reclaim_ok = task_in_use_after <= task_in_use_before
+        && sched::task_reclaimed_count() >= reclaim_before + RECLAIM_BATCH * RECLAIM_ROUNDS;
+    crate::println!(
+        "[test] task reclaim: freed={} in_use={}->{} chunks={}->{} done={} {}",
+        sched::task_reclaimed_count().saturating_sub(reclaim_before),
+        task_in_use_before,
+        task_in_use_after,
+        chunks_after_first,
+        chunks_last,
+        RECLAIM_DONE.load(Ordering::Acquire),
+        if reclaim_ok { "ok" } else { "FAILED" }
+    );
+
     crate::println!(
         "[test] frames: free={free_frames} allocated={allocated_frames} reserved={reserved_frames}"
     );
@@ -687,12 +767,21 @@ extern "C" fn test_main(_arg: usize) {
         crate::trace::dump();
     }
 
-    if value == EXPECTED && blocked > 0 && pi_ok && ceiling_ok && ws_ok && irq_ok && slab_ok && timer_ids_ok {
+    if value == EXPECTED
+        && blocked > 0
+        && pi_ok
+        && ceiling_ok
+        && ws_ok
+        && reclaim_ok
+        && irq_ok
+        && slab_ok
+        && timer_ids_ok
+    {
         crate::println!("ALL TESTS PASSED");
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} ceiling_ok={ceiling_ok} ws_ok={ws_ok} irq_ok={irq_ok} slab_ok={slab_ok} timer_ids_ok={timer_ids_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} ceiling_ok={ceiling_ok} ws_ok={ws_ok} reclaim_ok={reclaim_ok} irq_ok={irq_ok} slab_ok={slab_ok} timer_ids_ok={timer_ids_ok}"
         );
         exit_qemu(1);
     }
@@ -912,6 +1001,12 @@ extern "C" fn ws_worker(arg: usize) {
     }
     core::hint::black_box(x);
     WS_DONE.fetch_or(1usize << arg, Ordering::Release);
+    task_exit();
+}
+
+/// One short-lived kernel task for the Task reclamation test.
+extern "C" fn reclaim_worker(_arg: usize) {
+    RECLAIM_DONE.fetch_add(1, Ordering::Release);
     task_exit();
 }
 

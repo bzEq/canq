@@ -33,7 +33,10 @@ socket and event side.
   `FUTEX_TRYLOCK_PI` use the existing turnstile priority donation and
   handoff machinery.  PI state is keyed by `(mm, uaddr)` in a fixed table;
   `recompute_priority` includes PI waiters, and task exit transfers or marks
-  a PI futex `FUTEX_OWNER_DIED`.
+  a PI futex `FUTEX_OWNER_DIED`.  Each PI state holds a reference to its
+  owner Task and releases it on transfer, clear or state reuse, so an owner
+  can exit and its Task struct can be recycled without leaving a dangling
+  table entry.
 
 ## Tests
 

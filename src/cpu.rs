@@ -16,6 +16,8 @@ pub struct Cpu {
     pub need_resched: AtomicBool,
     pub ticks: AtomicU64,
     pub current: AtomicPtr<Task>,
+    /// Last task-free epoch observed at a scheduling point on this hart.
+    pub task_epoch: AtomicU64,
     pub idle: AtomicPtr<Task>,
     pub rq: IrqSpinLock<RunQueue>,
 }
@@ -31,6 +33,7 @@ impl Cpu {
             need_resched: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
             current: AtomicPtr::new(core::ptr::null_mut()),
+            task_epoch: AtomicU64::new(0),
             idle: AtomicPtr::new(core::ptr::null_mut()),
             rq: IrqSpinLock::new(RunQueue::new()),
         }

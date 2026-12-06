@@ -212,6 +212,22 @@ impl PiState {
             turnstile: Turnstile::new(),
         }
     }
+
+    /// Replace the owner and transfer the table's reference.  Called under
+    /// the PI table lock.
+    fn set_owner(&mut self, owner: *mut crate::sched::Task) {
+        let old = self.turnstile.owner_ptr();
+        if old == owner {
+            return;
+        }
+        if !owner.is_null() {
+            crate::sched::task_retain(owner);
+        }
+        self.turnstile.set_owner_ptr(owner);
+        if !old.is_null() {
+            crate::sched::task_release(old);
+        }
+    }
 }
 
 static PI: IrqSpinLock<[PiState; MAX_PI_STATES]> =
@@ -250,7 +266,7 @@ fn get_or_create(
 ) -> Result<usize, isize> {
     if let Some(index) = find_state(table, mm, addr) {
         table[index].owner_tid = owner_tid;
-        table[index].turnstile.set_owner_ptr(owner);
+        table[index].set_owner(owner);
         return Ok(index);
     }
     let mut index = 0;
@@ -271,6 +287,7 @@ fn get_or_create(
             return Err(ENOMEM);
         }
     }
+    table[index].set_owner(core::ptr::null_mut());
     table[index] = PiState {
         used: true,
         mm: mm as usize,
@@ -278,7 +295,7 @@ fn get_or_create(
         owner_tid,
         turnstile: Turnstile::new(),
     };
-    table[index].turnstile.set_owner_ptr(owner);
+    table[index].set_owner(owner);
     Ok(index)
 }
 
@@ -304,21 +321,31 @@ fn abort_wait(addr: usize, tid: u32) -> isize {
     }
     if let Some(index) = find_state(&table, mm, addr) {
         let owner = table[index].turnstile.owner_ptr();
+        let owner_pin = if owner.is_null() {
+            owner
+        } else {
+            crate::sched::task_retain(owner)
+        };
         let removed = table[index].turnstile.remove_waiter(task);
         if removed && table[index].turnstile.waiter_count() == 0 {
             drop(table);
             clear_waiters_bit(index);
-            if !owner.is_null() {
-                unsafe { crate::sched::recompute_priority(owner) };
+            if !owner_pin.is_null() {
+                unsafe { crate::sched::recompute_priority(owner_pin) };
+                crate::sched::task_release(owner_pin);
             }
             return EAGAIN;
         }
         if removed {
             drop(table);
-            if !owner.is_null() {
-                unsafe { crate::sched::recompute_priority(owner) };
+            if !owner_pin.is_null() {
+                unsafe { crate::sched::recompute_priority(owner_pin) };
+                crate::sched::task_release(owner_pin);
             }
             return EAGAIN;
+        }
+        if !owner_pin.is_null() {
+            crate::sched::task_release(owner_pin);
         }
     }
     EAGAIN
@@ -458,12 +485,20 @@ pub fn unlock_pi(addr: usize) -> isize {
         }
     };
     if table[index].turnstile.waiter_count() == 0 {
-        drop(table);
-        return match crate::user::user_cmpxchg_u32(addr, word, 0) {
-            Ok(old) if old == word => 0,
+        // No waiter to hand off.  Clear the cached owner together with the
+        // user word so the table does not keep a reference to a task that no
+        // longer owns the futex.
+        let result = match crate::user::user_cmpxchg_u32(addr, word, 0) {
+            Ok(old) if old == word => {
+                table[index].owner_tid = 0;
+                table[index].set_owner(core::ptr::null_mut());
+                0
+            }
             Ok(_) => EAGAIN,
             Err(error) => error,
         };
+        drop(table);
+        return result;
     }
     let Some(next) = table[index].turnstile.take_highest_waiter() else {
         return EAGAIN;
@@ -476,7 +511,8 @@ pub fn unlock_pi(addr: usize) -> isize {
         return EAGAIN;
     }
     table[index].owner_tid = next_tid;
-    table[index].turnstile.set_owner_ptr(next);
+    table[index].set_owner(next);
+    let next_pin = crate::sched::task_retain(next);
     if !remaining {
         // Keep the state addressable in case the next owner fast-unlocks.
         table[index].owner_tid = next_tid;
@@ -484,9 +520,10 @@ pub fn unlock_pi(addr: usize) -> isize {
     drop(table);
     unsafe {
         crate::sched::recompute_priority(task);
-        crate::sched::recompute_priority(next);
-        crate::sched::wake_after_handoff(next);
+        crate::sched::recompute_priority(next_pin);
+        crate::sched::wake_after_handoff(next_pin);
     }
+    crate::sched::task_release(next_pin);
     0
 }
 
@@ -538,7 +575,7 @@ pub fn task_exit(task: *mut crate::sched::Task) {
                     && !owners[..owner_count].contains(&owner)
                     && owner_count < MAX_PI_STATES
                 {
-                    owners[owner_count] = owner;
+                    owners[owner_count] = crate::sched::task_retain(owner);
                     owner_count += 1;
                 }
             }
@@ -554,22 +591,22 @@ pub fn task_exit(task: *mut crate::sched::Task) {
                             | if remaining { FUTEX_WAITERS } else { 0 };
                         let _ = crate::user::user_cmpxchg_u32(addr, word, newword);
                         table[i].owner_tid = next_tid;
-                        table[i].turnstile.set_owner_ptr(next);
+                        table[i].set_owner(next);
                         if !owners[..owner_count].contains(&next)
                             && owner_count < MAX_PI_STATES
                         {
-                            owners[owner_count] = next;
+                            owners[owner_count] = crate::sched::task_retain(next);
                             owner_count += 1;
                         }
                         unsafe { crate::sched::wake_after_handoff(next) };
                     } else {
                         let _ = crate::user::user_cmpxchg_u32(addr, word, FUTEX_OWNER_DIED);
                         table[i].owner_tid = 0;
-                        table[i].turnstile.set_owner_ptr(core::ptr::null_mut());
+                        table[i].set_owner(core::ptr::null_mut());
                     }
                 } else {
                     table[i].owner_tid = 0;
-                    table[i].turnstile.set_owner_ptr(core::ptr::null_mut());
+                    table[i].set_owner(core::ptr::null_mut());
                 }
             }
         }
@@ -579,6 +616,7 @@ pub fn task_exit(task: *mut crate::sched::Task) {
     let mut i = 0;
     while i < owner_count {
         unsafe { crate::sched::recompute_priority(owners[i]) };
+        crate::sched::task_release(owners[i]);
         i += 1;
     }
 }

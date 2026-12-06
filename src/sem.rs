@@ -152,9 +152,10 @@ impl Semaphore {
             take_highest_waiter(&mut s.waiters)
         };
         if let Some(w) = wake {
-            // SAFETY: `w` was just popped from our waiter list by us;
-            // wake_after_handoff requires IRQs disabled (held here) and
-            // the task to stay alive (task structs are never freed).
+            // SAFETY: `w` was just popped from our waiter list by us and is
+            // a blocked (live) task.  IRQs stay disabled across the wake, so
+            // deferred Task reclamation cannot free it before this CPU
+            // reaches its next scheduling point.
             unsafe { sched::wake_after_handoff(w) };
         }
         irq_restore(flags);

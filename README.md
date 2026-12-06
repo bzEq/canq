@@ -354,8 +354,10 @@ GTK3 window path.
   tables and user pages.  Kernel objects use a size-class slab allocator
   (`slab.rs`/`slab_kernel.rs`) backed by the boot heap in `alloc.rs`;
   destroyed address spaces return to the slab.  Task structs use the same
-  slab but remain lifetime-pinned because scheduler pointers can outlive
-  reaping.
+  slab and are recycled: the live reference is dropped in
+  `finish_task_switch`, parent/orphan links keep a zombie alive until
+  `wait`/the reaper releases it, and the final drop defers the block until
+  every online CPU has passed a scheduling point.
 - `frames::self_test()` runs at boot and checks double free, reserved-frame
   rejection, accounting and contiguous allocation/free.
 - Verified two ways: `specs/FrameAlloc.tla` (TLC) and the Kani proofs in
@@ -744,11 +746,25 @@ Scheduler flow:
 5. `mm::switch_to(prev->mm, next->mm)` (no-op for kernel threads);
 6. `__switch_to(prev, next)`;
 7. after resuming, run `finish_task_switch(last)`, which destroys a dead
-   task's address space, frees its kernel stack, and then publishes it as
-   reaped.
+   task's address space, frees its kernel stack, and drops its live
+   reference; the Task block returns to the slab after parents/orphans and
+   spawner pins release their references and an RCU-style grace period
+   passes.
 
 The timer interrupt sets `need_resched`, and `schedule()` runs before
 returning from the trap, mirroring Linux's preempt-at-IRQ-exit path.
+
+Task lifetime: a task starts with one reference for being alive.  A child
+entry in its parent's table (or in the orphan list) adds one, and pinned
+spawns (`spawn_user_task`/`spawn_with_mm_pinned` plus the `*_pinned` user
+helpers) add one for a caller that needs to inspect the task after it exits.
+`finish_task_switch` drops the live reference; `wait`, the orphan reaper and
+explicit `task_release` drop the others.  The final drop puts the block on a
+deferred-free list.  `schedule()` drains that list only when every online
+CPU has reached a scheduling point since the drop, which protects transient
+`find_task` lookups and IRQ-disabled PI/wake paths that may still hold a raw
+pointer.  Task structs therefore return to the slab and are reused by later
+spawns.
 
 ## Turnstiles (Solaris style)
 
@@ -1017,9 +1033,11 @@ models, Kani, and runtime trace validation.  `make verify` adds ten repeated
 QEMU boots.  The kernel self-test also performs 32 randomized
 copy/verify/isolation rounds, eight concurrent timer sleepers, nested-lock
 priority restoration, a two-hop H -> A -> B donation chain, `waitpid` status
-copying, orphan reaping, and a work-stealing test that queues eight stealable
+copying, orphan reaping, a work-stealing test that queues eight stealable
 tasks on one CPU and asserts that at least two harts ran them after idle
-steals.
+steals, and a Task-struct reclamation test that spawns and reaps 256
+short-lived tasks in batches and verifies the Task slab returns to its
+baseline.
 
 `make verify` is the single gate.  It is bounded/evidence-based verification,
 not a proof of the full Rust implementation.  Install the optional
@@ -1270,9 +1288,10 @@ specs/
   threads remain pinned.  There is no active/push balancing, affinity mask
   or NUMA policy.
 - Task stacks and user pages are freed on task exit.  Kernel objects use a
-  size-class slab; destroyed address spaces are recycled.  Task structs are
-  still never freed because scheduler pointers can outlive reaping, so the
-  slab grows with the number of tasks ever created.
+  size-class slab; destroyed address spaces and dead Task structs are
+  recycled.  A zombie Task remains allocated while its parent's child table
+  or the orphan list holds a reference, and `wait`/the reaper release it;
+  repeated spawn/exit reuses the slab blocks.
 - TLB shootdown uses eight fixed request slots, batches of at most 64 pages,
   and waits for every ack; a lost or delayed IPI is retried after a bounded
   spin budget, but there is no per-hart timeout or dynamic queue.  Per-mm

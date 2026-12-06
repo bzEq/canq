@@ -6,8 +6,10 @@
 //! * `need_resched` is set by the timer/IPI and consumed by `schedule()`
 //! * a `TASK_DEAD` task is never enqueued; its stack is reaped later by
 //!   the task that switched away from it (`finish_task_switch`)
-//!
-//! Tasks are pinned to a CPU in this minimal version (no load balancing).
+//! * idle CPUs may steal tasks explicitly marked stealable
+//! * a Task struct is freed only after its last reference is gone and every
+//!   online CPU has passed a scheduling point, so transient lookups and
+//!   preempt-disabled PI/wake paths never touch freed memory
 //!
 //! Priority inheritance: `base_prio` is the static priority, `pi` packs the
 //! effective one with a sequence number.  A waiter donates its `eprio` to the
@@ -17,7 +19,9 @@
 //! priority and all turnstiles the task still owns, so nested-lock donations
 //! survive releasing an unrelated lock.
 
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, UnsafeRef};
 
@@ -135,8 +139,9 @@ pub struct Task {
     /// Full initial trap frame used by `fork`; `None` builds one from the
     /// fields above.
     pub user_frame: Option<TrapFrame>,
-    /// Process parent and children.  Task structs are bump allocated and
-    /// never freed, so these pointers stay valid after a child is reaped.
+    /// Process parent and children.  Parent and orphan-table links hold a
+    /// reference, so the child's Task stays alive until `wait` or the
+    /// orphan reaper releases it.
     pub parent: AtomicPtr<Task>,
     pub exit_status: AtomicUsize,
     pub children: ChildTable<Task>,
@@ -190,6 +195,14 @@ pub struct Task {
     pub vfork_parent: AtomicPtr<Task>,
     /// Set by a vfork child when it has exec'd or exited.
     pub vfork_done: AtomicBool,
+    /// Strong references: one for the live task, one for a parent-table or
+    /// orphan-list link, and one per spawner pin.  The last drop moves the
+    /// task to the deferred-free list.
+    refs: AtomicU32,
+    /// Epoch after which the task may be freed; used by `reclaim_tasks`.
+    free_epoch: u64,
+    /// Link in the deferred-free list; only valid after `refs` reaches zero.
+    free_link: LinkedListLink,
 }
 
 impl Task {
@@ -224,6 +237,17 @@ const _: () = assert!(core::mem::offset_of!(Task, sp) == 0);
 intrusive_adapter!(pub RqAdapter = UnsafeRef<Task>: Task { rq_link => LinkedListLink });
 intrusive_adapter!(pub WaitAdapter = UnsafeRef<Task>: Task { wait_link => LinkedListLink });
 intrusive_adapter!(pub OrphanAdapter = UnsafeRef<Task>: Task { orphan_link => LinkedListLink });
+intrusive_adapter!(FreeAdapter = UnsafeRef<Task>: Task { free_link => LinkedListLink });
+
+/// Tasks whose last reference is gone.  Entries are freed only after every
+/// online CPU has passed through a scheduling point.  Code that holds a raw
+/// Task pointer across a scheduling point must take a reference; transient
+/// lookups run with IRQs disabled (or under the task-table lock), so a CPU
+/// cannot schedule while the pointer is live.
+static TASK_FREE: IrqSpinLock<LinkedList<FreeAdapter>> =
+    IrqSpinLock::new(LinkedList::new(FreeAdapter::new()));
+static TASK_EPOCH: AtomicU64 = AtomicU64::new(1);
+static TASK_FREES: AtomicUsize = AtomicUsize::new(0);
 
 /// Children whose parent exited before reaping them.  The reaper kernel task
 /// removes entries once the child is dead; live entries stay queued.
@@ -249,6 +273,96 @@ unsafe impl Send for RunQueue {}
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 static STEALS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of Task structs returned to the slab (test/debug).
+pub fn task_reclaimed_count() -> usize {
+    TASK_FREES.load(Ordering::Acquire)
+}
+
+/// Pin a task that is already kept alive by a table/queue reference.  The
+/// caller must `task_release` it.
+pub fn task_retain(t: *mut Task) -> *mut Task {
+    assert!(!t.is_null());
+    unsafe {
+        (*t).refs.fetch_add(1, Ordering::AcqRel);
+    }
+    t
+}
+
+/// Drop a reference previously taken by the spawner, a parent/orphan link,
+/// or `task_retain`.
+pub fn task_release(t: *mut Task) {
+    assert!(!t.is_null());
+    unsafe { drop_task_ref(t) };
+}
+
+unsafe fn drop_task_ref(t: *mut Task) {
+    let old = (*t).refs.fetch_sub(1, Ordering::AcqRel);
+    assert!(old > 0, "task refcount underflow");
+    if old == 1 {
+        defer_task_free(t);
+    }
+}
+
+unsafe fn defer_task_free(t: *mut Task) {
+    debug_assert_eq!((*t).refs.load(Ordering::Relaxed), 0);
+    (*t).free_epoch = TASK_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    TASK_FREE
+        .lock()
+        .push_back(UnsafeRef::from_raw(t));
+}
+
+unsafe fn free_task_struct(t: *mut Task) {
+    debug_assert_eq!((*t).state.load(Ordering::Relaxed), TASK_DEAD);
+    debug_assert_eq!((*t).on_cpu.load(Ordering::Acquire), NO_CPU);
+    debug_assert!(!(*t).on_rq.load(Ordering::Relaxed));
+    debug_assert!((*t).kstack.is_null());
+    debug_assert!((*t).mm.is_null());
+    debug_assert_eq!((*t).children.count(), 0);
+    slab_kernel::free(
+        t as *mut u8,
+        core::mem::size_of::<Task>(),
+        core::mem::align_of::<Task>(),
+    );
+    TASK_FREES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Free deferred tasks once every online CPU has scheduled since their last
+/// reference was dropped.  Called at a scheduling point; the caller's own
+/// epoch is refreshed first, so an IRQ-disabled lookup that started before
+/// the free request has completed.
+fn reclaim_tasks() {
+    let mut online = 0usize;
+    let mut min_epoch = u64::MAX;
+    let mut cpu = 0;
+    while cpu < CPUS.len() {
+        if CPUS[cpu].online.load(Ordering::Acquire) {
+            online += 1;
+            min_epoch = min_epoch.min(CPUS[cpu].task_epoch.load(Ordering::Acquire));
+        }
+        cpu += 1;
+    }
+    if online == 0 {
+        return;
+    }
+
+    let mut list = TASK_FREE.lock();
+    if list.is_empty() {
+        return;
+    }
+    let mut keep = LinkedList::new(FreeAdapter::new());
+    while let Some(entry) = list.pop_front() {
+        let t = UnsafeRef::into_raw(entry);
+        if unsafe { (*t).free_epoch } <= min_epoch {
+            unsafe { free_task_struct(t) };
+        } else {
+            unsafe { keep.push_back(UnsafeRef::from_raw(t)) };
+        }
+    }
+    while let Some(entry) = keep.pop_front() {
+        list.push_back(entry);
+    }
+}
 
 /// Number of successful work-stealing migrations (test/debug).
 pub fn steal_count() -> usize {
@@ -295,6 +409,10 @@ fn unregister_task(t: *mut Task) {
     }
 }
 
+/// Look up a live task by id.  The caller must keep IRQs disabled until it
+/// stops using the pointer (or hold a reference), because the task table
+/// lock is released before return and deferred reclamation may free an
+/// unreferenced task after the next scheduling point.
 pub fn find_task(id: u32) -> *mut Task {
     let tasks = TASKS.lock();
     let mut i = 0;
@@ -350,7 +468,8 @@ pub fn user_pids(out: &mut [u32]) -> usize {
     n
 }
 
-/// Snapshot tasks in a thread group.
+/// Snapshot tasks in a thread group.  The table lock is released before
+/// return; callers must keep IRQs disabled while using the pointers.
 pub fn tgid_tasks(tgid: u32, out: &mut [*mut Task]) -> usize {
     let tasks = TASKS.lock();
     let mut n = 0;
@@ -370,7 +489,8 @@ pub fn tgid_tasks(tgid: u32, out: &mut [*mut Task]) -> usize {
     n
 }
 
-/// Return the process leader (`id == tgid`) for a thread group.
+/// Return the process leader (`id == tgid`) for a thread group.  Callers
+/// must keep IRQs disabled while using the pointer (see `find_task`).
 pub fn tgid_leader(tgid: u32) -> *mut Task {
     let tasks = TASKS.lock();
     let mut i = 0;
@@ -392,6 +512,29 @@ pub fn tgid_leader(tgid: u32) -> *mut Task {
 pub fn tgid_thread_count(tgid: u32) -> usize {
     let mut tasks = [core::ptr::null_mut(); MAX_TASKS];
     tgid_tasks(tgid, &mut tasks)
+}
+
+/// Return the id of the `index`th live thread in `tgid` under the task-table
+/// lock, so callers never hold a raw `Task` pointer after unlock.
+pub fn tgid_task_id(tgid: u32, index: usize) -> Option<u32> {
+    let tasks = TASKS.lock();
+    let mut n = 0usize;
+    let mut i = 0;
+    while i < MAX_TASKS {
+        if let Some(t) = tasks[i] {
+            if unsafe {
+                (*t).tgid.load(Ordering::Acquire) == tgid
+                    && (*t).state.load(Ordering::Acquire) != TASK_DEAD
+            } {
+                if n == index {
+                    return Some(unsafe { (*t).id });
+                }
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 pub fn group_exit_pending(t: *mut Task) -> bool {
@@ -443,6 +586,8 @@ pub fn exit_group(status: usize) -> ! {
 
 /// Snapshot tasks in a process group.  The task table lock is released before
 /// the caller sends signals, so signal delivery may take scheduler locks.
+/// Callers must keep IRQs disabled while using the pointers (see
+/// `find_task`).
 pub fn pgrp_tasks(pgid: u32, out: &mut [*mut Task]) -> usize {
     let tasks = TASKS.lock();
     let mut n = 0;
@@ -522,6 +667,9 @@ unsafe fn alloc_task_struct(
             group_status: AtomicUsize::new(0),
             vfork_parent: AtomicPtr::new(core::ptr::null_mut()),
             vfork_done: AtomicBool::new(false),
+            refs: AtomicU32::new(1),
+            free_epoch: 0,
+            free_link: LinkedListLink::new(),
         },
     );
     register_task(p);
@@ -599,8 +747,37 @@ pub fn spawn_with_mm(
     mm: *mut AddressSpace,
     stealable: bool,
 ) -> *mut Task {
+    spawn_with_mm_impl(cpu, name, entry, arg, prio, mm, stealable, false)
+}
+
+/// Spawn a kernel task with an extra reference for the caller.  The caller
+/// must `task_release` the returned task when it is done with it.
+pub fn spawn_with_mm_pinned(
+    cpu: usize,
+    name: &'static str,
+    entry: extern "C" fn(usize),
+    arg: usize,
+    prio: u8,
+    mm: *mut AddressSpace,
+) -> *mut Task {
+    spawn_with_mm_impl(cpu, name, entry, arg, prio, mm, false, true)
+}
+
+fn spawn_with_mm_impl(
+    cpu: usize,
+    name: &'static str,
+    entry: extern "C" fn(usize),
+    arg: usize,
+    prio: u8,
+    mm: *mut AddressSpace,
+    stealable: bool,
+    pin: bool,
+) -> *mut Task {
     assert!(prio > PRIO_IDLE && prio <= PRIO_MAX, "invalid task priority");
     let t = unsafe { alloc_task_struct(cpu, name, prio, stealable) };
+    if pin {
+        unsafe { (*t).refs.fetch_add(1, Ordering::Relaxed) };
+    }
     let stack = crate::frames::alloc_stack();
     unsafe {
         (*t).kstack = stack;
@@ -626,6 +803,8 @@ pub struct UserContext {
     pub parent: *mut Task,
     /// Exact trap frame to restore (used by `fork`).
     pub frame: Option<TrapFrame>,
+    /// Add a reference for the spawner; the caller must `task_release`.
+    pub pin: bool,
     /// Allow an idle CPU to steal this user task.  User address spaces are
     /// not migrated yet, so current callers pass false.
     pub stealable: bool,
@@ -658,6 +837,9 @@ pub fn spawn_user_task(
         "user address-space migration is not supported yet"
     );
     let t = unsafe { alloc_task_struct(cpu, name, prio, ctx.stealable) };
+    if ctx.pin {
+        unsafe { (*t).refs.fetch_add(1, Ordering::Relaxed) };
+    }
     let stack = crate::frames::alloc_stack();
     unsafe {
         (*t).kstack = stack;
@@ -700,6 +882,9 @@ pub fn spawn_user_task(
             (*t).sid
                 .store((*ctx.parent).sid.load(Ordering::Acquire), Ordering::Release);
             crate::signal::copy_state(ctx.parent, t);
+            // The parent's child table is a strong reference until wait()
+            // or the orphan reaper drops it.
+            (*t).refs.fetch_add(1, Ordering::Relaxed);
             let parent = &*ctx.parent;
             parent
                 .children
@@ -1021,9 +1206,15 @@ unsafe fn try_steal(me: usize) -> Option<*mut Task> {
 /// Linux-style scheduler core. Must be called with IRQs disabled.
 pub fn schedule() {
     let cpu = this_cpu();
+    debug_assert!(!irqs_enabled(), "schedule() with IRQs enabled");
+    // This is a quiescent point for transient Task pointers.  Refresh the
+    // per-CPU epoch before draining tasks whose last reference is gone.
+    cpu.task_epoch
+        .store(TASK_EPOCH.load(Ordering::Acquire), Ordering::Release);
+    reclaim_tasks();
+
     let prev = cpu.current.load(Ordering::Relaxed);
     debug_assert!(!prev.is_null());
-    debug_assert!(!irqs_enabled(), "schedule() with IRQs enabled");
 
     let next;
     {
@@ -1130,6 +1321,9 @@ pub(crate) unsafe fn finish_task_switch(last: *mut Task) {
             crate::mm::AddressSpace::destroy(mm);
             crate::mm::note_reaped();
         }
+        // Drop the live reference; parent/orphan links and explicit pins
+        // keep a zombie's Task around until wait()/the reaper releases it.
+        drop_task_ref(last);
     }
 }
 
@@ -1179,6 +1373,7 @@ pub(crate) extern "C" fn reaper_main(_arg: usize) {
                 unsafe {
                     if (*task).state.load(Ordering::Acquire) == TASK_DEAD {
                         (*task).parent.store(core::ptr::null_mut(), Ordering::Release);
+                        task_release(task);
                     } else {
                         list.push_back(UnsafeRef::from_raw(task));
                     }

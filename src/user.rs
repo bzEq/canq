@@ -761,25 +761,60 @@ pub fn spawn_user_on(
     mode: usize,
     prio: u8,
 ) -> *mut Task {
+    spawn_user_on_impl(cpu, name, as_, mode, prio, false)
+}
+
+/// Spawn a user task and keep an extra reference for the caller.
+pub fn spawn_user_on_pinned(
+    cpu: usize,
+    name: &'static str,
+    as_: *mut AddressSpace,
+    mode: usize,
+    prio: u8,
+) -> *mut Task {
+    spawn_user_on_impl(cpu, name, as_, mode, prio, true)
+}
+
+fn spawn_user_on_impl(
+    cpu: usize,
+    name: &'static str,
+    as_: *mut AddressSpace,
+    mode: usize,
+    prio: u8,
+    pin: bool,
+) -> *mut Task {
     let mode_arg = MODE_ARGS[mode];
-    spawn_user_argv(
+    spawn_user_argv_impl(
         cpu,
         name,
         as_,
         &[b"/bin/canq-user", mode_arg],
         &[],
         prio,
+        pin,
     )
 }
 
-/// Spawn a user task with an explicit argv/envp.
-pub fn spawn_user_argv(
+/// Spawn a user task and keep an extra reference for the caller.
+pub fn spawn_user_argv_pinned(
     cpu: usize,
     name: &'static str,
     as_: *mut AddressSpace,
     args: &[&[u8]],
     env: &[&[u8]],
     prio: u8,
+) -> *mut Task {
+    spawn_user_argv_impl(cpu, name, as_, args, env, prio, true)
+}
+
+fn spawn_user_argv_impl(
+    cpu: usize,
+    name: &'static str,
+    as_: *mut AddressSpace,
+    args: &[&[u8]],
+    env: &[&[u8]],
+    prio: u8,
+    pin: bool,
 ) -> *mut Task {
     let entry = unsafe { (*as_).entry };
     let (sp, argv, envp) = build_user_stack(as_, args, env).expect("user: failed to build argv stack");
@@ -806,6 +841,7 @@ pub fn spawn_user_argv(
             arg: 0,
             parent: core::ptr::null_mut(),
             frame: Some(frame),
+            pin,
             stealable: false,
             tgid: 0,
             clear_child_tid: 0,
@@ -3926,6 +3962,7 @@ fn sys_linux_clone(
             arg: 0,
             parent: core::ptr::null_mut(),
             frame: Some(child_frame),
+            pin: true,
             stealable: false,
             tgid: unsafe { (*parent).tgid.load(Ordering::Acquire) },
             clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
@@ -3946,6 +3983,7 @@ fn sys_linux_clone(
     if flags & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
         let _ = copy_to_user(child_tid, &tid.to_ne_bytes());
     }
+    sched::task_release(child);
     tid as isize
 }
 
@@ -4880,6 +4918,7 @@ fn sys_clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
             arg,
             parent: core::ptr::null_mut(),
             frame: None,
+            pin: true,
             stealable: false,
             // The legacy Canq clone shares the mm but keeps independent
             // process semantics; Linux CLONE_THREAD uses a shared tgid.
@@ -4889,7 +4928,9 @@ fn sys_clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
             vfork_parent: core::ptr::null_mut(),
         },
     );
-    unsafe { (*child).id as isize }
+    let id = unsafe { (*child).id as isize };
+    sched::task_release(child);
+    id
 }
 
 /// vfork: fork a child, then block until it execs or exits.  The child
@@ -4941,6 +4982,7 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
             arg: 0,
             parent,
             frame: Some(child_frame),
+            pin: true,
             stealable: false,
             tgid: 0,
             clear_child_tid: 0,
@@ -4958,7 +5000,9 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
     }
     crate::cpu::disable_irqs();
     sched::check_children(parent);
-    unsafe { (*child).id as isize }
+    let id = unsafe { (*child).id as isize };
+    sched::task_release(child);
+    id
 }
 
 /// Fork the current process.  `allow_shared` permits the vfork path used by
@@ -5016,6 +5060,7 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
             arg: 0,
             parent,
             frame: Some(child_frame),
+            pin: true,
             stealable: false,
             tgid: 0,
             clear_child_tid: 0,
@@ -5025,7 +5070,9 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
     );
     unsafe { (*child).fpu = (*parent).fpu };
     sched::check_children(parent);
-    unsafe { (*child).id as isize }
+    let id = unsafe { (*child).id as isize };
+    sched::task_release(child);
+    id
 }
 
 /// Wait for a child (`pid == -1` for any) and return its exit status.
@@ -5051,6 +5098,7 @@ fn sys_wait(pid: isize) -> isize {
                 let status = unsafe { (*child).exit_status.load(Ordering::Acquire) };
                 unsafe { (*parent).children.take(i) };
                 sched::check_children(parent);
+                sched::task_release(child);
                 return status as isize;
             }
             running = true;
@@ -5104,7 +5152,9 @@ fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool)
                 let reaped = unsafe { (*parent).children.take(i) };
                 assert_eq!(reaped, child, "child table changed while waiting");
                 sched::check_children(parent);
-                return unsafe { (*child).id as isize };
+                let id = unsafe { (*child).id as isize };
+                sched::task_release(child);
+                return id;
             }
             if linux_status && state == TASK_STOPPED && options & WUNTRACED != 0 {
                 if unsafe { (*child).stop_pending.swap(false, Ordering::AcqRel) } {
@@ -5529,14 +5579,13 @@ fn delayed_reclaim_test() {
     unsafe { (*as_).retain() };
     P2_READY.store(false, Ordering::Relaxed);
     P2_EXIT.store(false, Ordering::Relaxed);
-    let worker = sched::spawn_with_mm(
+    let worker = sched::spawn_with_mm_pinned(
         1,
         "p2-reclaim",
         delayed_reclaim_worker,
         0,
         PRIO_MED,
         as_,
-        false,
     );
     while !P2_READY.load(Ordering::Acquire) {
         sched::yield_now();
@@ -5561,6 +5610,7 @@ fn delayed_reclaim_test() {
         sched::yield_now();
     }
 
+    sched::task_release(worker);
     assert!(unsafe { AddressSpace::release(as_) });
     unsafe { AddressSpace::destroy(as_) };
     assert_eq!(frames::stats(), before, "user: delayed-reclaim test leaked frames");
@@ -5667,7 +5717,7 @@ pub fn run_fuzz(seed: u64, iters: usize) -> isize {
     let mut iter_buf = [0u8; 20];
     let iter_len = format_dec(iters as u64, &mut iter_buf);
     crate::println!("[user] fuzz: seed={seed} iters={iters}");
-    let task = spawn_user_argv(
+    let task = spawn_user_argv_pinned(
         1,
         "user-fuzz",
         as_,
@@ -5683,6 +5733,7 @@ pub fn run_fuzz(seed: u64, iters: usize) -> isize {
     while !unsafe { (*task).reaped.load(Ordering::Acquire) } {
         sched::yield_now();
     }
+    sched::task_release(task);
     // The fuzzer forks four children.  Each child's address space and stack
     // are released by finish_task_switch on its own hart, so wait for all
     // five mms before comparing frame accounting.
@@ -5710,10 +5761,11 @@ pub fn run_fuzz(seed: u64, iters: usize) -> isize {
 pub fn run_gfx() -> isize {
     let as_ = load_image(USER_ELF).expect("user: load gfx image");
     crate::println!("[user] gfx: starting framebuffer test");
-    let task = spawn_user_on(1, "user-gfx", as_, MODE_GFX, PRIO_MED);
+    let task = spawn_user_on_pinned(1, "user-gfx", as_, MODE_GFX, PRIO_MED);
     while !unsafe { (*task).reaped.load(Ordering::Acquire) } {
         sched::yield_now();
     }
+    sched::task_release(task);
     USER_EXIT_CODE.load(Ordering::Acquire) as isize
 }
 
@@ -5723,7 +5775,7 @@ pub fn run_init() -> isize {
     let image = crate::fs::lookup(b"sbin/init").unwrap_or(USER_ELF);
     let as_ = load_image(image).expect("user: load /sbin/init");
     crate::println!("[user] init: starting /sbin/init");
-    let task = spawn_user_argv(
+    let task = spawn_user_argv_pinned(
         2,
         "init",
         as_,
@@ -5739,6 +5791,7 @@ pub fn run_init() -> isize {
     while !unsafe { (*task).reaped.load(Ordering::Acquire) } {
         sched::yield_now();
     }
+    sched::task_release(task);
     USER_EXIT_CODE.load(Ordering::Acquire) as isize
 }
 
@@ -5750,13 +5803,14 @@ pub fn run_shell() {
     );
     let as_ = load_image(USER_ELF).expect("user: load interactive shell launcher");
     crate::println!("[user] shell: interactive shell ready");
-    let shell = spawn_user_on(2, "user-shell-interactive", as_, MODE_SHELL_INTERACTIVE, PRIO_MED);
+    let shell = spawn_user_on_pinned(2, "user-shell-interactive", as_, MODE_SHELL_INTERACTIVE, PRIO_MED);
     crate::tty::set_fg_pgrp(unsafe { (*shell).pgid.load(Ordering::Acquire) });
     // Forks and execs inside the shell also reap address spaces, so wait for
     // this specific task rather than for a global reap count.
     while !unsafe { (*shell).reaped.load(Ordering::Acquire) } {
         sched::yield_now();
     }
+    sched::task_release(shell);
     assert_eq!(
         USER_EXIT_CODE.load(Ordering::Acquire),
         0,
@@ -5775,6 +5829,9 @@ pub fn run_tests() {
     overlapping_munmap_test();
     mmap_rollback_test();
     let baseline = frames::stats();
+    let task_size = core::mem::size_of::<Task>();
+    let task_align = core::mem::align_of::<Task>();
+    let task_baseline = crate::slab_kernel::in_use_for(task_size, task_align);
     crate::println!(
         "[user] embedded user ELF: {} bytes; testing U-mode on CPUs 1 and 2",
         USER_ELF.len()
@@ -6328,10 +6385,19 @@ pub fn run_tests() {
 
     let after = frames::stats();
     assert_eq!(after, baseline, "user: frame accounting drifted");
+    // User tasks are reaped asynchronously after their mms; wait for the
+    // deferred Task frees and verify the slab returns to its baseline.
+    let mut spins = 0;
+    while crate::slab_kernel::in_use_for(task_size, task_align) > task_baseline {
+        sched::yield_now();
+        spins += 1;
+        assert!(spins < 1_000_000, "user: Task struct reclamation stalled");
+    }
     crate::println!(
-        "[user] all user-mode tests passed; frames free={} allocated={} reserved={}",
+        "[user] all user-mode tests passed; frames free={} allocated={} reserved={} tasks={}",
         after.0,
         after.1,
-        after.2
+        after.2,
+        crate::slab_kernel::in_use_for(task_size, task_align)
     );
 }

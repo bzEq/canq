@@ -1,9 +1,8 @@
 //! Kernel binding for the slab allocator.
 //!
-//! Chunks come from the boot heap (`alloc::alloc_bytes`).  Address spaces are
-//! recycled through the slab; task structs are currently lifetime-pinned and
-//! only ever allocated, but use the same path so future users get the same
-//! accounting and size classes.
+//! Chunks come from the boot heap (`alloc::alloc_bytes`).  Address spaces and
+//! task structs are recycled through the slab; dead tasks return their block
+//! after the scheduler's deferred-free grace period.
 
 use crate::alloc;
 use crate::slab::{Backend, Slab};
@@ -35,6 +34,18 @@ pub fn free(p: *mut u8, size: usize, align: usize) {
 /// Per-class usage, for self-tests and future procfs reporting.
 pub fn stats() -> [crate::slab::BinStats; crate::slab::CLASSES] {
     SLAB.lock().stats()
+}
+
+/// Live blocks in the class used by `size`/`align`.
+pub fn in_use_for(size: usize, align: usize) -> usize {
+    let index = Slab::<BumpBackend>::class_for(size, align).expect("slab class");
+    SLAB.lock().stats()[index].in_use
+}
+
+/// Chunks backing the class used by `size`/`align`.
+pub fn chunks_for(size: usize, align: usize) -> usize {
+    let index = Slab::<BumpBackend>::class_for(size, align).expect("slab class");
+    SLAB.lock().stats()[index].chunks
 }
 
 /// Allocate one object from every size class, verify the per-class

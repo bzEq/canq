@@ -271,12 +271,7 @@ fn dir_entry_pid(pid: u32, rest: &[u8], index: usize) -> Option<crate::fs::DirEn
     match name {
         b"task" => {
             if tail.is_empty() {
-                let mut tasks = [core::ptr::null_mut(); crate::sched::MAX_TASKS];
-                let n = sched::tgid_tasks(pid, &mut tasks);
-                if index >= n {
-                    return None;
-                }
-                let tid = unsafe { (*tasks[index]).id };
+                let tid = sched::tgid_task_id(pid, index)?;
                 let mut buf = [0u8; 10];
                 let len = format_u32(tid, &mut buf);
                 return Some(make_entry(&buf[..len], 0o040555, inode_for(b"task")));
