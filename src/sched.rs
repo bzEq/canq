@@ -243,6 +243,15 @@ pub fn current_task() -> *mut Task {
 
 static TASKS: IrqSpinLock<[Option<*mut Task>; MAX_TASKS]> = IrqSpinLock::new([None; MAX_TASKS]);
 
+/// True when the current hart is running a real task rather than its boot/idle
+/// context.  Boot-time paths such as loading /persist from virtio-blk run on
+/// the idle context and must not block.
+pub fn in_task() -> bool {
+    let cpu = this_cpu();
+    let current = cpu.current.load(Ordering::Relaxed);
+    !current.is_null() && current != cpu.idle.load(Ordering::Relaxed)
+}
+
 fn register_task(t: *mut Task) {
     let mut tasks = TASKS.lock();
     let mut i = 0;

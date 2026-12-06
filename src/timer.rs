@@ -91,6 +91,55 @@ pub fn sleep_ms(ms: u64) {
     sleep_ticks(ms.div_ceil(10));
 }
 
+/// Absolute-deadline wakeup for a primitive that has its own wait queue.
+///
+/// The node lives on the waiter's stack.  The waiter links it only while
+/// blocked and must call [`disarm`](Self::disarm) before the frame is reused.
+pub struct DeadlineWake {
+    timer: Timer,
+}
+
+impl DeadlineWake {
+    pub fn new(deadline: u64) -> Self {
+        let cur = current_task();
+        assert!(!cur.is_null(), "deadline timer from an idle context");
+        Self {
+            timer: Timer {
+                deadline,
+                task: cur,
+                queued: false,
+                link: HeapLink::new(),
+            },
+        }
+    }
+
+    /// Mark the current task blocked and insert it into the timer queue.
+    /// Callers must hold their wait-queue lock and have IRQs disabled.
+    pub fn arm(&mut self) {
+        let mut queue = TIMERS.lock_raw();
+        assert!(!self.timer.queued, "deadline timer armed twice");
+        unsafe {
+            (*self.timer.task)
+                .state
+                .store(TASK_BLOCKED, Ordering::Release);
+            queue.insert(NonNull::from(&mut self.timer));
+        }
+        self.timer.queued = true;
+    }
+
+    /// Unlink the timer if it has not fired yet.  Returns false when the
+    /// deadline already expired.
+    pub fn disarm(&mut self) -> bool {
+        let mut queue = TIMERS.lock_raw();
+        if !self.timer.queued {
+            return false;
+        }
+        unsafe { queue.erase(NonNull::from(&mut self.timer)) };
+        self.timer.queued = false;
+        true
+    }
+}
+
 /// Number of timers currently queued (test/debug).
 pub fn pending() -> usize {
     TIMERS.lock().len()

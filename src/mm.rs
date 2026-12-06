@@ -228,8 +228,9 @@ fn release_entry(entry: &FdKind) {
 
 const MAX_SCM: usize = 64;
 /// In-flight `SCM_RIGHTS` descriptors.  A token keeps the underlying object
-/// alive between `sendmsg` and the matching `recvmsg`.
-static SCM: IrqSpinLock<[Option<FdKind>; MAX_SCM]> = IrqSpinLock::new([None; MAX_SCM]);
+/// alive between `sendmsg` and the matching `recvmsg`.  This is a sleeping
+/// lock because the fd table below it can block on persistent I/O.
+static SCM: Mutex<[Option<FdKind>; MAX_SCM]> = Mutex::new([None; MAX_SCM]);
 
 /// Retain `fd` and move the reference into the in-flight table.
 pub fn scm_retain_fd(fd: usize) -> Result<usize, isize> {
@@ -386,7 +387,8 @@ pub struct AddressSpace {
     vmas: [Cell<VmRegion>; MAX_VMAS],
     vma_len: Cell<usize>,
     /// Per-process file descriptors.  Threads sharing the mm share the table.
-    fds: IrqSpinLock<FdTable>,
+    /// A store read/write can block on disk, so this is a sleeping lock.
+    fds: Mutex<FdTable>,
     /// Harts that currently have this address space loaded (mm_cpumask).
     active: AtomicUsize,
     /// Empty page-table subtrees could not be freed while a remote hart was
@@ -529,7 +531,7 @@ impl AddressSpace {
                     brk: Cell::new(USER_HEAP_BASE),
                     vmas: [const { Cell::new(VMA_EMPTY) }; MAX_VMAS],
                     vma_len: Cell::new(0),
-                    fds: IrqSpinLock::new(init_fd_table()),
+                    fds: Mutex::new(init_fd_table()),
                     active: AtomicUsize::new(0),
                     reclaim_pending: AtomicBool::new(false),
                 },

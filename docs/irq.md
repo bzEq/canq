@@ -101,6 +101,34 @@ timer no longer calls `virtio_input::poll()`.  Readers still yield on an empty
 event queue, so the input thread wakes the CPU through its ordinary
 HIGH-priority scheduling.
 
+## Virtio block
+
+`virtio_blk::init()` records the transport slot's PLIC source (`slot + 1`),
+registers `blk_top_half` and enables the source after the queue is live.  The
+top half only reads `InterruptStatus`, writes `InterruptACK` and posts
+`BLK_WAKE`; the used ring is read by the submitting task, never by the top
+half.
+
+A request holds a sleeping `Mutex` (not an `IrqSpinLock`) so `submit()` can
+block.  It publishes the descriptor, notifies the device and then waits on
+`BLK_WAKE` with a two-second deadline.  `Semaphore::wait_until()` parks the
+task and arms a `DeadlineWake` timer, so a lost interrupt cannot wedge the
+filesystem.  Requests are serialized because the driver uses one request
+page and one data page.
+
+The `/persist` store lock and the per-process fd table are sleeping
+`Mutex`es too: a write holds both across the block wait.  `/tmp`, `/run` and
+`/dev/shm` keep `IrqSpinLock` because they never sleep.  `Store::is_phys()`
+reads the arena address without taking the `/persist` lock, so page-table
+teardown cannot block on a disk request.
+
+The boot-time `/persist` load happens before the scheduler starts; there is
+no task to block, so `submit()` polls the used ring with a bounded spin and
+does not acknowledge the interrupt.  A stale interrupt left pending from
+that boot path is acknowledged by the top half once interrupts are enabled
+again; its semaphore token is harmless because the waiter always re-checks
+`used.idx`.
+
 ## Test path
 
 The boot self-test exercises the real QEMU path:
@@ -137,6 +165,9 @@ pointer events.
   there is no console wait queue yet.
 - The `input-rx` thread is pinned to hart 0 and readers still yield on an
   empty event ring; the software ring drops events when full.
+- Only one virtio-blk request is in flight.  The block wait is bounded by a
+  two-second timer, but there is no request queue or retry policy beyond
+  returning `EIO`.
 
 ## Future work: per-hart executors
 

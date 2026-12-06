@@ -6,9 +6,10 @@
 //! slots and `/dev/shm` uses 32.  Names are relative to the mount, may
 //! contain `/`, and symlinks store their target in the slot data.
 
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, IrqSpinLockGuard, Mutex, MutexGuard};
 
 const MAX_ENTRIES: usize = 64;
 const MAX_FILE_CAP: usize = 256 * 1024;
@@ -98,8 +99,65 @@ const fn new_fs() -> TmpFs {
     }
 }
 
+/// `/persist` may sleep on a block I/O interrupt while its lock is held, so
+/// that store uses a `Mutex`.  The memory-only stores keep the non-blocking
+/// spin lock because their critical sections never sleep.
+enum StoreLock {
+    Spin(IrqSpinLock<TmpFs>),
+    Sleep(Mutex<TmpFs>),
+}
+
+impl StoreLock {
+    const fn spin() -> Self {
+        Self::Spin(IrqSpinLock::new(new_fs()))
+    }
+
+    const fn sleep() -> Self {
+        Self::Sleep(Mutex::new(new_fs()))
+    }
+
+    fn lock(&self) -> StoreGuard<'_> {
+        match self {
+            Self::Spin(lock) => StoreGuard::Spin(lock.lock()),
+            Self::Sleep(lock) => StoreGuard::Sleep(lock.lock()),
+        }
+    }
+
+    fn data_ptr(&self) -> *mut TmpFs {
+        match self {
+            Self::Spin(lock) => lock.data_ptr(),
+            Self::Sleep(lock) => lock.data_ptr(),
+        }
+    }
+}
+
+enum StoreGuard<'a> {
+    Spin(IrqSpinLockGuard<'a, TmpFs>),
+    Sleep(MutexGuard<'a, TmpFs>),
+}
+
+impl Deref for StoreGuard<'_> {
+    type Target = TmpFs;
+
+    fn deref(&self) -> &TmpFs {
+        match self {
+            Self::Spin(guard) => guard,
+            Self::Sleep(guard) => guard,
+        }
+    }
+}
+
+impl DerefMut for StoreGuard<'_> {
+    fn deref_mut(&mut self) -> &mut TmpFs {
+        match self {
+            Self::Spin(guard) => guard,
+            Self::Sleep(guard) => guard,
+        }
+    }
+}
+
 pub struct Store {
-    lock: IrqSpinLock<TmpFs>,
+    lock: StoreLock,
     files: usize,
     file_cap: usize,
     mount: &'static [u8],
@@ -112,7 +170,20 @@ impl Store {
         assert!(file_cap <= MAX_FILE_CAP);
         assert!(file_cap.is_multiple_of(PAGE_SIZE));
         Store {
-            lock: IrqSpinLock::new(new_fs()),
+            lock: StoreLock::spin(),
+            files,
+            file_cap,
+            mount,
+            persistent: AtomicBool::new(false),
+        }
+    }
+
+    const fn new_sleeping(files: usize, file_cap: usize, mount: &'static [u8]) -> Self {
+        assert!(files <= MAX_ENTRIES);
+        assert!(file_cap <= MAX_FILE_CAP);
+        assert!(file_cap.is_multiple_of(PAGE_SIZE));
+        Store {
+            lock: StoreLock::sleep(),
             files,
             file_cap,
             mount,
@@ -408,8 +479,10 @@ impl Store {
 
     /// True when `pa` points into this store's backing arena.
     pub fn is_phys(&self, pa: usize) -> bool {
-        let fs = self.lock.lock();
-        let base = core::ptr::addr_of!(fs.data.0) as usize;
+        // The arena address is stable and this runs during page-table
+        // teardown, where taking the sleeping /persist lock is not allowed.
+        let fs = self.lock.data_ptr();
+        let base = unsafe { core::ptr::addr_of!((*fs).data.0) as usize };
         pa >= base && pa < base + self.pool_size()
     }
 
@@ -773,7 +846,7 @@ impl Store {
 }
 
 pub static TMP: Store = Store::new(64, 256 * 1024, b"tmp");
-pub static PERSIST: Store = Store::new(16, 64 * 1024, b"persist");
+pub static PERSIST: Store = Store::new_sleeping(16, 64 * 1024, b"persist");
 pub static RUN: Store = Store::new(16, 64 * 1024, b"run");
 pub static SHM: Store = Store::new(32, 256 * 1024, b"dev/shm");
 

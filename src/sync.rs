@@ -78,6 +78,13 @@ impl<T> IrqSpinLock<T> {
             restore: false,
         }
     }
+
+    /// Address of the protected value.  For checks that need the storage
+    /// address without taking the lock; the pointer must not be used to
+    /// access the data.
+    pub fn data_ptr(&self) -> *mut T {
+        self.data.get()
+    }
 }
 
 impl<T> Drop for IrqSpinLockGuard<'_, T> {
@@ -304,6 +311,13 @@ impl<T> Mutex<T> {
             turnstile: Turnstile::new(),
             data: UnsafeCell::new(data),
         }
+    }
+
+    /// Address of the protected value.  For checks that need the storage
+    /// address without taking the lock; the pointer must not be used to
+    /// access the data.
+    pub fn data_ptr(&self) -> *mut T {
+        self.data.get()
     }
 
     pub fn lock(&self) -> MutexGuard<'_, T> {

@@ -1,13 +1,17 @@
-//! Polled legacy virtio-mmio block driver.
+//! Interrupt-driven legacy virtio-mmio block driver.
 //!
 //! QEMU's `virt` machine exposes eight legacy virtio-mmio transports at
 //! `0x1000_1000`.  `-device virtio-blk-device` attaches the block device to
-//! the last free slot.  Only a single request is kept in flight and the
-//! used ring is polled, so no PLIC interrupt setup is needed.
+//! the last free slot.  Only a single request is kept in flight.  The PLIC
+//! top half acknowledges the device and posts a semaphore; the submitting
+//! task blocks until the used ring advances, while boot-time reads poll
+//! because the scheduler is not running yet.
 
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicUsize, Ordering};
 
-use crate::sync::IrqSpinLock;
+use crate::irq;
+use crate::sem::Semaphore;
+use crate::sync::{IrqSpinLock, Mutex};
 
 const MAGIC: u32 = 0x7472_6976; // "virt"
 const VERSION_LEGACY: u32 = 1;
@@ -71,7 +75,11 @@ struct Device {
 }
 
 static DEVICE: IrqSpinLock<Option<Device>> = IrqSpinLock::new(None);
-static REQUEST_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+/// Sleeping lock: a request may block until its completion interrupt.
+static REQUEST_LOCK: Mutex<()> = Mutex::new(());
+static BLK_WAKE: Semaphore = Semaphore::new(0);
+static IRQ_BASE: AtomicUsize = AtomicUsize::new(0);
+static IRQ_SOURCE: AtomicUsize = AtomicUsize::new(0);
 
 fn reg_read32(base: usize, reg: usize) -> u32 {
     unsafe { ((base + reg) as *const u32).read_volatile() }
@@ -95,6 +103,28 @@ fn set_status(base: usize, value: u32) {
     reg_write32(base, REG_STATUS, value);
 }
 
+/// PLIC source per legacy virtio-mmio slot: slot 0 is IRQ 1.
+const fn slot_source(slot: usize) -> usize {
+    slot + 1
+}
+
+/// PLIC top half: acknowledge the device and wake the waiting request.
+///
+/// The used ring is not touched here.  Acknowledging only in the top half
+/// avoids losing a completion that arrives between the waiter's last
+/// used-ring read and its acknowledgement.
+fn blk_top_half(source: usize) {
+    if IRQ_SOURCE.load(Ordering::Acquire) != source {
+        return;
+    }
+    let base = IRQ_BASE.load(Ordering::Acquire);
+    let isr = reg_read32(base, REG_INTERRUPT_STATUS);
+    if isr != 0 {
+        reg_write32(base, REG_INTERRUPT_ACK, isr);
+        BLK_WAKE.post();
+    }
+}
+
 /// Probe the virtio-mmio slots and initialize the first block device.
 pub fn init() -> bool {
     if DEVICE.lock().is_some() {
@@ -103,6 +133,7 @@ pub fn init() -> bool {
     let mut slot = 0;
     while slot < MMIO_SLOTS {
         let base = MMIO_BASE + slot * MMIO_STRIDE;
+        let source = slot_source(slot);
         slot += 1;
         if reg_read32(base, REG_MAGIC) != MAGIC
             || reg_read32(base, REG_VERSION) != VERSION_LEGACY
@@ -124,11 +155,11 @@ pub fn init() -> bool {
         reg_write32(base, REG_DEVICE_FEATURES_SEL, 0);
         let features = reg_read32(base, REG_DEVICE_FEATURES);
         if features & FEATURE_RO != 0 {
-            crate::println!("[virtio-blk] slot {slot} is read-only; ignoring");
+            crate::println!("[virtio-blk] slot {} is read-only; ignoring", slot - 1);
             set_status(base, 0);
             continue;
         }
-        // No optional features are required by the polled request path.
+        // No optional features are required by the request path.
         reg_write32(base, REG_DRIVER_FEATURES_SEL, 0);
         reg_write32(base, REG_DRIVER_FEATURES, 0);
         reg_write32(base, REG_DRIVER_FEATURES_SEL, 1);
@@ -136,7 +167,7 @@ pub fn init() -> bool {
 
         reg_write32(base, REG_QUEUE_SEL, 0);
         if reg_read32(base, REG_QUEUE_NUM_MAX) < QUEUE_SIZE as u32 {
-            crate::println!("[virtio-blk] slot {slot}: queue too small");
+            crate::println!("[virtio-blk] slot {}: queue too small", slot - 1);
             set_status(base, 0);
             continue;
         }
@@ -156,11 +187,33 @@ pub fn init() -> bool {
 
         let capacity = reg_read64(base, REG_CONFIG);
         if capacity == 0 {
-            crate::println!("[virtio-blk] slot {slot}: zero capacity");
+            crate::println!("[virtio-blk] slot {}: zero capacity", slot - 1);
+            set_status(base, 0);
+            continue;
+        }
+        IRQ_BASE.store(base, Ordering::Release);
+        IRQ_SOURCE.store(source, Ordering::Release);
+        // Publish the source mapping before the PLIC can deliver the first
+        // interrupt on another hart.
+        fence(Ordering::SeqCst);
+        if irq::register(source, blk_top_half).is_err() {
+            IRQ_SOURCE.store(0, Ordering::Release);
+            crate::println!(
+                "[virtio-blk] slot {}: PLIC source {} busy",
+                slot - 1,
+                source
+            );
             set_status(base, 0);
             continue;
         }
         *DEVICE.lock() = Some(Device { base, capacity });
+        irq::enable(source);
+        crate::println!(
+            "[virtio-blk] slot {}: {} sectors (PLIC source {})",
+            slot - 1,
+            capacity,
+            source
+        );
         return true;
     }
     false
@@ -255,15 +308,19 @@ fn submit(device: Device, write: bool, sector: u64, len: usize) -> Result<(), is
         if crate::trap::rdtime() >= deadline {
             return Err(EIO);
         }
-        core::hint::spin_loop();
+        if crate::sched::in_task() {
+            // The top half acks the device and posts this semaphore.  The
+            // deadline also covers a lost interrupt.
+            BLK_WAKE.wait_until(deadline);
+        } else {
+            // /persist is loaded before the scheduler starts; there is no
+            // task to block, so poll the used ring instead.
+            core::hint::spin_loop();
+        }
     }
     fence(Ordering::SeqCst);
 
     let status = unsafe { request.add(16).read_volatile() };
-    let isr = reg_read32(device.base, REG_INTERRUPT_STATUS);
-    if isr != 0 {
-        reg_write32(device.base, REG_INTERRUPT_ACK, isr);
-    }
     if status != 0 {
         return Err(EIO);
     }

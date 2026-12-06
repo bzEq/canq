@@ -1,8 +1,8 @@
 # Persistent storage and user-space init
 
-**Status: implemented.**  Canq 0.12.0 adds a polled legacy virtio-mmio block
-driver, a small disk-backed filesystem mounted at `/persist`, and a minimal
-`/sbin/init`.
+**Status: implemented.**  Canq 0.12.0 adds a legacy virtio-mmio block driver,
+a small disk-backed filesystem mounted at `/persist`, and a minimal
+`/sbin/init`.  The driver moved to PLIC interrupts in 0.18.0.
 
 ## virtio-blk
 
@@ -14,8 +14,11 @@ last free slot.  The driver:
   size;
 - builds one split virtqueue with eight descriptors (descriptor/available
   rings in the first page, used ring in the second);
-- copies requests through two aligned bounce pages and polls the used ring,
-  so no PLIC or virtio interrupt setup is needed;
+- copies requests through two aligned bounce pages;
+- registers the transport's PLIC source (`slot + 1`).  The top half reads
+  `InterruptStatus`, writes `InterruptACK` and posts a semaphore; the
+  submitting task blocks until the used ring advances or the request
+  deadline expires;
 - supports read and write requests of at most 4 KiB.
 
 `run.sh` attaches a disk when `CANQ_DISK` is set and creates a 2 MiB sparse
@@ -27,6 +30,13 @@ CANQ_DISK=/tmp/canq.img CANQ_INIT=1 CANQ_INITRD=/path/to/initramfs ./run.sh
 
 With the embedded archive, `/sbin/init` exists but `/bin/sh` does not; use the
 external BusyBox initramfs for an interactive init boot.
+
+The boot-time `/persist` load runs before the scheduler starts, so it still
+polls the used ring.  Once tasks are running, requests sleep on the
+completion semaphore instead of spinning with interrupts disabled.  Only one
+request is in flight; the completing top half never touches the used ring.
+The `/persist` store lock and the fd table use sleeping mutexes because they
+are held across a write; the memory-only stores keep their IRQ spin lock.
 
 ## `/persist`
 

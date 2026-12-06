@@ -33,9 +33,9 @@ A minimal, runnable SMP RISC-V 64 kernel:
   TLS, descriptors and cwd; `futex` WAIT/WAKE/REQUEUE support musl pthread
   mutexes, condition variables and `pthread_join`; `exit_group` and
   `CLONE_CHILD_CLEARTID` wake peer threads;
-- **Persistent storage**: a polled legacy virtio-mmio block driver backs a
-  write-through `/persist` filesystem with fixed 64 KiB slots, so files and
-  directories survive a reboot;
+- **Persistent storage**: an interrupt-driven legacy virtio-mmio block
+  driver backs a write-through `/persist` filesystem with fixed 64 KiB
+  slots, so files and directories survive a reboot;
 - **User-space init**: `/sbin/init` reads `/etc/init.conf`, runs `sysinit`
   and `once` commands through fork/exec/wait, starts an interactive shell,
   and exits with its status;
@@ -88,7 +88,7 @@ smoke test.  The v0.16.0 release adds a session D-Bus, GLib, GTK3 and a
 visible GTK window smoke test.  The v0.17.0 release adds glycin image/icon
 loading and a session-managed XFCE 4.20 desktop.  The v0.18.0 release adds a
 PLIC top-half path, priority-band async bottom halves, an interrupt-driven
-UART console RX and interrupt-driven virtio input.
+UART console RX, and interrupt-driven virtio input and block I/O.
 Four harts run on QEMU `virt`, with a PLIC for external device interrupts,
 a 16550 UART with interrupt-driven RX and polled TX, and timer + SBI IPI
 wakeups.
@@ -1081,7 +1081,7 @@ src/
   tmpfs.rs        /tmp, /run, /dev/shm and the disk-backed /persist stores
   pipe.rs         fixed-pool pipes for shell pipelines
   vfs.rs          mount dispatch, path resolution, symlink following
-  virtio_blk.rs   polled legacy virtio-mmio block driver
+  virtio_blk.rs   IRQ-driven legacy virtio-mmio block driver
   devfs.rs        /dev null, zero, full, console, random
   procfs.rs       generated /proc system and per-pid files
   tty.rs          termios defaults and foreground process group
@@ -1207,9 +1207,10 @@ specs/
   lazy TLB is not.
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
-- UART console RX and virtio input are interrupt-driven; UART TX and
-  virtio-blk still poll.  Next: move virtio-blk completion to a PLIC
-  interrupt and a blocking completion path.
+- UART console RX, virtio input and virtio-blk are interrupt-driven; UART
+  TX still polls.  The `/persist` image is still read with a boot-time poll
+  because that load finishes before the scheduler starts.  Next: make UART
+  TX non-polled and add per-hart interrupt affinity.
 - Verification is bounded/evidence-based: Kani harnesses have explicit
   bounds, fork-copy equivalence and IPI fault injection run only when tests
   enable them, and the syscall fuzzer is fixed-seed rather than
