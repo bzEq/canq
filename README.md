@@ -23,6 +23,7 @@ layer on top:
 The current scope: kernel threads only (no user mode or syscalls),
 CPU-pinned tasks, preemptive priority scheduling, four harts on QEMU `virt`,
 polled 16550 UART, timer + SBI IPI wakeups, and the RTOS layer above.
+See [ROADMAP.md](ROADMAP.md) for the current milestone plan.
 
 ## Quick start
 
@@ -437,9 +438,22 @@ The RP2350 build uses this layer for the CYW43439: `src/cyw43/async_driver.rs`
 wraps the existing PIO gSPI engine in `cyw43::SpiBusCyw43`, then runs the
 upstream `cyw43` 0.7 firmware download, CLM load, WPA2 join and `gpioout` LED
 control on the HIGH priority executor. Wi-Fi starts after the deterministic
-boot tests, and the runner polls the chip once per 10 ms tick instead of
-spinning. The LED is currently a 500 ms blink; restoring the software-PWM
-breathing effect is a separate task. `embassy-net`/DHCP is not connected yet.
+boot tests, and the runner polls the chip once per tick instead of spinning.
+The LED is currently a 500 ms blink; restoring the software-PWM breathing
+effect is a separate task.
+
+`src/net.rs` feeds the CYW43 packet device into `embassy-net` 0.9 with
+DHCPv4, automatic ICMP echo replies and a TCP echo service on port 1234.
+All network tasks run on the HIGH executor because the CYW43 channel uses a
+single-threaded `NoopRawMutex`. On hardware DHCP obtains a lease, ping
+replies work, and the echo service round-trips data; throughput is currently
+limited by the 10 ms tick and the polled gSPI loop (roughly 30-40 KiB/s in
+the first build).
+
+```sh
+ping <pico-ip>
+printf 'hello\n' | nc <pico-ip> 1234
+```
 
 ## TLA+ model checking
 
@@ -537,6 +551,7 @@ src/
   uart_rx.rs      UART0 RX IRQ top half + async bottom half
   cyw43/mod.rs    RP2350 CYW43439 gSPI PIO/pin hardware layer
   cyw43/async_driver.rs  async cyw43 firmware/join/LED tasks
+  net.rs          embassy-net DHCP/ICMP/TCP stack and echo service
   demo.rs         application demo on the RTOS API (canq's "hello world")
   embassy_compat.rs  critical-section + embassy-time driver + compat self-test
   main.rs         boot flow and self-tests
@@ -580,7 +595,9 @@ specs/
 - RV32 runs with the MMU off (no paging); enabling an identity-mapped Sv32
   kernel is possible but out of scope. The RV32 time shadow trails mtime by
   at most one tick of refresh latency.
-- Only a polled UART; next: PLIC external interrupts and block devices.
+- RP2350 UART0 RX is interrupt-driven with an async bottom half; TX is still
+  polled, and the QEMU 16550 path remains polled. Next: buffered TX and a
+  small console shell.
 - The TLA+ model is a protocol-level abstraction; there is no mechanized
   refinement proof between the model and the Rust code.
 

@@ -1,0 +1,136 @@
+# Roadmap
+
+This document is the working plan for canq's hardware and networking
+milestones. It complements the design notes in `README.md`; update it when a
+milestone lands or its acceptance criteria change.
+
+## Current baseline
+
+- Kernel: SMP scheduling, turnstiles with priority inheritance, Sv39 paging,
+  frame allocator, TLA+ models.
+- RTOS layer: semaphores, bounded queues, timers, task spawn/join.
+- RP2350: dual-core boot, platform timer, SIO doorbell IPI, full self-test.
+- Async layer: priority executors, Embassy compatibility, upstream `cyw43`
+  0.7 driver with firmware download, CLM, WPA2 join and LED control.
+- UART0: interrupt-driven RX with an async bottom half. The Hazard3
+  `meicontext` save/restore fix keeps external interrupts firing after the
+  first one.
+- Network: `embassy-net` 0.9 with DHCPv4, ICMP echo replies and a TCP echo
+  service; all network tasks share the HIGH executor with the CYW43 driver.
+- Last verified hardware run: `ALL TESTS PASSED`, Wi-Fi joined, DHCP lease
+  acquired, 3/3 ping replies, TCP echo round-trip, LED blinking.
+
+## Milestones
+
+| Milestone | Scope | Status |
+|---|---|---|
+| M0 | RV64 kernel: scheduler, turnstile/PI, frame allocator, Sv39, TLB shootdown, TLA+/Kani | Done |
+| M1 | RV32 support and RTOS services | Done |
+| M2 | RP2350 bring-up: clock tree, UART, timer, dual-core, doorbell IPI | Done |
+| M3 | Async executors and Embassy compatibility layer | Done |
+| M4 | Async CYW43439: firmware, CLM, WPA2 join, LED | Done |
+| M5 | UART0 RX IRQ + Hazard3 interrupt-context fix | Done |
+| P0 | `embassy-net`: DHCP, ICMP ping, TCP echo | Done |
+| P1 | UART console/shell and a proper async UART driver | Planned |
+| P2 | RTOS hardening: slab allocator, semaphore PI, timer IDs, load balancing | Planned |
+| P3 | User mode, syscalls, per-task address spaces | Planned |
+| P4 | Hardware-in-loop CI, watchdog, runtime Wi-Fi provisioning | Planned |
+
+## P0: network stack
+
+Goal: turn the working CYW43439 link into a usable IPv4 network stack.
+
+Tasks:
+
+1. Add `embassy-net` with IPv4, DHCPv4, TCP and automatic ICMP echo replies.
+2. Feed the `cyw43` net device into `embassy_net::new` with static
+   `StackResources`.
+3. Run the net runner on the HIGH executor, alongside the CYW43 runner and
+   control tasks, because the channel uses a single-threaded `NoopRawMutex`.
+4. Wait for DHCP, then print the address, gateway and DNS server.
+5. Run a TCP echo server on port 1234 for end-to-end verification.
+6. Measure ping RTT and TCP throughput before promising more.
+
+Acceptance criteria:
+
+```text
+canq: net DHCP up ip=192.168.x.x/24 gw=192.168.x.1
+# host: ping <pico-ip>            -> replies
+# host: printf 'hello' | nc <pico-ip> 1234
+hello
+```
+
+- `ALL TESTS PASSED` still appears before Wi-Fi starts.
+- UART console and LED blink do not regress.
+- No unbounded polling or busy-wait is added to the HIGH executor.
+
+Result (hardware):
+
+```text
+canq: net futures runner=92 status=28 echo=2640 bytes
+canq: net DHCP up ip=192.168.x.x/24 gw=...
+canq: net DNS 192.168.x.x
+canq: net ready; TCP echo on port 1234
+```
+
+- Ping: 3/3 replies, 0% loss, RTT 12.3-71.9 ms (first reply after idle
+  is the slowest).
+- TCP echo: 4 KiB / 16 KiB / 64 KiB payloads round-tripped correctly,
+  roughly 31-40 KiB/s in the current build.
+- Future sizes fit their `AsyncTask` slots with no spawn failure.
+
+The next performance step is intentionally not part of P0: the 10 ms tick
+and one-packet-per-poll gSPI loop set the current throughput ceiling. P1
+should add the console first, then measure whether larger socket buffers or
+an event-driven CYW43 wait are worth it.
+
+## P1: console and UART driver
+
+- Async UART read API with a line buffer.
+- Commands: `?`, `net`, `wifi`, `tasks`, `mem`.
+- TX ring buffer so logs and command output cannot interleave mid-line.
+- Overrun/framing/parity counters.
+
+Acceptance: an interactive CH340 console can inspect and control the board
+without rebuilding the firmware.
+
+## P2: RTOS hardening
+
+- Slab/free-list allocator for kernel objects.
+- Priority inheritance for semaphores.
+- Cancellable timer IDs.
+- Work stealing or push/pull balancing across CPUs.
+
+## P3: user mode
+
+- User context in the trap frame.
+- Syscall entry and return path.
+- Per-task page tables and user mappings.
+
+This is a large, separate branch; do not mix it with driver work.
+
+## P4: hardware-in-loop and platform
+
+- Scripted BOOTSEL flash plus serial capture with keyword assertions.
+- HIL smoke test for boot, UART, Wi-Fi join and network.
+- Watchdog and runtime Wi-Fi configuration instead of build-time only.
+
+## Risks
+
+- The kernel tick is 10 ms, which is also the Embassy time resolution. TCP
+  retransmit and DHCP timing may be coarse; add a finer compare if needed.
+- `embassy-net` buffers and socket storage consume SRAM; keep the static
+  budget visible and measure before increasing MTU or socket counts.
+- The CYW43 event wait currently polls once per tick. Measure throughput
+  before adding TCP workloads; switch to the DATA-line interrupt if needed.
+- External interrupts are non-preemptive. UART and network share the same
+  path, so watch latency under load.
+- Wi-Fi credentials stay in the build-time `wifi.conf` and must never be
+  committed.
+
+## Working rules
+
+- Run `./build-rp2350.sh` and `./run32.sh` before claiming a milestone.
+- Hardware results must include the exact serial lines used as evidence.
+- No commit or push without an explicit request.
+- Update this file and `README.md` when a milestone changes state.
