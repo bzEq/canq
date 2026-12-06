@@ -198,9 +198,6 @@ async fn init_task() {
     );
     let (device, mut control, runner) =
         cyw43_driver::new(state, RegOn, PioSpi, FIRMWARE, NVRAM).await;
-    // Keep the network side alive even though this milestone does not run
-    // embassy-net yet: it owns the other half of the packet channel.
-    core::mem::forget(device);
 
     RUNNER_TASK
         .spawn(
@@ -211,6 +208,10 @@ async fn init_task() {
         )
         .expect("cyw43: spawn runner");
     crate::println!("canq: cyw43 async firmware running");
+
+    // The packet device shares the CYW43 channel's single-threaded state, so
+    // the net runner lives on the same HIGH executor.
+    crate::net::start(device);
 
     control.init(CLM).await;
     control

@@ -28,6 +28,8 @@ mod cpu;
 #[cfg(rp2350)]
 mod cyw43;
 mod demo;
+#[cfg(rp2350)]
+mod net;
 mod embassy_compat;
 mod exec;
 mod frame_alloc;

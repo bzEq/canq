@@ -18,6 +18,15 @@ portable-atomic = { version = "1.15", default-features = false, features = ["cri
 [target.'cfg(target_arch = "riscv32")'.dependencies]
 cyw43-driver = { package = "cyw43", version = "0.7", default-features = false }
 embedded-hal = "1.0"
+embedded-io-async = "0.7"
+embassy-net = { version = "0.9", default-features = false, features = [
+    "proto-ipv4",
+    "medium-ethernet",
+    "dhcpv4",
+    "tcp",
+    "icmp",
+    "auto-icmp-echo-reply",
+] }
 
 [profile.dev]
 panic = "abort"
