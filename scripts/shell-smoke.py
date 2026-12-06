@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Boot Canq with an external initramfs and drive the interactive /bin/sh."""
+import hashlib
 import os
 import select
 import subprocess
@@ -7,12 +8,51 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+USER_ELF = os.path.join(
+    ROOT, "user", "target", "riscv64gc-unknown-none-elf", "release", "canq-user"
+)
+
+
+def check_initramfs_user(initrd):
+    """Reject an external image whose /bin/canq-user predates the kernel.
+
+    The kernel self-test execs /bin/canq-user, so a stale test binary can
+    make an old ABI check (for example the pre-JIT W|X negative test) fail
+    long before the shell starts.  shell-smoke.sh always rebuilds the image;
+    this check turns a confusing kernel panic into a clear harness error.
+    """
+    if not os.path.isfile(USER_ELF):
+        return True
+    with open(initrd, "rb") as archive:
+        result = subprocess.run(
+            ["cpio", "-i", "--to-stdout", "bin/canq-user"],
+            stdin=archive,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    if result.returncode != 0:
+        return True
+    with open(USER_ELF, "rb") as current:
+        expected = hashlib.sha256(current.read()).digest()
+    if hashlib.sha256(result.stdout).digest() == expected:
+        return True
+    print(
+        "shell-smoke: initramfs /bin/canq-user does not match the current build",
+        file=sys.stderr,
+    )
+    print(
+        "shell-smoke: rebuild it with scripts/shell-smoke.sh before booting",
+        file=sys.stderr,
+    )
+    return False
 
 
 def main():
     initrd = os.environ.get("CANQ_INITRD")
     if not initrd:
         sys.exit("set CANQ_INITRD to the external initramfs")
+    if not check_initramfs_user(initrd):
+        return 2
     env = dict(os.environ)
     env["CANQ_INITRD"] = initrd
     env["CANQ_SHELL"] = "1"

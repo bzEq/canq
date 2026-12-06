@@ -108,6 +108,12 @@ SIGINT handler, `/dev`, `/proc`, `ps`, `mount`, `mkdir -p`, symlinks,
 `ALL TESTS PASSED`.  It then runs two init boots against the same disk image
 and checks that a file written through `/persist` survives the reboot.
 
+The external archive embeds `/bin/canq-user`, which the kernel self-test
+execs.  Rebuild the archive with `scripts/shell-smoke.sh` after changing the
+user test ABI; `shell-smoke.py` rejects an archive whose copy does not match
+the current build, rather than letting a stale negative test fail inside the
+kernel.
+
 Observed output:
 
 ```text
