@@ -258,6 +258,7 @@ fn execute(line: &[u8]) {
         "wifi" => print_wifi(),
         "tasks" => print_tasks(),
         "mem" => print_mem(),
+        "work" => print_work(),
         "uart" => print_uart(),
         "uptime" => print_uptime(),
         _ => crate::println!("shell: unknown command '{cmd}' (try 'help')"),
@@ -271,6 +272,7 @@ fn print_help() {
     crate::println!("  wifi       SSID, join state and CYW43 event IRQs");
     crate::println!("  tasks      per-CPU current task and runqueue depth");
     crate::println!("  mem        bump heap and frame allocator");
+    crate::println!("  work       deferred work queue counters");
     crate::println!("  uart       RX IRQ, byte, drop and line-error counts");
     crate::println!("  uptime     kernel ticks since boot");
 }
@@ -318,6 +320,23 @@ fn print_mem() {
     let (free, allocated, reserved) = crate::frames::stats();
     crate::println!("heap: {heap_used}/{heap_total} bytes");
     crate::println!("frames: free={free} allocated={allocated} reserved={reserved}");
+}
+
+fn print_work() {
+    for (name, prio) in [
+        ("high", crate::workqueue::Priority::High),
+        ("med", crate::workqueue::Priority::Med),
+        ("low", crate::workqueue::Priority::Low),
+    ] {
+        let s = crate::workqueue::stats(prio);
+        crate::println!(
+            "work {name}: posted={} completed={} cancelled={} rejected={}",
+            s.posted,
+            s.completed,
+            s.cancelled,
+            s.rejected
+        );
+    }
 }
 
 fn print_uart() {

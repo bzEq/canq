@@ -98,8 +98,10 @@ Done:
 - Async UART read API (`uart_rx::read(&mut buf).await`) with a latched signal
   from the RX top half.
 - Line editor with backspace and Ctrl-C.
-- Commands: `help`/`?`, `net`, `wifi`, `tasks`, `mem`, `uart`, `uptime`.
+- Commands: `help`/`?`, `net`, `wifi`, `tasks`, `mem`, `work`, `uart`, `uptime`.
 - Overrun/framing/parity/break counters in the RX top half.
+- Lock-free per-priority deferred work queues (`workqueue.rs`): MPSC Treiber
+  stack, static item pool, lazy cancellation, one consumer per priority.
 
 The console lock already keeps each formatted log line atomic, so a separate
 non-blocking TX ring is deferred until log volume makes the polled TX path a
@@ -117,6 +119,10 @@ cpu1 online=1 current=idle prio=0 queued=0 ticks=...
 canq> mem
 heap: .../65536 bytes
 frames: free=68 allocated=12 reserved=0
+canq> work
+work high: posted=1 completed=1 cancelled=0 rejected=0
+work med: posted=1 completed=1 cancelled=0 rejected=0
+work low: posted=2 completed=1 cancelled=1 rejected=0
 canq> uart
 uart: irqs=9 bytes=29 drops=0 fe=0 pe=0 be=0 oe=0
 ```

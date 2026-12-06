@@ -47,6 +47,7 @@ mod timers;
 mod trap;
 #[cfg(rp2350)]
 mod uart_rx;
+mod workqueue;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
@@ -156,6 +157,7 @@ pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
     }
     spawn_tests();
     exec::init();
+    workqueue::init();
     trap::init_timer();
 
     // The kernel is fully initialized on core 0. Release core 1: the
@@ -204,6 +206,7 @@ pub extern "C" fn rust_main(hartid: usize, _dtb: usize) -> ! {
 
     spawn_tests();
     exec::init();
+    workqueue::init();
 
     trap::init_timer();
 
@@ -403,6 +406,9 @@ extern "C" fn test_main(_arg: usize) {
     // ---- Embassy driver compatibility layer ----
     let embassy_ok = embassy_compat::tests();
 
+    // ---- Deferred work queues ----
+    let work_ok = workqueue::tests();
+
     if value == EXPECTED
         && blocked > 0
         && pi_ok
@@ -410,13 +416,14 @@ extern "C" fn test_main(_arg: usize) {
         && demo_ok
         && exec_ok
         && embassy_ok
+        && work_ok
     {
         crate::println!("ALL TESTS PASSED");
         #[cfg(not(rp2350))]
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok} embassy_ok={embassy_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok} embassy_ok={embassy_ok} work_ok={work_ok}"
         );
         #[cfg(not(rp2350))]
         exit_qemu(1);

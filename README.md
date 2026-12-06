@@ -12,6 +12,8 @@ layer on top:
 - **RTOS services**: counting semaphores, a bounded message queue with
   blocking send/recv, intrusive-heap timers with `task_sleep`, and
   `task_spawn` / `task_join` (see "RTOS services" below);
+- **Lock-free deferred work**: per-priority MPSC Treiber stacks with one
+  consumer task per band, a static item pool and lazy cancellation;
 - **RV32 support**: the same sources build for `riscv32imac` and run with
   the MMU off (see "RV32 notes" below);
 - **`intrusive-collections` building blocks**: both runqueues and turnstile
@@ -457,6 +459,15 @@ ping <pico-ip>
 printf 'hello\n' | nc <pico-ip> 1234
 ```
 
+`src/workqueue.rs` provides three lock-free MPSC queues (HIGH/MED/LOW) for
+interrupt bottom halves. Producers reserve a static slot and push it onto a
+per-priority Treiber stack with a CAS; one consumer task per priority pops
+the stack and runs the callback. Callbacks must not block, because they run
+on that band's single consumer. Cancellation is lazy: a cancelled item is
+marked and skipped when popped. There are no backlinks, tombstones or heap
+allocations, and a slot is not reused until its state returns to free. The
+`work` shell command reports posted/completed/cancelled/rejected counts.
+
 The UART0 console is a line-oriented shell at 115200 8N1:
 
 ```text
@@ -467,6 +478,7 @@ commands:
   wifi       SSID, join state and CYW43 event IRQs
   tasks      per-CPU current task and runqueue depth
   mem        bump heap and frame allocator
+  work       deferred work queue counters
   uart       RX IRQ, byte, drop and line-error counts
   uptime     kernel ticks since boot
 ```
@@ -570,6 +582,7 @@ src/
   paging.rs       kernel address space, W^X, satp, TLB flush (RV64)
   console.rs      16550 UART (QEMU) / PL011 UART0 (RP2350)
   uart_rx.rs      UART0 RX IRQ, async read API and line shell
+  workqueue.rs    lock-free per-priority deferred work queues
   cyw43/mod.rs    RP2350 CYW43439 gSPI PIO/pin hardware layer
   cyw43/async_driver.rs  async cyw43 firmware/join/LED tasks
   net.rs          embassy-net DHCP/ICMP/TCP stack and echo service
@@ -613,6 +626,9 @@ specs/
   is one tick (10 ms); the timer pool is a fixed 16 slots. Next: POSIX-ish
   timer IDs with cancellation from callbacks, message queues with sizes
   other than `usize`, and priority-ceiling/PI semaphores.
+- Deferred work queues use a fixed 32-item pool and support lazy
+  cancellation only; the boot test is single-producer. Next: a multi-hart
+  stress test and arbitrary removal if drivers need it.
 - RV32 runs with the MMU off (no paging); enabling an identity-mapped Sv32
   kernel is possible but out of scope. The RV32 time shadow trails mtime by
   at most one tick of refresh latency.
