@@ -71,4 +71,7 @@ BusyBox shell and `/sbin/init` smoke tests remain independent gates.
 - `/dev/shm` and memfd mappings are `MAP_SHARED`; `MAP_PRIVATE` mappings of
   memfd objects and a shared `fork` VMA flag remain future work.
 - Socket buffers are fixed at 16 KiB per stream endpoint; datagrams are
-  limited to 512 bytes and eight queued packets per endpoint.
+  limited to 512 bytes and eight queued packets per endpoint.  `readv` and
+  `writev` accept up to 64 iovecs.  `recvmsg` caps one receive at the 16 KiB
+  staging buffer and returns a short count for larger vectors instead of
+  `EMSGSIZE`.

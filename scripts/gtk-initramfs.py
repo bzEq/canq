@@ -44,7 +44,7 @@ def needed(path):
 
 
 def find_lib(name):
-    for base in ("usr/lib", "lib"):
+    for base in ("usr/lib", "usr/lib/gvfs", "lib"):
         path = os.path.join(APK, base, name)
         if os.path.isfile(path):
             return os.path.realpath(path)

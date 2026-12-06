@@ -109,6 +109,59 @@ def unpack_xfce(sysroot, root):
             )
 
 
+SYSTEM_DBUS_CONF = r"""<!DOCTYPE busconfig PUBLIC
+ "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <user>root</user>
+  <listen>unix:path=/run/dbus/system_bus_socket</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="*"/>
+    <allow own="*"/>
+    <allow send_type="method_call"/>
+    <allow send_type="method_return"/>
+    <allow send_type="error"/>
+    <allow send_type="signal"/>
+    <allow receive_type="method_call"/>
+    <allow receive_type="method_return"/>
+    <allow receive_type="error"/>
+    <allow receive_type="signal"/>
+  </policy>
+</busconfig>
+"""
+
+SESSION_DBUS_CONF = r"""<!DOCTYPE busconfig PUBLIC
+ "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <keep_umask/>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <servicedir>/usr/share/dbus-1/services</servicedir>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+
+# The GVfs and Tumbler packages carry backends for remote mounts, video,
+# PDF and e-book thumbnails.  Pulling those into the image would add a
+# GStreamer/Poppler/WebKit stack, so keep only the local daemons and the
+# gdk-pixbuf-backed thumbnailer plugins.
+GVFS_KEEP_DAEMONS = ("gvfsd", "gvfsd-trash", "gvfsd-metadata")
+GVFS_KEEP_SERVICES = ("org.gtk.vfs.Daemon.service", "org.gtk.vfs.Metadata.service")
+GVFS_KEEP_MOUNTS = ("trash.mount",)
+TUMBLER_KEEP_PLUGINS = (
+    "tumbler-pixbuf-thumbnailer.so",
+    "tumbler-desktop-thumbnailer.so",
+    "tumbler-font-thumbnailer.so",
+)
+
 WINDOW_XPM = """/* XPM */
 static char *canq[] = {
 "1 1 1 1",
@@ -116,6 +169,51 @@ static char *canq[] = {
 "a"
 };
 """
+
+
+def prune_desktop_services(root):
+    """Drop optional GVfs/Tumbler backends that need large dependencies."""
+    gvfs_exec = os.path.join(root, "usr/libexec/gvfs")
+    if os.path.isdir(gvfs_exec):
+        for name in os.listdir(gvfs_exec):
+            if name not in GVFS_KEEP_DAEMONS:
+                path = os.path.join(gvfs_exec, name)
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+
+    gvfs_services = os.path.join(root, "usr/share/dbus-1/services")
+    if os.path.isdir(gvfs_services):
+        for name in os.listdir(gvfs_services):
+            if name.startswith("org.gtk.vfs.") and name not in GVFS_KEEP_SERVICES:
+                os.remove(os.path.join(gvfs_services, name))
+
+    gvfs_mounts = os.path.join(root, "usr/share/gvfs/mounts")
+    if os.path.isdir(gvfs_mounts):
+        for name in os.listdir(gvfs_mounts):
+            if name not in GVFS_KEEP_MOUNTS:
+                os.remove(os.path.join(gvfs_mounts, name))
+
+    monitors = os.path.join(root, "usr/share/gvfs/remote-volume-monitors")
+    if os.path.isdir(monitors):
+        shutil.rmtree(monitors)
+
+    remote_module = os.path.join(
+        root, "usr/lib/gio/modules/libgioremote-volume-monitor.so"
+    )
+    if os.path.isfile(remote_module):
+        os.remove(remote_module)
+
+    tumbler_plugins = os.path.join(root, "usr/lib/tumbler-1/plugins")
+    if os.path.isdir(tumbler_plugins):
+        for name in os.listdir(tumbler_plugins):
+            path = os.path.join(tumbler_plugins, name)
+            if os.path.isdir(path):
+                continue
+            # The cache plugins live in a subdirectory and are kept.
+            if name not in TUMBLER_KEEP_PLUGINS:
+                os.remove(path)
 
 
 def shrink_window_theme(root):
@@ -178,7 +276,16 @@ def main():
     root = gtk.ROOT
 
     unpack_xfce(gtk.APK, root)
+    prune_desktop_services(root)
     shrink_window_theme(root)
+
+    system_dbus = os.path.join(root, "etc/dbus-1/canq-system.conf")
+    os.makedirs(os.path.dirname(system_dbus), exist_ok=True)
+    with open(system_dbus, "w") as f:
+        f.write(SYSTEM_DBUS_CONF)
+    session_dbus = os.path.join(root, "etc/dbus-1/canq-session.conf")
+    with open(session_dbus, "w") as f:
+        f.write(SESSION_DBUS_CONF)
     build_wnck_shim(gtk, root)
     shutil.copyfile(
         os.path.join(
@@ -254,6 +361,7 @@ def main():
         "var/cache/fontconfig",
         "tmp/home/.config",
         "tmp/home/.cache",
+        "tmp/home/Desktop",
         "tmp/run",
     ):
         path = os.path.join(root, rel)

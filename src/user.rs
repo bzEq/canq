@@ -229,7 +229,7 @@ const EMSGSIZE: isize = -90;
 const EOPNOTSUPP: isize = -95;
 const EEXIST: isize = -17;
 
-const MAX_USER_WRITE: usize = 4096;
+const MAX_USER_WRITE: usize = 16 * 1024;
 const MAX_USER_READ: usize = 16384;
 /// Bound one read/write syscall while still allowing large file I/O; the
 /// actual copy is chunked through `MAX_USER_READ`/`MAX_USER_WRITE` buffers.
@@ -1039,7 +1039,7 @@ fn sys_execve(
         return EAGAIN;
     }
 
-    let mut raw_path = [0u8; 64];
+    let mut raw_path = [0u8; 128];
     let raw_len = match copy_path(path_ptr, &mut raw_path) {
         Ok(len) => len,
         Err(error) => return error,
@@ -1228,14 +1228,14 @@ fn sys_write_fd(fd: usize, ptr: usize, len: usize) -> isize {
 }
 
 fn sys_readv(fd: usize, iov_ptr: usize, count: usize) -> isize {
-    if count > 8 || (iov_ptr == 0 && count != 0) {
+    if count > 64 || (iov_ptr == 0 && count != 0) {
         return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EFAULT;
     }
-    let mut vecs = [(0usize, 0usize); 8];
+    let mut vecs = [(0usize, 0usize); 64];
     let mut total = 0usize;
     let mut i = 0;
     while i < count {
@@ -1293,7 +1293,7 @@ fn sys_readv(fd: usize, iov_ptr: usize, count: usize) -> isize {
 }
 
 fn sys_writev(fd: usize, iov_ptr: usize, count: usize) -> isize {
-    if count > 8 || iov_ptr == 0 && count != 0 {
+    if count > 64 || iov_ptr == 0 && count != 0 {
         return EINVAL;
     }
     let mut total = 0usize;
@@ -1887,7 +1887,7 @@ fn copy_resolved_path(
     ptr: usize,
     out: &mut [u8; 128],
 ) -> Result<usize, isize> {
-    let mut raw = [0u8; 64];
+    let mut raw = [0u8; 128];
     let len = copy_path(ptr, &mut raw)?;
     resolve_path(as_, dirfd, &raw[..len], out)
 }
@@ -2779,7 +2779,7 @@ fn read_msghdr(ptr: usize) -> Result<[u8; 56], isize> {
 /// staging buffer; a stream socket may legally return fewer bytes than the
 /// vector could hold, and the caller will issue another receive.
 fn iov_total(iov_ptr: usize, iov_len: usize) -> Result<usize, isize> {
-    if iov_len > 8 || (iov_ptr == 0 && iov_len != 0) {
+    if iov_len > 64 || (iov_ptr == 0 && iov_len != 0) {
         return Err(EINVAL);
     }
     let mut total = 0usize;
@@ -2795,7 +2795,7 @@ fn iov_total(iov_ptr: usize, iov_len: usize) -> Result<usize, isize> {
 }
 
 fn gather_iov(iov_ptr: usize, iov_len: usize, dst: &mut [u8]) -> Result<usize, isize> {
-    if iov_len > 8 || (iov_ptr == 0 && iov_len != 0) {
+    if iov_len > 64 || (iov_ptr == 0 && iov_len != 0) {
         return Err(EINVAL);
     }
     let mut total = 0usize;

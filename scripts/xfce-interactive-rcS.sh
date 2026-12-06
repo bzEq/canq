@@ -3,7 +3,7 @@
 # interactive smoke test.  The session-manager path is covered separately by
 # scripts/xfce-rcS.sh.
 echo "xfce-smoke: start"
-mkdir -p /tmp/.X11-unix /run/dbus /tmp/home/.config /tmp/home/.cache /tmp/run
+mkdir -p /tmp/.X11-unix /run/dbus /tmp/home/.config /tmp/home/.cache /tmp/home/Desktop /tmp/run
 chmod 700 /tmp/run
 /usr/libexec/Xorg :0 -ac -nolisten tcp -keeptty -nolock -noreset -logfile /tmp/Xorg.0.log -extension GLX -extension MIT-SHM > /tmp/xorg.out 2> /tmp/xorg.err &
 i=0
@@ -24,9 +24,25 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export NO_AT_BRIDGE=1
 export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
 export GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas
-/usr/bin/dbus-daemon --session --fork --print-address=1 --print-pid=1 > /tmp/dbus.out 2>&1
+/usr/bin/dbus-daemon --config-file=/etc/dbus-1/canq-system.conf --fork --print-address=1 --print-pid=1 > /tmp/system-dbus.out 2>&1
+export DBUS_SYSTEM_BUS_ADDRESS=$(sed -n 1p /tmp/system-dbus.out)
+echo "xfce-smoke: system-dbus-address=$DBUS_SYSTEM_BUS_ADDRESS"
+/usr/libexec/upowerd > /tmp/upower.out 2>&1 &
+echo "xfce-smoke: upower-pid=$!"
+/usr/bin/dbus-daemon --config-file=/etc/dbus-1/canq-session.conf --fork --print-address=1 --print-pid=1 > /tmp/dbus.out 2>&1
 export DBUS_SESSION_BUS_ADDRESS=$(sed -n 1p /tmp/dbus.out)
 echo "xfce-smoke: dbus-address=$DBUS_SESSION_BUS_ADDRESS"
+/usr/libexec/gvfs/gvfsd > /tmp/gvfsd.out 2>&1 &
+echo "xfce-smoke: gvfsd-pid=$!"
+/usr/lib/tumbler-1/tumblerd > /tmp/tumbler.out 2>&1 &
+echo "xfce-smoke: tumbler-pid=$!"
+sleep 1
+if /usr/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames 2>/dev/null | grep -q "org.gtk.vfs.Daemon"; then
+    echo "xfce-smoke: gvfs-ready"
+fi
+if /usr/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames 2>/dev/null | grep -q "org.freedesktop.thumbnails.Thumbnailer1"; then
+    echo "xfce-smoke: thumbnailer-ready"
+fi
 /usr/lib/xfce4/xfconf/xfconfd > /tmp/xfconfd.out 2>&1 &
 sleep 1
 /usr/bin/xfce4-panel > /tmp/panel.out 2>&1 &

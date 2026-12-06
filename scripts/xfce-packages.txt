@@ -58,3 +58,9 @@ community xfconf-4.20.0-r2.apk
 community xfdesktop-4.20.2-r0.apk
 community xfwm4-4.20.0-r1.apk
 main yaml-0.2.7-r0.apk
+community gvfs-1.62.0-r0.apk
+community tumbler-4.20.1-r0.apk
+community gcr4-base-4.4.0.1-r1.apk
+main libsecret-0.21.7-r0.apk
+main libgcrypt-1.12.4-r0.apk
+main libgpg-error-1.61-r0.apk

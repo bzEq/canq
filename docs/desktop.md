@@ -89,22 +89,23 @@ Kernel limits and interfaces added for the desktop:
 
 `xfce4-session` now starts the whole desktop itself.  It sets
 `SESSION_MANAGER`, writes `.ICEauthority`, and starts the failsafe clients
-in priority order.  `xfwm4` still takes several minutes to load its theme and
-publish `_NET_CURRENT_DESKTOP` while the panel, Thunar and xfdesktop start
-concurrently; the smoke waits up to 400 seconds for that property.  The image
-also replaces the xfwm4 button XPMs with 1x1 placeholders, because glycin
-starts a separate loader process for every image.
+in priority order.  `xfwm4` still has a long, syscall-heavy startup before it
+publishes `_NET_CURRENT_DESKTOP`, so the smoke waits up to 400 seconds for
+that property.  The image replaces the xfwm4 button XPMs with 1x1
+placeholders to keep the decorations flat.
 
-Known limitations: there is no system D-Bus, so upower, polkit and ConsoleKit
-proxies are unavailable.  Mouse clicks and Thunar window interaction are
-still untested.  A late `xfwm4` restart can fail with `EAGAIN` when
+The image runs a minimal system bus with UPower as its only service.  There
+is no udisks2, polkit agent or ConsoleKit, so volume monitoring and
+privileged operations remain unavailable.  The session bus has explicit
+service directories so Tumbler and the core GVfs daemons activate.  Mouse
+clicks and Thunar window interaction are still untested.  A late `xfwm4` restart can fail with `EAGAIN` when
 `xfce4-session` forks from a multithreaded process; the initial session is
 unaffected.  libwnck's embedded
 16x16 default icon does not survive GIO's memory-stream path through glycin,
 so the image preloads a small `libwnck-shim.so` that retries the image as a
-file and finally returns a generated 16x16 pixbuf.  Icon-heavy applications
-remain slow because every icon is decoded by a freshly spawned glycin loader
-process.
+file and finally returns a generated 16x16 pixbuf.  Icon-heavy applications still pay a per-image decode cost; glycin already
+reuses a small loader pool, and the remaining startup time is dominated by
+file lookups, font loading and X round trips.
 
 ## 0.16.0: D-Bus, GLib and GTK3
 
@@ -180,6 +181,19 @@ Kernel support added for this milestone:
 - Anonymous `mmap` may be writable and executable at once for JIT backends;
   PCRE2's SLJIT needs a single RWX address.  File mappings and `mprotect`
   keep the W^X rule.
+- A minimal system bus (`/etc/dbus-1/canq-system.conf`) runs UPower.  The
+  session bus uses `/etc/dbus-1/canq-session.conf` with an explicit
+  `/usr/share/dbus-1/services` directory, so Tumbler and GVfs activate.
+- The image includes the core GVfs daemons (`gvfsd`, trash and metadata) and
+  a reduced Tumbler with only the pixbuf, font and desktop-thumbnailer
+  plugins.  This avoids pulling in GStreamer, Poppler and WebKit.
+- The initramfs builds a path and directory index at boot.  Icon-theme walks
+  dropped from about 90 seconds to about 4 seconds under emulation, and file
+  lookups no longer scan the whole cpio archive.
+- `readv`/`writev` accept up to 64 iovecs, `sendmsg` stages up to 16 KiB,
+  and `recvmsg` returns a short count for larger vectors instead of
+  `EMSGSIZE`.  This fixed D-Bus/Tumbler replies and Xorg's large `recvmsg`
+  calls.
 - The per-process VMA table is 256 entries; `read`/`readv` use a 16 KiB
   buffer and return partial reads for devices, pipes and sockets.
 - The legacy virtio input queue now republishes `avail.idx` after re-arming
@@ -271,8 +285,9 @@ destruction deliberately do not return them to the frame allocator.
 | 0.17.0 | XFCE session, xfwm4, panel, xfdesktop, xfconf, Thunar | `make xfce-smoke` passes with a session-managed desktop |
 
 After 0.17 the next desktop milestone is broader interaction: xterm and
-xfce4-terminal keyboard input are covered, so the remaining work is Thunar
-window interaction, pointer clicks, a system bus and the services that
-expect it, and lower glycin loader startup cost.  The final desktop still
+xfce4-terminal keyboard input are covered, and a system bus plus thumbnail
+services are running, so the remaining work is Thunar window interaction,
+pointer clicks, udisks2/polkit integration, and lower icon/font startup
+cost.  The final desktop still
 uses software rendering only (no DRM/KMS, GPU acceleration or compositor).
 PI condvar requeue and edge-triggered epoll remain future work.

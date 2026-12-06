@@ -220,6 +220,9 @@ def main():
     checks = {
         "xorg started": "xfce-smoke: xorg-ok" in text,
         "dbus started": "xfce-smoke: dbus-address=unix:path=" in text,
+        "system bus started": "xfce-smoke: system-dbus-address=unix:path=" in text,
+        "gvfs started": "xfce-smoke: gvfs-ready" in text,
+        "thumbnailer started": "xfce-smoke: thumbnailer-ready" in text,
         "window manager ready": "xfce-smoke: wm-ready" in text,
         "panel mapped": any(
             ("xfce4-panel" in line and "state=2" in line)

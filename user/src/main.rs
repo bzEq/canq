@@ -2581,6 +2581,85 @@ fn ipc_test() -> ! {
     let _ = close_fd(master);
     let _ = close_fd(slave);
 
+    write(b"[user] ipc: long-path\n");
+    // A 66-byte path must resolve; the kernel path buffer used to be 64.
+    let long_path = b"/long-directory-name-0123456789abc/long-file-name-0123456789abcdef\0";
+    let fd = openat(long_path, 0);
+    if fd < 3 {
+        exit(335);
+    }
+    let mut long_buf = [0u8; 16];
+    if read_fd(fd, &mut long_buf) != 9 || &long_buf[..9] != b"long-path" {
+        exit(336);
+    }
+    let _ = close_fd(fd);
+
+    write(b"[user] ipc: iovec\n");
+    // readv/writev must accept more than the old eight iovecs.
+    let mut sv = [0i32; 2];
+    if syscall4(199, AF_UNIX, SOCK_STREAM, 0, sv.as_mut_ptr() as usize) != 0 {
+        exit(339);
+    }
+    let mut src = [0u8; 16];
+    let mut iov = [0u8; 16 * 16];
+    let mut i = 0;
+    while i < 16 {
+        src[i] = b'a' + i as u8;
+        iov[i * 16..i * 16 + 8]
+            .copy_from_slice(&((src.as_ptr() as usize + i) as u64).to_ne_bytes());
+        iov[i * 16 + 8..i * 16 + 16].copy_from_slice(&1u64.to_ne_bytes());
+        i += 1;
+    }
+    if syscall3(66, sv[0] as usize, iov.as_ptr() as usize, 16) != 16 {
+        exit(340);
+    }
+    let mut dst = [0u8; 16];
+    let mut out_iov = [0u8; 16 * 16];
+    i = 0;
+    while i < 16 {
+        out_iov[i * 16..i * 16 + 8]
+            .copy_from_slice(&((dst.as_ptr() as usize + i) as u64).to_ne_bytes());
+        out_iov[i * 16 + 8..i * 16 + 16].copy_from_slice(&1u64.to_ne_bytes());
+        i += 1;
+    }
+    if syscall3(65, sv[1] as usize, out_iov.as_ptr() as usize, 16) != 16 || dst != src {
+        exit(341);
+    }
+    let _ = close_fd(sv[0] as isize);
+    let _ = close_fd(sv[1] as isize);
+
+    write(b"[user] ipc: sendmsg\n");
+    // sendmsg must accept a payload larger than the old 4 KiB limit.
+    let mut sv = [0i32; 2];
+    if syscall4(199, AF_UNIX, SOCK_STREAM, 0, sv.as_mut_ptr() as usize) != 0 {
+        exit(342);
+    }
+    let payload = [0x5au8; 8192];
+    let mut msg_iov = [0u8; 16];
+    msg_iov[0..8].copy_from_slice(&(payload.as_ptr() as usize as u64).to_ne_bytes());
+    msg_iov[8..16].copy_from_slice(&(payload.len() as u64).to_ne_bytes());
+    let mut msg = [0u8; 56];
+    msg[16..24].copy_from_slice(&(msg_iov.as_ptr() as usize as u64).to_ne_bytes());
+    msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+    if syscall3(211, sv[0] as usize, msg.as_ptr() as usize, 0) != payload.len() as isize {
+        exit(343);
+    }
+    let mut out = [0u8; 8192];
+    let mut out_iov = [0u8; 16];
+    out_iov[0..8].copy_from_slice(&(out.as_mut_ptr() as usize as u64).to_ne_bytes());
+    out_iov[8..16].copy_from_slice(&(out.len() as u64).to_ne_bytes());
+    let mut out_msg = [0u8; 56];
+    out_msg[16..24].copy_from_slice(&(out_iov.as_ptr() as usize as u64).to_ne_bytes());
+    out_msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+    if syscall3(212, sv[1] as usize, out_msg.as_ptr() as usize, 0) != out.len() as isize
+        || out[0] != 0x5a
+    {
+        exit(344);
+    }
+    let _ = close_fd(sv[0] as isize);
+    let _ = close_fd(sv[1] as isize);
+
+    write(b"[user] ipc: pi\n");
     // Priority-inheritance futex: low owns, high waits, medium spins.
     PI_WORD.store(0, Ordering::Release);
     PI_LOW_READY.store(0, Ordering::Release);

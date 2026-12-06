@@ -175,6 +175,7 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
         );
         frames::reserve_phys(start, end);
     }
+    crate::fs::init_index();
     let dtb_size = crate::fs::dtb_size();
     if dtb_size != 0 {
         frames::reserve_phys(dtb, dtb + dtb_size);

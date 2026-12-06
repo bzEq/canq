@@ -19,6 +19,8 @@ static GFX_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::sync::IrqSpinLock;
+
 fn be32(base: usize, off: usize) -> Option<u32> {
     let mut bytes = [0u8; 4];
     let mut i = 0;
@@ -148,6 +150,362 @@ fn archive() -> &'static [u8] {
     }
 }
 
+const INDEX_CAP: usize = 16384;
+
+#[derive(Clone, Copy)]
+struct IndexEntry {
+    hash: u64,
+    name_off: u32,
+    name_len: u32,
+    data_off: u32,
+    size: u32,
+    ino: u64,
+    mode: u32,
+    first_child: u32,
+    last_child: u32,
+    next_sibling: u32,
+    flags: u8,
+}
+
+const INDEX_NONE: u32 = u32::MAX;
+
+const EMPTY_INDEX_ENTRY: IndexEntry = IndexEntry {
+    hash: 0,
+    name_off: 0,
+    name_len: 0,
+    data_off: 0,
+    size: 0,
+    ino: 0,
+    mode: 0,
+    first_child: INDEX_NONE,
+    last_child: INDEX_NONE,
+    next_sibling: INDEX_NONE,
+    flags: 0,
+};
+
+const INDEX_USED: u8 = 1;
+const INDEX_DIR: u8 = 2;
+
+struct IndexTable {
+    entries: [IndexEntry; INDEX_CAP],
+    len: usize,
+    full: bool,
+    ready: bool,
+    root_first: u32,
+    root_last: u32,
+}
+
+impl IndexTable {
+    const fn new() -> Self {
+        Self {
+            entries: [EMPTY_INDEX_ENTRY; INDEX_CAP],
+            len: 0,
+            full: false,
+            ready: false,
+            root_first: INDEX_NONE,
+            root_last: INDEX_NONE,
+        }
+    }
+}
+
+static INDEX: IrqSpinLock<IndexTable> = IrqSpinLock::new(IndexTable::new());
+
+fn path_hash(path: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in path {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+fn index_insert(
+    table: &mut IndexTable,
+    data: &[u8],
+    path: &[u8],
+    data_off: usize,
+    size: usize,
+    ino: u64,
+    mode: u32,
+    is_dir: bool,
+) -> bool {
+    if path.is_empty() || path.len() > u32::MAX as usize {
+        return true;
+    }
+    let hash = path_hash(path);
+    let mut slot = (hash as usize) & (INDEX_CAP - 1);
+    let mut probes = 0;
+    while probes < INDEX_CAP {
+        let entry = &table.entries[slot];
+        if entry.flags & INDEX_USED == 0 {
+            let start = path.as_ptr() as usize - data.as_ptr() as usize;
+            if start > u32::MAX as usize || start + path.len() > data.len() {
+                return true;
+            }
+            table.entries[slot] = IndexEntry {
+                hash,
+                name_off: start as u32,
+                name_len: path.len() as u32,
+                data_off: data_off as u32,
+                size: size as u32,
+                ino,
+                mode,
+                first_child: INDEX_NONE,
+                last_child: INDEX_NONE,
+                next_sibling: INDEX_NONE,
+                flags: INDEX_USED | if is_dir { INDEX_DIR } else { 0 },
+            };
+            table.len += 1;
+            return true;
+        }
+        if entry.hash == hash {
+            let start = entry.name_off as usize;
+            let end = start + entry.name_len as usize;
+            if end <= data.len() && &data[start..end] == path {
+                return true;
+            }
+        }
+        slot = (slot + 1) & (INDEX_CAP - 1);
+        probes += 1;
+    }
+    false
+}
+
+fn build_index(table: &mut IndexTable) {
+    table.len = 0;
+    table.full = false;
+    table.root_first = INDEX_NONE;
+    table.root_last = INDEX_NONE;
+    let data = archive();
+    let mut off = 0usize;
+    while off + 110 <= data.len() {
+        if &data[off..off + 6] != b"070701" {
+            table.full = true;
+            break;
+        }
+        let ino = match hex8(data, off + 6) {
+            Some(value) => value as u64,
+            None => break,
+        };
+        let mode = match hex8(data, off + 14) {
+            Some(value) => (value & 0o7777) as u32,
+            None => break,
+        };
+        let filesize = match hex8(data, off + 54) {
+            Some(value) => value,
+            None => break,
+        };
+        let namesize = match hex8(data, off + 94) {
+            Some(value) => value,
+            None => break,
+        };
+        let name_start = off + 110;
+        let name_end = match name_start.checked_add(namesize) {
+            Some(value) => value,
+            None => break,
+        };
+        if name_end > data.len() || namesize == 0 {
+            break;
+        }
+        let name = &data[name_start..name_end - 1];
+        let data_start = align4(name_end);
+        let data_end = match data_start.checked_add(filesize) {
+            Some(value) => value,
+            None => break,
+        };
+        if data_end > data.len() {
+            break;
+        }
+        if name != b"TRAILER!!!" {
+            if !index_insert(table, data, name, data_start, filesize, ino, mode, false) {
+                table.full = true;
+                break;
+            }
+            let mut i = 0;
+            while i < name.len() {
+                if name[i] == b'/' {
+                    if !index_insert(table, data, &name[..i], 0, 0, 0, 0o040755, true) {
+                        table.full = true;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if table.full {
+                break;
+            }
+        }
+        off = align4(data_end);
+    }
+    if !table.full {
+        link_children(table);
+    }
+    table.ready = true;
+}
+
+fn index_find_slot(table: &IndexTable, data: &[u8], path: &[u8]) -> Option<usize> {
+    if path.is_empty() {
+        return None;
+    }
+    let hash = path_hash(path);
+    let mut slot = (hash as usize) & (INDEX_CAP - 1);
+    let mut probes = 0;
+    while probes < INDEX_CAP {
+        let entry = &table.entries[slot];
+        if entry.flags & INDEX_USED == 0 {
+            return None;
+        }
+        if entry.hash == hash {
+            let start = entry.name_off as usize;
+            let end = start + entry.name_len as usize;
+            if end <= data.len() && &data[start..end] == path {
+                return Some(slot);
+            }
+        }
+        slot = (slot + 1) & (INDEX_CAP - 1);
+        probes += 1;
+    }
+    None
+}
+
+fn link_children(table: &mut IndexTable) {
+    let data = archive();
+    let mut slot = 0usize;
+    while slot < INDEX_CAP {
+        let entry = table.entries[slot];
+        if entry.flags & INDEX_USED == 0 {
+            slot += 1;
+            continue;
+        }
+        let start = entry.name_off as usize;
+        let end = start + entry.name_len as usize;
+        if end > data.len() {
+            slot += 1;
+            continue;
+        }
+        let path = &data[start..end];
+        let parent = if let Some(pos) = path.iter().rposition(|&byte| byte == b'/') {
+            index_find_slot(table, data, &path[..pos])
+        } else {
+            None
+        };
+        match parent {
+            Some(parent) => {
+                if table.entries[parent].flags & INDEX_DIR != 0 {
+                    let last = table.entries[parent].last_child;
+                    if last == INDEX_NONE {
+                        table.entries[parent].first_child = slot as u32;
+                    } else {
+                        table.entries[last as usize].next_sibling = slot as u32;
+                    }
+                    table.entries[parent].last_child = slot as u32;
+                }
+            }
+            None => {
+                let last = table.root_last;
+                if last == INDEX_NONE {
+                    table.root_first = slot as u32;
+                } else {
+                    table.entries[last as usize].next_sibling = slot as u32;
+                }
+                table.root_last = slot as u32;
+            }
+        }
+        slot += 1;
+    }
+}
+
+fn index_dir_entry(path: &[u8], index: usize) -> Option<DirEntry> {
+    let data = archive();
+    let mut table = INDEX.lock();
+    if !table.ready {
+        build_index(&mut table);
+    }
+    if table.full {
+        return None;
+    }
+    let first = if path.is_empty() {
+        table.root_first
+    } else {
+        let slot = index_find_slot(&table, data, path)?;
+        if table.entries[slot].flags & INDEX_DIR == 0 {
+            return None;
+        }
+        table.entries[slot].first_child
+    };
+    let mut child = first;
+    let mut i = 0usize;
+    while child != INDEX_NONE && i < index {
+        child = table.entries[child as usize].next_sibling;
+        i += 1;
+    }
+    if child == INDEX_NONE {
+        return None;
+    }
+    let entry = table.entries[child as usize];
+    let name_start = entry.name_off as usize
+        + if path.is_empty() { 0 } else { path.len() + 1 };
+    let name_end = entry.name_off as usize + entry.name_len as usize;
+    if name_start > name_end || name_end > data.len() || name_end - name_start > 64 {
+        return None;
+    }
+    let mut name = [0u8; 64];
+    name[..name_end - name_start].copy_from_slice(&data[name_start..name_end]);
+    let is_dir = entry.flags & INDEX_DIR != 0;
+    Some(DirEntry {
+        name,
+        name_len: name_end - name_start,
+        ino: if is_dir {
+            0x4000_0000_0000_0000 | entry.hash
+        } else {
+            entry.ino
+        },
+        mode: if is_dir {
+            0o040755
+        } else {
+            0o100000 | entry.mode
+        },
+    })
+}
+
+/// Build the initramfs path index.  Called once at boot, before user mode.
+pub fn init_index() {
+    let mut table = INDEX.lock();
+    if !table.ready {
+        build_index(&mut table);
+    }
+}
+
+fn index_lookup(path: &[u8]) -> Option<IndexEntry> {
+    let data = archive();
+    let mut table = INDEX.lock();
+    if !table.ready {
+        build_index(&mut table);
+    }
+    if table.full {
+        return None;
+    }
+    let hash = path_hash(path);
+    let mut slot = (hash as usize) & (INDEX_CAP - 1);
+    let mut probes = 0;
+    while probes < INDEX_CAP {
+        let entry = &table.entries[slot];
+        if entry.flags & INDEX_USED == 0 {
+            return None;
+        }
+        if entry.hash == hash {
+            let start = entry.name_off as usize;
+            let end = start + entry.name_len as usize;
+            if end <= data.len() && &data[start..end] == path {
+                return Some(*entry);
+            }
+        }
+        slot = (slot + 1) & (INDEX_CAP - 1);
+        probes += 1;
+    }
+    None
+}
+
 fn hex8(data: &[u8], off: usize) -> Option<usize> {
     let mut value = 0usize;
     let mut i = 0;
@@ -174,6 +532,24 @@ fn align4(value: usize) -> usize {
 /// interpreter and `/lib/libc.so`).
 pub fn lookup_full(path: &[u8]) -> Option<(&'static [u8], u64, u32)> {
     let path = path.strip_prefix(b"/").unwrap_or(path);
+    if path.is_empty() {
+        return None;
+    }
+    if let Some(entry) = index_lookup(path) {
+        if entry.flags & INDEX_DIR != 0 {
+            return None;
+        }
+        let data = archive();
+        let start = entry.data_off as usize;
+        let end = start + entry.size as usize;
+        if end <= data.len() {
+            return Some((&data[start..end], entry.ino, 0o100000 | entry.mode));
+        }
+    }
+    lookup_full_scan(path)
+}
+
+fn lookup_full_scan(path: &[u8]) -> Option<(&'static [u8], u64, u32)> {
     let data = archive();
     let mut off = 0;
     while off + 110 <= data.len() {
@@ -343,6 +719,9 @@ pub fn dir_entry(path: &[u8], index: usize) -> Option<DirEntry> {
     if path == b"tmp" || path.starts_with(b"tmp/") {
         return None;
     }
+    if let Some(entry) = index_dir_entry(path, index) {
+        return Some(entry);
+    }
     archive_dir_entry(path, index)
 }
 
@@ -360,6 +739,13 @@ pub fn is_dir(path: &[u8]) -> bool {
     if path.is_empty() {
         return true;
     }
+    if let Some(entry) = index_lookup(path) {
+        return entry.flags & INDEX_DIR != 0;
+    }
+    is_dir_scan(path)
+}
+
+fn is_dir_scan(path: &[u8]) -> bool {
     let data = archive();
     let mut off = 0;
     while off + 110 <= data.len() {

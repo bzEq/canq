@@ -102,6 +102,13 @@ fn main() {
         0o100644,
         b"hello from initramfs\n",
     );
+    add_cpio(
+        &mut cpio,
+        9,
+        b"long-directory-name-0123456789abc/long-file-name-0123456789abcdef",
+        0o100644,
+        b"long-path",
+    );
     add_cpio(&mut cpio, 0, b"TRAILER!!!", 0, &[]);
     std::fs::write(&cpio_path, cpio).unwrap();
     println!("cargo:rustc-env=INITRAMFS={}", cpio_path.display());

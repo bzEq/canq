@@ -1,7 +1,7 @@
 #!/bin/sh
 # Start Xorg, the session D-Bus, xfconf and an XFCE session.
 echo "xfce-smoke: start"
-mkdir -p /tmp/.X11-unix /run/dbus /tmp/.ICE-unix
+mkdir -p /tmp/.X11-unix /run/dbus /tmp/.ICE-unix /tmp/home/Desktop
 chmod 1777 /tmp/.ICE-unix
 mkdir -p /tmp/home/.config /tmp/home/.cache /tmp/run
 chmod 700 /tmp/run
@@ -29,11 +29,28 @@ export ICEAUTHORITY=/tmp/home/.ICEauthority
 # session; the shim retries it as a file-backed icon and then as a generated
 # pixbuf.
 export LD_PRELOAD=/usr/lib/libwnck-shim.so
+# A minimal system bus is enough for upower and the volume monitors.
+/usr/bin/dbus-daemon --config-file=/etc/dbus-1/canq-system.conf --fork --print-address=1 --print-pid=1 > /tmp/system-dbus.out 2>&1
+export DBUS_SYSTEM_BUS_ADDRESS=$(sed -n 1p /tmp/system-dbus.out)
+echo "xfce-smoke: system-dbus-address=$DBUS_SYSTEM_BUS_ADDRESS"
+/usr/libexec/upowerd > /tmp/upower.out 2>&1 &
+echo "xfce-smoke: upower-pid=$!"
 # The session bus passes its own environment to D-Bus activated services;
 # export the desktop variables before starting it.
-/usr/bin/dbus-daemon --session --fork --print-address=1 --print-pid=1 > /tmp/dbus.out 2>&1
+/usr/bin/dbus-daemon --config-file=/etc/dbus-1/canq-session.conf --fork --print-address=1 --print-pid=1 > /tmp/dbus.out 2>&1
 export DBUS_SESSION_BUS_ADDRESS=$(sed -n 1p /tmp/dbus.out)
 echo "xfce-smoke: dbus-address=$DBUS_SESSION_BUS_ADDRESS"
+/usr/libexec/gvfs/gvfsd > /tmp/gvfsd.out 2>&1 &
+echo "xfce-smoke: gvfsd-pid=$!"
+/usr/lib/tumbler-1/tumblerd > /tmp/tumbler.out 2>&1 &
+echo "xfce-smoke: tumbler-pid=$!"
+sleep 1
+if /usr/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames 2>/dev/null | grep -q "org.gtk.vfs.Daemon"; then
+    echo "xfce-smoke: gvfs-ready"
+fi
+if /usr/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames 2>/dev/null | grep -q "org.freedesktop.thumbnails.Thumbnailer1"; then
+    echo "xfce-smoke: thumbnailer-ready"
+fi
 /usr/lib/xfce4/xfconf/xfconfd > /tmp/xfconfd.out 2>&1 &
 echo "xfce-smoke: xfconfd-pid=$!"
 sleep 1
