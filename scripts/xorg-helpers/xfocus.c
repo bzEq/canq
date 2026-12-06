@@ -34,6 +34,11 @@ extern int XQueryTree(Display *, Window, Window *, Window *, Window **,
                       unsigned int *);
 extern int XFetchName(Display *, Window, char **);
 extern int XFree(void *);
+extern int XTranslateCoordinates(Display *, Window, Window, int, int, int *,
+                                 int *, Window *);
+extern int XGetGeometry(Display *, Window, Window *, int *, int *,
+                        unsigned int *, unsigned int *, unsigned int *,
+                        unsigned int *);
 extern int XSetInputFocus(Display *, Window, int, unsigned long);
 extern int XRaiseWindow(Display *, Window);
 extern Atom XInternAtom(Display *, const char *, int);
@@ -94,6 +99,15 @@ int main(int argc, char **argv) {
         if (parent != root) {
             puts("xfocus-decorated");
         }
+    }
+
+    int gx = 0, gy = 0;
+    unsigned int gw = 0, gh = 0, gb = 0, gd = 0;
+    int rx = 0, ry = 0;
+    Window gc = 0;
+    if (XGetGeometry(dpy, found, &root_ret, &gx, &gy, &gw, &gh, &gb, &gd)
+        && XTranslateCoordinates(dpy, found, root, 0, 0, &rx, &ry, &gc)) {
+        printf("xfocus-geom:%d,%d,%d,%d\n", rx, ry, (int)gw, (int)gh);
     }
 
     XEvent event;

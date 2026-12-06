@@ -76,6 +76,7 @@ xfce-smoke: xfce-initramfs
 
 xfce-interactive: xfce-initramfs
 	CANQ_XFCE_INTERACTIVE=1 CANQ_XFCE_SHOT=/tmp/opencode/xfce-interactive.ppm \
+		CANQ_XFCE_DEADLINE=1200 CANQ_TIMEOUT=1300 \
 		python3 scripts/xfce-smoke.py
 
 stress:

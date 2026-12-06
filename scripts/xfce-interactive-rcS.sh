@@ -67,18 +67,43 @@ echo "xfce-smoke: desktop-pid=$!"
 # xfdesktop loads its settings and icons through D-Bus; give it time to
 # paint the root window before the terminal adds load to the session.
 sleep 20
-echo "xfce-smoke: terminal-launch"
-/usr/bin/xfce4-terminal --disable-server --title=CanqTerminal --geometry=80x24+80+80 > /tmp/terminal.out 2>&1 &
-echo "xfce-smoke: terminal-pid=$!"
+baseline=$(/bin/xviewable | sed -n 's/^xviewable-count://p')
+echo "xfce-smoke: desktop-mouse-ready baseline=$baseline"
 i=0
-while [ $i -lt 60 ]; do
-    if /bin/xfocus CanqTerminal > /tmp/xfocus.out 2>&1; then
-        echo "xfce-smoke: terminal-mapped"
+while [ $i -lt 10 ]; do
+    count=$(/bin/xviewable | sed -n 's/^xviewable-count://p')
+    if [ -n "$count" ] && [ "$count" -gt "$baseline" ]; then
+        echo "xfce-smoke: desktop-menu-ok"
         break
     fi
     i=$((i + 1))
-    sleep 2
+    sleep 1
 done
+sleep 1
+start_terminal() {
+    /usr/bin/xfce4-terminal --disable-server --title=CanqTerminal --geometry=80x24+80+80 > /tmp/terminal.out 2>&1 &
+    TERM_PID=$!
+    echo "xfce-smoke: terminal-pid=$TERM_PID"
+    i=0
+    while [ $i -lt 40 ]; do
+        if /bin/xfocus CanqTerminal > /tmp/xfocus.out 2>&1; then
+            echo "xfce-smoke: terminal-mapped"
+            return 0
+        fi
+        if ! kill -0 $TERM_PID 2>/dev/null; then
+            return 1
+        fi
+        i=$((i + 1))
+        sleep 2
+    done
+    return 1
+}
+echo "xfce-smoke: terminal-launch"
+if ! start_terminal; then
+    echo "xfce-smoke: terminal-retry"
+    /bin/kill -9 $TERM_PID 2>/dev/null
+    start_terminal || true
+fi
 echo "xfce-smoke: xfocus:"
 cat /tmp/xfocus.out
 sleep 2
@@ -95,8 +120,39 @@ while [ $i -lt 60 ]; do
     sleep 1
 done
 sleep 2
+echo "xfce-smoke: thunar-launch"
+mkdir -p /tmp/home/CanqFolder
+echo "canq thunar" > /tmp/home/CanqFolder/CanqFile.txt
+# Browse an image-free directory: thumbnail generation is not part of the
+# pointer test and is very slow under emulation.
+/usr/bin/thunar /tmp/home/CanqFolder > /tmp/thunar.out 2>&1 &
+thunar_pid=$!
+echo "xfce-smoke: thunar-pid=$thunar_pid"
+i=0
+while [ $i -lt 40 ]; do
+    if /bin/xfocus "CanqFolder - Thunar" > /tmp/xfocus-thunar.out 2>&1; then
+        echo "xfce-smoke: thunar-mapped"
+        break
+    fi
+    i=$((i + 1))
+    sleep 2
+done
+echo "xfce-smoke: xfocus-thunar:"
+cat /tmp/xfocus-thunar.out
+sleep 2
+/bin/xfocus "CanqFolder - Thunar" > /tmp/xfocus-thunar.out 2>&1
+cat /tmp/xfocus-thunar.out
+echo "xfce-smoke: thunar-ready"
+# The host clicks the file view once; the window must stay alive and keep
+# its title.
+sleep 2
+if kill -0 $thunar_pid 2>/dev/null && /bin/xfocus "CanqFolder - Thunar" > /tmp/xfocus-thunar2.out 2>&1; then
+    echo "xfce-smoke: thunar-click-ok"
+fi
 echo "xfce-smoke: xviewable-after:"
 /bin/xviewable
+echo "xfce-smoke: thunar-output:"
+cat /tmp/thunar.out
 echo "xfce-smoke: terminal-output:"
 cat /tmp/terminal.out
 echo "xfce-smoke: desktop-output:"

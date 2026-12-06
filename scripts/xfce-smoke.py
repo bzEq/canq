@@ -4,6 +4,7 @@ import atexit
 import collections
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -33,9 +34,14 @@ RCS = os.path.join(
 class Qmp:
     def __init__(self, path):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(15.0)
         self.sock.connect(path)
         self.buf = b""
-        self._read()
+        try:
+            self._read()
+        except Exception:
+            self.sock.close()
+            raise
 
     def _read(self):
         while b"\r\n" not in self.buf:
@@ -68,6 +74,25 @@ def key(qmp, name, hold=50, delay=0.2):
         **{"command-line": f"sendkey {name} {hold}"},
     )
     time.sleep(delay)
+
+
+def pointer(qmp, x, y):
+    qmp.command(
+        "input-send-event",
+        events=[
+            {"type": "abs", "data": {"axis": "x", "value": x * 32767 // 1023}},
+            {"type": "abs", "data": {"axis": "y", "value": y * 32767 // 767}},
+        ],
+    )
+    time.sleep(0.2)
+
+
+def button(qmp, name, down):
+    qmp.command(
+        "input-send-event",
+        events=[{"type": "btn", "data": {"down": down, "button": name}}],
+    )
+    time.sleep(0.2)
 
 
 def read_ppm(path):
@@ -144,7 +169,24 @@ def main():
     threading.Thread(target=reader, daemon=True).start()
 
     qmp = None
+    # Connect before the desktop gets busy.  QMP can take a while to greet
+    # when several guests are competing for the host CPU.
+    for _ in range(50):
+        if os.path.exists(QMP):
+            try:
+                qmp = Qmp(QMP)
+                qmp.command("qmp_capabilities")
+                break
+            except (OSError, RuntimeError):
+                qmp = None
+        time.sleep(0.2)
     terminal_typed = False
+    desktop_clicked = False
+    desktop_closed = False
+    thunar_geom = None
+    thunar_clicks = 0
+    thunar_last_click = 0.0
+    thunar_clicked = False
     try:
         deadline = time.time() + float(os.environ.get("CANQ_XFCE_DEADLINE", "720"))
         while time.time() < deadline and b"xfce-smoke: ready" not in out:
@@ -153,8 +195,6 @@ def main():
                 and b"xfce-smoke: terminal-ready" in out
                 and os.path.exists(QMP)
             ):
-                qmp = Qmp(QMP)
-                qmp.command("qmp_capabilities")
                 qmp.command(
                     "input-send-event",
                     events=[
@@ -185,6 +225,52 @@ def main():
                 ):
                     key(qmp, name)
                 terminal_typed = True
+            if INTERACTIVE:
+                if (
+                    not desktop_clicked
+                    and b"xfce-smoke: desktop-mouse-ready" in out
+                    and os.path.exists(QMP)
+                ):
+                    if qmp is None:
+                        qmp = Qmp(QMP)
+                        qmp.command("qmp_capabilities")
+                    pointer(qmp, 900, 700)
+                    button(qmp, "right", True)
+                    button(qmp, "right", False)
+                    desktop_clicked = True
+                if (
+                    desktop_clicked
+                    and not desktop_closed
+                    and b"xfce-smoke: desktop-menu-ok" in out
+                ):
+                    key(qmp, "esc")
+                    desktop_closed = True
+                if (
+                    thunar_geom is None
+                    and b"xfce-smoke: thunar-ready" in out
+                    and qmp is not None
+                ):
+                    matches = re.findall(
+                        rb"xfocus-geom:(-?\d+),(-?\d+),(\d+),(\d+)", out
+                    )
+                    if matches:
+                        thunar_geom = tuple(int(v) for v in matches[-1])
+                        gx, gy, gw, gh = thunar_geom
+                        print(
+                            f"xfce-smoke: thunar-geom={gx},{gy},{gw},{gh}",
+                            flush=True,
+                        )
+                if (
+                    thunar_geom is not None
+                    and not thunar_clicked
+                    and time.monotonic() - thunar_last_click > 1.0
+                ):
+                    gx, gy, gw, gh = thunar_geom
+                    pointer(qmp, gx + 320, gy + 160)
+                    button(qmp, "left", True)
+                    button(qmp, "left", False)
+                    thunar_clicked = True
+                    thunar_last_click = time.monotonic()
             if proc.poll() is not None:
                 break
             time.sleep(0.1)
@@ -195,7 +281,14 @@ def main():
                 return 1
             qmp = Qmp(QMP)
             qmp.command("qmp_capabilities")
-        qmp.command("screendump", filename=SHOT)
+        # Pause the guest before reading the framebuffer; a running guest
+        # can keep the display surface busy and QMP screendump may not return.
+        try:
+            qmp.command("stop")
+            qmp.command("screendump", filename=SHOT)
+        except (OSError, RuntimeError) as error:
+            print(f"xfce-smoke: screenshot failed: {error}", file=sys.stderr)
+            return 1
         shot_copy = os.environ.get("CANQ_XFCE_SHOT", "/tmp/opencode/xfce-smoke.ppm")
         shutil.copyfile(SHOT, shot_copy)
         width, height, pixels = read_ppm(SHOT)
@@ -242,6 +335,9 @@ def main():
         checks["terminal decorated"] = "xfocus-decorated" in text
         checks["terminal focused"] = "xfocus-ok" in text
         checks["terminal keyboard"] = "xfce-smoke: terminal-key-ok" in text
+        checks["desktop mouse menu"] = "xfce-smoke: desktop-menu-ok" in text
+        checks["thunar mapped"] = "xfce-smoke: thunar-mapped" in text
+        checks["thunar click"] = "xfce-smoke: thunar-click-ok" in text
     else:
         checks["ICE auth configured"] = "xfce-smoke: iceauth-ok" in text
     for name, ok in checks.items():
