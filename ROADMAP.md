@@ -18,8 +18,11 @@ milestone lands or its acceptance criteria change.
 - Network: `embassy-net` 0.9 with DHCPv4, ICMP echo replies and a TCP echo
   service; all network tasks share the HIGH executor with the CYW43 driver.
   GP24 host-wake IRQs drive the CYW43 event wait, with a one-tick fallback.
+- Console: line-oriented UART shell with `net`, `wifi`, `tasks`, `mem`,
+  `uart` and `uptime` commands; RX is interrupt-driven.
 - Last verified hardware run: `ALL TESTS PASSED`, Wi-Fi joined, DHCP lease
-  acquired, ping replies, TCP echo round-trip at ~48-54 KiB/s, LED blinking.
+  acquired, ping replies, TCP echo round-trip at ~48-54 KiB/s, interactive
+  shell commands, LED blinking.
 
 ## Milestones
 
@@ -32,7 +35,7 @@ milestone lands or its acceptance criteria change.
 | M4 | Async CYW43439: firmware, CLM, WPA2 join, LED | Done |
 | M5 | UART0 RX IRQ + Hazard3 interrupt-context fix | Done |
 | P0 | `embassy-net`: DHCP, ICMP ping, TCP echo | Done |
-| P1 | UART console/shell and a proper async UART driver | Planned |
+| P1 | UART console/shell and a proper async UART driver | Done |
 | P2 | RTOS hardening: slab allocator, semaphore PI, timer IDs, load balancing | Planned |
 | P3 | User mode, syscalls, per-task address spaces | Planned |
 | P4 | Hardware-in-loop CI, watchdog, runtime Wi-Fi provisioning | Planned |
@@ -90,13 +93,36 @@ trip; a PLL or a PIO/DMA bus path would be a separate project.
 
 ## P1: console and UART driver
 
-- Async UART read API with a line buffer.
-- Commands: `?`, `net`, `wifi`, `tasks`, `mem`.
-- TX ring buffer so logs and command output cannot interleave mid-line.
-- Overrun/framing/parity counters.
+Done:
 
-Acceptance: an interactive CH340 console can inspect and control the board
-without rebuilding the firmware.
+- Async UART read API (`uart_rx::read(&mut buf).await`) with a latched signal
+  from the RX top half.
+- Line editor with backspace and Ctrl-C.
+- Commands: `help`/`?`, `net`, `wifi`, `tasks`, `mem`, `uart`, `uptime`.
+- Overrun/framing/parity/break counters in the RX top half.
+
+The console lock already keeps each formatted log line atomic, so a separate
+non-blocking TX ring is deferred until log volume makes the polled TX path a
+problem.
+
+Verified on hardware:
+
+```text
+canq> net
+net: ip=192.168.x.x/24 gw=Some(192.168.x.1)
+net: dns=192.168.x.1
+canq> tasks
+cpu0 online=1 current=exec-med prio=16 queued=0 ticks=...
+cpu1 online=1 current=idle prio=0 queued=0 ticks=...
+canq> mem
+heap: .../65536 bytes
+frames: free=68 allocated=12 reserved=0
+canq> uart
+uart: irqs=9 bytes=29 drops=0 fe=0 pe=0 be=0 oe=0
+```
+
+Backspace editing, unknown-command handling and the cached DHCP state all
+work over the CH340 console without rebuilding.
 
 ## P2: RTOS hardening
 

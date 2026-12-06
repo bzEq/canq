@@ -457,6 +457,25 @@ ping <pico-ip>
 printf 'hello\n' | nc <pico-ip> 1234
 ```
 
+The UART0 console is a line-oriented shell at 115200 8N1:
+
+```text
+canq> help
+commands:
+  help | ?   this list
+  net        DHCP address, gateway and DNS
+  wifi       SSID, join state and CYW43 event IRQs
+  tasks      per-CPU current task and runqueue depth
+  mem        bump heap and frame allocator
+  uart       RX IRQ, byte, drop and line-error counts
+  uptime     kernel ticks since boot
+```
+
+RX is interrupt-driven with an async `read()`; TX is still polled. The
+console lock serializes formatted lines, so logs and command output do not
+interleave mid-line. A non-blocking TX ring is deferred until log volume
+makes the polled path a bottleneck.
+
 ## TLA+ model checking
 
 `specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
@@ -550,7 +569,7 @@ src/
   paging_core.rs  Sv39/Sv32 PTE/walk/map/unmap/protect (arch independent core)
   paging.rs       kernel address space, W^X, satp, TLB flush (RV64)
   console.rs      16550 UART (QEMU) / PL011 UART0 (RP2350)
-  uart_rx.rs      UART0 RX IRQ top half + async bottom half
+  uart_rx.rs      UART0 RX IRQ, async read API and line shell
   cyw43/mod.rs    RP2350 CYW43439 gSPI PIO/pin hardware layer
   cyw43/async_driver.rs  async cyw43 firmware/join/LED tasks
   net.rs          embassy-net DHCP/ICMP/TCP stack and echo service
@@ -597,9 +616,9 @@ specs/
 - RV32 runs with the MMU off (no paging); enabling an identity-mapped Sv32
   kernel is possible but out of scope. The RV32 time shadow trails mtime by
   at most one tick of refresh latency.
-- RP2350 UART0 RX is interrupt-driven with an async bottom half; TX is still
-  polled, and the QEMU 16550 path remains polled. Next: buffered TX and a
-  small console shell.
+- RP2350 UART0 RX is interrupt-driven and exposes an async read API plus a
+  line shell; TX is still polled, and the QEMU 16550 path remains polled.
+  Next: a non-blocking TX ring if log volume justifies it.
 - The TLA+ model is a protocol-level abstraction; there is no mechanized
   refinement proof between the model and the Rust code.
 
