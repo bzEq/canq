@@ -186,7 +186,6 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                     // interrupt context (see timers::on_tick).
                     crate::timers::on_tick(now);
                     crate::embassy_compat::on_tick();
-                    crate::uart_rx::tx_poll();
                     this_cpu().need_resched.store(true, Ordering::Relaxed);
                 }
                 // Machine external interrupt (mcause 11) through the

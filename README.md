@@ -498,11 +498,13 @@ commands:
 ```
 
 On RP2350 both directions are interrupt-driven: RX exposes an async `read()`;
-TX uses a 2 KiB ring, an opportunistic FIFO fill in `putc`, and a timer-tick
-safety drain. TX drops are counted instead of blocking the producer, and the
-panic path falls back to direct polled writes. The console lock still
-serializes formatted lines, so logs and command output do not interleave
-mid-line. The QEMU 16550 path remains polled.
+TX uses a 2 KiB ring. When TX is idle, `putc` primes the FIFO with three
+bytes (above the 1/8 trigger) before enabling `TXIM`; the TX IRQ then drains
+the ring. This avoids a missed level interrupt when `TXIM` is enabled while
+the FIFO is at or below the trigger. TX drops are counted instead of blocking
+the producer, and the panic path falls back to direct polled writes. The
+console lock still serializes formatted lines, so logs and command output do
+not interleave mid-line. The QEMU 16550 path remains polled.
 
 ## TLA+ model checking
 
@@ -653,10 +655,10 @@ specs/
 - RV32 runs with the MMU off (no paging); enabling an identity-mapped Sv32
   kernel is possible but out of scope. The RV32 time shadow trails mtime by
   at most one tick of refresh latency.
-- RP2350 UART0 RX and TX are interrupt-driven; TX adds a 2 KiB ring with
-  opportunistic FIFO fill and a 10 ms timer safety drain. A burst larger
-  than the ring drops bytes (counted by `tx_drops`). The QEMU 16550 path
-  remains polled.
+- RP2350 UART0 RX and TX are interrupt-driven; TX adds a 2 KiB ring and a
+  three-byte FIFO prime when re-enabling `TXIM`, after which the TX IRQ
+  drains the ring. A burst larger than the ring drops bytes (counted by
+  `tx_drops`). The QEMU 16550 path remains polled.
 - The TLA+ model is a protocol-level abstraction; there is no mechanized
   refinement proof between the model and the Rust code.
 

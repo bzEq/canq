@@ -210,9 +210,11 @@ fn tx_update_mask(empty: bool) {
 
 /// Enqueue one byte for interrupt-driven transmission.
 ///
-/// The producer never waits for the UART. It opportunistically fills the
-/// transmit FIFO while there is room; if the FIFO is full, the byte stays in
-/// the ring and the TX interrupt (or the timer safety net) drains it later.
+/// The producer never waits for the UART. When TX is idle, it primes the
+/// FIFO with a few bytes before enabling TXIM; the TX interrupt drains the
+/// rest. Priming matters on this PL011 integration: enabling TXIM while the
+/// FIFO is already at or below the trigger does not reliably create a new
+/// interrupt, while a FIFO level above the trigger does.
 pub(crate) fn tx_putc(byte: u8) {
     // Before the IRQ is registered, early boot output is polled so it is
     // visible even if initialization fails before the scheduler starts.
@@ -224,8 +226,23 @@ pub(crate) fn tx_putc(byte: u8) {
     if !ring.push(byte) {
         TX_DROPS.fetch_add(1, Ordering::Relaxed);
     }
-    let empty = tx_drain_locked(&mut ring);
-    tx_update_mask(empty);
+
+    let imsc = read_reg(UART_IMSC);
+    if imsc & TXIM == 0 {
+        // Move enough bytes to get above the 1/8 trigger (2 of 16), so the
+        // FIFO drain produces a real level transition for the next IRQ.
+        for _ in 0..3 {
+            if read_reg(UART_FR) & FR_TXFF != 0 {
+                break;
+            }
+            let Some(byte) = ring.pop() else {
+                break;
+            };
+            write_reg(UART_DR, byte as u32);
+            TX_BYTES.fetch_add(1, Ordering::Relaxed);
+        }
+        tx_update_mask(ring.is_empty());
+    }
 }
 
 /// Pre-IRQ and panic fallback: bypass the ring and poll the transmit FIFO.
@@ -248,28 +265,6 @@ fn tx_drain() {
     let empty = tx_drain_locked(&mut ring);
     tx_update_mask(empty);
     write_reg(UART_ICR, TXIC);
-}
-
-fn tx_poll_ring() {
-    let mut ring = TX.lock();
-    if ring.is_empty() {
-        return;
-    }
-    let empty = tx_drain_locked(&mut ring);
-    tx_update_mask(empty);
-}
-
-/// Start draining early-boot bytes that were queued before the IRQ was
-/// registered and enabled.
-pub(crate) fn tx_kick() {
-    tx_poll_ring();
-}
-
-/// Timer-tick safety net: fill the FIFO if a level interrupt was missed.
-pub(crate) fn tx_poll() {
-    if TX_READY.load(Ordering::Acquire) {
-        tx_poll_ring();
-    }
 }
 
 /// Interrupt-context top half: drain the FIFO, latch bytes, wake the shell.
@@ -544,5 +539,4 @@ pub fn init() {
     // Switch to interrupt-driven TX only after the IRQ is live and the
     // initialization line has been emitted with the polled fallback.
     TX_READY.store(true, Ordering::Release);
-    tx_kick();
 }

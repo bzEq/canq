@@ -103,15 +103,15 @@ Done:
 - Line editor with backspace and Ctrl-C.
 - Commands: `help`/`?`, `net`, `wifi`, `tasks`, `mem`, `work`, `uart`, `uptime`.
 - Overrun/framing/parity/break counters in the RX top half.
-- RP2350 TX: 2 KiB ring, non-blocking producer, opportunistic FIFO fill,
-  TX IRQ drain and a 10 ms timer-tick safety net. TX overflow is counted.
+- RP2350 TX: 2 KiB ring, non-blocking producer, three-byte FIFO prime when
+  re-enabling `TXIM`, then TX IRQ drain. TX overflow is counted.
 
 The `work` command is backed by the deferred work queues tracked as M6; their
 seeded stress campaign is in P2.
 
 The console lock still keeps each formatted log line atomic. On RP2350 the
-TX ring is drained opportunistically by producers, by the TX IRQ, and by a
-timer-tick safety net; the QEMU 16550 path remains polled.
+TX IRQ drains the ring; producers prime the FIFO when `TXIM` is re-enabled.
+The QEMU 16550 path remains polled.
 
 Verified on hardware:
 
@@ -130,7 +130,7 @@ work high: posted=1 completed=1 cancelled=0 rejected=0
 work med: posted=1 completed=1 cancelled=0 rejected=0
 work low: posted=2 completed=1 cancelled=1 rejected=0
 canq> uart
-uart: irqs=26 rx_irqs=1 tx_irqs=25 rx_bytes=5 rx_drops=0 tx_bytes=2257 tx_drops=0 tx_pending=0 fe=0 pe=0 be=0 oe=0
+uart: irqs=36 rx_irqs=1 tx_irqs=35 rx_bytes=5 rx_drops=0 tx_bytes=2257 tx_drops=0 tx_pending=0 fe=0 pe=0 be=0 oe=0
 ```
 
 Backspace editing, unknown-command handling and the cached DHCP state all
@@ -220,8 +220,10 @@ This is a large, separate branch; do not mix it with driver work.
   otherwise leave CLM/join stuck.
 - External interrupts are non-preemptive. UART and network share the same
   path, so watch latency under load.
-- UART TX is opportunistic plus a 10 ms timer safety net. A sustained burst
-  larger than the 2 KiB ring drops bytes; `tx_drops` makes that visible.
+- UART TX primes the FIFO on the idle-to-active transition because enabling
+  `TXIM` at or below the trigger did not reliably re-interrupt on this PL011
+  integration. A sustained burst larger than the 2 KiB ring drops bytes;
+  `tx_drops` makes that visible.
 - Workqueue callbacks run on the band's single consumer and must not block.
   The fixed 32-item pool drops posts when full; the stress campaign exercises
   that path instead of treating it as a panic.
