@@ -1,8 +1,8 @@
-//! CYW43439 Wi-Fi SoC driver for the Raspberry Pi Pico 2 W (milestone 4).
+//! Low-level CYW43439 gSPI bus for the Raspberry Pi Pico 2 W.
 //!
-//! The Pico 2 W's only user LED and its only radio hang off the on-board
-//! Infineon CYW43439, which talks to the RP2350 over a half-duplex "gSPI"
-//! bus on four internal pins that are *not* broken out to the header:
+//! The Pico 2 W's radio hangs off the on-board Infineon CYW43439, which talks
+//! to the RP2350 over a half-duplex "gSPI" bus on four internal pins that are
+//! *not* broken out to the header:
 //!
 //! ```text
 //! GP23  REG_ON   chip power / enable          (output)
@@ -11,19 +11,10 @@
 //! GP29  CLK      gSPI clock, idle low         (output)
 //! ```
 //!
-//! (Pico 2 W wiring is identical to the RP2040 Pico W; see the board
-//! datasheet section 2.1 / 3.8.) The chip is a bare radio until its firmware
-//! is downloaded over this bus; only then do the ioctl / GPIO / 802.11
-//! commands work. The onboard LED is the chip's `WL_GPIO0`: it can be driven
-//! through the `gpioout` iovar, or directly through the ChipCommon GPIO
-//! output register, which the breathing-LED software PWM uses.
-//!
-//! This module is a synchronous port of the protocol logic from
-//! `embassy-rs/cyw43` (itself based on Infineon's wifi-host-driver and the
-//! pico-sdk `cyw43_bus_pio_spi`), re-targeted at canq's bare-metal SIO GPIO
-//! and the RP2350. The firmware and CLM blobs are staged in `firmware/` under
-//! a permissive binary license; the download step links them into flash and
-//! reads them in place through the XIP window.
+//! This module owns only the RP2350 hardware layer: pin muxing, pad setup,
+//! power-up sequencing, and the PIO0 state machine that shifts gSPI
+//! transactions. The protocol stack, firmware download and Wi-Fi control
+//! live in `async_driver.rs`, which uses the upstream `cyw43` crate.
 //!
 //! ## Bus timing
 //!
@@ -38,22 +29,16 @@
 //! `spi_gap0_sample1` program (the low-speed variant: it samples the shared
 //! data line on the rising clock edge, the correct SPI mode 0 point): it
 //! shifts `X+1` bits out MSB-first, releases the data pin, then shifts
-//! `Y+1` bits in, all under sideset-controlled clocking. X and
-//! Y are loaded per transaction through the TX FIFO plus `OUT X/Y, 32`
-//! executed via `SMx_INSTR` (`set x, N` only covers 0-31). The state
-//! machine is stopped, re-armed and restarted around every transaction,
-//! mirroring pico-sdk `cyw43_spi_transfer`; the CPU polls the FIFO status
-//! bits instead of using DMA, and chip events will be polled off the shared
-//! data line (SIO input) instead of the PIO IRQ.
+//! `Y+1` bits in, all under sideset-controlled clocking. X and Y are loaded
+//! per transaction through the TX FIFO plus `OUT X/Y, 32` executed via
+//! `SMx_INSTR` (`set x, N` only covers 0-31). The state machine is stopped,
+//! re-armed and restarted around every transaction, mirroring pico-sdk
+//! `cyw43_spi_transfer`; the CPU polls the FIFO status bits instead of using
+//! DMA.
 
-mod chip;
+mod async_driver;
 
-use crate::sync::IrqSpinLock;
-
-/// The control channel, handed to the LED task once bring-up (and the join)
-/// has finished. The task takes ownership out of the lock, so the bus is not
-/// shared with anything else yet.
-static LINK: IrqSpinLock<Option<chip::Link>> = IrqSpinLock::new(None);
+pub use async_driver::start as start_async;
 
 // Wi-Fi bus pins (see module comment).
 const PIN_REG_ON: u32 = 23;
@@ -64,7 +49,6 @@ const PIN_CLK: u32 = 29;
 // SIO fast-GPIO window (RP2350). Only the SET/CLR families are needed:
 // CS and REG_ON stay on plain SIO GPIO, the bus pins belong to PIO0.
 const SIO_BASE: usize = 0xd000_0000;
-const SIO_GPIO_IN: usize = 0x04;
 const SIO_GPIO_OUT_SET: usize = 0x18;
 const SIO_GPIO_OUT_CLR: usize = 0x20;
 const SIO_GPIO_OE_SET: usize = 0x38;
@@ -74,10 +58,6 @@ const SIO_GPIO_OE_CLR: usize = 0x40;
 /// PIO0 select (`GPIO_FUNC_PIO0`).
 const IOFUNC_SIO: u32 = 5;
 const IOFUNC_PIO0: u32 = 6;
-
-// IO_BANK0 @ 0x4002_8000: per-pin status @ 8n, ctrl @ 8n + 4. Used by the
-// bring-up probe to confirm the bus pins are still routed to PIO0.
-const IO_BANK0_BASE: usize = 0x4002_8000;
 
 // PADS_BANK0 @ 0x4003_8000: per-pin pad control @ 0x04 + 4n. Pull-up enable
 // is bit 3, pull-down enable bit 2, schmitt trigger bit 1, fast slew bit 0,
@@ -106,7 +86,6 @@ const PIO_TXF0: usize = 0x10;
 const PIO_RXF0: usize = 0x20;
 const PIO_INPUT_SYNC_BYPASS: usize = 0x38;
 const PIO_IMEM: usize = 0x48;
-const PIO_GPIOBASE: usize = 0x168;
 const PIO_SM0_CLKDIV: usize = 0xc8;
 const PIO_SM0_EXECCTRL: usize = 0xcc;
 const PIO_SM0_SHIFTCTRL: usize = 0xd0;
@@ -130,9 +109,6 @@ const SHIFTCTRL_FJOIN_RX: u32 = 1 << 31;
 // --- gSPI bus registers and constants (embassy consts.rs) ---
 pub(super) const FUNC_BUS: u32 = 0;
 pub(super) const REG_BUS_TEST_RO: u32 = 0x14;
-pub(super) const REG_BUS_TEST_RW: u32 = 0x18;
-pub(super) const FEEDBEAD: u32 = 0xFEEDBEAD;
-pub(super) const TEST_PATTERN: u32 = 0x12345678;
 
 fn read32(addr: usize) -> u32 {
     unsafe { (addr as *const u32).read_volatile() }
@@ -177,7 +153,8 @@ fn pad_pull(pin: u32, up: bool, down: bool) {
 /// keeps the line defined while the chip is off.
 fn pad_pio_pin(pin: u32, schmitt: bool) {
     let addr = PADS_BANK0_BASE + PADS_IO_BASE + 4 * pin as usize;
-    let mut v = read32(addr) & !(PADS_PUE_BIT | PADS_PDE_BIT | PADS_SCHMITT_BIT | PADS_DRIVE_BITS | PADS_SLEW_BIT);
+    let mut v = read32(addr)
+        & !(PADS_PUE_BIT | PADS_PDE_BIT | PADS_SCHMITT_BIT | PADS_DRIVE_BITS | PADS_SLEW_BIT);
     v |= PADS_PDE_BIT | PADS_DRIVE_12MA | PADS_SLEW_BIT;
     if schmitt {
         v |= PADS_SCHMITT_BIT;
@@ -236,7 +213,10 @@ fn gpio_setup() {
 
     write32(SIO_BASE + SIO_GPIO_OUT_SET, 1 << PIN_CS);
     write32(SIO_BASE + SIO_GPIO_OUT_CLR, 1 << PIN_REG_ON);
-    write32(SIO_BASE + SIO_GPIO_OE_SET, (1 << PIN_CS) | (1 << PIN_REG_ON));
+    write32(
+        SIO_BASE + SIO_GPIO_OE_SET,
+        (1 << PIN_CS) | (1 << PIN_REG_ON),
+    );
 }
 
 /// Park DATA as a plain SIO output driven low and take CLK off the PIO while
@@ -381,8 +361,15 @@ fn set_pindir(pin: u32, val: bool) {
     let a = PIO0_BASE + PIO_SM0_PINCTRL;
     let saved = read32(a);
     // SET group := (pin, 1): SET_BASE [9:5], SET_COUNT [28:26].
-    write32(a, (saved & !((0x1f << 5) | (0x7 << 26))) | (1 << 26) | (pin << 5));
-    exec(if val { EXEC_SET_PINDIRS_OUT } else { EXEC_SET_PINDIRS_OFF });
+    write32(
+        a,
+        (saved & !((0x1f << 5) | (0x7 << 26))) | (1 << 26) | (pin << 5),
+    );
+    exec(if val {
+        EXEC_SET_PINDIRS_OUT
+    } else {
+        EXEC_SET_PINDIRS_OFF
+    });
     write32(a, saved);
 }
 
@@ -457,15 +444,6 @@ fn cs_high() {
     write32(SIO_BASE + SIO_GPIO_OUT_SET, 1 << PIN_CS);
 }
 
-/// Build a 32-bit gSPI command word (embassy `cmd_word`).
-pub(super) fn cmd_word(write: bool, incr: bool, func: u32, addr: u32, len: u32) -> u32 {
-    (write as u32) << 31
-        | (incr as u32) << 30
-        | (func & 0b11) << 28
-        | (addr & 0x1_FFFF) << 11
-        | (len & 0x7FF)
-}
-
 /// Swap the 16-bit halves of a word (pre-firmware bus word order).
 pub(super) fn swap16(x: u32) -> u32 {
     x.rotate_left(16)
@@ -494,435 +472,4 @@ pub(super) fn cmd_read(cmd: u32, read: &mut [u32]) -> u32 {
     let status = rx_word();
     cs_high();
     status
-}
-
-/// FUNC_BUS read of one word, returning the raw (unswapped) wire word.
-///
-/// Before the chip is switched to 32-bit mode there is no trailing status
-/// word: the pico-sdk `read_reg_u32_swap` clocks out 32 bits and clocks in
-/// exactly 32 back. (After the switch to `SPI_BUS_CONTROL` a status word
-/// follows every read; the firmware-download path will need that form.)
-fn bus_read_raw(addr: u32) -> u32 {
-    let cmd = swap16(cmd_word(false, true, FUNC_BUS, addr, 4));
-    xfer_setup(32, 32, cmd);
-    let v = rx_word();
-    cs_high();
-    v
-}
-
-/// FUNC_BUS read with the pre-firmware 16-bit swap (embassy `read32_swapped`).
-pub(super) fn read32_swapped(addr: u32) -> u32 {
-    swap16(bus_read_raw(addr))
-}
-
-/// FUNC_BUS write with the pre-firmware 16-bit swap (embassy `write32_swapped`).
-pub(super) fn write32_swapped(addr: u32, val: u32) {
-    let cmd = swap16(cmd_word(true, true, FUNC_BUS, addr, 4));
-    cmd_write(&[cmd, swap16(val)]);
-}
-
-/// Blind bring-up diagnostic for the PIO -> pad path: no scope needed, the
-/// SIO input register sees the pad level regardless of which peripheral owns
-/// the pin. A tiny program at IMEM[8] drives both bus lines high (`set pins`
-/// for GP24 via the OUT group, the side-set value for GP29) and holds them
-/// there in a self-loop; SM0 runs it and we read the levels back.
-///
-/// The test runs twice, once with the clock's pindirs bit cleared and once
-/// set, because a PIO pin only drives when its pindirs bit is 1: with the
-/// bit clear GP29 must read 0 (pulled down) while GP24 still reads 1, and
-/// with the bit set both must read 1. That isolates a dead clock line -
-/// the one thing that would make the chip ignore every transaction - from
-/// everything else on the bus. Runs before `bus_reset`, chip unpowered, so
-/// nothing else drives the lines.
-fn pio_pin_test() {
-    // Two tiny drive programs run through SM0, read back via the SIO input
-    // register: one holds both bus lines high, one holds them low. Besides
-    // the pindirs A/B, the low phase answers whether the data line can be
-    // driven low at all - it reads high when idle, so a strong pull-up (or a
-    // stuck line) would show up here as a failure to reach 0.
-    //   IMEM[8]:  set pindirs,1 / set pins,1 side 1 / jmp self   (drive high)
-    //   IMEM[12]: set pindirs,1 / set pins,0 side 0 / jmp self   (drive low)
-    let progs: [(u32, [u16; 3]); 2] = [
-        (8, [0xe081, 0xf001, 0x1009]),
-        (12, [0xe081, 0xe000, 0x000d]),
-    ];
-    for &(base, prog) in &progs {
-        for (i, &instr) in prog.iter().enumerate() {
-            write32(PIO0_BASE + PIO_IMEM + (4 * (base + i as u32)) as usize, instr as u32);
-        }
-    }
-    let mask = (1 << PIN_DATA) | (1 << PIN_CLK);
-    // (clk pindir, program base, label)
-    let cases: [(bool, u32, &str); 3] = [
-        (false, 8, "hi, clk pindir off"),
-        (true, 8, "hi, clk pindir on "),
-        (true, 12, "lo               "),
-    ];
-    for &(pindir, base, name) in &cases {
-        set_pindir(PIN_CLK, pindir);
-        exec(base); // jmp <base>: run that drive program
-        sm_start();
-        delay_us(500);
-        let v = read32(SIO_BASE + SIO_GPIO_IN) & mask;
-        sm_stop();
-        crate::println!(
-            "canq: cyw43 pin test [{name}] GP24={} GP29={}",
-            (v >> PIN_DATA) & 1,
-            (v >> PIN_CLK) & 1,
-        );
-    }
-    // Hand the data line back as a quiet input; the clock pindirs bit stays
-    // set for the real transactions.
-    set_pindir(PIN_DATA, false);
-}
-
-/// Sample the shared data line (a quiet input) 8 times, first sample in the
-/// MSB. Used by the bring-up probe to see whether anything drives the line
-/// when neither side is shifting.
-fn line_level() -> u32 {
-    let mut v = 0u32;
-    for _ in 0..8 {
-        v = (v << 1) | ((read32(SIO_BASE + SIO_GPIO_IN) >> PIN_DATA) & 1);
-    }
-    v
-}
-
-/// Bring-up probe for the parts the PIO pin test cannot see, all read back
-/// through the SIO input register (it reflects the pad regardless of which
-/// peripheral owns the pin), so no scope is needed: the shared data line is
-/// sampled quiet with the chip unpowered, to see whether the pulldown holds
-/// it low or something pulls it up, and its pad register is dumped so a wrong
-/// pull configuration is visible.
-///
-/// REG_ON is deliberately not pulsed here: the reference driver powers the
-/// chip up exactly once per reset, and a brief partial power-up can leave the
-/// CYW43439 in a state its power-on reset does not recover from.
-fn pin_probe() {
-    // Sample the data line first, while the chip has never been powered this
-    // boot, so the reading is not polluted by rail charge: the pulldown should
-    // hold it low unless something pulls up.
-    crate::println!(
-        "canq: cyw43 probe data line, chip off = {:08b}",
-        line_level()
-    );
-    // Dump the data line's pad register so a wrong pull configuration is
-    // visible: PUE bit3, PDE bit2, IE bit6, OD bit7, ISO bit8.
-    let pad = read32(PADS_BANK0_BASE + PADS_IO_BASE + 4 * PIN_DATA as usize);
-    crate::println!(
-        "canq: cyw43 probe GP24 pad = 0x{pad:08x} (PDE={} PUE={} IE={} OD={} ISO={})",
-        (pad >> 2) & 1,
-        (pad >> 3) & 1,
-        (pad >> 6) & 1,
-        (pad >> 7) & 1,
-        (pad >> 8) & 1,
-    );
-}
-
-/// Isolate "can the SM toggle a pin at all" from the transaction: run a
-/// two-instruction loop that flips the side-set (clock) line every cycle and
-/// sample it back. The static pin test only proved the line follows a held
-/// level; this proves the state machine drives it dynamically.
-fn pio_toggle_test() {
-    // IMEM[16..17]: nop side 1 / jmp 16 side 0 -> the clock line toggles.
-    write32(PIO0_BASE + PIO_IMEM + 4 * 16, 0xb042); // nop, side 1
-    write32(PIO0_BASE + PIO_IMEM + 4 * 17, 0x0010); // jmp 16, side 0
-    set_pindir(PIN_CLK, true);
-    exec(16); // jmp 16 (encoding of `jmp N` is just N)
-    sm_start();
-    delay_us(10);
-    let in_reg = SIO_BASE + SIO_GPIO_IN;
-    let mut last = read32(in_reg);
-    let mut edges = 0u32;
-    for _ in 0..2000 {
-        let v = read32(in_reg);
-        edges += ((v ^ last) >> PIN_CLK) & 1;
-        last = v;
-    }
-    sm_stop();
-    crate::println!("canq: cyw43 probe toggle: CLK edges={edges} (want >50)");
-}
-
-/// Dump the SM0 configuration and the two bus pins' function selects so a
-/// lost register write or a stray funcsel change is visible in the log.
-fn sm_cfg_probe() {
-    crate::println!(
-        "canq: cyw43 probe cfg: clkdiv={:08x} execctrl={:08x} shiftctrl={:08x} pinctrl={:08x} gpiobase={:08x}",
-        read32(PIO0_BASE + PIO_SM0_CLKDIV),
-        read32(PIO0_BASE + PIO_SM0_EXECCTRL),
-        read32(PIO0_BASE + PIO_SM0_SHIFTCTRL),
-        read32(PIO0_BASE + PIO_SM0_PINCTRL),
-        read32(PIO0_BASE + PIO_GPIOBASE),
-    );
-    let c24 = read32(IO_BANK0_BASE + 4 + 8 * PIN_DATA as usize);
-    let c29 = read32(IO_BANK0_BASE + 4 + 8 * PIN_CLK as usize);
-    crate::println!(
-        "canq: cyw43 probe funcsel: GP24={} GP29={} (want 6 6)",
-        c24 & 0x1f,
-        c29 & 0x1f
-    );
-}
-
-/// Wire-level transaction check. The gSPI clock is dropped to 120 kHz
-/// (clkdiv 100) so the CPU can oversample both pads through SIO_GPIO_IN and
-/// reconstruct the actual bits on the data line.
-///
-/// The transaction is 32 bits out and 32 bits in, so the record is small:
-/// the first 32 rising edges carry command bits 31..0 (`rise` must equal the
-/// word pushed), the next 32 rising edges are the 32 response bits sampled
-/// by the program (`resp` must equal the first RX word). Run with a
-/// distinctive pattern and with the real command, chip off (line driven only
-/// by us) and after power-up (tells us whether the chip fights the line).
-fn wire_probe(tag: &str, word: u32) {
-    let saved_div = read32(PIO0_BASE + PIO_SM0_CLKDIV);
-    write32(PIO0_BASE + PIO_SM0_CLKDIV, 100 << 16);
-
-    cs_low();
-    delay_us(50);
-    let before = line_level();
-    xfer_setup(32, 32, word);
-    // Each bit is 16.7 us wide at this divider, so the sampling loop (a few
-    // microseconds per iteration) sees every half period, unlike the 3 MHz
-    // transaction where the loop aliases against the clock.
-    let in_reg = SIO_BASE + SIO_GPIO_IN;
-    let mut prev = read32(in_reg);
-    let mut rises = 0u32;
-    let mut falls = 0u32;
-    let mut rise_bits = 0u32;
-    let mut cmd_falls = 0u32;
-    let mut resp = 0u32;
-    for _ in 0..20_000 {
-        let v = read32(in_reg);
-        if ((v ^ prev) >> PIN_CLK) & 1 != 0 {
-            let clk = (v >> PIN_CLK) & 1;
-            let bit = (v >> PIN_DATA) & 1;
-            if clk == 1 {
-                if rises < 32 {
-                    rise_bits = (rise_bits << 1) | bit;
-                } else if rises < 64 {
-                    // The program's `in pins,1 side 1` samples on the rising
-                    // edge, so rises 32..63 are the response word.
-                    resp = (resp << 1) | bit;
-                }
-                rises += 1;
-            } else {
-                if falls < 32 {
-                    cmd_falls = (cmd_falls << 1) | bit;
-                }
-                falls += 1;
-            }
-        }
-        prev = v;
-    }
-    let mut w0 = TIMEOUT_WORD;
-    if read32(PIO0_BASE + PIO_FSTAT) & FSTAT_RXEMPTY_SM0 == 0 {
-        w0 = read32(PIO0_BASE + PIO_RXF0);
-    }
-    cs_high();
-    write32(PIO0_BASE + PIO_SM0_CLKDIV, saved_div);
-    crate::println!(
-        "canq: cyw43 probe wire[{tag}]: before={before:08b} word={word:08x} rises={rises} falls={falls} rise={rise_bits:08x} cmdfall={cmd_falls:08x} resp={resp:08x} rx0={w0:08x}"
-    );
-}
-
-/// Unconditional write/readback probe: bypass the FEEDBEAD gate and check
-/// whether the chip answers a REG_BUS_TEST_RW write at all. A correct
-/// readback means the bus works and only the sentinel read is failing;
-/// garbage here means the chip is not answering anything.
-fn pattern_probe() {
-    write32_swapped(REG_BUS_TEST_RW, TEST_PATTERN);
-    let rb = read32_swapped(REG_BUS_TEST_RW);
-    crate::println!(
-        "canq: cyw43 probe pattern: REG_BUS_TEST_RW readback = 0x{rb:08x} (want 0x12345678)"
-    );
-}
-
-/// Power-cycle the chip like the pico-sdk driver (`cyw43_spi_reset`): REG_ON
-/// low for 20 ms, high for 250 ms while it boots. The delay loop is coarse at
-/// 12 MHz, so the requested values are doubled to stay on the safe side.
-fn bus_reset() {
-    write32(SIO_BASE + SIO_GPIO_OUT_CLR, 1 << PIN_REG_ON);
-    delay_us(40_000);
-    write32(SIO_BASE + SIO_GPIO_OUT_SET, 1 << PIN_REG_ON);
-    delay_us(500_000);
-}
-
-/// Poll REG_BUS_TEST_RO until the FEEDBEAD sentinel shows up. Spaced by a
-/// short idle gap like the reference driver: the chip's gSPI slave needs
-/// time between transactions while its boot ROM comes up. Bounded so a dead
-/// bus reports instead of hanging; a run of timeout sentinels means the PIO
-/// itself is not delivering RX words, so bail out early on that. Returns the
-/// last value read on failure, and prints the first few raw wire words so a
-/// "still booting" response is distinguishable from no answer at all.
-fn poll_feedbead(max_tries: u32) -> Result<(), u32> {
-    let mut last;
-    let mut tries = 0u32;
-    let mut misses = 0u32;
-    loop {
-        let raw = bus_read_raw(REG_BUS_TEST_RO);
-        last = swap16(raw);
-        if tries < 8 {
-            crate::println!(
-                "canq: cyw43 bus try[{tries}] raw=0x{raw:08x} val=0x{last:08x}"
-            );
-        }
-        if last == FEEDBEAD {
-            return Ok(());
-        }
-        tries += 1;
-        if last == TIMEOUT_WORD {
-            misses += 1;
-        } else {
-            misses = 0;
-        }
-        if tries > max_tries || misses >= 5 {
-            return Err(last);
-        }
-        delay_us(500);
-    }
-}
-
-/// First real hardware checkpoint: prove we can talk to the chip. Poll
-/// REG_BUS_TEST_RO for the FEEDBEAD sentinel, then write/read back
-/// REG_BUS_TEST_RW. If 3 MHz gets nothing, retry at 6 MHz (the fastest the
-/// 12 MHz system clock allows) before giving up.
-fn bus_test() -> bool {
-    if let Err(last) = poll_feedbead(2_000) {
-        crate::println!(
-            "canq: cyw43 bus test: no FEEDBEAD at 3 MHz (last=0x{last:08x}), retrying at 6 MHz"
-        );
-        write32(PIO0_BASE + PIO_SM0_CLKDIV, 1 << 16);
-        if let Err(last) = poll_feedbead(2_000) {
-            crate::println!(
-                "canq: cyw43 bus test FAIL: REG_BUS_TEST_RO=0x{last:08x} want 0xfeedbead"
-            );
-            write32(PIO0_BASE + PIO_SM0_CLKDIV, SM0_CLKDIV);
-            return false;
-        }
-        crate::println!("canq: cyw43 bus test: FEEDBEAD at 6 MHz");
-    }
-
-    write32_swapped(REG_BUS_TEST_RW, TEST_PATTERN);
-    let rb = read32_swapped(REG_BUS_TEST_RW);
-    if rb != TEST_PATTERN {
-        crate::println!(
-            "canq: cyw43 bus test FAIL: REG_BUS_TEST_RW=0x{rb:08x} want 0x12345678"
-        );
-        return false;
-    }
-    true
-}
-
-/// Initialize the Wi-Fi subsystem: GPIO idle state + PIO bring-up, a blind
-/// pin-level self-test, power-cycle the chip, then prove the gSPI bus works.
-/// The bus test runs immediately after the power-up: the chip's boot ROM is
-/// sensitive to being clocked below its rated rate before it has answered
-/// once, so the slow wire probes are only run when the bus test fails.
-/// Firmware download and the 802.11 join land in the following steps of
-/// milestone 4.
-pub fn init() {
-    gpio_setup();
-    pio_pin_test();
-    pio_toggle_test();
-    pin_probe();
-    chip_powerup_pins();
-    bus_reset();
-    chip_bus_pins();
-    crate::println!(
-        "canq: cyw43 probe data line, chip on = {:08b}",
-        line_level()
-    );
-    if bus_test() {
-        crate::println!("canq: cyw43 gSPI bus test OK (FEEDBEAD + TEST_PATTERN)");
-        if let Some(link) = chip::start() {
-            *LINK.lock() = Some(link);
-        }
-        return;
-    }
-    crate::println!("canq: cyw43 bus test failed - Wi-Fi bring-up stopped");
-
-    // Failure diagnostics only: configuration dump plus a slow wire-level
-    // capture of one command and of the chip's answer.
-    sm_cfg_probe();
-    let cmd = swap16(cmd_word(false, true, FUNC_BUS, REG_BUS_TEST_RO, 4));
-    wire_probe("on-cmd", cmd);
-    pattern_probe();
-}
-/// One software-PWM period for the breathing LED. The CYW43439's WL_GPIO0 is
-/// a plain digital output with no hardware PWM, so one period is two gpioout
-/// ioctls: on for `duty_tenths`, off for the rest. The period is calibrated
-/// from the measured ioctl latency (see `led_task`) and kept well above the
-/// eye's flicker-fusion threshold, so the pulses read as brightness rather
-/// than as a blinking LED.
-fn led_pwm(link: &mut chip::Link, duty_tenths: u32, period_us: u32) {
-    let on_us = duty_tenths * period_us / 10;
-    let off_us = period_us - on_us;
-    if on_us > 0 {
-        link.gpio_fast(true);
-        delay_us(on_us);
-    }
-    if off_us > 0 {
-        link.gpio_fast(false);
-        delay_us(off_us);
-    }
-}
-
-/// Run above idle but below every boot test task, on the second hart: the
-/// LED uses only spare CPU and cannot delay the kernel self-tests. It takes
-/// over as soon as core 1 has nothing else to run.
-const PRIO_LED: u8 = 1;
-
-extern "C" fn led_task(_: usize) {
-    let mut guard = LINK.lock();
-    let mut link = guard.take();
-    drop(guard);
-    let Some(link) = link.as_mut() else {
-        return;
-    };
-
-    // One ioctl round trip is the smallest meaningful PWM step. Measure it
-    // once; the period is ten steps, with a 4 ms floor (~250 Hz).
-    let t0 = crate::trap::rdtime();
-    for i in 0..16 {
-        link.gpio_fast(i % 2 == 0);
-    }
-    let edge_us = ((crate::trap::rdtime() - t0) / (16 * 12)) as u32;
-    let period_us = if link.cc_gpio {
-        (edge_us * 10).max(2_000)
-    } else {
-        (edge_us * 10).max(4_000)
-    };
-    let cycles = (100_000 / period_us).max(1);
-    crate::println!(
-        "canq: cyw43 led pwm: {edge_us} us/edge, {period_us} us period, credit={} direct={}",
-        link.max_credit, link.cc_gpio
-    );
-
-    let mut level = 0u32;
-    let mut dir_up = true;
-    loop {
-        // Hold each brightness level for roughly 100 ms.
-        for _ in 0..cycles {
-            led_pwm(link, level, period_us);
-        }
-        if dir_up {
-            level += 1;
-            if level >= 10 {
-                dir_up = false;
-            }
-        } else {
-            level -= 1;
-            if level == 0 {
-                dir_up = true;
-                // Full breath cycle: drain pending WiFi F2 packets so the
-                // firmware cannot back up while this task owns the bus.
-                link.service();
-            }
-        }
-    }
-}
-
-/// Spawn the LED breathing task; called from the platform boot after the
-/// scheduler is up (bring-up itself runs much earlier).
-pub fn spawn_led() {
-    crate::sched::spawn_on(1, "wifi-led", led_task, 0, PRIO_LED);
 }

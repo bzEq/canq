@@ -144,11 +144,6 @@ pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
     crate::println!("canq: XIP flash @ 0x1000_0000, data/stack/heap @ SRAM 0x2000_0000");
     crate::println!("canq: SMP - core 1 via bootrom FIFO launch + SIO doorbell IPI");
 
-    // Power the on-board CYW43439 radio early (GPIO idle state + REG_ON);
-    // the bus bring-up and firmware download follow in later milestone-4
-    // steps. Safe to run here: it only touches the four Wi-Fi pins.
-    cyw43::init();
-
     cpu::set_this_cpu(0);
     trap::init_trap_vector();
     frames::init();
@@ -159,7 +154,6 @@ pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
     }
     spawn_tests();
     exec::init();
-    cyw43::spawn_led();
     trap::init_timer();
 
     // The kernel is fully initialized on core 0. Release core 1: the
@@ -426,10 +420,14 @@ extern "C" fn test_main(_arg: usize) {
         exit_qemu(1);
     }
 
-    // On the Pico the kernel keeps running: the Wi-Fi LED task owns the
-    // board from here on, so the checker simply retires.
+    // On the Pico the kernel keeps running: start the async Wi-Fi driver
+    // only after the deterministic boot tests have finished, so its lengthy
+    // firmware download cannot delay the HIGH/MED/LOW executor checks.
     #[cfg(rp2350)]
-    task_exit();
+    {
+        cyw43::start_async();
+        task_exit();
+    }
 }
 
 /// Low-priority lock holder in the PI scenario.

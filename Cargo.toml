@@ -15,6 +15,10 @@ intrusive-collections = { version = "0.10", default-features = false }
 intrusive-heap = { path = "intrusive_heap" }
 portable-atomic = { version = "1.15", default-features = false, features = ["critical-section", "fallback"] }
 
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+cyw43-driver = { package = "cyw43", version = "0.7", default-features = false }
+embedded-hal = "1.0"
+
 [profile.dev]
 panic = "abort"
 
