@@ -28,6 +28,7 @@ mod cpu;
 #[cfg(rp2350)]
 mod cyw43;
 mod demo;
+mod embassy_compat;
 mod exec;
 mod frame_alloc;
 mod frames;
@@ -403,13 +404,23 @@ extern "C" fn test_main(_arg: usize) {
     // ---- Priority async executor: IRQ bottom halves ----
     let exec_ok = exec::tests();
 
-    if value == EXPECTED && blocked > 0 && pi_ok && rtos_ok && demo_ok && exec_ok {
+    // ---- Embassy driver compatibility layer ----
+    let embassy_ok = embassy_compat::tests();
+
+    if value == EXPECTED
+        && blocked > 0
+        && pi_ok
+        && rtos_ok
+        && demo_ok
+        && exec_ok
+        && embassy_ok
+    {
         crate::println!("ALL TESTS PASSED");
         #[cfg(not(rp2350))]
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok} embassy_ok={embassy_ok}"
         );
         #[cfg(not(rp2350))]
         exit_qemu(1);

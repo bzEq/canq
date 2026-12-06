@@ -12,6 +12,12 @@ pub const TICK_INTERVAL: u64 = 100_000;
 /// RP2350: mtime ticks at clk_sys = 12 MHz (fullspeed) -> 120_000 = 10 ms.
 pub const TICK_INTERVAL: u64 = 120_000;
 
+/// Platform timebase in Hz, used by the embassy-time compatibility layer.
+#[cfg(not(rp2350))]
+pub const TIMEBASE_HZ: u64 = 10_000_000;
+#[cfg(rp2350)]
+pub const TIMEBASE_HZ: u64 = 12_000_000;
+
 /// Trap frame. On RP2350 (machine mode) the sepc/sstatus/scause/stval
 /// fields hold mepc/mstatus/mcause/mtval - same offsets, same order.
 #[repr(C)]
@@ -179,6 +185,7 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                     // Fire expired kernel timers; callbacks run in this
                     // interrupt context (see timers::on_tick).
                     crate::timers::on_tick(now);
+                    crate::embassy_compat::on_tick();
                     this_cpu().need_resched.store(true, Ordering::Relaxed);
                 }
                 // Machine external interrupt (mcause 11) through the
@@ -219,6 +226,7 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                     // Fire expired kernel timers; callbacks run in this
                     // interrupt context (see timers::on_tick).
                     crate::timers::on_tick(now);
+                    crate::embassy_compat::on_tick();
                     this_cpu().need_resched.store(true, Ordering::Relaxed);
                 }
                 other => panic!("unexpected interrupt: cause={other:#x}"),

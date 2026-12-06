@@ -409,6 +409,27 @@ via xh3irq source 29 and saw only a single spurious edge, never the
 periodic tick - but source 26 is the doorbell, a genuine level-sensitive
 peripheral IRQ, and works through xh3irq as expected.)
 
+## Embassy driver compatibility
+
+`src/embassy_compat.rs` supplies the executor-independent pieces that
+upstream `embassy-*` drivers expect, while canq keeps its own priority
+executor:
+
+- a `critical-section` implementation that saves and restores the local
+  IRQ mask;
+- an `embassy-time` driver with a 1 MHz tick, serviced from the normal
+  kernel timer interrupt;
+- `portable-atomic` fallbacks for the 64-bit atomics RV32 lacks;
+- `embassy-sync` signals/channels and `embassy-futures` combinators, linked
+  and covered by the boot self-test.
+
+The compatibility test prints `[embassy] timer=...ms signal=... select=ok`
+before `ALL TESTS PASSED`. The time driver has 10 ms scheduling resolution
+(it uses the kernel tick, not a separate compare register) and a fixed
+64-waker table. `critical-section` excludes interrupts on the current hart;
+data shared between both RP2350 cores still needs an inter-processor lock
+such as `sync::IrqSpinLock`.
+
 ## TLA+ model checking
 
 `specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
@@ -503,6 +524,7 @@ src/
   paging.rs       kernel address space, W^X, satp, TLB flush (RV64)
   console.rs      16550 UART (QEMU) / PL011 UART0 (RP2350)
   demo.rs         application demo on the RTOS API (canq's "hello world")
+  embassy_compat.rs  critical-section + embassy-time driver + compat self-test
   main.rs         boot flow and self-tests
 intrusive_heap/   intrusive binary min-heap crate (timer queue building block)
 verify/           Kani proofs for src/frame_alloc.rs and paging_core.rs
