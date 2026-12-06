@@ -3440,6 +3440,11 @@ pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
         paging::load_as(paging::kernel_root(), 0);
     } else {
         let new = unsafe { &*next };
+        assert!(
+            new.root != 0 && new.root & (PAGE_SIZE - 1) == 0,
+            "invalid address-space root: mm={:#x} root={:#x}", next as usize,
+            new.root
+        );
         paging::load_as(new.root, new.asid);
         new.active.fetch_or(bit, Ordering::Release);
     }

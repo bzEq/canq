@@ -840,6 +840,20 @@ extern "C" fn user_entry(_kernel_arg: usize) {
             frame
         }
     };
+    if frame.sepc < mm::USER_BASE
+        || frame.sepc >= mm::USER_LIMIT
+        || frame.sstatus & crate::trap::SSTATUS_SPP != 0
+    {
+        crate::println!(
+            "[user] bad entry: id={} name={} sepc={:#x} sstatus={:#x} entry={:#x}",
+            unsafe { (*t).id },
+            unsafe { (*t).name },
+            frame.sepc,
+            frame.sstatus,
+            unsafe { (*t).user_entry },
+        );
+        panic!("user entry outside the user window");
+    }
     unsafe { crate::trap::enter_user(&mut frame) }
 }
 
@@ -5214,13 +5228,30 @@ pub fn handle_user_fault(frame: &TrapFrame) -> ! {
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     LAST_FAULT_STVAL.store(frame.stval, Ordering::Release);
     USER_DONE.fetch_add(1, Ordering::Release);
+    let task = current_task();
+    let (id, name, mm, root, entry) = if task.is_null() {
+        (0, "?", core::ptr::null_mut(), 0, 0)
+    } else {
+        unsafe {
+            let mm = (*task).mm;
+            let root = if mm.is_null() { 0 } else { (*mm).root() };
+            ((*task).id, (*task).name, mm, root, (*task).user_entry)
+        }
+    };
     crate::println!(
-        "[user] fatal trap: scause={:#x} sepc={:#x} stval={:#x} (task killed)",
+        "[user] fatal trap: scause={:#x} sepc={:#x} stval={:#x} sstatus={:#x} id={} name={} hart={} mm={:#x} root={:#x} entry={:#x} (task killed)",
         frame.scause,
         frame.sepc,
-        frame.stval
+        frame.stval,
+        frame.sstatus,
+        id,
+        name,
+        crate::cpu::this_cpu().id,
+        mm as usize,
+        root,
+        entry,
     );
-    crate::signal::terminate(current_task(), crate::signal::SIGSEGV);
+    crate::signal::terminate(task, crate::signal::SIGSEGV);
 }
 
 // ---- self-tests -----------------------------------------------------------

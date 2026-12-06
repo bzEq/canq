@@ -967,6 +967,9 @@ paths are backed by six layers:
   the maximum of its base priority and all held waiter priorities; task exit
   panics if a turnstile is still held.  `mm::check_vmas` verifies sorted,
   non-overlapping VMAs, complete PTE coverage and PTE/VMA flag agreement.
+  `switch_to` rejects a null or unaligned address-space root, the user-entry
+  and trap-return paths require `sepc` to remain inside the user window, and
+  fatal user traps log the task, hart, mm and root table.
 - **Runtime trace validation**: booting with `canq.trace` records shootdown
   publish/ack/retire and timer arm/expire/cancel events in a bounded ring.
   `make trace` replays them and checks ordering invariants from the TLA+

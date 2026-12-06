@@ -157,6 +157,17 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
             crate::sched::task_exit_with_status(status);
         }
         crate::signal::deliver_pending(frame);
+        if frame.sepc < crate::mm::USER_BASE || frame.sepc >= crate::mm::USER_LIMIT {
+            let (id, name) = unsafe { ((*task).id, (*task).name) };
+            crate::println!(
+                "[trap] bad user return: id={} name={} sepc={:#x} sstatus={:#x}",
+                id,
+                name,
+                frame.sepc,
+                frame.sstatus
+            );
+            panic!("user return outside the user window");
+        }
     }
 
     // Linux-style: preempt at trap exit if needed. schedule() switches
