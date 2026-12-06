@@ -87,8 +87,8 @@ fbdev/evdev stack, XKB, fonts, pseudo-terminals and a visible xterm/xeyes
 smoke test.  The v0.16.0 release adds a session D-Bus, GLib, GTK3 and a
 visible GTK window smoke test.  The v0.17.0 release adds glycin image/icon
 loading and a session-managed XFCE 4.20 desktop.  The v0.18.0 release adds a
-PLIC top-half path, priority-band async bottom halves and an interrupt-driven
-UART console RX.
+PLIC top-half path, priority-band async bottom halves, an interrupt-driven
+UART console RX and interrupt-driven virtio input.
 Four harts run on QEMU `virt`, with a PLIC for external device interrupts,
 a 16550 UART with interrupt-driven RX and polled TX, and timer + SBI IPI
 wakeups.
@@ -643,10 +643,16 @@ blocked in futex and checks that the address space is reaped.
   `console-rx` kernel thread.  Signal characters, echo and the input queue
   are handled there, so Ctrl-C/Ctrl-Z work without a reader and the input
   path takes no executor hop.  TX remains polled.
+- Virtio input is the second user: each legacy virtio-mmio slot maps to PLIC
+  source `slot + 1`; the top half acknowledges the device and wakes a
+  HIGH-priority `input-rx` kernel thread.  The thread drains the used ring,
+  queues evdev events and re-arms the buffers.  The timer no longer polls
+  input devices.
 - The boot self-test drives a byte through the real UART RX path with the
   16550 loopback mode and checks that every hart re-armed its S-mode PLIC
-  enables after OpenSBI's warm start.  Executors are still pinned to hart 0,
-  and there is no MSI-X or interrupt affinity control yet.  See
+  enables after OpenSBI's warm start.  `display-smoke` sends a key through
+  the virtio-input IRQ path.  Executors are still pinned to hart 0, and
+  there is no MSI-X or interrupt affinity control yet.  See
   [`docs/irq.md`](docs/irq.md).
 
 ## Intrusive timer heap
@@ -1059,7 +1065,7 @@ src/
   epoll.rs        level-triggered epoll
   unix_socket.rs  AF_UNIX stream/datagram sockets and SCM_RIGHTS
   ramfb.rs        fw_cfg ramfb configuration and framebuffer
-  virtio_input.rs legacy virtio-mmio keyboard/tablet and evdev queues
+  virtio_input.rs IRQ-driven legacy virtio-mmio keyboard/tablet and evdev queues
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
   sbi.rs          TIME / IPI / HSM
   alloc.rs        bump allocator (small kernel objects)
@@ -1201,8 +1207,9 @@ specs/
   lazy TLB is not.
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
   an unbounded Solaris-style chain are future work.
-- UART console RX is interrupt-driven but TX is still polled; virtio input
-  and virtio-blk still poll.  Next: wire those devices to PLIC sources.
+- UART console RX and virtio input are interrupt-driven; UART TX and
+  virtio-blk still poll.  Next: move virtio-blk completion to a PLIC
+  interrupt and a blocking completion path.
 - Verification is bounded/evidence-based: Kani harnesses have explicit
   bounds, fork-copy equivalence and IPI fault injection run only when tests
   enable them, and the syscall fuzzer is fixed-seed rather than

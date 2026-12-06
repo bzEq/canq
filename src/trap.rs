@@ -116,11 +116,8 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 sbi::set_timer(now + TICK_INTERVAL);
                 this_cpu().ticks.fetch_add(1, Ordering::Relaxed);
                 crate::timer::handle_expired(now);
-                if this_cpu().id == 0 {
-                    // UART RX is interrupt-driven; only the polled input
-                    // devices need a timer tick.
-                    crate::virtio_input::poll();
-                }
+                // UART and virtio input are interrupt-driven; the timer
+                // does not poll either device.
                 this_cpu().need_resched.store(true, Ordering::Relaxed);
             }
             other => panic!("unexpected interrupt: cause={other:#x}"),

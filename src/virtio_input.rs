@@ -1,12 +1,16 @@
-//! Polled legacy virtio-mmio input devices.
+//! Interrupt-driven legacy virtio-mmio input devices.
 //!
 //! QEMU exposes keyboards and tablets as virtio-input devices (device id 18)
 //! on separate virtio-mmio transports.  Each device uses one event queue with
-//! eight small buffers; completed events are copied into a software ring and
-//! the buffers are re-armed immediately.
+//! eight small buffers.  The PLIC top half acknowledges the device and wakes
+//! a high-priority input thread; the thread drains the used ring, copies
+//! events into a software ring and re-arms the buffers immediately.
 
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 
+use crate::irq;
+use crate::sched::PRIO_HIGH;
+use crate::sem::Semaphore;
 use crate::sync::IrqSpinLock;
 
 const MAGIC: u32 = 0x7472_6976;
@@ -45,6 +49,11 @@ const EVENT_SIZE: usize = 8;
 const RING_SIZE: usize = 64;
 const MAX_DEVICES: usize = 2;
 const DESC_F_WRITE: u16 = 2;
+
+/// PLIC source per legacy virtio-mmio slot: slot 0 is IRQ 1.
+const fn slot_source(slot: usize) -> usize {
+    slot + 1
+}
 
 #[repr(align(4096))]
 struct Aligned<const N: usize>([u8; N]);
@@ -102,6 +111,11 @@ static INPUT: IrqSpinLock<Input> = IrqSpinLock::new(Input {
     order: [usize::MAX; MAX_DEVICES],
     count: 0,
 });
+
+static INPUT_WAKE: Semaphore = Semaphore::new(0);
+static INPUT_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+static IRQ_BASES: [AtomicUsize; MAX_DEVICES] = [const { AtomicUsize::new(0) }; MAX_DEVICES];
+static IRQ_SOURCES: [AtomicUsize; MAX_DEVICES] = [const { AtomicUsize::new(0) }; MAX_DEVICES];
 
 fn reg_read32(base: usize, reg: usize) -> u32 {
     unsafe { ((base + reg) as *const u32).read_volatile() }
@@ -220,10 +234,6 @@ fn poll_one(index: usize, device: &mut DeviceState) {
         fence(Ordering::SeqCst);
         reg_write32(base, REG_QUEUE_NOTIFY, 0);
     }
-    let isr = reg_read32(base, REG_INTERRUPT_STATUS);
-    if isr != 0 {
-        reg_write32(base, REG_INTERRUPT_ACK, isr);
-    }
 }
 
 fn poll_locked(input: &mut Input) {
@@ -236,10 +246,34 @@ fn poll_locked(input: &mut Input) {
     }
 }
 
-/// Poll all input devices from the timer tick.
-pub fn poll() {
-    let mut input = INPUT.lock();
-    poll_locked(&mut input);
+/// PLIC top half: acknowledge the device and wake the input thread.
+///
+/// The used ring is not touched here.  Acknowledging here (and never in the
+/// thread) is important: if a completion arrives between the thread's last
+/// used-ring read and its ISR acknowledgement, the next interrupt must still
+/// post a wake.
+fn input_top_half(source: usize) {
+    let mut index = 0;
+    while index < MAX_DEVICES {
+        if IRQ_SOURCES[index].load(Ordering::Acquire) == source {
+            let base = IRQ_BASES[index].load(Ordering::Acquire);
+            let isr = reg_read32(base, REG_INTERRUPT_STATUS);
+            if isr != 0 {
+                reg_write32(base, REG_INTERRUPT_ACK, isr);
+                INPUT_WAKE.post();
+            }
+            return;
+        }
+        index += 1;
+    }
+}
+
+extern "C" fn input_thread(_arg: usize) {
+    loop {
+        INPUT_WAKE.wait();
+        let mut input = INPUT.lock();
+        poll_locked(&mut input);
+    }
 }
 
 /// Probe and initialize up to two virtio input devices.
@@ -252,6 +286,7 @@ pub fn init() -> usize {
     let mut found = 0usize;
     while slot < MMIO_SLOTS && found < MAX_DEVICES {
         let base = MMIO_BASE + slot * MMIO_STRIDE;
+        let source = slot_source(slot);
         slot += 1;
         if reg_read32(base, REG_MAGIC) != MAGIC
             || reg_read32(base, REG_VERSION) != VERSION_LEGACY
@@ -318,6 +353,17 @@ pub fn init() -> usize {
         set_status(base, STATUS_ACK | STATUS_DRIVER | STATUS_DRIVER_OK);
         reg_write32(base, REG_QUEUE_NOTIFY, 0);
 
+        IRQ_BASES[found].store(base, Ordering::Release);
+        IRQ_SOURCES[found].store(source, Ordering::Release);
+        // Publish the source mapping before the PLIC can deliver the first
+        // interrupt on another hart.
+        fence(Ordering::SeqCst);
+        if irq::register(source, input_top_half).is_err() {
+            IRQ_SOURCES[found].store(0, Ordering::Release);
+            crate::println!("[virtio-input] slot {}: PLIC source {} busy", slot - 1, source);
+            set_status(base, 0);
+            continue;
+        }
         input.devices[found] = Some(DeviceState {
             base,
             kind,
@@ -325,14 +371,16 @@ pub fn init() -> usize {
             last_used: 0,
             ring: EMPTY_RING,
         });
+        irq::enable(source);
         crate::println!(
-            "[virtio-input] {}: {}",
+            "[virtio-input] {}: {} (PLIC source {})",
             found,
             match kind {
                 Kind::Keyboard => "keyboard",
                 Kind::Tablet => "tablet",
                 Kind::Other => "other",
-            }
+            },
+            source
         );
         found += 1;
     }
@@ -355,6 +403,9 @@ pub fn init() -> usize {
     } else if found != 0 {
         input.order[0] = 0;
         input.order[1] = if found > 1 { 1 } else { usize::MAX };
+    }
+    if found != 0 && !INPUT_THREAD_STARTED.swap(true, Ordering::AcqRel) {
+        crate::sched::spawn_on(0, "input-rx", input_thread, 0, PRIO_HIGH);
     }
     found
 }
@@ -387,8 +438,7 @@ pub fn name(index: usize) -> &'static [u8] {
 
 /// True when at least one event is queued for `index`.
 pub fn has_event(index: usize) -> bool {
-    let mut input = INPUT.lock();
-    poll_locked(&mut input);
+    let input = INPUT.lock();
     let Some(physical) = physical(&input, index) else {
         return false;
     };
@@ -400,7 +450,6 @@ pub fn has_event(index: usize) -> bool {
 /// Pop one raw 8-byte virtio input event.
 pub fn read_raw(index: usize, out: &mut [u8; EVENT_SIZE]) -> Option<()> {
     let mut input = INPUT.lock();
-    poll_locked(&mut input);
     let physical = physical(&input, index)?;
     let device = input.devices.get_mut(physical)?.as_mut()?;
     if device.ring.len == 0 {

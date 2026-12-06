@@ -81,6 +81,26 @@ thread.  The timer no longer polls UART input.  Console output remains polled
 on `LSR.THRE`, and blocked readers still yield until a complete line is
 available.
 
+## Virtio input
+
+Legacy virtio-mmio input devices use PLIC source `slot + 1`.  Without other
+virtio devices the keyboard and tablet often land in the low slots; with a
+block device present QEMU may use higher free slots (for example sources 7
+and 8).  `virtio_input::init()` records the actual slot source, builds the
+event queues, registers one top half per device and enables the sources.
+
+The top half only reads `InterruptStatus`, writes `InterruptACK` and posts the
+`INPUT_WAKE` semaphore.  It deliberately does not acknowledge from the input
+thread: if a completion arrives between the thread's last used-ring read and
+its ISR acknowledgement, that bug would lose the next wake.
+
+The HIGH-priority `input-rx` kernel thread drains the used ring, copies events
+into a 64-entry software ring, re-arms the descriptors and notifies the
+device.  `has_event()` and `read_raw()` only inspect that software ring; the
+timer no longer calls `virtio_input::poll()`.  Readers still yield on an empty
+event queue, so the input thread wakes the CPU through its ordinary
+HIGH-priority scheduling.
+
 ## Test path
 
 The boot self-test exercises the real QEMU path:
@@ -98,7 +118,9 @@ The test also reads back PLIC priority/enable state and waits for every hart's
 regression.  The interactive `init-smoke` path sends real bytes over QEMU
 stdio and Ctrl-C to a foreground `sleep`, checking that the shell recovers.
 Ctrl-Z, `bg` and `fg` were also exercised against the same path in an
-interactive shell session.
+interactive shell session.  `display-smoke` sends a QMP key through the
+virtio-input IRQ path, and `xfce-interactive` drives Xorg with keyboard and
+pointer events.
 
 ## Limits
 
@@ -113,6 +135,8 @@ interactive shell session.
 - The PLIC has no software-pending register; tests use the UART loopback.
 - UART console TX is polled and `read_line()` yields until a line is ready;
   there is no console wait queue yet.
+- The `input-rx` thread is pinned to hart 0 and readers still yield on an
+  empty event ring; the software ring drops events when full.
 
 ## Future work: per-hart executors
 
@@ -132,8 +156,8 @@ per priority band on every hart:
   multi-queue devices can get one bottom half per queue and hart.
 - The UART self-test should move to hart 1 and assert that both the top half
   and the console thread ran there; source 10 should be enabled only on that
-  hart once per-source affinity exists.  The console thread follows the same
-  placement rule as an executor.
+  hart once per-source affinity exists.  The console and input threads
+  follow the same placement rule as an executor.
 
 This does not require scheduler load balancing: each executor remains a
 pinned kernel thread, and a future never migrates after spawn.

@@ -250,9 +250,9 @@ PI futexes (`FUTEX_LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI`).
 - `/dev/fb0` supports `FBIOGET_VSCREENINFO`, `FBIOPUT_VSCREENINFO`,
   `FBIOGET_FSCREENINFO` and `FBIOBLANK`; `mmap(MAP_SHARED)` maps the real
   framebuffer pages into user space.
-- `src/virtio_input.rs` drives legacy virtio-mmio keyboards and tablets.
-  The keyboard is exposed as `/dev/event0` and the tablet as `/dev/event1`;
-  reads return Linux 24-byte `input_event` records.
+- `src/virtio_input.rs` drives legacy virtio-mmio keyboards and tablets over
+  PLIC interrupts.  The keyboard is exposed as `/dev/event0` and the tablet
+  as `/dev/event1`; reads return Linux 24-byte `input_event` records.
 - Basic evdev ioctls are implemented: `EVIOCGVERSION`, `EVIOCGID`,
   `EVIOCGNAME`, `EVIOCGBIT`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSW`,
   `EVIOCGABS` and `EVIOCGRAB`.
