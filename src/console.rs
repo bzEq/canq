@@ -108,6 +108,18 @@ pub fn _print(args: fmt::Arguments) {
     let _ = w.write_fmt(args);
 }
 
+/// Raw console output under the console lock. `\n` is translated to
+/// `\r\n`, matching the formatted print path.
+pub(crate) fn write_bytes(bytes: &[u8]) {
+    let _guard = CONSOLE_LOCK.lock();
+    for &b in bytes {
+        if b == b'\n' {
+            putc(b'\r');
+        }
+        putc(b);
+    }
+}
+
 /// Best-effort output for the panic path (no locking).
 pub fn _panic_print(args: fmt::Arguments) {
     let mut w = Writer;

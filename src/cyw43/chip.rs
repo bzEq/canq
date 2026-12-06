@@ -410,8 +410,6 @@ pub(super) struct Link {
     /// True when WL_GPIO0 is visible in the ChipCommon GPIO block and
     /// direct backplane writes drive it.
     pub(super) cc_gpio: bool,
-    /// Cached CC_GPIOOUT value while `cc_gpio` is active.
-    cc_out: u32,
     /// Status of the WLC_E_SET_SSID event that ends a join attempt.
     set_ssid_status: Option<u32>,
     /// Last WLC_E_AUTH event status (for diagnostics).
@@ -433,7 +431,6 @@ impl Link {
             joined: false,
             max_credit: 0,
             cc_gpio: false,
-            cc_out: 0,
             set_ssid_status: None,
             auth_status: None,
         }
@@ -717,6 +714,12 @@ impl Link {
         self.set_ssid_status == Some(0)
     }
 
+    /// Drain pending F2 packets without issuing an ioctl. The LED task
+    /// owns the bus after boot, so it also services WiFi events.
+    pub(super) fn service(&mut self) {
+        self.poll();
+    }
+
     /// Drive WL_GPIO0 (the on-board LED).
     pub(super) fn gpio(&mut self, on: bool) {
         self.set_iovar_u32x2_fast(b"gpioout", 1, if on { 1 } else { 0 });
@@ -729,10 +732,15 @@ impl Link {
             self.gpio(on);
             return;
         }
+        // The WLAN firmware can drop the WL_GPIO0 output enable when it
+        // services an event; reassert it before every edge.
+        let en = self.bus.bp_read32(CC_GPIOOUTEN);
+        if en & 1 == 0 {
+            self.bus.bp_write32(CC_GPIOOUTEN, en | 1);
+        }
         let v = self.bus.bp_read32(CC_GPIOOUT);
         let v = if on { v | 1 } else { v & !1 };
         self.bus.bp_write32(CC_GPIOOUT, v);
-        self.cc_out = v;
     }
 }
 
@@ -953,7 +961,6 @@ pub(super) fn start() -> Option<Link> {
         );
         link.cc_gpio = rb_off & 1 == 0 && rb_off2 & 1 == 0 && rb_on & 1 == 1;
     }
-    link.cc_out = link.bus.bp_read32(CC_GPIOOUT);
     link.gpio(true);
     Some(link)
 }

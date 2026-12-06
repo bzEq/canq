@@ -58,6 +58,8 @@ const FUNC_SIO: u32 = 5;
 
 // PADS_BANK0 @ 0x4003_8000: per-pin control @ 4 + 4n.
 const PADS_IO_BASE: usize = 0x04;
+const PADS_PDE_BIT: u32 = 1 << 2; // pull-down enable
+const PADS_PUE_BIT: u32 = 1 << 3; // pull-up enable
 const PADS_IE_BIT: u32 = 1 << 6; // input enable
 const PADS_OD_BIT: u32 = 1 << 7; // output disable (0 = driver on)
 const PADS_ISO_BIT: u32 = 1 << 8; // pad isolation (clear to connect)
@@ -186,9 +188,23 @@ pub(crate) fn pin_setup(pin: u32, func: u32) {
     write32(ctrl, (v & !IO_BANK0_FUNCSEL_MASK) | func);
 }
 
+/// Set a pad's internal pull resistors.
+fn pin_pull(pin: u32, up: bool, down: bool) {
+    let pads = PADS_BANK0_BASE + PADS_IO_BASE + 4 * pin as usize;
+    let mut v = read32(pads) & !(PADS_PUE_BIT | PADS_PDE_BIT);
+    if up {
+        v |= PADS_PUE_BIT;
+    }
+    if down {
+        v |= PADS_PDE_BIT;
+    }
+    write32(pads, v);
+}
+
 fn pins_init() {
     pin_setup(0, FUNC_UART); // GP0: UART0 TX
     pin_setup(1, FUNC_UART); // GP1: UART0 RX
+    pin_pull(1, true, false); // idle-high RX when the adapter TX is absent
     pin_setup(LED_PIN, FUNC_SIO);
 
     // LED: drive low first, then enable the output driver via SIO.

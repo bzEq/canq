@@ -913,6 +913,9 @@ extern "C" fn led_task(_: usize) {
             level -= 1;
             if level == 0 {
                 dir_up = true;
+                // Full breath cycle: drain pending WiFi F2 packets so the
+                // firmware cannot back up while this task owns the bus.
+                link.service();
             }
         }
     }

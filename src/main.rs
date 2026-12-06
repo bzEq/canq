@@ -42,6 +42,8 @@ mod sem;
 mod sync;
 mod timers;
 mod trap;
+#[cfg(rp2350)]
+mod uart_rx;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
@@ -169,6 +171,10 @@ pub extern "C" fn rust_main(_hartid: usize, _dtb: usize) -> ! {
         panic!("core 1 launch handshake failed (no echo from the bootrom wait loop)");
     }
     crate::println!("canq: core 1 launched (hart 1)");
+
+    // Enable the UART RX interrupt only after core 1 is up: its IRQ must not
+    // race the bootrom launch handshake.
+    uart_rx::init();
 
     crate::println!("canq: entering scheduler on hart 0");
     sched::idle_loop()
