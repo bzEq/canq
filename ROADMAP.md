@@ -9,8 +9,8 @@ milestone lands or its acceptance criteria change.
 - Kernel: SMP scheduling, turnstiles with priority inheritance, Sv39 paging,
   frame allocator, TLA+ models.
 - RTOS layer: semaphores, bounded queues, generation-tagged timers with a
-  CPU0 bottom half, task spawn/join with a recycling task slab, and lock-free
-  per-priority deferred work queues.
+  CPU0 bottom half, task spawn/join with a recycling task slab, priority-
+  ceiling mutexes, and lock-free per-priority deferred work queues.
 - RP2350: dual-core boot, platform timer, SIO doorbell IPI, full self-test.
 - Async layer: priority executors, Embassy compatibility, upstream `cyw43`
   0.7 driver with firmware download, CLM, WPA2 join and LED control.
@@ -23,9 +23,9 @@ milestone lands or its acceptance criteria change.
 - Console: line-oriented UART shell with `net`, `wifi`, `tasks`, `mem`,
   `work`, `uart` and `uptime` commands; RX and TX are interrupt-driven.
 - Last verified hardware run: `[stress] ... ok`, `[slab] ... ok`,
-  `[timer] ... ok`, `ALL TESTS PASSED`, workqueue self-test and `work`
-  counters, Wi-Fi joined, DHCP lease acquired, ping replies, TCP echo
-  round-trip, interactive shell commands, LED blinking.
+  `[timer] ... ok`, `[test] ceiling ... ok`, `ALL TESTS PASSED`, workqueue
+  self-test and `work` counters, Wi-Fi joined, DHCP lease acquired, ping
+  replies, TCP echo round-trip, interactive shell commands, LED blinking.
 
 ## Milestones
 
@@ -40,7 +40,7 @@ milestone lands or its acceptance criteria change.
 | M6 | Deferred work queues: MPSC Treiber stacks, static pool, lazy cancellation | Done |
 | P0 | `embassy-net`: DHCP, ICMP ping, TCP echo | Done |
 | P1 | UART console/shell and interrupt-driven UART driver | Done |
-| P2 | RTOS hardening: workqueue stress, slab allocator, timer IDs, PI, load balancing | In progress |
+| P2 | RTOS hardening: workqueue stress, slab allocator, timer IDs, priority-ceiling mutex | Done |
 | P3 | User mode, syscalls, per-task address spaces | Planned |
 | P4 | Hardware-in-loop CI, watchdog, runtime Wi-Fi provisioning | Planned |
 
@@ -152,7 +152,7 @@ work over the CH340 console without rebuilding.
 
 ## P2: RTOS hardening
 
-Status: in progress.
+Status: done.
 
 1. Workqueue stress campaign (done): multi-hart producers, cancellation
    races and pool exhaustion. The seed selects the producer operation
@@ -225,13 +225,28 @@ Status: in progress.
    `[exec] sleep: elapsed=2 ticks`. The timer bottom half consumes one task
    slot and one 16 KiB stack, reflected by the shell:
    `slab: free=5 allocated=27` and `frames: free=64 allocated=16`.
-4. Binary-semaphore PI or a priority-ceiling mutex. Decide the shape first:
-   add a real binary semaphore with an owner, or add owner tracking to the
-   existing counting semaphore and enable PI only when the count is one.
-   Counting semaphores have no unique owner, so classic priority inheritance
-   does not apply.
-5. Work stealing or push/pull balancing across CPUs. Do this last: it
-   interacts with PI chains and the current pinned-task model.
+4. Priority-ceiling mutex (done). Chose this over binary-semaphore PI:
+   `post` on a semaphore can come from any task, so there is no unambiguous
+   owner to donate to, and the existing `Mutex` already provides PI.
+   `CeilingMutex<T>` wraps `Mutex<T>` with a static ceiling. Locking asserts
+   that the caller's base priority is at or below the ceiling and raises the
+   owner's effective priority to the ceiling immediately, covering the window
+   before a high-priority waiter blocks. Unlocking reuses the turnstile path
+   and restores the base priority; nested-lock restoration remains the
+   existing limitation. The self-test locks at ceiling 24, yields to a
+   medium-priority hog, and asserts that the holder stays at 24 and the hog
+   makes no progress until unlock:
+
+   ```text
+   RV32:   [test] ceiling: eprio_held=24 (want 24), eprio_after=8 (want 8), med_progress_while_held=0 ok
+   RV64:   [test] ceiling: eprio_held=24 (want 24), eprio_after=8 (want 8), med_progress_while_held=0 ok
+   RP2350: [test] ceiling: eprio_held=24 (want 24), eprio_after=8 (want 8), med_progress_while_held=0 ok
+   ```
+
+   All runs printed `ALL TESTS PASSED`; hardware also kept the slab
+   baseline (`free=5 allocated=27 slabs=2`) and network functionality.
+5. Load balancing (not planned). Tasks remain pinned to their CPUs; this was
+   dropped to keep the scheduler and PI-chain model simple.
 
 ## P3: user mode
 
@@ -272,6 +287,9 @@ This is a large, separate branch; do not mix it with driver work.
 - Timer generations are 32-bit; a slot must be reused 4,294,967,296 times
   before a stale `TimerId` could alias. A system expected to run longer
   should widen the generation counter.
+- Ceiling mutexes boost the owner only to their static ceiling; a task whose
+  base priority exceeds the ceiling panics when it locks. Nested-lock
+  priority restoration is still base-only.
 - Workqueue callbacks run on the band's single consumer and must not block.
   The fixed 32-item pool drops posts when full; the stress campaign exercises
   that path instead of treating it as a panic.

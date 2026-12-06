@@ -10,6 +10,11 @@
 //! * the owner's effective priority is restored from its base priority
 //!   when it releases the last waiter
 //!
+//! `CeilingMutex` wraps `Mutex` with a static priority ceiling: the owner
+//! runs at the ceiling while it holds the lock, covering the window before
+//! a high-priority waiter has blocked. It still uses the same turnstile and
+//! PI handoff.
+//!
 //! Solaris allocates turnstiles from a hash table keyed by the object
 //! address; this minimal kernel embeds one turnstile per mutex.  The owner
 //! pointer and `Task::waiting_on` implement the turnstile chain used by
@@ -308,5 +313,74 @@ impl<T> DerefMut for MutexGuard<'_, T> {
 impl<T> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
         self.mutex.unlock();
+    }
+}
+
+/// Mutex with a static priority ceiling.
+///
+/// While held, the owner runs at least at `ceiling`, so a medium-priority
+/// task cannot preempt it before a high-priority waiter has blocked (the
+/// case plain PI cannot cover). The ceiling must be at least the base
+/// priority of every task that can lock the mutex; a violation panics.
+///
+/// The underlying mutex still performs PI for waiters. Nested-lock
+/// restoration remains the existing limitation: unlocking restores the
+/// owner to its base priority. Task context only; the ceiling must not be
+/// used from interrupt context.
+pub struct CeilingMutex<T> {
+    inner: Mutex<T>,
+    ceiling: u8,
+}
+
+pub struct CeilingMutexGuard<'a, T> {
+    guard: MutexGuard<'a, T>,
+}
+
+impl<T> CeilingMutex<T> {
+    pub const fn new(data: T, ceiling: u8) -> Self {
+        Self {
+            inner: Mutex::new(data),
+            ceiling,
+        }
+    }
+
+    pub fn lock(&self) -> CeilingMutexGuard<'_, T> {
+        assert!(
+            self.ceiling <= sched::PRIO_MAX,
+            "invalid priority ceiling {}",
+            self.ceiling
+        );
+        let cur = current_task();
+        unsafe {
+            assert!(
+                (*cur).base_prio <= self.ceiling,
+                "priority ceiling violated: task prio {} > ceiling {}",
+                (*cur).base_prio,
+                self.ceiling
+            );
+        }
+
+        let guard = self.inner.lock();
+        unsafe {
+            let prio = (*cur).eprio.load(Ordering::Relaxed);
+            if prio < self.ceiling {
+                (*cur).eprio.store(self.ceiling, Ordering::Relaxed);
+            }
+        }
+        CeilingMutexGuard { guard }
+    }
+}
+
+impl<T> Deref for CeilingMutexGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for CeilingMutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
     }
 }

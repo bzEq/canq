@@ -59,7 +59,7 @@ use paging_core::{pte_pa, PteFlags};
 use sched::{
     spawn_on, task_exit, task_join, task_spawn, yield_now, PRIO_HIGH, PRIO_LOW, PRIO_MED,
 };
-use sync::Mutex;
+use sync::{CeilingMutex, Mutex};
 
 const WORKERS_PER_CPU: usize = 2;
 const WORKER_ROUNDS: usize = 300;
@@ -71,6 +71,8 @@ const PRIO_CHECKER: u8 = 4;
 
 const PI_L_WORK: usize = 500_000;
 const PI_M_WORK: usize = 20_000_000;
+const CEIL_L_YIELDS: u32 = 32;
+const CEIL_M_WORK: u32 = 100_000;
 
 const TOTAL_WORKERS: usize = MAX_CPUS * WORKERS_PER_CPU;
 const TOTAL_SPINNERS: usize = MAX_CPUS * SPINNERS_PER_CPU;
@@ -96,6 +98,15 @@ static PI_L_EPRIO_AFTER: AtomicU8 = AtomicU8::new(0);
 static PI_ORDER: AtomicU32 = AtomicU32::new(0);
 static PI_H_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI_M_SEQ: AtomicU32 = AtomicU32::new(0);
+
+// Priority-ceiling test state.
+static CEIL_MUTEX: CeilingMutex<u64> = CeilingMutex::new(0, PRIO_HIGH);
+static CEIL_M_PROGRESS: AtomicU32 = AtomicU32::new(0);
+static CEIL_M_DONE: AtomicBool = AtomicBool::new(false);
+static CEIL_DONE: AtomicBool = AtomicBool::new(false);
+static CEIL_L_EPRIO: AtomicU8 = AtomicU8::new(0);
+static CEIL_L_EPRIO_AFTER: AtomicU8 = AtomicU8::new(0);
+static CEIL_L_HELD_PROGRESS: AtomicU32 = AtomicU32::new(0);
 
 // RTOS self-test state.
 static RTOS_SEM: sem::Semaphore = sem::Semaphore::new(0);
@@ -407,6 +418,9 @@ extern "C" fn test_main(_arg: usize) {
         "[test] PI: eprio_before={pi_eprio} (want {PRIO_HIGH}), eprio_after={pi_eprio_after} (want {PRIO_LOW}), H_seq={h_seq}, M_seq={m_seq}"
     );
 
+    // ---- priority-ceiling scenario ----
+    let ceiling_ok = ceiling_test();
+
     // ---- RTOS services: semaphore, queue, sleep, timers, join ----
     let rtos_ok = rtos_tests();
 
@@ -437,6 +451,7 @@ extern "C" fn test_main(_arg: usize) {
     if value == EXPECTED
         && blocked > 0
         && pi_ok
+        && ceiling_ok
         && rtos_ok
         && demo_ok
         && exec_ok
@@ -450,7 +465,7 @@ extern "C" fn test_main(_arg: usize) {
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok} embassy_ok={embassy_ok} work_ok={work_ok} stress_ok={stress_ok} slab_ok={slab_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} ceiling_ok={ceiling_ok} rtos_ok={rtos_ok} demo_ok={demo_ok} exec_ok={exec_ok} embassy_ok={embassy_ok} work_ok={work_ok} stress_ok={stress_ok} slab_ok={slab_ok}"
         );
         #[cfg(not(rp2350))]
         exit_qemu(1);
@@ -558,6 +573,76 @@ extern "C" fn pi_med(_arg: usize) {
     let seq = PI_ORDER.fetch_add(1, Ordering::Relaxed);
     PI_M_SEQ.store(seq, Ordering::Relaxed);
     PI_M_DONE.store(true, Ordering::Release);
+    task_exit();
+}
+
+/// Priority-ceiling scenario: a low-priority holder is boosted to the
+/// ceiling as soon as it locks, before any high-priority waiter exists.
+fn ceiling_test() -> bool {
+    CEIL_M_PROGRESS.store(0, Ordering::Relaxed);
+    CEIL_M_DONE.store(false, Ordering::Relaxed);
+    CEIL_DONE.store(false, Ordering::Relaxed);
+    CEIL_L_EPRIO.store(0, Ordering::Relaxed);
+    CEIL_L_EPRIO_AFTER.store(0, Ordering::Relaxed);
+    CEIL_L_HELD_PROGRESS.store(0, Ordering::Relaxed);
+
+    let low = spawn_on(0, "ceil-low", ceiling_low, 0, PRIO_LOW);
+    while !CEIL_DONE.load(Ordering::Acquire) {
+        yield_now();
+    }
+    task_join(low);
+
+    let eprio = CEIL_L_EPRIO.load(Ordering::Relaxed);
+    let eprio_after = CEIL_L_EPRIO_AFTER.load(Ordering::Relaxed);
+    let held_progress = CEIL_L_HELD_PROGRESS.load(Ordering::Relaxed);
+    let med_progress = CEIL_M_PROGRESS.load(Ordering::Relaxed);
+    let ok = eprio == PRIO_HIGH
+        && eprio_after == PRIO_LOW
+        && held_progress == 0
+        && med_progress == CEIL_M_WORK;
+    crate::println!(
+        "[test] ceiling: eprio_held={eprio} (want {PRIO_HIGH}), eprio_after={eprio_after} (want {PRIO_LOW}), med_progress_while_held={held_progress} {}",
+        onoff(ok)
+    );
+    ok
+}
+
+extern "C" fn ceiling_low(_arg: usize) {
+    let med;
+    {
+        let mut g = CEIL_MUTEX.lock();
+        *g += 1;
+
+        let eprio = unsafe { (*sched::current_task()).eprio.load(Ordering::Relaxed) };
+        CEIL_L_EPRIO.store(eprio, Ordering::Release);
+
+        med = spawn_on(0, "ceil-med", ceiling_med, 0, PRIO_MED);
+        for _ in 0..CEIL_L_YIELDS {
+            yield_now();
+        }
+        CEIL_L_HELD_PROGRESS.store(CEIL_M_PROGRESS.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    // Unlock restores the owner to its base priority.
+    let after = unsafe { (*sched::current_task()).eprio.load(Ordering::Relaxed) };
+    CEIL_L_EPRIO_AFTER.store(after, Ordering::Release);
+
+    // Reap the medium hog before this task exits, so the slab test sees the
+    // original task-slot baseline.
+    while !CEIL_M_DONE.load(Ordering::Acquire) {
+        yield_now();
+    }
+    task_join(med);
+    CEIL_DONE.store(true, Ordering::Release);
+    task_exit();
+}
+
+/// Medium-priority CPU hog: must not run while the ceiling holder yields.
+extern "C" fn ceiling_med(_arg: usize) {
+    for _ in 0..CEIL_M_WORK {
+        CEIL_M_PROGRESS.fetch_add(1, Ordering::Relaxed);
+    }
+    CEIL_M_DONE.store(true, Ordering::Release);
     task_exit();
 }
 

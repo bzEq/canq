@@ -8,7 +8,8 @@ layer on top:
   registers are saved, and the kernel stack is switched;
 - **Solaris-style turnstile synchronization**: a priority-ordered wait queue
   with direct ownership handoff and priority inheritance, so a waiter observes
-  `owner == self` when `schedule()` returns;
+  `owner == self` when `schedule()` returns, plus a static priority-ceiling
+  mutex for the pre-contention window;
 - **RTOS services**: counting semaphores, a bounded message queue with
   blocking send/recv, generation-tagged intrusive-heap timers with a
   bottom-half callback task and `task_sleep`, and `task_spawn` /
@@ -63,6 +64,7 @@ canq: hart 1 start -> 0
 [test] frames: free=28004 allocated=4764 reserved=4685
 [paging] TLB shootdown ok: 3 acks
 [test] PI: eprio_before=24 (want 24), eprio_after=8 (want 8), H_seq=0, M_seq=1
+[test] ceiling: eprio_held=24 (want 24), eprio_after=8 (want 8), med_progress_while_held=0 ok
 [timer] stale_id=rejected self_rearm=3 ok
 [rtos] sem=ok queue=ok sleep=ok timers=ok join=ok
 [demo] canq RTOS demo: 5 heartbeats, 6 queued messages, 1 alarm
@@ -94,6 +96,11 @@ The test (4 CPUs):
   `pi-low` runs at 24, completes, and hands the lock to `pi-high` before
   `pi-med` finishes; the test asserts the pre-unlock effective priority is
   24, it drops back to 8 after unlock, and `H_seq < M_seq`;
+- a priority-ceiling scenario on CPU 0: low-priority `ceil-low` locks a
+  ceiling-24 mutex, spawns a medium-priority hog, and yields 32 times. The
+  ceiling keeps the holder at 24, so the hog makes no progress while the lock
+  is held; after unlock the holder is back at 8 and the hog completes. The
+  test prints `[test] ceiling: ...`;
 - expected `counter = 8*300 + 1000 = 3400`, with at least one block observed;
 - RTOS service self-tests: a counting semaphore (initial-count accounting +
   blocking consumption by two producers), a bounded message queue (FIFO order
@@ -256,6 +263,12 @@ Key points:
 - **Direct handoff**: after waking, the waiter re-checks `owner == self` and
   returns from `lock()` without contending again. This avoids a thundering
   herd and preserves FIFO within a priority level.
+- **Priority ceiling**: `CeilingMutex<T>` wraps `Mutex<T>` with a static
+  ceiling. `lock()` asserts that the caller's base priority is at or below
+  the ceiling, then raises the owner's effective priority to the ceiling
+  immediately. This covers the window before a high-priority waiter has
+  blocked: a medium-priority task cannot preempt the holder. Unlocking uses
+  the same turnstile path and restores the base priority.
 - **Deliberate differences from Solaris** (see `src/sync.rs`): the turnstile
   is embedded in the mutex instead of living in a global hash table; wake-one
   plus ownership handoff instead of wake-all; priority restoration for nested
@@ -595,7 +608,7 @@ src/
   cpu.rs          per-hart state (tp register), IRQ primitives, RV32 time shadow
   board.rs        RP2350 board: clocks, UART0 pins, timer, doorbell IPI, core1 launch
   sched.rs        Task, runqueue, schedule, switch, exit, spawn/join
-  sync.rs         IrqSpinLock, Turnstile, Mutex (handoff)
+  sync.rs         IrqSpinLock, Turnstile, Mutex, CeilingMutex
   sem.rs          counting semaphore (turnstile wait list, no PI)
   queue.rs        bounded message queue (blocking send/recv)
   timers.rs       intrusive-heap timer pool, deferred callbacks, task_sleep
@@ -638,8 +651,7 @@ specs/
 
 - Kernel threads only; next: user mode, user context in the trap frame,
   system calls.
-- Tasks are pinned to CPUs with no load balancing or migration; next: work
-  stealing or push/pull balancing.
+- Tasks are pinned to CPUs with no migration; load balancing is not planned.
 - Task stacks are freed on task exit, and joined task structs are recycled
   through the slab in `task_slab.rs`. A task with no joiner keeps its struct
   until reboot, and other kernel objects still use the bump allocator.
@@ -649,14 +661,16 @@ specs/
   request; per-address-space masks and concurrent requests are future
   work, and page-table frames are never freed.
 - PI chains use a bounded 8-hop walk; nested-lock priority restoration and
-  an unbounded Solaris-style chain are future work.
+  an unbounded Solaris-style chain are future work. Ceiling mutexes require
+  every locker's base priority to be at or below the ceiling (a violation
+  panics), and their unlock still restores the base priority only.
 - RTOS layer: semaphores have no priority inheritance; `task_join` supports
   a single joiner per task and frees the task struct, so the pointer is
   invalid after it returns; deferred timer callbacks share one bottom-half
   task and must not block; `task_sleep` wakeups stay inline in the tick IRQ
   with one-tick granularity; the timer pool is a fixed 16 slots. Next:
-  message queues with sizes other than `usize`, and priority-ceiling/PI
-  semaphores.
+  message queues with sizes other than `usize`; binary-semaphore PI remains
+  deferred because a semaphore has no unique owner.
 - Timer callbacks share one CPU0 bottom-half task (priority 20); a blocking
   callback delays every later deferred timer. `task_sleep` wakeups are inline
   and unaffected. The 32-entry due queue applies backpressure by leaving
