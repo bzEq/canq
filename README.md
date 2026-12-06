@@ -37,11 +37,13 @@ See [ROADMAP.md](ROADMAP.md) for the current milestone plan.
 ./check.sh    # kernel self-test + TLC safety/liveness + race reachability witness
 make build32  # RV32-only build (cargo build --release --target riscv32imac-...)
 make stress   # 10 x 10k workqueue stress campaign on RV32 QEMU
+make coverage-host  # host-only line coverage for arch-independent modules
 ```
 
 Dependencies (already prepared under `tools/` in this workspace):
 
 - Rust targets `riscv64gc-unknown-none-elf` and `riscv32imac-unknown-none-elf`
+- `llvm-tools` rustup component for `make coverage-host`
 - `qemu-system-riscv64` / `qemu-system-riscv32` + matching OpenSBI firmware
   (locally unpacked in `tools/sysroot`)
 - JDK 21 and `tla2tools.jar` (`tools/jdk`, `tools/tla2tools.jar`)
@@ -116,6 +118,24 @@ The test (4 CPUs):
   the final verdict.
 
 Five consecutive release runs passed, including the PI assertions.
+
+## Host coverage
+
+`make coverage-host` instruments the host builds only and reports LLVM
+source-based coverage for the architecture-independent modules:
+
+- `intrusive_heap` (its own crate tests);
+- `frame_alloc` and `paging_core`, included by `host-tests/src/lib.rs`.
+
+At the time of writing the suites cover 98.6% of `intrusive_heap` lines and
+86.7% of the `frame_alloc`/`paging_core` lines. Host `paging_core` tests use
+the Sv39 path; the RV32 boot build covers Sv32 structurally. The report is
+written under `target/host-coverage/coverage/`.
+
+The bare-metal kernel is not instrumented: the target toolchain lacks the
+`profiler_builtins` runtime, and the kernel has no profile dump path (for
+example via QEMU semihosting). Kernel paths stay covered by the QEMU
+self-test, TLC models and Kani harnesses. See `scripts/host_coverage.sh`.
 
 ## Physical memory
 
@@ -631,11 +651,13 @@ src/
   embassy_compat.rs  critical-section + embassy-time driver + compat self-test
   main.rs         boot flow and self-tests
 intrusive_heap/   intrusive binary min-heap crate (timer queue building block)
+host-tests/       host-only test crate for frame_alloc and paging_core
 verify/           Kani proofs for src/frame_alloc.rs and paging_core.rs
 build-rp2350.sh   RP2350 (Pico 2 W) build + ELF->UF2 wrap
 run.sh            RV64 build + QEMU self-test
 run32.sh          RV32 build + QEMU self-test
 scripts/mkuf2_rp2350.py  ELF -> UF2 for drag-and-drop flashing (RP2350)
+scripts/host_coverage.sh  host LLVM coverage for arch-independent modules
 scripts/workqueue_stress.py  seeded QEMU workqueue stress campaign
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator

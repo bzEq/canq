@@ -1,4 +1,4 @@
-.PHONY: build build32 run run32 check tlc race stress stress-replay clean
+.PHONY: build build32 run run32 check coverage-host tlc race stress stress-replay clean
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -37,6 +37,9 @@ race:
 
 check:
 	./check.sh
+
+coverage-host:
+	./scripts/host_coverage.sh
 
 stress:
 	python3 scripts/workqueue_stress.py --runs 10 --iters 10000

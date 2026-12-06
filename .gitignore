@@ -2,5 +2,7 @@
 /tools/
 /states/
 /verify/target/
+/host-tests/target/
+/intrusive_heap/target/
 /stress-out/
 wifi.conf
