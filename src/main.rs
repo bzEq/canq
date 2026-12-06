@@ -67,7 +67,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering}
 use cpu::MAX_CPUS;
 use paging_core::{pte_pa, PteFlags};
 use sched::{
-    spawn_on, task_exit, yield_now, PRIO_HIGH, PRIO_IDLE, PRIO_LOW, PRIO_MED,
+    spawn_on, spawn_on_stealable, task_exit, yield_now, PRIO_HIGH, PRIO_IDLE, PRIO_LOW, PRIO_MED,
 };
 use sync::{CeilingMutex, Mutex};
 
@@ -151,6 +151,14 @@ static SLEEP_A_SEQ: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_B_SEQ: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_MANY_DONE: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_PROBE_WAKES: AtomicUsize = AtomicUsize::new(0);
+
+// Work-stealing test state.
+const WS_TASKS: usize = 8;
+const WS_PRIO: u8 = 3;
+const WS_WORK: usize = 2_000_000;
+static WS_GO: AtomicBool = AtomicBool::new(false);
+static WS_DONE: AtomicUsize = AtomicUsize::new(0);
+static WS_MASK: AtomicUsize = AtomicUsize::new(0);
 
 // TLB shootdown test state.
 const SHOOT_VA: usize = 0x5000_0000;
@@ -429,6 +437,27 @@ extern "C" fn test_main(_arg: usize) {
     let blocked = SHARED.blocked_count();
     let (free_frames, allocated_frames, reserved_frames) = frames::stats();
     crate::println!("[test] counter={value} expected={EXPECTED} turnstile_blocks={blocked}");
+
+    // ---- work stealing: idle CPUs pull runnable tasks from CPU 0 ----
+    WS_GO.store(false, Ordering::Relaxed);
+    WS_DONE.store(0, Ordering::Relaxed);
+    WS_MASK.store(0, Ordering::Relaxed);
+    let steals_before = sched::steal_count();
+    for i in 0..WS_TASKS {
+        spawn_on_stealable(0, "ws-worker", ws_worker, i, WS_PRIO);
+    }
+    WS_GO.store(true, Ordering::Release);
+    let ws_all = (1usize << WS_TASKS) - 1;
+    while WS_DONE.load(Ordering::Acquire) != ws_all {
+        yield_now();
+    }
+    let ws_cpus = WS_MASK.load(Ordering::Acquire);
+    let ws_steals = sched::steal_count().saturating_sub(steals_before);
+    let ws_ok = ws_cpus.count_ones() >= 2 && ws_steals > 0;
+    crate::println!(
+        "[test] work stealing: cpus={ws_cpus:#x} steals={ws_steals} {}",
+        if ws_ok { "ok" } else { "FAILED" }
+    );
     crate::println!(
         "[test] frames: free={free_frames} allocated={allocated_frames} reserved={reserved_frames}"
     );
@@ -658,12 +687,12 @@ extern "C" fn test_main(_arg: usize) {
         crate::trace::dump();
     }
 
-    if value == EXPECTED && blocked > 0 && pi_ok && ceiling_ok && irq_ok && slab_ok && timer_ids_ok {
+    if value == EXPECTED && blocked > 0 && pi_ok && ceiling_ok && ws_ok && irq_ok && slab_ok && timer_ids_ok {
         crate::println!("ALL TESTS PASSED");
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} ceiling_ok={ceiling_ok} irq_ok={irq_ok} slab_ok={slab_ok} timer_ids_ok={timer_ids_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} ceiling_ok={ceiling_ok} ws_ok={ws_ok} irq_ok={irq_ok} slab_ok={slab_ok} timer_ids_ok={timer_ids_ok}"
         );
         exit_qemu(1);
     }
@@ -866,6 +895,24 @@ fn turnstile_chain_test() {
     crate::println!(
         "[test] turnstile: chain X={x_before}->{x_after}, L={l_before}->{l_after}"
     );
+}
+
+/// One stealable task for the work-stealing test.
+extern "C" fn ws_worker(arg: usize) {
+    while !WS_GO.load(Ordering::Acquire) {
+        yield_now();
+    }
+    let cpu = cpu::this_cpu().id as usize;
+    WS_MASK.fetch_or(1usize << cpu, Ordering::Release);
+    let mut x = arg as u64 ^ 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..WS_WORK {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+    }
+    core::hint::black_box(x);
+    WS_DONE.fetch_or(1usize << arg, Ordering::Release);
+    task_exit();
 }
 
 /// Low-priority lock holder in the PI scenario.

@@ -66,6 +66,9 @@ impl TaskPath {
 }
 
 /// Static priorities. Higher wins; idle is always runnable last.
+/// Value of `Task::on_cpu` when the task is not executing anywhere.
+pub const NO_CPU: u32 = u32::MAX;
+
 pub const PRIO_IDLE: u8 = 0;
 pub const PRIO_LOW: u8 = 8;
 pub const PRIO_MED: u8 = 16;
@@ -109,7 +112,16 @@ pub struct Task {
     pub state: AtomicU8,
     /// Task is currently linked in a runqueue (Linux: on_rq).
     pub on_rq: AtomicBool,
-    pub cpu: u32,
+    /// CPU running this task, or `NO_CPU` when it is off-CPU.  Set from
+    /// selection until the outgoing context is saved by a switch-out
+    /// (Linux: on_cpu).  A task with an owner must never be stolen, even if
+    /// it is still linked in a runqueue by a wake that raced with it.
+    pub on_cpu: AtomicU32,
+    /// CPU whose runqueue currently owns this task.  Updated under the
+    /// owning runqueue lock when the task is stolen or selected to run.
+    pub cpu: AtomicU32,
+    /// True when an idle CPU may take this task and run it itself.
+    pub stealable: AtomicBool,
     pub id: u32,
     pub name: &'static str,
     pub kstack: *const u8,
@@ -236,6 +248,12 @@ impl RunQueue {
 unsafe impl Send for RunQueue {}
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+static STEALS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of successful work-stealing migrations (test/debug).
+pub fn steal_count() -> usize {
+    STEALS.load(Ordering::Acquire)
+}
 
 pub fn current_task() -> *mut Task {
     this_cpu().current.load(Ordering::Relaxed)
@@ -407,7 +425,7 @@ pub fn mark_group_exit(tgid: u32, status: usize) {
                 if state == TASK_BLOCKED || state == TASK_STOPPED {
                     make_runnable(t);
                 } else if state == TASK_RUNNING {
-                    resched_cpu((*t).cpu as usize);
+                    resched_cpu((*t).cpu.load(Ordering::Acquire) as usize);
                 }
             }
         }
@@ -447,7 +465,12 @@ pub fn pgrp_tasks(pgid: u32, out: &mut [*mut Task]) -> usize {
 const _: () = assert!(core::mem::size_of::<Task>() <= crate::slab::MAX_BLOCK);
 const _: () = assert!(core::mem::align_of::<Task>() <= 64);
 
-unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Task {
+unsafe fn alloc_task_struct(
+    cpu: usize,
+    name: &'static str,
+    prio: u8,
+    stealable: bool,
+) -> *mut Task {
     let p = slab_kernel::alloc(
         core::mem::size_of::<Task>(),
         core::mem::align_of::<Task>(),
@@ -459,7 +482,9 @@ unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Ta
             sp: 0,
             state: AtomicU8::new(TASK_RUNNABLE),
             on_rq: AtomicBool::new(false),
-            cpu: cpu as u32,
+            on_cpu: AtomicU32::new(NO_CPU),
+            cpu: AtomicU32::new(cpu as u32),
+            stealable: AtomicBool::new(stealable),
             id,
             name,
             kstack: core::ptr::null(),
@@ -523,9 +548,10 @@ unsafe fn init_context(stack_top: usize, entry: extern "C" fn(usize), arg: usize
 /// Create the idle context for a hart. Its kernel stack is the hart's
 /// boot stack; the saved sp is filled in the first time it switches away.
 pub fn create_idle(cpu: usize) -> *mut Task {
-    let t = unsafe { alloc_task_struct(cpu, "idle", PRIO_IDLE) };
+    let t = unsafe { alloc_task_struct(cpu, "idle", PRIO_IDLE, false) };
     unsafe {
         (*t).state.store(TASK_RUNNING, Ordering::Relaxed);
+        (*t).on_cpu.store(cpu as u32, Ordering::Release);
         let c = &CPUS[cpu];
         c.idle.store(t, Ordering::Relaxed);
         c.current.store(t, Ordering::Relaxed);
@@ -540,7 +566,26 @@ pub fn spawn_on(
     arg: usize,
     prio: u8,
 ) -> *mut Task {
-    spawn_with_mm(cpu, name, entry, arg, prio, core::ptr::null_mut())
+    spawn_with_mm(
+        cpu,
+        name,
+        entry,
+        arg,
+        prio,
+        core::ptr::null_mut(),
+        false,
+    )
+}
+
+/// Spawn a kernel task that an idle CPU may steal.
+pub fn spawn_on_stealable(
+    cpu: usize,
+    name: &'static str,
+    entry: extern "C" fn(usize),
+    arg: usize,
+    prio: u8,
+) -> *mut Task {
+    spawn_with_mm(cpu, name, entry, arg, prio, core::ptr::null_mut(), true)
 }
 
 /// Spawn a task with an address space.  `mm` is installed before the task is
@@ -552,9 +597,10 @@ pub fn spawn_with_mm(
     arg: usize,
     prio: u8,
     mm: *mut AddressSpace,
+    stealable: bool,
 ) -> *mut Task {
     assert!(prio > PRIO_IDLE && prio <= PRIO_MAX, "invalid task priority");
-    let t = unsafe { alloc_task_struct(cpu, name, prio) };
+    let t = unsafe { alloc_task_struct(cpu, name, prio, stealable) };
     let stack = crate::frames::alloc_stack();
     unsafe {
         (*t).kstack = stack;
@@ -580,6 +626,9 @@ pub struct UserContext {
     pub parent: *mut Task,
     /// Exact trap frame to restore (used by `fork`).
     pub frame: Option<TrapFrame>,
+    /// Allow an idle CPU to steal this user task.  User address spaces are
+    /// not migrated yet, so current callers pass false.
+    pub stealable: bool,
     /// Thread-group id for a CLONE_THREAD child; 0 means "own id".
     pub tgid: u32,
     /// User address to clear and futex-wake on thread exit.
@@ -602,7 +651,13 @@ pub fn spawn_user_task(
 ) -> *mut Task {
     assert!(prio > PRIO_IDLE && prio <= PRIO_MAX, "invalid task priority");
     assert!(!mm.is_null(), "user task without address space");
-    let t = unsafe { alloc_task_struct(cpu, name, prio) };
+    // The flag is plumbed through so migration can be enabled after the
+    // trap/satp interaction is audited, but it is deliberately closed today.
+    assert!(
+        !ctx.stealable,
+        "user address-space migration is not supported yet"
+    );
+    let t = unsafe { alloc_task_struct(cpu, name, prio, ctx.stealable) };
     let stack = crate::frames::alloc_stack();
     unsafe {
         (*t).kstack = stack;
@@ -714,18 +769,38 @@ unsafe fn activate(t: *mut Task, cpu: usize, prio: u8) {
 /// enabled from syscall context.
 pub fn make_runnable(t: *mut Task) {
     let flags = irq_save();
-    let cpu = unsafe { (*t).cpu as usize };
-    {
+    let mut cpu;
+    loop {
+        cpu = unsafe { (*t).cpu.load(Ordering::Acquire) as usize };
         let mut rq = CPUS[cpu].rq.lock_raw();
         unsafe {
+            // A thief may have migrated the task after we loaded `cpu`.
+            // Retry on the new runqueue; a blocked task cannot migrate, so
+            // this terminates.
+            if (*t).cpu.load(Ordering::Acquire) as usize != cpu {
+                drop(rq);
+                continue;
+            }
             // Another wakeup (timer, SIGCONT, exit_group) may have queued the
             // task already.  Enqueueing it twice would corrupt the runqueue.
+            // Compare-exchange so a task that exited in the meantime (DEAD)
+            // is never resurrected as runnable.
             let state = (*t).state.load(Ordering::Relaxed);
-            if state == TASK_BLOCKED || state == TASK_STOPPED {
-                (*t).state.store(TASK_RUNNABLE, Ordering::Release);
+            if (state == TASK_BLOCKED || state == TASK_STOPPED)
+                && (*t)
+                    .state
+                    .compare_exchange(
+                        state,
+                        TASK_RUNNABLE,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
                 enqueue_locked(&mut rq, t);
             }
         }
+        break;
     }
     if cpu == this_cpu().id as usize {
         this_cpu().need_resched.store(true, Ordering::Relaxed);
@@ -749,7 +824,7 @@ pub unsafe fn enqueue_locked(rq: &mut RunQueue, t: *mut Task) {
 /// Take the highest-eprio task from the runqueue, FIFO among equals.
 /// The queue is scanned twice (find + rebuild) because the effective
 /// priority can change while a task is queued (PI donation/restore).
-unsafe fn dequeue_locked(rq: &mut RunQueue) -> Option<*mut Task> {
+unsafe fn dequeue_locked(rq: &mut RunQueue, current: *mut Task) -> Option<*mut Task> {
     if rq.tasks.is_empty() {
         return None;
     }
@@ -758,6 +833,104 @@ unsafe fn dequeue_locked(rq: &mut RunQueue) -> Option<*mut Task> {
     let mut best_prio = 0u8;
     for t in rq.tasks.iter() {
         let p = t as *const Task as *mut Task;
+        // A task with on_cpu set is still executing somewhere.  Only the
+        // local current task may be picked again (the wake-while-running
+        // path returns to it); another CPU's task must not run here.
+        if (*p).on_cpu.load(Ordering::Acquire) != NO_CPU && p != current {
+            continue;
+        }
+        if (*p).state.load(Ordering::Relaxed) != TASK_RUNNABLE {
+            continue;
+        }
+        let prio = (*p).eprio();
+        if best.is_null() || prio > best_prio {
+            best = p;
+            best_prio = prio;
+        }
+    }
+
+    // Rebuild the queue without the chosen task, preserving FIFO order.
+    // A task that died or blocked while it was still linked here (a
+    // wake-while-running race) is dropped; leaving it in the queue would
+    // later re-run a dead or blocked task.
+    let mut rest: LinkedList<RqAdapter> = LinkedList::new(RqAdapter::new());
+    let mut kept = 0usize;
+    let mut removed = false;
+    while let Some(t) = rq.tasks.pop_front() {
+        let p = UnsafeRef::into_raw(t);
+        let state = (*p).state.load(Ordering::Relaxed);
+        if !best.is_null() && !removed && p == best {
+            removed = true;
+            (*p).on_rq.store(false, Ordering::Relaxed);
+        } else if state == TASK_RUNNABLE || state == TASK_RUNNING {
+            rest.push_back(UnsafeRef::from_raw(p));
+            kept += 1;
+        } else {
+            (*p).on_rq.store(false, Ordering::Relaxed);
+        }
+    }
+    while let Some(t) = rest.pop_front() {
+        rq.tasks.push_back(t);
+    }
+    rq.nr = kept;
+
+    if removed {
+        Some(best)
+    } else {
+        None
+    }
+}
+
+/// Remove `task` from `rq` if it is linked there.  Used by the exit path to
+/// drop a stale entry queued by a wake that raced with the task's final
+/// schedule.
+unsafe fn remove_task_locked(rq: &mut RunQueue, task: *mut Task) {
+    if rq.tasks.is_empty() || !(*task).on_rq.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut rest: LinkedList<RqAdapter> = LinkedList::new(RqAdapter::new());
+    let mut found = false;
+    while let Some(t) = rq.tasks.pop_front() {
+        let p = UnsafeRef::into_raw(t);
+        if !found && p == task {
+            found = true;
+        } else {
+            rest.push_back(UnsafeRef::from_raw(p));
+        }
+    }
+    while let Some(t) = rest.pop_front() {
+        rq.tasks.push_back(t);
+    }
+    if found {
+        (*task).on_rq.store(false, Ordering::Relaxed);
+        rq.nr -= 1;
+    }
+}
+
+/// Take the highest-eprio stealable task from a victim runqueue.
+///
+/// The caller holds the victim lock; the task remains in the runnable state
+/// but is off every runqueue until the thief switches to it.
+unsafe fn take_stealable_locked(rq: &mut RunQueue) -> Option<*mut Task> {
+    if rq.tasks.is_empty() {
+        return None;
+    }
+    let mut best: *mut Task = core::ptr::null_mut();
+    let mut best_prio = 0u8;
+    for t in rq.tasks.iter() {
+        let p = t as *const Task as *mut Task;
+        // A task woken while it is still running can be queued on its own
+        // CPU (the wake-while-running race).  on_cpu stays set until the
+        // outgoing context is saved, so never steal it while set.
+        if (*p).on_cpu.load(Ordering::Acquire) != NO_CPU {
+            continue;
+        }
+        if (*p).state.load(Ordering::Relaxed) != TASK_RUNNABLE {
+            continue;
+        }
+        if !(*p).stealable.load(Ordering::Relaxed) {
+            continue;
+        }
         let prio = (*p).eprio();
         if best.is_null() || prio > best_prio {
             best = p;
@@ -768,7 +941,6 @@ unsafe fn dequeue_locked(rq: &mut RunQueue) -> Option<*mut Task> {
         return None;
     }
 
-    // Rebuild the queue without the chosen task, preserving FIFO order.
     let mut rest: LinkedList<RqAdapter> = LinkedList::new(RqAdapter::new());
     let mut removed = false;
     while let Some(t) = rq.tasks.pop_front() {
@@ -782,10 +954,68 @@ unsafe fn dequeue_locked(rq: &mut RunQueue) -> Option<*mut Task> {
     while let Some(t) = rest.pop_front() {
         rq.tasks.push_back(t);
     }
-
     (*best).on_rq.store(false, Ordering::Relaxed);
     rq.nr -= 1;
     Some(best)
+}
+
+/// Move one stealable task from `victim` to `me`, leaving it off every
+/// runqueue.  The caller switches to it directly.
+///
+/// The victim lock is released before returning.  IRQs are disabled and the
+/// task is runnable, so wake paths do not enqueue it; no other CPU can
+/// observe it until the thief makes it current.
+unsafe fn steal_one(victim: usize, me: usize) -> Option<*mut Task> {
+    let mut vrq = CPUS[victim].rq.lock_raw();
+    let task = take_stealable_locked(&mut vrq)?;
+    // Publish the new owner while the victim lock is still held so wake
+    // paths can detect the move when they retry their runqueue lock.
+    (*task).cpu.store(me as u32, Ordering::Release);
+    drop(vrq);
+
+    STEALS.fetch_add(1, Ordering::Relaxed);
+    Some(task)
+}
+
+/// Try to move one stealable task from another CPU to `me`.
+///
+/// Pick the busiest online peer first; if its queue has no stealable task
+/// (or another thief won the race), fall back to the remaining CPUs so an
+/// idle hart does not miss work queued elsewhere.  The task is returned
+/// off-runqueue for the caller to run directly.
+unsafe fn try_steal(me: usize) -> Option<*mut Task> {
+    let mut victim = usize::MAX;
+    let mut best_nr = 0usize;
+    let mut cpu = 0;
+    while cpu < CPUS.len() {
+        if cpu != me && CPUS[cpu].online.load(Ordering::Acquire) {
+            let rq = CPUS[cpu].rq.lock_raw();
+            let nr = rq.nr;
+            drop(rq);
+            if nr > best_nr {
+                best_nr = nr;
+                victim = cpu;
+            }
+        }
+        cpu += 1;
+    }
+    if victim == usize::MAX || best_nr == 0 {
+        return None;
+    }
+    if let Some(task) = steal_one(victim, me) {
+        return Some(task);
+    }
+
+    cpu = 0;
+    while cpu < CPUS.len() {
+        if cpu != me && cpu != victim && CPUS[cpu].online.load(Ordering::Acquire) {
+            if let Some(task) = steal_one(cpu, me) {
+                return Some(task);
+            }
+        }
+        cpu += 1;
+    }
+    None
 }
 
 /// Linux-style scheduler core. Must be called with IRQs disabled.
@@ -813,13 +1043,37 @@ pub fn schedule() {
                 enqueue_locked(&mut rq, prev);
             }
 
-            let n = dequeue_locked(&mut rq).unwrap_or(idle);
+            let mut stolen = None;
+            if rq.tasks.is_empty() {
+                drop(rq);
+                stolen = try_steal(cpu.id as usize);
+                rq = cpu.rq.lock_raw();
+            }
+
+            // A stolen task is already off every runqueue; run it directly
+            // instead of enqueueing and dequeuing again.  Anything woken on
+            // this CPU during the steal window stays queued for next time.
+            let n = match stolen {
+                Some(t) => t,
+                None => dequeue_locked(&mut rq, prev).unwrap_or(idle),
+            };
+            debug_assert_ne!(
+                (*n).state.load(Ordering::Relaxed),
+                TASK_DEAD,
+                "scheduler picked a dead task"
+            );
+            debug_assert!(
+                (*n).on_cpu.load(Ordering::Acquire) == NO_CPU || n == prev,
+                "scheduler picked a task that is still running"
+            );
             (*n).state.store(TASK_RUNNING, Ordering::Relaxed);
             cpu.need_resched.store(false, Ordering::Relaxed);
 
             if n == prev {
                 return;
             }
+            (*n).cpu.store(cpu.id, Ordering::Release);
+            (*n).on_cpu.store(cpu.id, Ordering::Release);
             cpu.current.store(n, Ordering::Relaxed);
             next = n;
         }
@@ -850,6 +1104,8 @@ pub(crate) unsafe fn finish_task_switch(last: *mut Task) {
     if last.is_null() {
         return;
     }
+    // The outgoing task's context is now saved, so it may be stolen.
+    (*last).on_cpu.store(NO_CPU, Ordering::Release);
     if (*last).state.load(Ordering::Relaxed) == TASK_DEAD {
         // The task is off-CPU and will never run again: release its address
         // space and stack.  We are running on `next`'s satp, so freeing the
@@ -967,6 +1223,13 @@ pub fn task_exit_with_status(status: usize) -> ! {
             }
         }
         (*cur).state.store(TASK_DEAD, Ordering::Release);
+        // A wake that raced with the transition above may still have queued
+        // us on this CPU.  Remove that entry now so no scheduler can pick a
+        // dead task again.
+        let cpu = (*cur).cpu.load(Ordering::Acquire) as usize;
+        let mut rq = CPUS[cpu].rq.lock_raw();
+        remove_task_locked(&mut rq, cur);
+        drop(rq);
         let vfork_parent = (*cur).vfork_parent.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !vfork_parent.is_null() {
             (*vfork_parent).vfork_done.store(true, Ordering::Release);
@@ -988,20 +1251,36 @@ pub fn idle_loop() -> ! {
 /// Called with IRQs disabled, after the turnstile lock has been dropped.
 pub unsafe fn wake_after_handoff(t: *mut Task) {
     debug_assert!(!irqs_enabled());
-    let cpu = (*t).cpu as usize;
-    {
+    let mut cpu;
+    loop {
+        cpu = (*t).cpu.load(Ordering::Acquire) as usize;
         let mut rq = CPUS[cpu].rq.lock_raw();
+        // A thief may have migrated the task after we loaded `cpu`.
+        if (*t).cpu.load(Ordering::Acquire) as usize != cpu {
+            drop(rq);
+            continue;
+        }
         // Only a blocked task needs this wakeup.  The timer, exit_group or a
         // SIGCONT may have made it runnable already; enqueueing it twice
         // would corrupt the runqueue.  A stopped task stays parked and is
-        // resumed through make_runnable().
-        if (*t).state.load(Ordering::Relaxed) != TASK_BLOCKED {
+        // resumed through make_runnable().  The compare-exchange keeps a
+        // task that exited in the meantime (DEAD) from being resurrected.
+        if (*t)
+            .state
+            .compare_exchange(
+                TASK_BLOCKED,
+                TASK_RUNNABLE,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
             return;
         }
-        (*t).state.store(TASK_RUNNABLE, Ordering::Relaxed);
         if !(*t).on_rq.load(Ordering::Relaxed) {
             enqueue_locked(&mut rq, t);
         }
+        break;
     }
     if cpu == this_cpu().id as usize {
         // The woken task may outrank whatever is running right now.
@@ -1018,7 +1297,7 @@ pub unsafe fn wake_after_handoff(t: *mut Task) {
 /// Ask the CPU running `t` to reschedule. Harmless if `t` is blocked or
 /// already running; the IPI is only a latency optimisation.
 unsafe fn kick_task(t: *mut Task) {
-    let cpu = (*t).cpu as usize;
+    let cpu = (*t).cpu.load(Ordering::Acquire) as usize;
     if cpu == this_cpu().id as usize {
         return;
     }

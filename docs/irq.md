@@ -155,7 +155,10 @@ pointer events.
 - Executors and their futures are pinned to hart 0.  A wake from another
   hart sends an SBI IPI to hart 0; the woken future runs when its band
   outranks the running task or at the next schedule point.  The console-rx
-  thread is pinned to hart 0 too.
+  thread is pinned to hart 0 too.  These kernel threads are deliberately not
+  marked stealable, so the scheduler's idle-pull work stealer never moves
+  them; only explicitly marked background kernel tasks migrate.  User
+  address spaces remain pinned for now.
 - One handler per source: no shared interrupt lines and no per-registration
   argument (the handler receives only the source number).
 - No MSI-X, no interrupt affinity control and no threaded/blockable top
@@ -190,12 +193,16 @@ per priority band on every hart:
   hart once per-source affinity exists.  The console and input threads
   follow the same placement rule as an executor.
 
-This does not require scheduler load balancing: each executor remains a
-pinned kernel thread, and a future never migrates after spawn.
+This does not require the migratable pool: each executor remains a pinned
+kernel thread, and a future never migrates after spawn.  The idle-pull work
+stealer added for P2 only moves tasks explicitly marked stealable, so it
+leaves these pinned threads and their futures alone.
 
-A migratable executor pool is deferred.  It would require changing
-`Task::cpu` into an affinity mask, adding cross-CPU runqueue migration and a
-wake-CPU selection policy.  That is the right shape for a
-throughput-oriented background workqueue, not for IRQ bottom halves: the
-interrupt is already on a hart, and moving its bottom half adds an IPI and
-cold-cache latency.
+A migratable executor pool is still deferred.  `Task::cpu` is now atomic and
+an idle hart can take a stealable kernel task from another runqueue and run
+it, but executors would additionally need an affinity mask and a wake-CPU
+selection policy.  Migrating user address spaces needs a separate audit of
+trap and satp state.
+That is the right shape for a throughput-oriented background workqueue, not
+for IRQ bottom halves: the interrupt is already on a hart, and moving its
+bottom half adds an IPI and cold-cache latency.

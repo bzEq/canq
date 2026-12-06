@@ -65,8 +65,13 @@ models cover the refcount, shootdown slot, timer and turnstile handshakes;
 IPI loss/duplication is injected with a bounded retry path; and a fixed-seed
 10,000-operation syscall fuzzer exercises mmap/munmap/mprotect, fork/wait and
 sleep, followed by a raw syscall phase.  `make fuzz` runs the same fuzzer
-with host-selected seeds and records replayable failures.  Tasks are still pinned to CPUs; there is no load balancing or demand
-paging.  The initial file system is a read-only newc initramfs, with a small
+with host-selected seeds and records replayable failures.  Idle CPUs pull
+runnable tasks from the busiest peer, but only tasks explicitly marked
+stealable may migrate.  `spawn_on_stealable` provides this for kernel and
+background work; user address spaces, IRQ top halves, executors,
+console/input threads and other kernel threads stay pinned.  There is no
+demand paging.  The initial file system is a read-only newc
+initramfs, with a small
 writable tmpfs for compiler output; the dynamic loader, per-process fd table,
 auxiliary vector and Linux generic syscall surface are enough to run Alpine's
 musl Clang, link and run a libc hello world, and host an interactive BusyBox
@@ -835,7 +840,7 @@ Key points:
 `specs/Canq.tla` models the protocol above. `specs/Canq.cfg` checks safety:
 
 ```sh
-make tlc        # scheduler, allocators, paging, timer, fork, address-space copy
+make tlc        # scheduler, work stealing, allocators, paging, timer, fork, address-space copy
 make race       # prove the critical race is reachable (expects a violation)
 make kani       # frame/ASID/Sv39, refcount and copy_leaf proofs
 make loom       # refcount, shootdown, timer and turnstile permutations
@@ -897,6 +902,17 @@ copied into a fresh frame with the source value.  It checks `SourceStable`,
 `WaitsConverge` liveness property under fairness; a parent may not exit
 while it still has an un-waited dead child (132098 distinct states).
 
+`specs/WorkStealing.tla` checks idle-runqueue stealing: `UniquePlacement` (a
+task is never queued or running in two places), `NoLost` (every task is
+queued, running or done), `PinnedStaysHome` (non-stealable tasks never leave
+their home CPU), and the `AllDone` liveness property under fairness.  A thief
+may take only while its own runqueue is empty, and only from the `Stealable`
+set; the take-and-run step is atomic in the model because the implementation
+keeps IRQs disabled and runs the stolen task directly.  The model assumes a
+queued task is off-CPU; the implementation enforces this with `Task.on_cpu`
+and skips any task whose context is still live.  TLC reports 61 distinct
+states for 2 CPUs and 3 tasks (2 of them stealable) with no error.
+
 `make kani` runs the bounded proofs in `verify/` against the exact kernel
 source: 5 frame-allocator harnesses (reserved frames never allocated,
 unique/aligned allocation, reserved/double-free rejection, invariants under
@@ -930,7 +946,8 @@ makes TLC report `Invariant OwnerInherits is violated`, confirming that the
 PI property is actually exercised.
 
 Model boundaries: one turnstile, one-hop inheritance in the model (the
-kernel's bounded multi-hop chain walk is not modelled yet), CPU-affine tasks,
+kernel's bounded multi-hop chain walk is not modelled yet), CPU-affine tasks
+in `Canq.tla` (migration is modelled separately in `WorkStealing.tla`),
 a `MaxTickets` bound to keep the state space finite, set-based run/wait
 queues (FIFO within equal priority is encoded by ticket tie-breaks),
 shootdown batches of at most two pages and at most two concurrent requests,
@@ -1000,7 +1017,9 @@ models, Kani, and runtime trace validation.  `make verify` adds ten repeated
 QEMU boots.  The kernel self-test also performs 32 randomized
 copy/verify/isolation rounds, eight concurrent timer sleepers, nested-lock
 priority restoration, a two-hop H -> A -> B donation chain, `waitpid` status
-copying, and orphan reaping.
+copying, orphan reaping, and a work-stealing test that queues eight stealable
+tasks on one CPU and asserts that at least two harts ran them after idle
+steals.
 
 `make verify` is the single gate.  It is bounded/evidence-based verification,
 not a proof of the full Rust implementation.  Install the optional
@@ -1155,6 +1174,7 @@ specs/
   Timer.tla       TLA+ model of blocking sleep and timer wakeups
   AddressSpaceCopy.tla TLA+ model of fork's deep copy
   Fork.tla        TLA+ model of fork/wait/exit-status lifecycle
+  WorkStealing.tla TLA+ model of idle-runqueue task stealing
   Canq.tla        TLA+ model of the scheduler + turnstile
   Canq.cfg        safety checks
   CanqLive.cfg    liveness checks
@@ -1243,8 +1263,12 @@ specs/
   active bit.  User page-table frames are freed on exit, and empty L0/L1
   subtrees are reclaimed at runtime when no remote hart is active; kernel
   page-table frames are not.
-- Tasks are pinned to CPUs with no load balancing or migration; next: work
-  stealing or push/pull balancing.
+- Work stealing is idle-pull only: a hart with an empty runqueue may take one
+  runnable task from another hart, and only tasks explicitly marked
+  stealable with `spawn_on_stealable`.  User address spaces are not migrated
+  yet; IRQ top halves, executors, console/input threads and other kernel
+  threads remain pinned.  There is no active/push balancing, affinity mask
+  or NUMA policy.
 - Task stacks and user pages are freed on task exit.  Kernel objects use a
   size-class slab; destroyed address spaces are recycled.  Task structs are
   still never freed because scheduler pointers can outlive reaping, so the

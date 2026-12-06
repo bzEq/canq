@@ -19,6 +19,7 @@ tlc:
 	$(TLC) -config specs/Timer.cfg specs/Timer.tla
 	$(TLC) -config specs/AddressSpaceCopy.cfg specs/AddressSpaceCopy.tla
 	$(TLC) -config specs/Fork.cfg specs/Fork.tla
+	$(TLC) -config specs/WorkStealing.cfg specs/WorkStealing.tla
 	scripts/tlc-witnesses.sh
 
 # Kept separately callable when only the reachability witnesses are needed.

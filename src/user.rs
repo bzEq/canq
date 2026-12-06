@@ -806,6 +806,7 @@ pub fn spawn_user_argv(
             arg: 0,
             parent: core::ptr::null_mut(),
             frame: Some(frame),
+            stealable: false,
             tgid: 0,
             clear_child_tid: 0,
             signal_parent: core::ptr::null_mut(),
@@ -3914,7 +3915,7 @@ fn sys_linux_clone(
     child_frame.sepc = frame.sepc + 4;
 
     let child = sched::spawn_user_task(
-        unsafe { (*parent).cpu as usize },
+        unsafe { (*parent).cpu.load(Ordering::Acquire) as usize },
         "user-thread",
         PRIO_MED,
         as_,
@@ -3925,6 +3926,7 @@ fn sys_linux_clone(
             arg: 0,
             parent: core::ptr::null_mut(),
             frame: Some(child_frame),
+            stealable: false,
             tgid: unsafe { (*parent).tgid.load(Ordering::Acquire) },
             clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
                 child_tid
@@ -4878,6 +4880,7 @@ fn sys_clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
             arg,
             parent: core::ptr::null_mut(),
             frame: None,
+            stealable: false,
             // The legacy Canq clone shares the mm but keeps independent
             // process semantics; Linux CLONE_THREAD uses a shared tgid.
             tgid: 0,
@@ -4927,7 +4930,7 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
     child_frame.regs[10] = 0;
     child_frame.sepc = frame.sepc + 4;
     let child = sched::spawn_user_task(
-        unsafe { (*parent).cpu as usize },
+        unsafe { (*parent).cpu.load(Ordering::Acquire) as usize },
         "user-vfork",
         PRIO_MED,
         child_as,
@@ -4938,6 +4941,7 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
             arg: 0,
             parent,
             frame: Some(child_frame),
+            stealable: false,
             tgid: 0,
             clear_child_tid: 0,
             signal_parent: core::ptr::null_mut(),
@@ -5001,7 +5005,7 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
     child_frame.sepc = frame.sepc + 4;
 
     let child = sched::spawn_user_task(
-        unsafe { (*parent).cpu as usize },
+        unsafe { (*parent).cpu.load(Ordering::Acquire) as usize },
         "user-fork",
         PRIO_MED,
         child_as,
@@ -5012,6 +5016,7 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
             arg: 0,
             parent,
             frame: Some(child_frame),
+            stealable: false,
             tgid: 0,
             clear_child_tid: 0,
             signal_parent: core::ptr::null_mut(),
@@ -5321,11 +5326,19 @@ fn overlapping_munmap_test() {
     assert_eq!(reuse, base, "user: overlapping munmap leaked the VA range");
 
     unsafe { AddressSpace::destroy(as_) };
-    assert_eq!(
-        frames::stats(),
-        before,
-        "user: overlapping munmap leaked frames"
-    );
+    // RACE_DONE is published before task_exit(), so the workers' kernel
+    // stacks may still be waiting for their CPUs to reap them.  Wait for
+    // those frees instead of sampling the frame count in the middle.
+    let mut spins = 0;
+    while frames::stats() != before {
+        assert!(
+            spins < 100_000,
+            "user: overlapping munmap leaked frames: stats={:?} before={before:?}",
+            frames::stats()
+        );
+        sched::yield_now();
+        spins += 1;
+    }
     crate::println!("[user] overlapping munmap: serialized, one winner");
 }
 
@@ -5523,6 +5536,7 @@ fn delayed_reclaim_test() {
         0,
         PRIO_MED,
         as_,
+        false,
     );
     while !P2_READY.load(Ordering::Acquire) {
         sched::yield_now();
