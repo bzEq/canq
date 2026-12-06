@@ -21,13 +21,13 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize
 
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, UnsafeRef};
 
-use crate::alloc;
 use crate::asm::{first_switch, __switch_to};
 use crate::child_table::ChildTable;
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
 use crate::mm::AddressSpace;
 use crate::sbi;
 use crate::signal::SigAction;
+use crate::slab_kernel;
 use crate::sync::{IrqSpinLock, OwnerAdapter, Turnstile};
 use crate::trap::TrapFrame;
 
@@ -444,8 +444,11 @@ pub fn pgrp_tasks(pgid: u32, out: &mut [*mut Task]) -> usize {
     n
 }
 
+const _: () = assert!(core::mem::size_of::<Task>() <= crate::slab::MAX_BLOCK);
+const _: () = assert!(core::mem::align_of::<Task>() <= 64);
+
 unsafe fn alloc_task_struct(cpu: usize, name: &'static str, prio: u8) -> *mut Task {
-    let p = alloc::alloc_bytes(
+    let p = slab_kernel::alloc(
         core::mem::size_of::<Task>(),
         core::mem::align_of::<Task>(),
     ) as *mut Task;

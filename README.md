@@ -346,8 +346,11 @@ GTK3 window path.
 - Task stacks (8 contiguous frames) and per-process address spaces come from
   the frame allocator.  `finish_task_switch()` drops a dead task's mm
   reference and frees its kernel stack; the last reference destroys the page
-  tables and user pages.  Small kernel objects still use the bump allocator
-  in `alloc.rs`.
+  tables and user pages.  Kernel objects use a size-class slab allocator
+  (`slab.rs`/`slab_kernel.rs`) backed by the boot heap in `alloc.rs`;
+  destroyed address spaces return to the slab.  Task structs use the same
+  slab but remain lifetime-pinned because scheduler pointers can outlive
+  reaping.
 - `frames::self_test()` runs at boot and checks double free, reserved-frame
   rejection, accounting and contiguous allocation/free.
 - Verified two ways: `specs/FrameAlloc.tla` (TLC) and the Kani proofs in
@@ -889,8 +892,9 @@ protect preserving the PA, user/kernel flag separation, user mapping,
 canonical user-window checks, user W^X rejection, and two `copy_leaf`
 harnesses for fork's leaf-copy primitive), 2 reference-count harnesses
 (last release is unique and arbitrary retain/release sequences match an
-integer model), and 1 child-slot allocator harness (the first free slot is
-in range, free and reports full exactly when the table is full) — all 24
+integer model), 1 child-slot allocator harness (the first free slot is
+in range, free and reports full exactly when the table is full), and 2
+slab-allocator harnesses (class rounding and LIFO free-list reuse) — all 26
 pass with 0 failures.  The timer handshake and
 fork/wait lifecycle are covered by the TLA+ models; the concrete copy-leaf
 and refcount primitives are also Kani-proven.  The full page-table traversal
@@ -927,8 +931,8 @@ The project does **not** claim Rust ↔ TLA+ refinement.  Instead, the runtime
 paths are backed by six layers:
 
 - **Kani on real code**: `RefCount`, `ChildTable::first_free_slot`,
-  `PageTable::copy_leaf` and the existing frame/ASID/Sv39 cores.  Bounds are
-  explicit in each harness.
+  `Slab` class/free-list logic, `PageTable::copy_leaf` and the existing
+  frame/ASID/Sv39 cores.  Bounds are explicit in each harness.
 - **Loom/permutation models**: `loom_models/` compiles the real
   `src/refcount.rs` and `src/shootdown.rs` with Loom atomics, so those tests
   explore preemptions, duplicate acknowledgements and last-release
@@ -1089,7 +1093,9 @@ src/
   virtio_input.rs IRQ-driven legacy virtio-mmio keyboard/tablet and evdev queues
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
   sbi.rs          TIME / IPI / HSM
-  alloc.rs        bump allocator (small kernel objects)
+  alloc.rs        bump backing allocator for the slab and large objects
+  slab.rs         size-class slab core (Kani-checked, arch independent)
+  slab_kernel.rs  kernel slab binding and self-test
   asid_alloc.rs   16-bit ASID bitmap allocator (arch independent)
   frame_alloc.rs  bitmap physical frame allocator (arch independent)
   frames.rs       RAM layout, reservations, task stacks
@@ -1218,9 +1224,10 @@ specs/
   page-table frames are not.
 - Tasks are pinned to CPUs with no load balancing or migration; next: work
   stealing or push/pull balancing.
-- Task stacks and user pages are freed on task exit, but kernel objects are
-  still bump allocated and never freed; a slab/free-list allocator is future
-  work.
+- Task stacks and user pages are freed on task exit.  Kernel objects use a
+  size-class slab; destroyed address spaces are recycled.  Task structs are
+  still never freed because scheduler pointers can outlive reaping, so the
+  slab grows with the number of tasks ever created.
 - TLB shootdown uses eight fixed request slots, batches of at most 64 pages,
   and waits for every ack; a lost or delayed IPI is retried after a bounded
   spin budget, but there is no per-hart timeout or dynamic queue.  Per-mm

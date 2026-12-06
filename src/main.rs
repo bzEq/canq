@@ -47,6 +47,8 @@ mod sem;
 mod shootdown;
 mod signal;
 mod signalfd;
+mod slab;
+mod slab_kernel;
 mod sync;
 mod timer;
 mod timerfd;
@@ -591,6 +593,9 @@ extern "C" fn test_main(_arg: usize) {
     // ---- user mode, address spaces, syscalls, per-mm shootdown ----
     user::run_tests();
 
+    // ---- slab allocator: every size class alloc/free round-trip ----
+    let slab_ok = crate::slab_kernel::self_test();
+
     // Optional interactive shell, requested by the QEMU bootargs.
     if crate::fs::shell_requested() {
         user::run_shell();
@@ -600,12 +605,12 @@ extern "C" fn test_main(_arg: usize) {
         crate::trace::dump();
     }
 
-    if value == EXPECTED && blocked > 0 && pi_ok && irq_ok {
+    if value == EXPECTED && blocked > 0 && pi_ok && irq_ok && slab_ok {
         crate::println!("ALL TESTS PASSED");
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} irq_ok={irq_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} irq_ok={irq_ok} slab_ok={slab_ok}"
         );
         exit_qemu(1);
     }

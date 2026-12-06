@@ -495,3 +495,82 @@ mod child_table_proofs {
         assert_eq!(first_free_slot(occupied).is_some(), occupied != u64::MAX);
     }
 }
+
+#[path = "../../src/slab.rs"]
+mod slab;
+
+#[cfg(kani)]
+mod slab_proofs {
+    use super::slab::{Backend, Slab, MAX_BLOCK};
+
+    #[repr(align(64))]
+    struct Aligned([u8; 1024]);
+
+    struct Arena {
+        base: *mut u8,
+        len: usize,
+        next: usize,
+    }
+
+    impl Arena {
+        fn new(base: *mut u8, len: usize) -> Self {
+            Self {
+                base,
+                len,
+                next: 0,
+            }
+        }
+    }
+
+    impl Backend for Arena {
+        fn alloc_chunk(&mut self, size: usize, align: usize) -> *mut u8 {
+            let aligned = (self.next + align - 1) & !(align - 1);
+            if aligned.checked_add(size).is_none() || aligned + size > self.len {
+                return core::ptr::null_mut();
+            }
+            self.next = aligned + size;
+            // SAFETY: the range was checked against the backing array.
+            unsafe { self.base.add(aligned) }
+        }
+    }
+
+    /// Every accepted request is rounded up to a class that satisfies its
+    /// size and alignment without exceeding the largest class.
+    #[kani::proof]
+    fn class_rounds_up_request() {
+        let size: usize = kani::any();
+        let align: usize = kani::any();
+        kani::assume(size >= 1 && size <= MAX_BLOCK);
+        kani::assume(matches!(align, 1 | 2 | 4 | 8 | 16 | 32 | 64));
+        let index = Slab::<Arena>::class_for(size, align).expect("request should fit a class");
+        let block = Slab::<Arena>::block_size(index);
+        assert!(block >= size);
+        assert!(block >= align);
+        assert!(block <= MAX_BLOCK);
+    }
+
+    /// The free list is LIFO: a freed block is returned by the next
+    /// allocation, and live allocations are distinct.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn free_list_reuses_last_block() {
+        let mut storage = Aligned([0u8; 1024]);
+        let mut slab = Slab::new(Arena::new(storage.0.as_mut_ptr(), storage.0.len()), 256);
+        let index = Slab::<Arena>::class_for(64, 8).unwrap();
+
+        let a = slab.alloc(64, 8);
+        let b = slab.alloc(64, 8);
+        assert!(!a.is_null());
+        assert!(!b.is_null());
+        assert_ne!(a, b);
+
+        slab.free(a, 64, 8);
+        let c = slab.alloc(64, 8);
+        assert_eq!(a, c);
+        assert_eq!(slab.in_use(index), 2);
+
+        slab.free(b, 64, 8);
+        slab.free(c, 64, 8);
+        assert_eq!(slab.in_use(index), 0);
+    }
+}

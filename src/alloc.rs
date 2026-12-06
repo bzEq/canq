@@ -1,5 +1,8 @@
 //! Bump allocator over the heap region carved out by linker.ld.
-//! Freeing is not implemented (tasks are never destroyed in v0).
+//!
+//! This is the backing store for the slab allocator in `slab_kernel.rs` and
+//! for oversized/over-aligned fallback allocations.  The slab recycles fixed
+//! size classes; the bump pointer itself never moves backwards.
 
 use core::ptr::addr_of;
 use core::sync::atomic::{AtomicUsize, Ordering};
