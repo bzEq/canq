@@ -438,17 +438,19 @@ The RP2350 build uses this layer for the CYW43439: `src/cyw43/async_driver.rs`
 wraps the existing PIO gSPI engine in `cyw43::SpiBusCyw43`, then runs the
 upstream `cyw43` 0.7 firmware download, CLM load, WPA2 join and `gpioout` LED
 control on the HIGH priority executor. Wi-Fi starts after the deterministic
-boot tests, and the runner polls the chip once per tick instead of spinning.
-The LED is currently a 500 ms blink; restoring the software-PWM breathing
-effect is a separate task.
+boot tests. The runner waits on the GP24 level-high host-wake interrupt, with
+a one-tick timeout as a safety net, instead of polling every tick. The LED is
+currently a 500 ms blink; restoring the software-PWM breathing effect is a
+separate task.
 
 `src/net.rs` feeds the CYW43 packet device into `embassy-net` 0.9 with
 DHCPv4, automatic ICMP echo replies and a TCP echo service on port 1234.
 All network tasks run on the HIGH executor because the CYW43 channel uses a
 single-threaded `NoopRawMutex`. On hardware DHCP obtains a lease, ping
-replies work, and the echo service round-trips data; throughput is currently
-limited by the 10 ms tick and the polled gSPI loop (roughly 30-40 KiB/s in
-the first build).
+replies work, and the echo service round-trips data. The current build does
+roughly 48-54 KiB/s for 4-64 KiB echo transfers; the 3 MHz gSPI bus and the
+per-echo round trips are the remaining limits. A 6 MHz PIO clock was tested
+but corrupts the chip's boot probe, so it stays at the reference 3 MHz.
 
 ```sh
 ping <pico-ip>

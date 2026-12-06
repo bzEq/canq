@@ -16,7 +16,8 @@ use crate::sched::PRIO_HIGH;
 
 const TCP_ECHO_PORT: u16 = 1234;
 const SOCKETS: usize = 4;
-const TCP_BUF: usize = 1024;
+const TCP_BUF: usize = 2048;
+const ECHO_BUF: usize = 2048;
 
 // `StackResources` is single-threaded state. `start` is called once and all
 // users (the runner, status and echo tasks) live on the HIGH executor, which
@@ -25,7 +26,7 @@ static mut RESOURCES: StackResources<SOCKETS> = StackResources::new();
 
 static NET_RUNNER: AsyncTask<2048> = AsyncTask::new();
 static NET_STATUS: AsyncTask<512> = AsyncTask::new();
-static TCP_ECHO: AsyncTask<4096> = AsyncTask::new();
+static TCP_ECHO: AsyncTask<7168> = AsyncTask::new();
 
 /// Build the stack and queue its background tasks. Returns the stack handle
 /// so callers can add their own sockets later.
@@ -90,6 +91,9 @@ async fn tcp_echo(stack: Stack<'static>) {
         let mut rx_buf = [0u8; TCP_BUF];
         let mut tx_buf = [0u8; TCP_BUF];
         let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+        // Echo requests are latency-sensitive; do not hold a small segment
+        // back waiting for an ACK of the previous one.
+        socket.set_nagle_enabled(false);
 
         match socket.accept(TCP_ECHO_PORT).await {
             Ok(()) => crate::println!("canq: net tcp echo connected"),
@@ -100,7 +104,7 @@ async fn tcp_echo(stack: Stack<'static>) {
             }
         }
 
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; ECHO_BUF];
         loop {
             match socket.read(&mut buf).await {
                 Ok(0) => break,

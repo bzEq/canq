@@ -17,8 +17,9 @@ milestone lands or its acceptance criteria change.
   first one.
 - Network: `embassy-net` 0.9 with DHCPv4, ICMP echo replies and a TCP echo
   service; all network tasks share the HIGH executor with the CYW43 driver.
+  GP24 host-wake IRQs drive the CYW43 event wait, with a one-tick fallback.
 - Last verified hardware run: `ALL TESTS PASSED`, Wi-Fi joined, DHCP lease
-  acquired, 3/3 ping replies, TCP echo round-trip, LED blinking.
+  acquired, ping replies, TCP echo round-trip at ~48-54 KiB/s, LED blinking.
 
 ## Milestones
 
@@ -67,22 +68,25 @@ hello
 Result (hardware):
 
 ```text
-canq: net futures runner=92 status=28 echo=2640 bytes
+canq: net futures runner=92 status=28 echo=6224 bytes
+canq: cyw43 event irqs=69
 canq: net DHCP up ip=192.168.x.x/24 gw=...
 canq: net DNS 192.168.x.x
 canq: net ready; TCP echo on port 1234
 ```
 
-- Ping: 3/3 replies, 0% loss, RTT 12.3-71.9 ms (first reply after idle
-  is the slowest).
-- TCP echo: 4 KiB / 16 KiB / 64 KiB payloads round-tripped correctly,
-  roughly 31-40 KiB/s in the current build.
-- Future sizes fit their `AsyncTask` slots with no spawn failure.
+- Ping: 4-5 of 5 replies depending on the run (the first packet after idle
+  is occasionally lost to ARP/AP timing), RTT about 9-11 ms.
+- TCP echo: 4 KiB / 16 KiB / 64 KiB payloads round-tripped correctly at
+  roughly 48 / 54 / 50 KiB/s after the interrupt and buffer work.
+- Future sizes fit their `AsyncTask` slots (echo 6224 of 7168 bytes).
+- The GP24 interrupt is active; the one-tick timeout keeps CLM/join moving
+  if a level wake is missed.
+- A 6 MHz gSPI clock was tested with both pico-sdk PIO variants and broke
+  the chip boot probe (`0x03030303`), so the bus stays at 3 MHz.
 
-The next performance step is intentionally not part of P0: the 10 ms tick
-and one-packet-per-poll gSPI loop set the current throughput ceiling. P1
-should add the console first, then measure whether larger socket buffers or
-an event-driven CYW43 wait are worth it.
+The remaining throughput limit is the 3 MHz gSPI bus and the per-echo round
+trip; a PLL or a PIO/DMA bus path would be a separate project.
 
 ## P1: console and UART driver
 
@@ -121,8 +125,9 @@ This is a large, separate branch; do not mix it with driver work.
   retransmit and DHCP timing may be coarse; add a finer compare if needed.
 - `embassy-net` buffers and socket storage consume SRAM; keep the static
   budget visible and measure before increasing MTU or socket counts.
-- The CYW43 event wait currently polls once per tick. Measure throughput
-  before adding TCP workloads; switch to the DATA-line interrupt if needed.
+- The CYW43 event wait uses the GP24 level-high interrupt plus a one-tick
+  fallback. Keep the fallback: a level source can deassert between polls and
+  otherwise leave CLM/join stuck.
 - External interrupts are non-preemptive. UART and network share the same
   path, so watch latency under load.
 - Wi-Fi credentials stay in the build-time `wifi.conf` and must never be
