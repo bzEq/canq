@@ -10,6 +10,9 @@ use core::convert::Infallible;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use cyw43_driver::{Aligned, Control, JoinAuth, JoinOptions, PowerManagementMode, SpiBusCyw43, A4};
+use embassy_futures::select::{select, Either};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::Timer;
 use embedded_hal::digital::{ErrorType, OutputPin};
 
@@ -59,6 +62,20 @@ static BUS_PINS_PIO: AtomicBool = AtomicBool::new(false);
 fn ensure_bus_pins() {
     if !BUS_PINS_PIO.swap(true, Ordering::AcqRel) {
         super::chip_bus_pins();
+    }
+}
+
+/// GP24 level-high event from the CYW43 host-wake line. The handler disables
+/// the level source until `wait_for_event` re-arms it, then latches one wake
+/// for the runner.
+static EVENT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static EVENT_IRQS: AtomicU32 = AtomicU32::new(0);
+
+fn event_irq_handler() {
+    if super::event_irq_pending() {
+        super::event_irq_disable();
+        EVENT_IRQS.fetch_add(1, Ordering::Relaxed);
+        EVENT.signal(());
     }
 }
 
@@ -122,10 +139,16 @@ impl SpiBusCyw43 for PioSpi {
     }
 
     async fn wait_for_event(&mut self) {
-        // The DATA line doubles as the chip IRQ, but a busy poll here would
-        // keep this HIGH-band task permanently runnable and starve the rest
-        // of the executor. One kernel tick is enough for control/event traffic.
-        Timer::after_millis(1).await;
+        // GP24 is both the shared data line and the chip's level-high host
+        // wake. Re-arm the GPIO source and wait for the IRQ, but keep a
+        // one-tick timeout as a safety net: a level source can be missed
+        // while the driver is between polls, and join/CLM must still make
+        // progress if that happens.
+        super::event_irq_enable();
+        match select(EVENT.wait(), Timer::after_millis(10)).await {
+            Either::First(()) | Either::Second(()) => {}
+        }
+        super::event_irq_disable();
     }
 }
 
@@ -182,6 +205,9 @@ pub fn start() {
         return;
     }
     super::gpio_setup();
+    super::event_irq_configure();
+    crate::irq::register(super::IO_IRQ_BANK0, event_irq_handler).expect("cyw43: register GPIO IRQ");
+    crate::irq::enable(super::IO_IRQ_BANK0);
     INIT_TASK
         .spawn(init_task(), PRIO_HIGH)
         .expect("cyw43: spawn async init");
@@ -238,6 +264,10 @@ async fn init_task() {
     } else {
         crate::println!("canq: wifi.conf not configured - skipping WPA2 join");
     }
+    crate::println!(
+        "canq: cyw43 event irqs={}",
+        EVENT_IRQS.load(Ordering::Relaxed)
+    );
 
     // Control and runner share `NoopRawMutex`-protected channel state, so
     // they must stay in the same cooperative priority band.

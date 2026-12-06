@@ -193,7 +193,11 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 // other source goes through the IRQ registry, whose handler
                 // must clear the device.
                 11 => {
-                    let src = crate::board::ipi_claim();
+                    let Some(src) = crate::board::ipi_claim() else {
+                        // A level-sensitive source deasserted before the
+                        // claim. There is nothing left to dispatch.
+                        return;
+                    };
                     if src == crate::board::SIO_IRQ_BELL {
                         if crate::board::ipi_take() != 0 {
                             this_cpu().need_resched.store(true, Ordering::Relaxed);

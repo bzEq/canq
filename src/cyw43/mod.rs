@@ -63,6 +63,15 @@ const IOFUNC_PIO0: u32 = 6;
 // is bit 3, pull-down enable bit 2, schmitt trigger bit 1, fast slew bit 0,
 // drive strength bits [5:4] (reset: pull-down on, isolation on).
 const PADS_BANK0_BASE: usize = 0x4003_8000;
+
+// IO_BANK0 interrupt registers for GPIO24 (DATA, also the chip's host-wake
+// line). Each GPIO owns four bits: level-low, level-high, edge-low,
+// edge-high. We use level-high, matching pico-sdk's cyw43 driver.
+const IO_BANK0_BASE: usize = 0x4002_8000;
+const IO_BANK0_INTR3: usize = 0x23c;
+const IO_BANK0_PROC0_INTE3: usize = 0x254;
+const GPIO24_LEVEL_HIGH: u32 = 1 << 1;
+pub(super) const IO_IRQ_BANK0: usize = 21;
 const PADS_IO_BASE: usize = 0x04;
 const PADS_PUE_BIT: u32 = 1 << 3;
 const PADS_PDE_BIT: u32 = 1 << 2;
@@ -237,6 +246,37 @@ fn chip_bus_pins() {
     crate::board::pin_setup(PIN_CLK, IOFUNC_PIO0);
 }
 
+/// Configure GP24 as a level-high interrupt source. The DATA line doubles as
+/// the chip's host-wake output, so the same pad that PIO shifts data on can
+/// wake the driver when the chip has an event.
+pub(super) fn event_irq_configure() {
+    // Clear stale edge latches. Level-high is read-only in INTR3 and follows
+    // the pad, so it needs no acknowledge.
+    write32(
+        IO_BANK0_BASE + IO_BANK0_INTR3,
+        (1 << 2) | (1 << 3), // GPIO24 edge-low / edge-high
+    );
+    event_irq_disable();
+}
+
+pub(super) fn event_irq_enable() {
+    let flags = crate::cpu::irq_save();
+    let addr = IO_BANK0_BASE + IO_BANK0_PROC0_INTE3;
+    write32(addr, read32(addr) | GPIO24_LEVEL_HIGH);
+    crate::cpu::irq_restore(flags);
+}
+
+pub(super) fn event_irq_disable() {
+    let flags = crate::cpu::irq_save();
+    let addr = IO_BANK0_BASE + IO_BANK0_PROC0_INTE3;
+    write32(addr, read32(addr) & !GPIO24_LEVEL_HIGH);
+    crate::cpu::irq_restore(flags);
+}
+
+pub(super) fn event_irq_pending() -> bool {
+    read32(IO_BANK0_BASE + IO_BANK0_INTR3) & GPIO24_LEVEL_HIGH != 0
+}
+
 /// pico-sdk `spi_gap0_sample1` with one extra turnaround instruction,
 /// assembled by hand from `pio_instructions.h`: `opcode | (arg1 << 5) |
 /// arg2`, with the `.side_set 1` value ORed in at bit 12. It samples the data
@@ -278,8 +318,9 @@ const EXEC_JMP_WRAP: u32 = 0x0000; // jmp 0
 // SM0 configuration:
 //  * CLKDIV 2.0 -> the SM runs at 6 MHz, so a bit (two instructions) takes
 //    333 ns and the gSPI clock lands at ~3 MHz. The low-speed PIO variant
-//    samples on the rising edge, so this is comfortably inside the chip's
-//    timing at any rate; drop the divider later for speed.
+//    samples on the rising edge. 6 MHz was tested with both pico-sdk PIO
+//    variants and corrupts the chip's boot probe, so stay at the reference
+//    clock until the power-up sequence can be re-timed.
 //  * EXECCTRL: wrap target 0, wrap top 5 (the last program instruction).
 //  * SHIFTCTRL: autopull + autopush with a 32-bit threshold (field value 0
 //    means 32), both shift registers left (MSB first). The shift-direction

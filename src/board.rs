@@ -334,15 +334,20 @@ pub fn ipi_send(mask: usize) {
 ///
 /// Reading MEINEXT with the UPDATE bit records the IRQ in MEICONTEXT - the
 /// controller's claim step (pico-sdk crt0_riscv.S does the same). The read
-/// value is the source number shifted left by 2; bit 31 would mean "no
-/// active source", which cannot happen on the mcause-11 path that calls
-/// this.
-pub fn ipi_claim() -> usize {
+/// value is the source number shifted left by 2. Bit 31 means "no active
+/// source": a level-sensitive peripheral (notably the CYW43 host-wake line)
+/// can deassert between the trap and the claim, so this is a normal spurious
+/// interrupt rather than an error.
+pub fn ipi_claim() -> Option<usize> {
     let next: usize;
     unsafe {
         asm!("csrrsi {}, 0xbe4, 1", out(reg) next, options(nomem, nostack));
     }
-    (next >> 2) & 0x1ff
+    if next & (1 << 31) != 0 {
+        None
+    } else {
+        Some((next >> 2) & 0x1ff)
+    }
 }
 
 /// Consume this core's pending doorbells: return the asserted IN bits and
