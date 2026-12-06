@@ -337,6 +337,13 @@ static REAPED: AtomicUsize = AtomicUsize::new(0);
 /// snapshot.  It is a leaf lock: it is never held while waiting for a
 /// shootdown acknowledgement.
 static MM_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+
+/// Recycled `AddressSpace` objects.  Every exec allocates a fresh address
+/// space and the bump allocator cannot reclaim it, so a desktop session that
+/// spawns helpers would otherwise exhaust the kernel heap.  The free-list
+/// link reuses the struct's `root` word, which is dead once its page tables
+/// have been freed.
+static FREE_AS: IrqSpinLock<*mut AddressSpace> = IrqSpinLock::new(core::ptr::null_mut());
 /// Test-only switch: verify every fork copy against the source page tables.
 static VERIFY_FORK_COPY: AtomicBool = AtomicBool::new(false);
 
@@ -484,10 +491,22 @@ impl AddressSpace {
             }
         };
 
-        let p = alloc::alloc_bytes(
-            core::mem::size_of::<AddressSpace>(),
-            core::mem::align_of::<AddressSpace>(),
-        ) as *mut AddressSpace;
+        let p = {
+            let mut free = FREE_AS.lock();
+            let p = *free;
+            if !p.is_null() {
+                *free = unsafe { *(p as *mut *mut AddressSpace) };
+            }
+            p
+        };
+        let p = if p.is_null() {
+            alloc::alloc_bytes(
+                core::mem::size_of::<AddressSpace>(),
+                core::mem::align_of::<AddressSpace>(),
+            ) as *mut AddressSpace
+        } else {
+            p
+        };
         unsafe {
             core::ptr::write(
                 p,
@@ -3377,6 +3396,9 @@ impl AddressSpace {
         as_.root = 0;
         as_.asid = 0;
         as_.refs.clear();
+        let mut free = FREE_AS.lock();
+        unsafe { *((as_ as *mut AddressSpace) as *mut *mut AddressSpace) = *free };
+        *free = as_;
     }
 }
 
