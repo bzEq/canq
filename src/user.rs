@@ -4887,6 +4887,12 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
         return EFAULT;
     }
     if unsafe { (*parent).children.find_free() }.is_none() {
+        crate::println!(
+            "[user] fork: pid {} child table full ({}/{})",
+            unsafe { (*parent).id },
+            unsafe { (*parent).children.count() },
+            MAX_CHILDREN
+        );
         return EAGAIN;
     }
     unsafe {
@@ -4949,9 +4955,20 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
         return EFAULT;
     }
     if unsafe { (*as_).refs() } != 1 && !allow_shared {
+        crate::println!(
+            "[user] fork: pid {} shares an mm (refs {})",
+            unsafe { (*parent).id },
+            unsafe { (*as_).refs() }
+        );
         return EAGAIN;
     }
     if unsafe { (*parent).children.find_free() }.is_none() {
+        crate::println!(
+            "[user] fork: pid {} child table full ({}/{})",
+            unsafe { (*parent).id },
+            unsafe { (*parent).children.count() },
+            MAX_CHILDREN
+        );
         return EAGAIN;
     }
 

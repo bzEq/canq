@@ -379,6 +379,10 @@ def main():
         shutil.copyfile(RCS, os.path.join(root, "etc", "rcS"))
         os.chmod(os.path.join(root, "etc", "rcS"), 0o755)
 
+    watchdog = os.path.join(ROOT_DIR, "scripts", "xfce-wm-watchdog.sh")
+    shutil.copyfile(watchdog, os.path.join(root, "etc", "xfce-wm-watchdog.sh"))
+    os.chmod(os.path.join(root, "etc", "xfce-wm-watchdog.sh"), 0o755)
+
     run(
         sys.executable,
         os.path.join(ROOT_DIR, "scripts", "mkinitramfs.py"),

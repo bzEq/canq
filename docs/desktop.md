@@ -84,8 +84,9 @@ Kernel limits and interfaces added for the desktop:
   strings.  `xfce4-session` exports enough variables that the old 16-entry
   limit made GLib report "Argument list too long" when the panel launched its
   configuration migration helper.
-- The per-process child table holds 32 entries.  A session keeps several
-  long-lived clients while also spawning short-lived glycin loaders.
+- The per-process child table holds 64 entries.  A session keeps several
+  long-lived clients while also spawning short-lived glycin loaders; a full
+  table makes `fork` return `EAGAIN` and logs the parent and slot count.
 
 `xfce4-session` now starts the whole desktop itself.  It sets
 `SESSION_MANAGER`, writes `.ICEauthority`, and starts the failsafe clients
@@ -94,13 +95,18 @@ publishes `_NET_CURRENT_DESKTOP`, so the smoke waits up to 400 seconds for
 that property.  The image replaces the xfwm4 button XPMs with 1x1
 placeholders to keep the decorations flat.
 
+The session rcS also runs `xfce-wm-watchdog.sh`.  XFCE 4.18 starts its
+failsafe clients once and does not respawn them after a runtime crash, so the
+watchdog starts `xfwm4 --replace --compositor=off` when the window manager
+disappears.
+
 The image runs a minimal system bus with UPower as its only service.  There
 is no udisks2, polkit agent or ConsoleKit, so volume monitoring and
 privileged operations remain unavailable.  The session bus has explicit
 service directories so Tumbler and the core GVfs daemons activate.  Mouse
-clicks and Thunar window interaction are still untested.  A late `xfwm4` restart can fail with `EAGAIN` when
-`xfce4-session` forks from a multithreaded process; the initial session is
-unaffected.  libwnck's embedded
+clicks and Thunar window interaction are covered by `make xfce-interactive`.
+The pipe pool holds 128 pipes; a long session exhausted the old 32 while the
+shell polled the window manager.  libwnck's embedded
 16x16 default icon does not survive GIO's memory-stream path through glycin,
 so the image preloads a small `libwnck-shim.so` that retries the image as a
 file and finally returns a generated 16x16 pixbuf.  Icon-heavy applications still pay a per-image decode cost; glycin already

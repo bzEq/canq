@@ -329,6 +329,7 @@ def main():
         and "Authentication Rejected" not in text,
         "desktop painted": background != (32, 64, 96)
         and non_background > 20_000,
+        "wm watchdog started": "xfce-smoke: wm-watchdog-pid=" in text,
     }
     if INTERACTIVE:
         checks["terminal mapped"] = "xfce-smoke: terminal-mapped" in text
@@ -338,6 +339,7 @@ def main():
         checks["desktop mouse menu"] = "xfce-smoke: desktop-menu-ok" in text
         checks["thunar mapped"] = "xfce-smoke: thunar-mapped" in text
         checks["thunar click"] = "xfce-smoke: thunar-click-ok" in text
+        checks["wm watchdog"] = "xfce-smoke: wm-watchdog-ok" in text
     else:
         checks["ICE auth configured"] = "xfce-smoke: iceauth-ok" in text
     for name, ok in checks.items():

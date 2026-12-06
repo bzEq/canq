@@ -59,6 +59,10 @@ while [ $i -lt 40 ]; do
     i=$((i + 1))
     sleep 5
 done
+# xfce4-session 4.18 starts failsafe clients once and does not respawn them
+# after a runtime crash.  Keep a small watchdog next to the session.
+/bin/sh /etc/xfce-wm-watchdog.sh > /tmp/xfwm4-watchdog.out 2>&1 &
+echo "xfce-smoke: wm-watchdog-pid=$!"
 sleep 5
 echo "xfce-smoke: xviewable:"
 /bin/xviewable
@@ -149,6 +153,62 @@ sleep 2
 if kill -0 $thunar_pid 2>/dev/null && /bin/xfocus "CanqFolder - Thunar" > /tmp/xfocus-thunar2.out 2>&1; then
     echo "xfce-smoke: thunar-click-ok"
 fi
+
+# Runtime recovery: the watchdog must replace a crashed window manager.
+old_wm=$(/bin/pidof xfwm4)
+old_check=$(/bin/xrootprop | sed -n 's/^_NET_SUPPORTING_WM_CHECK: window=//p')
+echo "xfce-smoke: wm-watchdog-old-pid=$old_wm old-check=$old_check"
+if [ -n "$old_wm" ]; then
+    echo "xfce-smoke: wm-watchdog-killing"
+    /bin/kill -9 $old_wm
+    echo "xfce-smoke: wm-watchdog-killed"
+fi
+i=0
+new_wm=
+while [ $i -lt 180 ]; do
+    sleep 1
+    /bin/pidof xfwm4 > /tmp/wm-pids.out 2>/dev/null
+    while read line; do
+        for p in $line; do
+            if [ "$p" != "$old_wm" ]; then
+                new_wm=$p
+                break
+            fi
+        done
+        if [ -n "$new_wm" ]; then
+            break
+        fi
+    done < /tmp/wm-pids.out
+    if [ -n "$new_wm" ]; then
+        break
+    fi
+    i=$((i + 1))
+done
+echo "xfce-smoke: wm-watchdog-new-pid=$new_wm"
+new_check=
+if [ -n "$new_wm" ]; then
+    i=0
+    while [ $i -lt 120 ]; do
+        /bin/xrootprop > /tmp/rootprop.out 2>/dev/null
+        while read line; do
+            case "$line" in
+                _NET_SUPPORTING_WM_CHECK:*) new_check=${line##*window=} ;;
+            esac
+        done < /tmp/rootprop.out
+        if [ -n "$new_check" ] && [ "$new_check" != "$old_check" ]; then
+            echo "xfce-smoke: wm-watchdog-ok"
+            break
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+fi
+echo "xfce-smoke: wm-watchdog-pids=$(/bin/pidof xfwm4)"
+cat /tmp/xfwm4-watchdog.out
+if [ -z "$new_wm" ] || [ -z "$new_check" ] || [ "$new_check" = "$old_check" ]; then
+    echo "xfce-smoke: wm-watchdog-failed"
+fi
+
 echo "xfce-smoke: xviewable-after:"
 /bin/xviewable
 echo "xfce-smoke: thunar-output:"

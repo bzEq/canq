@@ -2,7 +2,9 @@
 
 use crate::sync::IrqSpinLock;
 
-const MAX_PIPES: usize = 32;
+/// Shell pipelines, GLib wakeup pipes and driver plumbing all share this
+/// pool.  The old 32-pipe limit was exhausted by a long XFCE session.
+const MAX_PIPES: usize = 128;
 const CAPACITY: usize = 4096;
 const EAGAIN: isize = -11;
 const EPIPE: isize = -32;

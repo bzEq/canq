@@ -63,7 +63,8 @@ sleep 1
 # Detach the session from the init shell's terminal so it cannot hold up the
 # shell when the desktop is still running.
 /bin/busybox setsid /usr/bin/xfce4-session > /tmp/xfce-session.out 2>&1 &
-echo "xfce-smoke: session-pid=$!"
+session_pid=$!
+echo "xfce-smoke: session-pid=$session_pid"
 i=0
 while [ $i -lt 80 ]; do
     if /bin/xrootprop 2>/dev/null | grep -q "_NET_CURRENT_DESKTOP: format"; then
@@ -73,6 +74,10 @@ while [ $i -lt 80 ]; do
     i=$((i + 1))
     sleep 5
 done
+# xfce4-session 4.18 starts failsafe clients once and does not respawn them
+# after a runtime crash.  Keep a small watchdog next to the session.
+/bin/sh /etc/xfce-wm-watchdog.sh "$session_pid" > /tmp/xfwm4-watchdog.out 2>&1 &
+echo "xfce-smoke: wm-watchdog-pid=$!"
 sleep 5
 echo "xfce-smoke: xviewable:"
 /bin/xviewable

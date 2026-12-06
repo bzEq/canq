@@ -484,14 +484,14 @@ mod child_table_proofs {
     /// reports full exactly when every slot is occupied.
     #[kani::proof]
     fn first_free_slot_is_sound() {
-        let occupied: u32 = kani::any();
+        let occupied: u64 = kani::any();
         match first_free_slot(occupied) {
             Some(slot) => {
                 assert!(slot < MAX_CHILDREN);
-                assert_eq!(occupied & (1 << slot), 0);
+                assert_eq!(occupied & (1u64 << slot), 0);
             }
-            None => assert_eq!(occupied, u32::MAX),
+            None => assert_eq!(occupied, u64::MAX),
         }
-        assert_eq!(first_free_slot(occupied).is_some(), occupied != u32::MAX);
+        assert_eq!(first_free_slot(occupied).is_some(), occupied != u64::MAX);
     }
 }

@@ -1135,7 +1135,9 @@ specs/
   formats.  `make xfce-smoke` boots a session-managed XFCE 4.20 desktop with
   a 31-pixel panel and xfdesktop, with a minimal system bus, UPower, core
   GVfs daemons and a reduced Tumbler thumbnailer; `make xfce-interactive`
-  focuses an xfce4-terminal window and types a command into it through QMP.  `/tmp`
+  types into an xfce4-terminal, clicks the desktop and Thunar through QMP,
+  and verifies that the xfwm4 watchdog replaces a crashed window manager.
+  `/tmp`
   provides 16 MiB (64 x 256 KiB slots), `/dev/shm` 8 MiB (32 x 256 KiB
   slots), `/run` 1 MiB, and
   `/persist` keeps the compatible 1 MiB on-disk layout.  Epoll is level-triggered only;
