@@ -493,14 +493,16 @@ commands:
   tasks      per-CPU current task and runqueue depth
   mem        bump heap and frame allocator
   work       deferred work queue counters
-  uart       RX IRQ, byte, drop and line-error counts
+  uart       UART IRQ, RX/TX byte and drop counts
   uptime     kernel ticks since boot
 ```
 
-RX is interrupt-driven with an async `read()`; TX is still polled. The
-console lock serializes formatted lines, so logs and command output do not
-interleave mid-line. A non-blocking TX ring is deferred until log volume
-makes the polled path a bottleneck.
+On RP2350 both directions are interrupt-driven: RX exposes an async `read()`;
+TX uses a 2 KiB ring, an opportunistic FIFO fill in `putc`, and a timer-tick
+safety drain. TX drops are counted instead of blocking the producer, and the
+panic path falls back to direct polled writes. The console lock still
+serializes formatted lines, so logs and command output do not interleave
+mid-line. The QEMU 16550 path remains polled.
 
 ## TLA+ model checking
 
@@ -595,7 +597,7 @@ src/
   paging_core.rs  Sv39/Sv32 PTE/walk/map/unmap/protect (arch independent core)
   paging.rs       kernel address space, W^X, satp, TLB flush (RV64)
   console.rs      16550 UART (QEMU) / PL011 UART0 (RP2350)
-  uart_rx.rs      UART0 RX IRQ, async read API and line shell
+  uart_rx.rs      UART0 RX/TX IRQ, async read API and line shell
   workqueue.rs    lock-free per-priority deferred work queues
   stress.rs       QEMU bootargs parser and stress-mode boot task
   cyw43/mod.rs    RP2350 CYW43439 gSPI PIO/pin hardware layer
@@ -651,9 +653,10 @@ specs/
 - RV32 runs with the MMU off (no paging); enabling an identity-mapped Sv32
   kernel is possible but out of scope. The RV32 time shadow trails mtime by
   at most one tick of refresh latency.
-- RP2350 UART0 RX is interrupt-driven and exposes an async read API plus a
-  line shell; TX is still polled, and the QEMU 16550 path remains polled.
-  Next: a non-blocking TX ring if log volume justifies it.
+- RP2350 UART0 RX and TX are interrupt-driven; TX adds a 2 KiB ring with
+  opportunistic FIFO fill and a 10 ms timer safety drain. A burst larger
+  than the ring drops bytes (counted by `tx_drops`). The QEMU 16550 path
+  remains polled.
 - The TLA+ model is a protocol-level abstraction; there is no mechanized
   refinement proof between the model and the Rust code.
 

@@ -1,6 +1,6 @@
 # Roadmap
 
-This document is the working plan for canq's hardware and networking
+This document is the working plan for canq's hardware, networking and RTOS
 milestones. It complements the design notes in `README.md`; update it when a
 milestone lands or its acceptance criteria change.
 
@@ -13,9 +13,9 @@ milestone lands or its acceptance criteria change.
 - RP2350: dual-core boot, platform timer, SIO doorbell IPI, full self-test.
 - Async layer: priority executors, Embassy compatibility, upstream `cyw43`
   0.7 driver with firmware download, CLM, WPA2 join and LED control.
-- UART0: interrupt-driven RX with an async bottom half. The Hazard3
-  `meicontext` save/restore fix keeps external interrupts firing after the
-  first one.
+- UART0: interrupt-driven RX with an async bottom half and a non-blocking TX
+  ring. The Hazard3 `meicontext` save/restore fix keeps external interrupts
+  firing after the first one.
 - Network: `embassy-net` 0.9 with DHCPv4, ICMP echo replies and a TCP echo
   service; all network tasks share the HIGH executor with the CYW43 driver.
   GP24 host-wake IRQs drive the CYW43 event wait, with a one-tick fallback.
@@ -36,6 +36,7 @@ milestone lands or its acceptance criteria change.
 | M3 | Async executors and Embassy compatibility layer | Done |
 | M4 | Async CYW43439: firmware, CLM, WPA2 join, LED | Done |
 | M5 | UART0 RX IRQ + Hazard3 interrupt-context fix | Done |
+| M6 | Deferred work queues: MPSC Treiber stacks, static pool, lazy cancellation | Done |
 | P0 | `embassy-net`: DHCP, ICMP ping, TCP echo | Done |
 | P1 | UART console/shell and a proper async UART driver | Done |
 | P2 | RTOS hardening: workqueue stress, slab allocator, timer IDs, PI, load balancing | In progress |
@@ -102,13 +103,15 @@ Done:
 - Line editor with backspace and Ctrl-C.
 - Commands: `help`/`?`, `net`, `wifi`, `tasks`, `mem`, `work`, `uart`, `uptime`.
 - Overrun/framing/parity/break counters in the RX top half.
-- Lock-free per-priority deferred work queues (`workqueue.rs`): MPSC Treiber
-  stack, static item pool, lazy cancellation, one consumer per priority.
-  See P2 for the seeded stress campaign and its results.
+- RP2350 TX: 2 KiB ring, non-blocking producer, opportunistic FIFO fill,
+  TX IRQ drain and a 10 ms timer-tick safety net. TX overflow is counted.
 
-The console lock already keeps each formatted log line atomic, so a separate
-non-blocking TX ring is deferred until log volume makes the polled TX path a
-problem.
+The `work` command is backed by the deferred work queues tracked as M6; their
+seeded stress campaign is in P2.
+
+The console lock still keeps each formatted log line atomic. On RP2350 the
+TX ring is drained opportunistically by producers, by the TX IRQ, and by a
+timer-tick safety net; the QEMU 16550 path remains polled.
 
 Verified on hardware:
 
@@ -127,32 +130,68 @@ work high: posted=1 completed=1 cancelled=0 rejected=0
 work med: posted=1 completed=1 cancelled=0 rejected=0
 work low: posted=2 completed=1 cancelled=1 rejected=0
 canq> uart
-uart: irqs=9 bytes=29 drops=0 fe=0 pe=0 be=0 oe=0
+uart: irqs=26 rx_irqs=1 tx_irqs=25 rx_bytes=5 rx_drops=0 tx_bytes=2257 tx_drops=0 tx_pending=0 fe=0 pe=0 be=0 oe=0
 ```
 
 Backspace editing, unknown-command handling and the cached DHCP state all
 work over the CH340 console without rebuilding.
+
+## M6: deferred work queues
+
+- `workqueue.rs`: three lock-free MPSC queues (HIGH/MED/LOW) built from
+  per-priority Treiber stacks, a static 32-item pool and one consumer task
+  per priority.
+- Cancellation is lazy; the consumer pops and skips cancelled items, so
+  producers never unlink from the stack.
+- `WorkItem::state` is a tagged `(generation, state)` word and `cancel()` is
+  one CAS, so a stale `WorkId` cannot cancel a reused slot.
+- Queue wakeups use a cross-hart IRQ-safe spinlock. Callbacks run on the
+  band's single consumer and must not block.
+- The seeded stress campaign and hardware results are in P2 item 1.
 
 ## P2: RTOS hardening
 
 Status: in progress.
 
 1. Workqueue stress campaign (done): multi-hart producers, cancellation
-   races and pool exhaustion, with deterministic seeds and replay logs. This
-   ports the QEMU harness pattern from `main`'s syscall fuzzer
-   (`scripts/fuzz.py`) without the user-mode syscall layer. The campaign
-   exposed a stale-`WorkId` cancellation race: generation and state were
-   separate atomics, so an old handle could cancel a reused slot.
-   `WorkItem::state` is now one tagged `(generation, state)` word and
-   `cancel()` is a single CAS. Results: RV32 50 seeds x 20k iterations per
-   producer and RV64 20 seeds x 10k, all passed; a 200k-iteration run posted
-   651,826 items. RP2350 hardware (seed 6840143425043995324, 64 iterations):
-   `[stress] ... posted=240 ran=232 cancelled=8 full=8 errors=0 ok`,
-   `ALL TESTS PASSED`, `work` counters 1/1/2, DHCP/ping/TCP echo OK.
-2. Slab/free-list allocator for kernel objects.
+   races and pool exhaustion. The seed selects the producer operation
+   stream; cancellation races remain timing-dependent, so a replay may
+   report `not reproduced`. This ports the QEMU harness pattern from
+   `main`'s syscall fuzzer (`scripts/fuzz.py`) without the user-mode
+   syscall layer.
+
+   ```sh
+   make stress
+   python3 scripts/workqueue_stress.py --runs 50 --iters 20000 --jobs 4
+   python3 scripts/workqueue_stress.py --replay --seed <seed> --iters <n>
+   ```
+
+   Use `--script run.sh` for RV64. The campaign exposed a stale-`WorkId`
+   cancellation race: generation and state were separate atomics, so an old
+   handle could cancel a reused slot. `WorkItem::state` is now one tagged
+   `(generation, state)` word and `cancel()` is a single CAS. Results:
+   RV32 50 seeds x 20k iterations per producer and RV64 20 seeds x 10k, all
+   passed; a 200k-iteration run posted 651,826 items. RP2350 hardware (seed
+   6840143425043995324, 64 iterations):
+
+   ```text
+   [stress] seed=6840143425043995324 iters=64 producers=4 posted=240 ran=232 cancelled=8 full=8 errors=0 ok
+   [work] posted=3 done=3 sum=7 cancelled=true cancel_ran=0 ok
+   ALL TESTS PASSED
+   ```
+
+   DHCP, ping and TCP echo still work after the stress run; the shell `work`
+   counters remained 1/1/2.
+2. Slab/free-list allocator for kernel objects. Task structs are currently
+   bump-allocated and never freed. Acceptance: repeated spawn/exit reuses
+   task structs rather than growing the heap, SMP alloc/free stress shows no
+   leak, and frame/task accounting returns to baseline.
 3. Cancellable timer IDs.
-4. Binary-semaphore PI or a priority-ceiling mutex. Counting semaphores have
-   no unique owner, so classic priority inheritance does not apply.
+4. Binary-semaphore PI or a priority-ceiling mutex. Decide the shape first:
+   add a real binary semaphore with an owner, or add owner tracking to the
+   existing counting semaphore and enable PI only when the count is one.
+   Counting semaphores have no unique owner, so classic priority inheritance
+   does not apply.
 5. Work stealing or push/pull balancing across CPUs. Do this last: it
    interacts with PI chains and the current pinned-task model.
 
@@ -181,15 +220,25 @@ This is a large, separate branch; do not mix it with driver work.
   otherwise leave CLM/join stuck.
 - External interrupts are non-preemptive. UART and network share the same
   path, so watch latency under load.
+- UART TX is opportunistic plus a 10 ms timer safety net. A sustained burst
+  larger than the 2 KiB ring drops bytes; `tx_drops` makes that visible.
 - Workqueue callbacks run on the band's single consumer and must not block.
   The fixed 32-item pool drops posts when full; the stress campaign exercises
   that path instead of treating it as a panic.
+- Workqueue signal wakeups share one global cross-hart IRQ-safe spinlock.
+  This is fine at current post rates; a high-rate design would need per-queue
+  locks.
+- On RV32 the tagged work-item state leaves 29 generation bits; a slot must
+  be reused about 536 million times before a stale `WorkId` could alias.
+  Widen the counter for a system expected to run that long.
 - Wi-Fi credentials stay in the build-time `wifi.conf` and must never be
   committed.
 
 ## Working rules
 
 - Run `./build-rp2350.sh` and `./run32.sh` before claiming a milestone.
+- Run `make stress` for workqueue changes; run both QEMU targets for core or
+  scheduler changes.
 - Hardware results must include the exact serial lines used as evidence.
 - No commit or push without an explicit request.
 - Update this file and `README.md` when a milestone changes state.

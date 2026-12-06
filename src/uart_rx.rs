@@ -1,11 +1,12 @@
-//! UART0 receive interrupt and the interactive console shell.
+//! UART0 interrupts and the interactive console shell.
 //!
 //! The top half runs in the UART0 IRQ (Hazard3 external source 33), drains
-//! the PL011 RX FIFO into a ring buffer, counts line errors and wakes the
-//! shell through an async signal. The shell runs in the MED priority band,
-//! reads one byte at a time, provides line editing and dispatches commands.
+//! the PL011 RX FIFO into a ring buffer, feeds the TX ring into the transmit
+//! FIFO, counts line errors and wakes the shell through an async signal. The
+//! shell runs in the MED priority band, reads one byte at a time, provides
+//! line editing and dispatches commands.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
@@ -26,9 +27,12 @@ const UART_MIS: usize = 0x40;
 const UART_ICR: usize = 0x44;
 
 const FR_RXFE: u32 = 1 << 4;
+const FR_TXFF: u32 = 1 << 5;
 const RXIM: u32 = 1 << 4;
+const TXIM: u32 = 1 << 5;
 const RTIM: u32 = 1 << 6;
 const RXIC: u32 = 1 << 4;
+const TXIC: u32 = 1 << 5;
 const RTIC: u32 = 1 << 6;
 
 const RIS_FE: u32 = 1 << 7;
@@ -40,6 +44,7 @@ const RIS_OE: u32 = 1 << 10;
 const UART0_IRQ: usize = 33;
 
 const RX_CAP: usize = 256;
+const TX_CAP: usize = 2048;
 const LINE_CAP: usize = 128;
 
 struct Ring {
@@ -78,11 +83,60 @@ impl Ring {
     }
 }
 
+struct TxRing {
+    buf: [u8; TX_CAP],
+    head: usize,
+    len: usize,
+}
+
+impl TxRing {
+    const fn new() -> Self {
+        Self {
+            buf: [0; TX_CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> bool {
+        if self.len == self.buf.len() {
+            return false;
+        }
+        let tail = (self.head + self.len) % self.buf.len();
+        self.buf[tail] = byte;
+        self.len += 1;
+        true
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        if self.len == 0 {
+            return None;
+        }
+        let byte = self.buf[self.head];
+        self.head = (self.head + 1) % self.buf.len();
+        self.len -= 1;
+        Some(byte)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Stats {
     pub irqs: u32,
+    pub rx_irqs: u32,
+    pub tx_irqs: u32,
     pub bytes: u32,
     pub drops: u32,
+    pub tx_bytes: u32,
+    pub tx_drops: u32,
+    pub tx_pending: u32,
     pub framing: u32,
     pub parity: u32,
     pub break_: u32,
@@ -90,9 +144,15 @@ pub struct Stats {
 }
 
 static RX: IrqSpinLock<Ring> = IrqSpinLock::new(Ring::new());
+static TX: IrqSpinLock<TxRing> = IrqSpinLock::new(TxRing::new());
+static TX_READY: AtomicBool = AtomicBool::new(false);
+static UART_IRQS: AtomicU32 = AtomicU32::new(0);
 static RX_IRQS: AtomicU32 = AtomicU32::new(0);
+static TX_IRQS: AtomicU32 = AtomicU32::new(0);
 static RX_BYTES: AtomicU32 = AtomicU32::new(0);
 static RX_DROPS: AtomicU32 = AtomicU32::new(0);
+static TX_BYTES: AtomicU32 = AtomicU32::new(0);
+static TX_DROPS: AtomicU32 = AtomicU32::new(0);
 static RX_FE: AtomicU32 = AtomicU32::new(0);
 static RX_PE: AtomicU32 = AtomicU32::new(0);
 static RX_BE: AtomicU32 = AtomicU32::new(0);
@@ -111,9 +171,14 @@ fn write_reg(offset: usize, value: u32) {
 /// Snapshot the receive counters for the `uart` shell command.
 pub fn stats() -> Stats {
     Stats {
-        irqs: RX_IRQS.load(Ordering::Relaxed),
+        irqs: UART_IRQS.load(Ordering::Relaxed),
+        rx_irqs: RX_IRQS.load(Ordering::Relaxed),
+        tx_irqs: TX_IRQS.load(Ordering::Relaxed),
         bytes: RX_BYTES.load(Ordering::Relaxed),
         drops: RX_DROPS.load(Ordering::Relaxed),
+        tx_bytes: TX_BYTES.load(Ordering::Relaxed),
+        tx_drops: TX_DROPS.load(Ordering::Relaxed),
+        tx_pending: TX.lock().len() as u32,
         framing: RX_FE.load(Ordering::Relaxed),
         parity: RX_PE.load(Ordering::Relaxed),
         break_: RX_BE.load(Ordering::Relaxed),
@@ -121,9 +186,95 @@ pub fn stats() -> Stats {
     }
 }
 
+/// Drain whatever fits in the transmit FIFO right now. Must hold `TX`.
+/// Returns true when the ring is empty.
+fn tx_drain_locked(ring: &mut TxRing) -> bool {
+    while read_reg(UART_FR) & FR_TXFF == 0 {
+        let Some(byte) = ring.pop() else {
+            return true;
+        };
+        write_reg(UART_DR, byte as u32);
+        TX_BYTES.fetch_add(1, Ordering::Relaxed);
+    }
+    ring.is_empty()
+}
+
+/// Update TXIM to match the ring state. Must hold `TX`.
+fn tx_update_mask(empty: bool) {
+    let imsc = read_reg(UART_IMSC);
+    let wanted = if empty { imsc & !TXIM } else { imsc | TXIM };
+    if wanted != imsc {
+        write_reg(UART_IMSC, wanted);
+    }
+}
+
+/// Enqueue one byte for interrupt-driven transmission.
+///
+/// The producer never waits for the UART. It opportunistically fills the
+/// transmit FIFO while there is room; if the FIFO is full, the byte stays in
+/// the ring and the TX interrupt (or the timer safety net) drains it later.
+pub(crate) fn tx_putc(byte: u8) {
+    // Before the IRQ is registered, early boot output is polled so it is
+    // visible even if initialization fails before the scheduler starts.
+    if !TX_READY.load(Ordering::Acquire) {
+        tx_putc_blocking(byte);
+        return;
+    }
+    let mut ring = TX.lock();
+    if !ring.push(byte) {
+        TX_DROPS.fetch_add(1, Ordering::Relaxed);
+    }
+    let empty = tx_drain_locked(&mut ring);
+    tx_update_mask(empty);
+}
+
+/// Pre-IRQ and panic fallback: bypass the ring and poll the transmit FIFO.
+///
+/// This must not mask TXIM: a core that still observes the pre-IRQ state can
+/// race a normal producer, and masking the interrupt while the ring has data
+/// would stall the drain. Panics disable interrupts, so leaving TXIM alone
+/// cannot interleave a queued byte with the panic message.
+pub(crate) fn tx_putc_blocking(byte: u8) {
+    while read_reg(UART_FR) & FR_TXFF != 0 {
+        core::hint::spin_loop();
+    }
+    write_reg(UART_DR, byte as u32);
+    TX_BYTES.fetch_add(1, Ordering::Relaxed);
+}
+
+fn tx_drain() {
+    TX_IRQS.fetch_add(1, Ordering::Relaxed);
+    let mut ring = TX.lock();
+    let empty = tx_drain_locked(&mut ring);
+    tx_update_mask(empty);
+    write_reg(UART_ICR, TXIC);
+}
+
+fn tx_poll_ring() {
+    let mut ring = TX.lock();
+    if ring.is_empty() {
+        return;
+    }
+    let empty = tx_drain_locked(&mut ring);
+    tx_update_mask(empty);
+}
+
+/// Start draining early-boot bytes that were queued before the IRQ was
+/// registered and enabled.
+pub(crate) fn tx_kick() {
+    tx_poll_ring();
+}
+
+/// Timer-tick safety net: fill the FIFO if a level interrupt was missed.
+pub(crate) fn tx_poll() {
+    if TX_READY.load(Ordering::Acquire) {
+        tx_poll_ring();
+    }
+}
+
 /// Interrupt-context top half: drain the FIFO, latch bytes, wake the shell.
 fn top_half() {
-    RX_IRQS.fetch_add(1, Ordering::Relaxed);
+    UART_IRQS.fetch_add(1, Ordering::Relaxed);
     let ris = read_reg(UART_RIS);
     if ris & RIS_FE != 0 {
         RX_FE.fetch_add(1, Ordering::Relaxed);
@@ -139,9 +290,13 @@ fn top_half() {
     }
 
     let mis = read_reg(UART_MIS);
+    if mis & TXIM != 0 {
+        tx_drain();
+    }
     if mis & (RXIM | RTIM) == 0 {
         return;
     }
+    RX_IRQS.fetch_add(1, Ordering::Relaxed);
 
     let mut got = 0;
     {
@@ -273,7 +428,7 @@ fn print_help() {
     crate::println!("  tasks      per-CPU current task and runqueue depth");
     crate::println!("  mem        bump heap and frame allocator");
     crate::println!("  work       deferred work queue counters");
-    crate::println!("  uart       RX IRQ, byte, drop and line-error counts");
+    crate::println!("  uart       UART IRQ, RX/TX byte and drop counts");
     crate::println!("  uptime     kernel ticks since boot");
 }
 
@@ -342,10 +497,15 @@ fn print_work() {
 fn print_uart() {
     let s = stats();
     crate::println!(
-        "uart: irqs={} bytes={} drops={} fe={} pe={} be={} oe={}",
+        "uart: irqs={} rx_irqs={} tx_irqs={} rx_bytes={} rx_drops={} tx_bytes={} tx_drops={} tx_pending={} fe={} pe={} be={} oe={}",
         s.irqs,
+        s.rx_irqs,
+        s.tx_irqs,
         s.bytes,
         s.drops,
+        s.tx_bytes,
+        s.tx_drops,
+        s.tx_pending,
         s.framing,
         s.parity,
         s.break_,
@@ -376,9 +536,13 @@ pub fn init() {
     write_reg(UART_IMSC, RXIM | RTIM);
     irq::enable(UART0_IRQ);
     crate::println!(
-        "canq: uart0 rx irq enabled (irq {UART0_IRQ}, fr=0x{:08x} imsc=0x{:08x} cr=0x{:08x})",
+        "canq: uart0 rx/tx irq enabled (irq {UART0_IRQ}, fr=0x{:08x} imsc=0x{:08x} cr=0x{:08x})",
         read_reg(UART_FR),
         read_reg(UART_IMSC),
         read_reg(UART_CR)
     );
+    // Switch to interrupt-driven TX only after the IRQ is live and the
+    // initialization line has been emitted with the polled fallback.
+    TX_READY.store(true, Ordering::Release);
+    tx_kick();
 }

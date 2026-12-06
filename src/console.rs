@@ -23,12 +23,6 @@ const LSR_THRE: u8 = 0x20;
 
 // RP2350: PL011-style 32-bit registers (uart0 at 0x4007_0000).
 #[cfg(rp2350)]
-const UART_DR: usize = 0x00;
-#[cfg(rp2350)]
-const UART_FR: usize = 0x18;
-#[cfg(rp2350)]
-const FR_TXFF: u32 = 1 << 5;
-#[cfg(rp2350)]
 const UART_IBRD: usize = 0x24;
 #[cfg(rp2350)]
 const UART_FBRD: usize = 0x28;
@@ -68,7 +62,7 @@ pub fn init() {
     }
 }
 
-fn putc(c: u8) {
+fn putc_blocking(c: u8) {
     #[cfg(not(rp2350))]
     unsafe {
         let uart = UART0 as *mut u8;
@@ -78,14 +72,14 @@ fn putc(c: u8) {
         uart.add(UART_THR).write_volatile(c);
     }
     #[cfg(rp2350)]
-    unsafe {
-        // Wait until the transmit FIFO has room, then push the byte.
-        let fr = (UART0 + UART_FR) as *const u32;
-        while fr.read_volatile() & FR_TXFF != 0 {
-            core::hint::spin_loop();
-        }
-        ((UART0 + UART_DR) as *mut u32).write_volatile(c as u32);
-    }
+    crate::uart_rx::tx_putc_blocking(c);
+}
+
+fn putc(c: u8) {
+    #[cfg(not(rp2350))]
+    putc_blocking(c);
+    #[cfg(rp2350)]
+    crate::uart_rx::tx_putc(c);
 }
 
 struct Writer;
@@ -97,6 +91,20 @@ impl Write for Writer {
                 putc(b'\r');
             }
             putc(b);
+        }
+        Ok(())
+    }
+}
+
+struct BlockingWriter;
+
+impl Write for BlockingWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for b in s.bytes() {
+            if b == b'\n' {
+                putc_blocking(b'\r');
+            }
+            putc_blocking(b);
         }
         Ok(())
     }
@@ -120,9 +128,13 @@ pub(crate) fn write_bytes(bytes: &[u8]) {
     }
 }
 
-/// Best-effort output for the panic path (no locking).
+/// Best-effort output for the panic path (no locking, no TX ring).
+///
+/// Panics disable interrupts, so the TX IRQ cannot drain the ring. The
+/// blocking writer emits the panic message directly; queued bytes are
+/// abandoned.
 pub fn _panic_print(args: fmt::Arguments) {
-    let mut w = Writer;
+    let mut w = BlockingWriter;
     let _ = w.write_fmt(args);
 }
 
