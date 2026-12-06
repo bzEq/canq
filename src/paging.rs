@@ -3,7 +3,7 @@
 
 use core::arch::asm;
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cpu::{irq_restore, irq_save, irqs_enabled, this_cpu, CPUS, MAX_CPUS};
 use crate::frames;
@@ -32,43 +32,15 @@ extern "C" {
 
 static ROOT: AtomicUsize = AtomicUsize::new(0);
 
-/// A single shootdown request flushes at most this many pages.  `munmap`
-/// splits larger ranges into batches.
-pub const MAX_SHOOTDOWN_PAGES: usize = 64;
+pub use crate::shootdown::MAX_SHOOTDOWN_PAGES;
+use crate::shootdown::ShootdownSlot;
 
 /// Number of concurrent shootdown slots.  Multiple harts may have a request
 /// in flight at once; each slot is published with its own seqlock.
 const SHOOTDOWN_SLOTS: usize = 8;
 
-struct ShootdownSlot {
-    busy: AtomicBool,
-    seq: AtomicU64,
-    gen: AtomicU64,
-    start: AtomicUsize,
-    pages: AtomicUsize,
-    asid: AtomicUsize,
-    mask: AtomicUsize,
-    pending: AtomicUsize,
-    acked: [AtomicU64; MAX_CPUS],
-}
-
-impl ShootdownSlot {
-    const fn new() -> Self {
-        Self {
-            busy: AtomicBool::new(false),
-            seq: AtomicU64::new(0),
-            gen: AtomicU64::new(0),
-            start: AtomicUsize::new(0),
-            pages: AtomicUsize::new(0),
-            asid: AtomicUsize::new(0),
-            mask: AtomicUsize::new(0),
-            pending: AtomicUsize::new(0),
-            acked: [const { AtomicU64::new(0) }; MAX_CPUS],
-        }
-    }
-}
-
-static SLOTS: [ShootdownSlot; SHOOTDOWN_SLOTS] = [const { ShootdownSlot::new() }; SHOOTDOWN_SLOTS];
+static SLOTS: [ShootdownSlot<MAX_CPUS>; SHOOTDOWN_SLOTS] =
+    [const { ShootdownSlot::new() }; SHOOTDOWN_SLOTS];
 static REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static MAX_ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -126,25 +98,22 @@ pub fn shootdown_retries() -> usize {
 /// Assert that no slot is in flight and every slot's pending count is zero.
 pub fn check_idle_slots() {
     for (i, slot) in SLOTS.iter().enumerate() {
-        assert!(
-            !slot.busy.load(Ordering::Acquire),
-            "shootdown slot {i} still busy"
-        );
+        assert!(!slot.is_busy(), "shootdown slot {i} still busy");
         assert_eq!(
-            slot.pending.load(Ordering::Acquire),
+            slot.pending(),
             0,
             "shootdown slot {i} has pending acks"
         );
         assert_eq!(
-            slot.seq.load(Ordering::Acquire) & 1,
+            slot.sequence() & 1,
             0,
             "shootdown slot {i} ended mid-write"
         );
-        let gen = slot.gen.load(Ordering::Acquire);
+        let gen = slot.generation();
         let mut h = 0;
         while h < MAX_CPUS {
             assert!(
-                slot.acked[h].load(Ordering::Acquire) <= gen,
+                slot.acked(h) <= gen,
                 "shootdown slot {i} acked a future generation"
             );
             h += 1;
@@ -187,15 +156,11 @@ fn note_request_end() {
     ACTIVE.fetch_sub(1, Ordering::Release);
 }
 
-fn claim_slot() -> &'static ShootdownSlot {
+fn claim_slot() -> (usize, &'static ShootdownSlot<MAX_CPUS>) {
     loop {
-        for slot in SLOTS.iter() {
-            if slot
-                .busy
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return slot;
+        for (index, slot) in SLOTS.iter().enumerate() {
+            if slot.try_claim() {
+                return (index, slot);
             }
         }
         core::hint::spin_loop();
@@ -422,9 +387,8 @@ pub(crate) fn shootdown_range(va: usize, pages: usize, asid: u16, mask: usize) {
     let me = this_cpu().id as usize;
     assert!(mask & (1usize << me) != 0, "shootdown mask must include self");
 
-    let slot = claim_slot();
+    let (slot_index, slot) = claim_slot();
     note_request_start();
-    let pending = mask.count_ones() as usize;
 
     // Make the caller's PTE update visible before any hart is asked to
     // flush (the target may rewalk the table immediately afterwards).
@@ -435,17 +399,9 @@ pub(crate) fn shootdown_range(va: usize, pages: usize, asid: u16, mask: usize) {
     // Publish under the slot's seqlock.  IRQs are disabled only while the
     // fields are written; remote readers spin on the odd sequence.
     let flags = irq_save();
-    let seq = slot.seq.load(Ordering::Relaxed);
-    slot.seq.store(seq.wrapping_add(1), Ordering::Relaxed); // odd: writing
-    slot.start.store(va, Ordering::Relaxed);
-    slot.pages.store(pages, Ordering::Relaxed);
-    slot.asid.store(asid as usize, Ordering::Relaxed);
-    slot.mask.store(mask, Ordering::Relaxed);
-    slot.pending.store(pending, Ordering::Relaxed);
-    let gen = slot.gen.load(Ordering::Relaxed).wrapping_add(1);
-    slot.gen.store(gen, Ordering::Release);
-    slot.seq.store(seq.wrapping_add(2), Ordering::Release); // even: published
+    let gen = slot.publish(mask, va, pages, asid as usize);
     irq_restore(flags);
+    crate::trace::record(crate::trace::SD_PUBLISH, slot_index as u64, gen, mask as u64);
 
     REQUESTS.fetch_add(1, Ordering::Relaxed);
 
@@ -466,7 +422,7 @@ pub(crate) fn shootdown_range(va: usize, pages: usize, asid: u16, mask: usize) {
     // handler compares the generation in `acked[me]` before acknowledging.
     let mut spins = 0;
     let mut attempts = if ipi_mask != 0 { 1 } else { 0 };
-    while slot.pending.load(Ordering::Acquire) != 0 {
+    while slot.pending() != 0 {
         if attempts == 0 || spins >= IPI_RETRY_SPINS {
             if ipi_mask != 0 {
                 if attempts != 0 {
@@ -487,15 +443,15 @@ pub(crate) fn shootdown_range(va: usize, pages: usize, asid: u16, mask: usize) {
     while h < MAX_CPUS {
         if (mask >> h) & 1 != 0 {
             assert_eq!(
-                slot.acked[h].load(Ordering::Relaxed),
+                slot.acked(h),
                 gen,
                 "shootdown hart {h} did not acknowledge generation {gen}"
             );
         }
         h += 1;
     }
-    assert_eq!(slot.pending.load(Ordering::Acquire), 0);
-    slot.busy.store(false, Ordering::Release);
+    crate::trace::record(crate::trace::SD_DONE, slot_index as u64, gen, 0);
+    slot.complete();
     note_request_end();
 }
 
@@ -516,38 +472,19 @@ fn flush_range(start: usize, pages: usize, asid: u16) {
 /// acknowledge multiple concurrent requests.
 pub fn handle_shootdown_ipi() {
     let me = this_cpu().id as usize;
-    for slot in SLOTS.iter() {
-        if !slot.busy.load(Ordering::Acquire) {
-            continue;
-        }
-        loop {
-            let s1 = slot.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
-                continue; // writer in progress
-            }
-            let gen = slot.gen.load(Ordering::Acquire);
-            if gen == 0 {
-                break;
-            }
-            if slot.acked[me].load(Ordering::Relaxed) == gen {
-                break;
-            }
-            let mask = slot.mask.load(Ordering::Relaxed);
-            if (mask >> me) & 1 == 0 {
-                break; // this hart was not targeted by this request
-            }
-            let start = slot.start.load(Ordering::Relaxed);
-            let pages = slot.pages.load(Ordering::Relaxed);
-            let asid = slot.asid.load(Ordering::Relaxed) as u16;
-            if slot.seq.load(Ordering::Acquire) != s1 {
-                continue; // snapshot torn by a concurrent writer
-            }
-            debug_assert!(pages > 0 && pages <= MAX_SHOOTDOWN_PAGES);
-            flush_range(start, pages, asid);
-            slot.acked[me].store(gen, Ordering::Relaxed);
-            let old = slot.pending.fetch_sub(1, Ordering::Release);
-            assert!(old > 0, "shootdown pending underflow");
-            break;
+    for (slot_index, slot) in SLOTS.iter().enumerate() {
+        if let Some(request) = slot.try_ack(me) {
+            debug_assert!(request.pages > 0 && request.pages <= MAX_SHOOTDOWN_PAGES);
+            flush_range(request.start, request.pages, request.asid as u16);
+            // Record before the pending decrement so a trace reader can
+            // order every ack before the initiator's DONE event.
+            crate::trace::record(
+                crate::trace::SD_ACK,
+                slot_index as u64,
+                me as u64,
+                request.gen,
+            );
+            slot.ack(me, request.gen);
         }
     }
 }

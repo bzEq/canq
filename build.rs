@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(loom)");
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rustc-link-arg=-T{}/linker.ld", dir.display());
     println!("cargo:rustc-link-arg=--no-relax");

@@ -63,6 +63,9 @@ pub fn sleep_ticks(ticks: u64) {
         unsafe {
             (*cur).state.store(TASK_BLOCKED, Ordering::Release);
             queue.insert(NonNull::from(&mut timer));
+            // Record before releasing the queue lock so a timer tick on
+            // another hart cannot emit EXPIRE before this ARM.
+            crate::trace::record(crate::trace::TM_ARM, (*cur).id as u64, deadline, 0);
         }
     }
     sched::schedule();
@@ -73,6 +76,11 @@ pub fn sleep_ticks(ticks: u64) {
         let mut queue = TIMERS.lock_raw();
         if timer.queued {
             unsafe { queue.erase(NonNull::from(&mut timer)) };
+        }
+    }
+    if timer.queued {
+        unsafe {
+            crate::trace::record(crate::trace::TM_CANCEL, (*cur).id as u64, deadline, 0);
         }
     }
     irq_restore(flags);
@@ -125,6 +133,14 @@ impl DeadlineWake {
             queue.insert(NonNull::from(&mut self.timer));
         }
         self.timer.queued = true;
+        unsafe {
+            crate::trace::record(
+                crate::trace::TM_ARM,
+                (*self.timer.task).id as u64,
+                self.timer.deadline,
+                0,
+            );
+        }
     }
 
     /// Unlink the timer if it has not fired yet.  Returns false when the
@@ -136,6 +152,14 @@ impl DeadlineWake {
         }
         unsafe { queue.erase(NonNull::from(&mut self.timer)) };
         self.timer.queued = false;
+        unsafe {
+            crate::trace::record(
+                crate::trace::TM_CANCEL,
+                (*self.timer.task).id as u64,
+                self.timer.deadline,
+                0,
+            );
+        }
         true
     }
 }
@@ -152,19 +176,27 @@ pub fn pending() -> usize {
 /// inside the timer lock.
 pub fn handle_expired(now: u64) {
     loop {
-        let task = {
+        let (task, deadline) = {
             let mut queue = TIMERS.lock();
             match queue.front() {
                 Some(timer) if unsafe { timer.as_ref().deadline } <= now => {
                     let timer = queue.pop_front().expect("timer queue front vanished");
                     unsafe {
                         (*timer.as_ptr()).queued = false;
-                        (*timer.as_ref()).task
+                        ((*timer.as_ref()).task, (*timer.as_ref()).deadline)
                     }
                 }
                 _ => break,
             }
         };
+        unsafe {
+            crate::trace::record(
+                crate::trace::TM_EXPIRE,
+                (*task).id as u64,
+                deadline,
+                now,
+            );
+        }
         // The node is already unlinked, so the stack is free to disappear.
         // Another wakeup may have run the task to completion in the meantime;
         // wake_after_handoff() ignores anything that is not blocked.

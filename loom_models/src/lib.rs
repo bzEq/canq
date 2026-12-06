@@ -1,10 +1,12 @@
 //! Loom/permutation models for Canq's lock-free protocols.
 //!
-//! These are executable models that mirror the atomic handshakes in the
-//! kernel.  They are not linked into the kernel: `loom` replaces atomics and
-//! locks with instrumented versions and explores thread interleavings.
+//! The refcount and shootdown tests compile the kernel's source directly;
+//! `cfg(loom)` selects instrumented atomics while the tests supply threads.
+//! Timer and turnstile remain protocol mirrors because their kernel code is
+//! coupled to the intrusive heap, runqueues and scheduler.
 //!
-//! The models are protocol-level, not a refinement proof of the Rust source.
+//! None of this is linked into the kernel.  The models explore interleavings;
+//! they are not a refinement proof of the full Rust source.
 
 #![cfg(test)]
 

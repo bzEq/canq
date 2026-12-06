@@ -98,8 +98,9 @@ wakeups.
 
 ```sh
 ./run.sh      # build and run the kernel self-test on QEMU (exit code 0 = pass)
-./check.sh    # kernel self-test + heap + Loom + TLC safety/liveness/witnesses
-make verify   # check.sh + Kani + ten repeated QEMU stress runs
+./check.sh    # kernel self-test + display smoke + heap tests
+make gate     # check.sh + TLC/race + Loom + Kani + trace validation
+make verify   # make gate plus ten repeated QEMU stress runs
 # boot /sbin/init with /persist (needs the external BusyBox initramfs):
 CANQ_INITRD=/path/to/initramfs.cpio CANQ_DISK=/tmp/canq.img CANQ_INIT=1 ./run.sh
 CANQ_GFX=1 ./run.sh                    # VNC desktop on 127.0.0.1:1
@@ -819,7 +820,8 @@ make tlc        # scheduler, allocators, paging, timer, fork, address-space copy
 make race       # prove the critical race is reachable (expects a violation)
 make kani       # frame/ASID/Sv39, refcount and copy_leaf proofs
 make loom       # refcount, shootdown, timer and turnstile permutations
-make verify     # check.sh + Kani + ten repeated QEMU stress runs
+make gate       # fixed gate: check + TLC/race + Loom + Kani + trace
+make verify     # make gate + ten repeated QEMU stress runs
 make heap-test  # host tests for the intrusive timer heap
 make heap-build # no_std build of the heap for riscv64gc-unknown-none-elf
 ```
@@ -922,16 +924,17 @@ mechanized refinement proof against the Rust implementation.
 ## Engineering-confidence verification
 
 The project does **not** claim Rust ↔ TLA+ refinement.  Instead, the runtime
-paths are backed by five layers:
+paths are backed by six layers:
 
 - **Kani on real code**: `RefCount`, `ChildTable::first_free_slot`,
   `PageTable::copy_leaf` and the existing frame/ASID/Sv39 cores.  Bounds are
   explicit in each harness.
-- **Loom/permutation models**: `loom_models/` mirrors the refcount last-release
-  handshake, the shootdown slot seqlock/generation/ack protocol, the timer
-  insert/expire critical section, and turnstile direct handoff with
-  priority-ordered waiters.  The models explore preemptions, duplicate
-  acknowledgements, early expiry, lost wakeups and mutual exclusion.
+- **Loom/permutation models**: `loom_models/` compiles the real
+  `src/refcount.rs` and `src/shootdown.rs` with Loom atomics, so those tests
+  explore preemptions, duplicate acknowledgements and last-release
+  uniqueness on the kernel's own slot/seqlock code.  The timer and turnstile
+  models remain protocol mirrors for insert/expire, lost wakeups, direct
+  handoff and priority-ordered mutual exclusion.
 - **Runtime invariants**: `sched::check_children` validates parent links and
   duplicate child slots after fork/wait; the timer asserts that a sleep can
   only return unblocked and that a deadline never fires for a dead task; the
@@ -942,6 +945,13 @@ paths are backed by five layers:
   the maximum of its base priority and all held waiter priorities; task exit
   panics if a turnstile is still held.  `mm::check_vmas` verifies sorted,
   non-overlapping VMAs, complete PTE coverage and PTE/VMA flag agreement.
+- **Runtime trace validation**: booting with `canq.trace` records shootdown
+  publish/ack/retire and timer arm/expire/cancel events in a bounded ring.
+  `make trace` replays them and checks ordering invariants from the TLA+
+  shootdown/timer models: every target acks once before retire, no ack comes
+  from an untargeted hart, and no timer expires before its deadline.  The
+  trace smoke also fails on ring overflow, so the validated window is
+  explicit.
 - **Fork-copy equivalence and fault injection**: with test verification
   enabled, `AddressSpace::fork_copy` walks both page tables and checks every
   mapping's flags, contents, fresh physical frame and leaf count.  An
@@ -959,14 +969,18 @@ paths are backed by five layers:
   `make fuzz-replay` reruns one seed.  Failures are logged with a replay
   script under `fuzz-out/`.  See [`docs/fuzzing.md`](docs/fuzzing.md).
 
-`make verify` runs `check.sh` (QEMU, heap, Loom, TLC), Kani, and ten further
+`make gate` runs the fixed merge gate: QEMU/heap checks, TLC
+safety/liveness/witnesses, the race witness, exact-source and mirror Loom
+models, Kani, and runtime trace validation.  `make verify` adds ten repeated
 QEMU boots.  The kernel self-test also performs 32 randomized
 copy/verify/isolation rounds, eight concurrent timer sleepers, nested-lock
 priority restoration, a two-hop H -> A -> B donation chain, `waitpid` status
 copying, and orphan reaping.
 
 `make verify` is the single gate.  It is bounded/evidence-based verification,
-not a proof of the full Rust implementation.
+not a proof of the full Rust implementation.  Install the optional
+repository-managed hook with `make hooks` to run `make gate` before every
+commit; `SKIP_GATE=1` bypasses it for emergencies.
 
 ## Clang milestone
 
@@ -1103,7 +1117,7 @@ scripts/          mkinitramfs.py, fetch-clang.sh, clang-smoke.sh,
                   shell-smoke.sh, shell-smoke.py, init-smoke.py,
                   display-smoke.py
 intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
-loom_models/      Loom/permutation models (host-only, not linked into kernel)
+loom_models/      Loom/permutation models (refcount/shootdown use kernel source)
 verify/           Kani proofs for frame_alloc, asid_alloc, paging_core, refcount and child_table
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
@@ -1222,10 +1236,13 @@ specs/
   bounds, fork-copy equivalence and IPI fault injection run only when tests
   enable them, and syscall fuzzing is seed-based rather than
   coverage-guided.  A fuzz failure is replayed from its seed and iteration
-  count, not from a captured coverage corpus.  The Loom models mirror the protocols but do not compile
-  the kernel's atomics directly; the TLA+ models are protocol-level
-  abstractions.  There is no mechanized refinement proof between any model
-  and the Rust code.
+  count, not from a captured coverage corpus.  The refcount and shootdown
+  Loom models compile the kernel source directly; the timer and turnstile
+  models remain protocol mirrors because their code is coupled to the
+  intrusive heap, runqueues and scheduler.  Runtime traces validate
+  shootdown/timer event ordering, but they are not TLC trace validation.
+  The TLA+ models are protocol-level abstractions, and there is no
+  mechanized refinement proof between any model and the Rust code.
 
 ## License
 

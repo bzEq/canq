@@ -1,0 +1,6 @@
+#!/bin/sh
+# Run the merge gate before a commit.  Set SKIP_GATE=1 for an emergency.
+set -eu
+[ "${SKIP_GATE:-0}" = "1" ] && exit 0
+cd "$(git rev-parse --show-toplevel)"
+exec ./scripts/gate.sh

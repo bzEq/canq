@@ -3,12 +3,15 @@
 //! Kept deliberately small and architecture independent so the same source is
 //! checked by Kani and used by the kernel.
 
+#[cfg(not(loom))]
 use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct RefCount(AtomicUsize);
 
 impl RefCount {
-    pub const fn new(n: usize) -> Self {
+    pub fn new(n: usize) -> Self {
         assert!(n > 0);
         Self(AtomicUsize::new(n))
     }

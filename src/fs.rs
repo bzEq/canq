@@ -17,6 +17,7 @@ static SHELL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static INIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static GFX_REQUESTED: AtomicBool = AtomicBool::new(false);
 static FUZZ_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TRACE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static FUZZ_SEED: AtomicU64 = AtomicU64::new(0);
 static FUZZ_ITERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -98,6 +99,8 @@ fn parse_bootargs(bytes: &[u8]) {
             INIT_REQUESTED.store(true, Ordering::Release);
         } else if token == b"canq.gfx" {
             GFX_REQUESTED.store(true, Ordering::Release);
+        } else if token == b"canq.trace" {
+            TRACE_REQUESTED.store(true, Ordering::Release);
         } else if let Some(value) = token.strip_prefix(b"canq.fuzz=") {
             if let Some(seed) = decimal(value) {
                 FUZZ_SEED.store(seed, Ordering::Release);
@@ -186,6 +189,10 @@ pub fn init_requested() -> bool {
 
 pub fn gfx_requested() -> bool {
     GFX_REQUESTED.load(Ordering::Acquire)
+}
+
+pub fn trace_requested() -> bool {
+    TRACE_REQUESTED.load(Ordering::Acquire)
 }
 
 pub fn fuzz_requested() -> bool {

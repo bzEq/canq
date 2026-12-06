@@ -25,6 +25,9 @@ fi
 if [ -n "${CANQ_GFX:-}" ]; then
     appendix+=("canq.gfx")
 fi
+if [ -n "${CANQ_TRACE:-}" ]; then
+    appendix+=("canq.trace")
+fi
 if [ -n "${CANQ_FUZZ_SEED:-}" ]; then
     appendix+=("canq.fuzz=$CANQ_FUZZ_SEED")
 fi

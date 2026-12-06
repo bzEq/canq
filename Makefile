@@ -1,4 +1,4 @@
-.PHONY: build run check tlc race clean heap-test heap-build kani loom verify stress fuzz fuzz-replay gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check tlc tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -19,13 +19,18 @@ tlc:
 	$(TLC) -config specs/Timer.cfg specs/Timer.tla
 	$(TLC) -config specs/AddressSpaceCopy.cfg specs/AddressSpaceCopy.tla
 	$(TLC) -config specs/Fork.cfg specs/Fork.tla
+	scripts/tlc-witnesses.sh
+
+# Kept separately callable when only the reachability witnesses are needed.
+tlc-witness:
+	scripts/tlc-witnesses.sh
 
 kani:
 	cd verify && cargo kani
 
 # Loom/permutation models for refcount, shootdown, timer and turnstile.
 loom:
-	cd loom_models && cargo test --target x86_64-unknown-linux-gnu
+	cd loom_models && RUSTFLAGS="--cfg loom" cargo test --target x86_64-unknown-linux-gnu
 
 race:
 	@if $(TLC) -config specs/CanqRace.cfg specs/Canq.tla >/tmp/canq-race.log 2>&1; then \
@@ -46,19 +51,20 @@ fuzz-replay:
 	@test -n "$(SEED)" || (echo "usage: make fuzz-replay SEED=<seed> [ITERS=<n>]" >&2; exit 2)
 	python3 scripts/fuzz.py --replay --seed $(SEED) --iters $(or $(ITERS),10000)
 
-# Engineering-confidence gate: check.sh (QEMU, heap, Loom, TLC) + Kani + stress.
-verify: check kani
-	@echo "== QEMU stress: 10 runs =="
-	@for i in $$(seq 1 10); do \
-		if ! ./run.sh > /tmp/canq-verify-$$i.log 2>&1; then \
-			echo "stress run $$i failed"; tail -30 /tmp/canq-verify-$$i.log; exit 1; \
-		fi; \
-		if ! grep -q "ALL TESTS PASSED" /tmp/canq-verify-$$i.log; then \
-			echo "stress run $$i did not pass"; tail -30 /tmp/canq-verify-$$i.log; exit 1; \
-		fi; \
-		echo "stress run $$i: passed"; \
-	done
-	@echo "verify: all checks passed"
+trace:
+	python3 scripts/trace-smoke.py
+
+gate:
+	scripts/gate.sh
+
+gate-full:
+	scripts/gate.sh --stress
+
+hooks:
+	scripts/install-hooks.sh
+
+# Engineering-confidence gate: fixed checks plus ten repeated QEMU boots.
+verify: gate-full
 
 gfx-smoke:
 	python3 scripts/display-smoke.py

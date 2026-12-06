@@ -44,11 +44,13 @@ mod refcount;
 mod sbi;
 mod sched;
 mod sem;
+mod shootdown;
 mod signal;
 mod signalfd;
 mod sync;
 mod timer;
 mod timerfd;
+mod trace;
 mod unix_socket;
 mod tmpfs;
 mod trap;
@@ -179,6 +181,7 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
         frames::reserve_phys(start, end);
     }
     crate::fs::init_index();
+    crate::trace::set_enabled(crate::fs::trace_requested());
     let dtb_size = crate::fs::dtb_size();
     if dtb_size != 0 {
         frames::reserve_phys(dtb, dtb + dtb_size);
@@ -591,6 +594,10 @@ extern "C" fn test_main(_arg: usize) {
     // Optional interactive shell, requested by the QEMU bootargs.
     if crate::fs::shell_requested() {
         user::run_shell();
+    }
+
+    if crate::fs::trace_requested() {
+        crate::trace::dump();
     }
 
     if value == EXPECTED && blocked > 0 && pi_ok && irq_ok {

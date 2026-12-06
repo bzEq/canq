@@ -1,82 +1,17 @@
-//! Model of the shootdown slot handshake in `src/paging.rs`.
+//! Exact `src/shootdown.rs` compiled with Loom atomics.
 //!
-//! A slot is published under an odd/even seqlock; each targeted hart reads a
-//! consistent snapshot, flushes, records its generation and decrements
-//! `pending`.  The initiator returns only after `pending` reaches zero.
-//! Loom checks that every target acknowledges exactly once, that duplicate
-//! acknowledgements are ignored, and that `pending` never underflows.
+//! The kernel and this model use the same slot implementation.  The tests
+//! add the thread orchestration that the real IPI path supplies.
 
-use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[path = "../../src/shootdown.rs"]
+mod kernel_shootdown;
+
+use kernel_shootdown::ShootdownSlot;
+use loom::sync::atomic::{AtomicUsize, Ordering};
 use loom::sync::Arc;
 use loom::thread;
 
 const HARTS: usize = 2;
-
-struct Slot {
-    busy: AtomicBool,
-    seq: AtomicUsize,
-    gen: AtomicUsize,
-    mask: AtomicUsize,
-    pending: AtomicUsize,
-    acked: [AtomicUsize; HARTS],
-}
-
-impl Slot {
-    fn new() -> Self {
-        Self {
-            busy: AtomicBool::new(false),
-            seq: AtomicUsize::new(0),
-            gen: AtomicUsize::new(0),
-            mask: AtomicUsize::new(0),
-            pending: AtomicUsize::new(0),
-            acked: core::array::from_fn(|_| AtomicUsize::new(0)),
-        }
-    }
-
-    /// Publish a new request while holding the slot.  Mirrors the kernel's
-    /// seqlock write and pending initialisation.
-    fn publish(&self, gen: usize, mask: usize) {
-        assert!(!self.busy.swap(true, Ordering::Acquire));
-        let seq = self.seq.load(Ordering::Relaxed);
-        self.seq.store(seq + 1, Ordering::Relaxed);
-        self.mask.store(mask, Ordering::Relaxed);
-        self.gen.store(gen, Ordering::Release);
-        self.pending
-            .store(mask.count_ones() as usize, Ordering::Relaxed);
-        self.seq.store(seq + 2, Ordering::Release);
-    }
-
-    /// Try to acknowledge the current request for hart `me`.
-    fn try_ack(&self, me: usize) -> bool {
-        if !self.busy.load(Ordering::Acquire) {
-            return false;
-        }
-        let s1 = self.seq.load(Ordering::Acquire);
-        if s1 & 1 != 0 {
-            return false;
-        }
-        let gen = self.gen.load(Ordering::Acquire);
-        if gen == 0 || self.acked[me].load(Ordering::Relaxed) == gen {
-            return false;
-        }
-        let mask = self.mask.load(Ordering::Relaxed);
-        if (mask >> me) & 1 == 0 {
-            return false;
-        }
-        if self.seq.load(Ordering::Acquire) != s1 {
-            return false;
-        }
-        self.acked[me].store(gen, Ordering::Relaxed);
-        let old = self.pending.fetch_sub(1, Ordering::Release);
-        assert!(old > 0, "pending underflow");
-        true
-    }
-
-    fn complete(&self) {
-        assert_eq!(self.pending.load(Ordering::Acquire), 0);
-        assert!(self.busy.swap(false, Ordering::Release));
-    }
-}
 
 fn model(f: impl Fn() + Sync + Send + 'static) {
     let mut builder = loom::model::Builder::new();
@@ -85,22 +20,32 @@ fn model(f: impl Fn() + Sync + Send + 'static) {
     builder.check(f);
 }
 
+fn publish(slot: &ShootdownSlot<HARTS>, mask: usize) -> u64 {
+    assert!(slot.try_claim());
+    slot.publish(mask, 0x1000, 2, 1)
+}
+
 #[test]
 fn every_target_acknowledges_exactly_once() {
     model(|| {
-        let slot = Arc::new(Slot::new());
-        slot.publish(1, (1 << HARTS) - 1);
+        let slot = Arc::new(ShootdownSlot::<HARTS>::new());
+        let gen = publish(&slot, (1 << HARTS) - 1);
 
         let workers: Vec<_> = (0..HARTS)
             .map(|me| {
                 let slot = slot.clone();
                 thread::spawn(move || {
                     let mut flushes = 0;
-                    // Retry like the real IPI handler does when it observes
-                    // the seqlock busy; duplicates must be idempotent.
+                    // Retry like the real IPI handler; duplicate delivery
+                    // must be idempotent.
                     let mut i = 0;
-                    while i < 4 {
-                        if slot.try_ack(me) {
+                    while i < 8 {
+                        if let Some(request) = slot.try_ack(me) {
+                            assert_eq!(request.gen, gen);
+                            assert_eq!(request.start, 0x1000);
+                            assert_eq!(request.pages, 2);
+                            assert_eq!(request.asid, 1);
+                            slot.ack(me, request.gen);
                             flushes += 1;
                         }
                         i += 1;
@@ -113,38 +58,26 @@ fn every_target_acknowledges_exactly_once() {
         for worker in workers {
             worker.join().unwrap();
         }
-        assert_eq!(slot.pending.load(Ordering::Acquire), 0);
+        assert_eq!(slot.pending(), 0);
         let mut me = 0;
         while me < HARTS {
-            assert_eq!(slot.acked[me].load(Ordering::Acquire), 1);
+            assert_eq!(slot.acked(me), gen);
             me += 1;
         }
         slot.complete();
+        assert!(!slot.is_busy());
     });
 }
 
 #[test]
 fn acknowledge_before_publish_is_ignored() {
     model(|| {
-        let slot = Arc::new(Slot::new());
-        let (attempted_tx, attempted_rx) = loom::sync::mpsc::channel();
-        let target = {
-            let slot = slot.clone();
-            thread::spawn(move || {
-                let acked = slot.try_ack(0);
-                attempted_tx.send(acked).unwrap();
-            })
-        };
-        assert!(
-            !attempted_rx.recv().unwrap(),
-            "ack before publish succeeded"
-        );
-        slot.publish(1, 1);
-        target.join().unwrap();
-        assert_eq!(slot.acked[0].load(Ordering::Acquire), 0);
-        assert_eq!(slot.pending.load(Ordering::Acquire), 1);
-        assert!(slot.try_ack(0));
-        assert_eq!(slot.pending.load(Ordering::Acquire), 0);
+        let slot = ShootdownSlot::<HARTS>::new();
+        assert!(slot.try_ack(0).is_none());
+        let gen = publish(&slot, 1);
+        let request = slot.try_ack(0).expect("target did not see publish");
+        assert_eq!(request.gen, gen);
+        slot.ack(0, request.gen);
         slot.complete();
     });
 }
@@ -152,13 +85,58 @@ fn acknowledge_before_publish_is_ignored() {
 #[test]
 fn stale_generation_ack_is_ignored() {
     model(|| {
-        let slot = Arc::new(Slot::new());
-        slot.gen.store(1, Ordering::Release);
-        slot.acked[0].store(1, Ordering::Relaxed);
-        slot.publish(2, 1);
-        // The stale generation-1 record must not satisfy generation 2.
-        assert!(slot.try_ack(0));
-        assert_eq!(slot.pending.load(Ordering::Acquire), 0);
+        let slot = ShootdownSlot::<HARTS>::new();
+        let gen1 = publish(&slot, 1);
+        let request = slot.try_ack(0).expect("first request missing");
+        assert_eq!(request.gen, gen1);
+        slot.ack(0, request.gen);
+        slot.complete();
+
+        let gen2 = publish(&slot, 1);
+        assert!(gen2 > gen1);
+        let request = slot.try_ack(0).expect("stale ack satisfied new request");
+        assert_eq!(request.gen, gen2);
+        slot.ack(0, request.gen);
+        slot.complete();
+    });
+}
+
+#[test]
+fn target_sees_a_complete_publication() {
+    model(|| {
+        let slot = Arc::new(ShootdownSlot::<HARTS>::new());
+        assert!(slot.try_claim());
+        let (published_tx, published_rx) = loom::sync::mpsc::channel();
+
+        let target = {
+            let slot = slot.clone();
+            thread::spawn(move || {
+                published_rx.recv().unwrap();
+                let request = slot.try_ack(0).expect("target missed publication");
+                slot.ack(0, request.gen);
+                request.gen
+            })
+        };
+        let gen = slot.publish(1, 0x2000, 1, 2);
+        published_tx.send(()).unwrap();
+        assert_eq!(target.join().unwrap(), gen);
+        assert_eq!(slot.pending(), 0);
+        slot.complete();
+    });
+}
+
+#[test]
+fn duplicate_ack_is_not_counted_twice() {
+    model(|| {
+        let slot = ShootdownSlot::<HARTS>::new();
+        let gen = publish(&slot, 3);
+        let request = slot.try_ack(0).expect("target did not see request");
+        slot.ack(0, request.gen);
+        assert!(slot.try_ack(0).is_none(), "duplicate ack was accepted");
+        let request = slot.try_ack(1).expect("second target missing");
+        assert_eq!(request.gen, gen);
+        slot.ack(1, request.gen);
+        assert_eq!(slot.pending(), 0);
         slot.complete();
     });
 }
