@@ -44,3 +44,9 @@ else
     tail -20 "$log"
     exit 1
 fi
+
+echo
+echo "== Host Miri: intrusive_heap =="
+host=$(rustc -vV | sed -n 's/^host: //p')
+: "${host:?could not determine the host target}"
+(cd intrusive_heap && cargo miri test --target "$host")

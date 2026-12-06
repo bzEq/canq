@@ -34,7 +34,7 @@ See [ROADMAP.md](ROADMAP.md) for the current milestone plan.
 ```sh
 ./run.sh      # RV64: build and run the kernel self-test on QEMU (exit code 0 = pass)
 ./run32.sh    # RV32: the same self-test on qemu-system-riscv32 + RV32 OpenSBI
-./check.sh    # kernel self-test + TLC safety/liveness + race reachability witness
+./check.sh    # kernel self-test + TLC + race witness + intrusive_heap Miri
 make build32  # RV32-only build (cargo build --release --target riscv32imac-...)
 make stress   # 10 x 10k workqueue stress campaign on RV32 QEMU
 make coverage-host  # host-only line coverage for arch-independent modules
@@ -148,11 +148,10 @@ allocator and page-table code:
 - `intrusive_heap`: 9 unit tests + 1 doctest;
 - `host-tests`: 10 tests for `frame_alloc` and `paging_core`.
 
-Miri needs a nightly toolchain and the `miri` component. It takes about two
-minutes for `intrusive_heap`, so it is not part of `check.sh` and is not run
-in the normal QEMU/coverage loop. The bare-metal kernel is not
-Miri-testable because it needs RISC-V asm, `tp`, MMIO and hardware
-initialization.
+Miri needs a nightly toolchain and the `miri` component. `intrusive_heap`
+takes about two minutes; `check.sh` runs that suite at the end, while
+`make miri-host` runs both suites. The bare-metal kernel is not Miri-testable
+because it needs RISC-V asm, `tp`, MMIO and hardware initialization.
 
 ## Physical memory
 
