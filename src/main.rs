@@ -3,7 +3,7 @@
 //! Context switching follows Linux (`__schedule` / `context_switch` /
 //! `switch_to` / `finish_task_switch`); blocking synchronization follows
 //! Solaris turnstiles (FIFO/priority wait queue + direct ownership handoff
-//! + priority inheritance).
+//! + priority inheritance + priority-ceiling mutexes).
 //!
 //! 0.7 development scope: kernel threads plus user processes/threads sharing
 //! refcounted Sv39 address spaces, U-mode, a minimal ecall ABI, a sorted
@@ -69,7 +69,7 @@ use paging_core::{pte_pa, PteFlags};
 use sched::{
     spawn_on, task_exit, yield_now, PRIO_HIGH, PRIO_IDLE, PRIO_LOW, PRIO_MED,
 };
-use sync::Mutex;
+use sync::{CeilingMutex, Mutex};
 
 const WORKERS_PER_CPU: usize = 2;
 const WORKER_ROUNDS: usize = 300;
@@ -106,6 +106,18 @@ static PI_L_EPRIO_AFTER: AtomicU8 = AtomicU8::new(0);
 static PI_ORDER: AtomicU32 = AtomicU32::new(0);
 static PI_H_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI_M_SEQ: AtomicU32 = AtomicU32::new(0);
+
+// Priority-ceiling mutex test state.
+static CEILING: CeilingMutex<usize> = CeilingMutex::new(0, PRIO_HIGH);
+static CEILING_HELD: AtomicBool = AtomicBool::new(false);
+static CEILING_RELEASE: AtomicBool = AtomicBool::new(false);
+static CEILING_H_TRYING: AtomicBool = AtomicBool::new(false);
+static CEILING_H_DONE: AtomicBool = AtomicBool::new(false);
+static CEILING_L_DONE: AtomicBool = AtomicBool::new(false);
+static CEILING_L_EPRIO: AtomicU8 = AtomicU8::new(0);
+static CEILING_L_WHILE: AtomicU8 = AtomicU8::new(0);
+static CEILING_L_AFTER: AtomicU8 = AtomicU8::new(0);
+static CEILING_VALUE: AtomicUsize = AtomicUsize::new(0);
 
 // Nested-turnstile priority-restoration test state.
 static NEST_A: Mutex<u64> = Mutex::new(0);
@@ -523,6 +535,46 @@ extern "C" fn test_main(_arg: usize) {
         "[test] PI: eprio_before={pi_eprio} (want {PRIO_HIGH}), eprio_after={pi_eprio_after} (want {PRIO_LOW}), H_seq={h_seq}, M_seq={m_seq}"
     );
 
+    // ---- priority-ceiling mutex: the holder runs at the ceiling ----
+    CEILING_HELD.store(false, Ordering::Relaxed);
+    CEILING_RELEASE.store(false, Ordering::Relaxed);
+    CEILING_H_TRYING.store(false, Ordering::Relaxed);
+    CEILING_H_DONE.store(false, Ordering::Relaxed);
+    CEILING_L_DONE.store(false, Ordering::Relaxed);
+    CEILING_L_EPRIO.store(0, Ordering::Relaxed);
+    CEILING_L_WHILE.store(0, Ordering::Relaxed);
+    CEILING_L_AFTER.store(0, Ordering::Relaxed);
+    CEILING_VALUE.store(0, Ordering::Relaxed);
+    let blocked_before = CEILING.blocked_count();
+    spawn_on(0, "ceiling-low", ceiling_low, 0, PRIO_LOW);
+    while !CEILING_HELD.load(Ordering::Acquire) {
+        yield_now();
+    }
+    let ceiling_held = CEILING_L_EPRIO.load(Ordering::Relaxed);
+    spawn_on(0, "ceiling-high", ceiling_high, 0, PRIO_HIGH);
+    while CEILING.blocked_count() == blocked_before
+        && !CEILING_H_DONE.load(Ordering::Acquire)
+    {
+        yield_now();
+    }
+    let ceiling_blocked = CEILING.blocked_count() > blocked_before;
+    CEILING_RELEASE.store(true, Ordering::Release);
+    while !CEILING_H_DONE.load(Ordering::Acquire) || !CEILING_L_DONE.load(Ordering::Acquire) {
+        yield_now();
+    }
+    let ceiling_while = CEILING_L_WHILE.load(Ordering::Relaxed);
+    let ceiling_after = CEILING_L_AFTER.load(Ordering::Relaxed);
+    let ceiling_value = CEILING_VALUE.load(Ordering::Relaxed);
+    let ceiling_ok = ceiling_held == PRIO_HIGH
+        && ceiling_blocked
+        && ceiling_while == PRIO_HIGH
+        && ceiling_after == PRIO_LOW
+        && ceiling_value == 2;
+    crate::println!(
+        "[test] ceiling: held={ceiling_held} (want {PRIO_HIGH}), blocked={ceiling_blocked}, while={ceiling_while}, after={ceiling_after} (want {PRIO_LOW}), value={ceiling_value} {}",
+        if ceiling_ok { "ok" } else { "FAILED" }
+    );
+
     // ---- nested turnstiles: releasing one lock must not drop priority ----
     turnstile_nested_test();
 
@@ -606,12 +658,12 @@ extern "C" fn test_main(_arg: usize) {
         crate::trace::dump();
     }
 
-    if value == EXPECTED && blocked > 0 && pi_ok && irq_ok && slab_ok && timer_ids_ok {
+    if value == EXPECTED && blocked > 0 && pi_ok && ceiling_ok && irq_ok && slab_ok && timer_ids_ok {
         crate::println!("ALL TESTS PASSED");
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} irq_ok={irq_ok} slab_ok={slab_ok} timer_ids_ok={timer_ids_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} ceiling_ok={ceiling_ok} irq_ok={irq_ok} slab_ok={slab_ok} timer_ids_ok={timer_ids_ok}"
         );
         exit_qemu(1);
     }
@@ -877,6 +929,42 @@ extern "C" fn pi_high(_arg: usize) {
         PI_H_SEQ.store(seq, Ordering::Relaxed);
     }
     PI_H_DONE.store(true, Ordering::Release);
+    task_exit();
+}
+
+/// Low-priority holder in the priority-ceiling test.
+extern "C" fn ceiling_low(_arg: usize) {
+    let mut value = CEILING.lock();
+    *value += 1;
+    let held = unsafe { (*sched::current_task()).eprio() };
+    CEILING_L_EPRIO.store(held, Ordering::Release);
+    unsafe { sched::check_pi(sched::current_task()) };
+    CEILING_HELD.store(true, Ordering::Release);
+
+    // Sleep while holding the ceiling mutex so the checker can spawn the
+    // high-priority waiter and observe it blocking; the owner runs at the
+    // ceiling whenever it wakes.
+    while !CEILING_RELEASE.load(Ordering::Acquire) {
+        timer::sleep_ms(10);
+    }
+    let while_held = unsafe { (*sched::current_task()).eprio() };
+    CEILING_L_WHILE.store(while_held, Ordering::Release);
+
+    drop(value);
+    let after = unsafe { (*sched::current_task()).eprio() };
+    CEILING_L_AFTER.store(after, Ordering::Release);
+    CEILING_L_DONE.store(true, Ordering::Release);
+    task_exit();
+}
+
+/// High-priority waiter in the priority-ceiling test.
+extern "C" fn ceiling_high(_arg: usize) {
+    CEILING_H_TRYING.store(true, Ordering::Release);
+    let mut value = CEILING.lock();
+    *value += 1;
+    CEILING_VALUE.store(*value, Ordering::Release);
+    drop(value);
+    CEILING_H_DONE.store(true, Ordering::Release);
     task_exit();
 }
 

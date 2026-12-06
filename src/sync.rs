@@ -117,6 +117,9 @@ struct TurnstileInner {
 pub struct Turnstile {
     /// Lock-free readable by the PI chain walk; written under `inner`.
     pub owner: AtomicPtr<Task>,
+    /// Minimum effective priority while this turnstile is held.  A plain
+    /// mutex uses 0; a priority-ceiling mutex sets this to its ceiling.
+    ceiling: u8,
     /// Links this turnstile into the owner task's `owned` list.  A turnstile
     /// is owned by at most one task, so one link is sufficient.
     owner_link: LinkedListLink,
@@ -129,8 +132,14 @@ intrusive_adapter!(pub OwnerAdapter = UnsafeRef<Turnstile>: Turnstile {
 
 impl Turnstile {
     pub const fn new() -> Self {
+        Self::with_ceiling(0)
+    }
+
+    pub const fn with_ceiling(ceiling: u8) -> Self {
+        assert!(ceiling <= crate::sched::PRIO_MAX);
         Self {
             owner: AtomicPtr::new(core::ptr::null_mut()),
+            ceiling,
             owner_link: LinkedListLink::new(),
             inner: IrqSpinLock::new(TurnstileInner {
                 waiters: LinkedList::new(WaitAdapter::new()),
@@ -161,11 +170,11 @@ impl Turnstile {
         }
     }
 
-    /// Highest effective priority among this turnstile's waiters.  The
-    /// caller must have IRQs disabled.
+    /// Priority this turnstile requires while held: its ceiling or the
+    /// highest waiter.  The caller must have IRQs disabled.
     pub(crate) fn max_waiter_prio(&self) -> u8 {
         let inner = self.inner.lock_raw();
-        max_waiter_prio(&inner.waiters)
+        max_waiter_prio(&inner.waiters).max(self.ceiling)
     }
 
     pub(crate) fn owner_ptr(&self) -> *mut Task {
@@ -307,8 +316,15 @@ fn max_waiter_prio(list: &LinkedList<WaitAdapter>) -> u8 {
 
 impl<T> Mutex<T> {
     pub const fn new(data: T) -> Self {
+        Self::with_ceiling(data, 0)
+    }
+
+    /// Build a mutex with a priority ceiling.  While held, the owner's
+    /// effective priority is at least `ceiling`; a higher waiter still
+    /// raises it through ordinary inheritance.
+    pub const fn with_ceiling(data: T, ceiling: u8) -> Self {
         Self {
-            turnstile: Turnstile::new(),
+            turnstile: Turnstile::with_ceiling(ceiling),
             data: UnsafeCell::new(data),
         }
     }
@@ -362,6 +378,11 @@ impl<T> Mutex<T> {
             };
 
             if acquired {
+                if self.turnstile.ceiling != 0 {
+                    // Holding a ceiling mutex raises the owner even when no
+                    // higher-priority waiter is present yet.
+                    unsafe { sched::recompute_priority(cur) };
+                }
                 irq_restore(flags);
                 return MutexGuard { mutex: self };
             }
@@ -424,6 +445,30 @@ impl<T> Mutex<T> {
         drop(t);
         irq_restore(flags);
         n
+    }
+}
+
+/// A mutex with a priority ceiling.  The owner runs at least at `ceiling`
+/// while holding the lock, so a medium-priority task cannot preempt a
+/// low-priority holder and delay a high-priority waiter.  This implements
+/// ceiling elevation, not the full immediate-ceiling admission protocol.
+pub struct CeilingMutex<T> {
+    inner: Mutex<T>,
+}
+
+impl<T> CeilingMutex<T> {
+    pub const fn new(data: T, ceiling: u8) -> Self {
+        Self {
+            inner: Mutex::with_ceiling(data, ceiling),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        self.inner.lock()
+    }
+
+    pub fn blocked_count(&self) -> u64 {
+        self.inner.blocked_count()
     }
 }
 

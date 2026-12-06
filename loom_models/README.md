@@ -11,7 +11,8 @@ Host-only permutation models for Canq's lock-free protocols:
   duplicate expiry, callback-timer cancel/expire exclusivity and stale
   generation reuse;
 - `turnstile.rs` — protocol mirror for direct ownership handoff,
-  priority-ordered waiters and mutual exclusion.
+  priority-ordered waiters, mutual exclusion and priority-ceiling holder
+  elevation.
 
 The refcount and shootdown tests therefore exercise the kernel's source, not
 a copy.  Timer and turnstile remain protocol-level mirrors because their

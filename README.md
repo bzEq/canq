@@ -6,8 +6,8 @@ A minimal, runnable SMP RISC-V 64 kernel:
   `switch_to` / `finish_task_switch`, per-CPU runqueues, only callee-saved
   registers are saved, and the kernel stack is switched;
 - **Solaris-style turnstile synchronization**: a priority-ordered wait queue
-  with direct ownership handoff and priority inheritance, so a waiter observes
-  `owner == self` when `schedule()` returns;
+  with direct ownership handoff, priority inheritance and priority-ceiling
+  mutexes, so a waiter observes `owner == self` when `schedule()` returns;
 - **`intrusive-collections` building blocks**: both runqueues and turnstile
   wait queues are `LinkedList<UnsafeRef<Task>>` with the list links embedded
   in each task;
@@ -753,6 +753,9 @@ Each `Mutex<T>` embeds a `Turnstile`:
   PI chain walk);
 - `waiters`: the wait queue (an intrusive linked list, priority-ordered on
   wake; FIFO within equal priority);
+- `ceiling`: the minimum effective priority while the turnstile is held.
+  A plain `Mutex` uses 0; `CeilingMutex::new(data, ceiling)` supplies the
+  highest priority that can contend on that object;
 - `owner_link`: links the turnstile into the owner's `Task::owned` list, so
   priority restoration can consider every lock the task still holds;
 - `blocked_total`: a block counter used by the tests.
@@ -801,11 +804,18 @@ Key points:
   `Task::waiting_on` up the turnstile chain (bounded to 8 hops with cycle
   detection) and kicks the affected CPUs.
 - **Nested-lock restoration**: `recompute_priority()` takes the maximum of
-  the task's base priority and the waiter priority of every turnstile it
-  still owns.  Releasing one of several contended mutexes therefore does not
-  drop a donation that belongs to another held mutex; releasing the last one
-  restores the base priority.  The handoff target is recomputed the same way
-  before it is woken.
+  the task's base priority, the waiter priority and the ceiling of every
+  turnstile it still owns.  Releasing one of several contended mutexes
+  therefore does not drop a donation that belongs to another held mutex;
+  releasing the last one restores the base priority.  The handoff target is
+  recomputed the same way before it is woken.
+- **Priority ceiling**: holding a `CeilingMutex` raises the owner to at least
+  the configured ceiling even before a waiter appears, so a medium-priority
+  task cannot preempt a low-priority holder and delay a high-priority waiter.
+  A waiter that outranks the ceiling still raises the owner through ordinary
+  inheritance.  The boot test checks the raised/restored effective priority,
+  the blocked waiter and the final value.  This is ceiling elevation, not
+  the full immediate-ceiling admission/deadlock-avoidance protocol.
 - **No lost wakeups**: a waiter marks itself `BLOCKED` and enqueues while
   holding the turnstile lock, and an unlocker can only remove it afterwards.
   If the waiter has already been woken and queued by the time it calls
@@ -945,7 +955,8 @@ paths are backed by six layers:
   uniqueness on the kernel's own slot/seqlock code.  The timer and turnstile
   models remain protocol mirrors; the timer model adds callback-timer
   cancel/expire exclusivity and stale-generation reuse, and the turnstile
-  model covers direct handoff and priority-ordered mutual exclusion.
+  model covers direct handoff, priority-ordered mutual exclusion and
+  priority-ceiling holder elevation.
 - **Runtime invariants**: `sched::check_children` validates parent links and
   duplicate child slots after fork/wait; the timer asserts that a sleep can
   only return unblocked and that a deadline never fires for a dead task; the
@@ -1088,7 +1099,7 @@ src/
   asm/fpu.S       FPU register save/restore
   cpu.rs          per-hart state (tp register), IRQ primitives
   sched.rs        Task, runqueue, schedule, switch, exit, mm switch
-  sync.rs         IrqSpinLock, Turnstile, Mutex (handoff and PI)
+  sync.rs         IrqSpinLock, Turnstile, Mutex and CeilingMutex (handoff, PI, ceiling)
   timer.rs        intrusive timer queue and blocking sleep
   futex.rs        futex wait/requeue plus turnstile-backed PI futexes
   eventfd.rs      eventfd counters and poll readiness

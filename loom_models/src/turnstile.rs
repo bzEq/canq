@@ -4,8 +4,9 @@
 //! owner's effective priority under one mutex.  A release selects the
 //! highest-priority waiter (FIFO within a priority), transfers ownership
 //! directly, and notifies all waiters; only the selected task observes
-//! `owner == self`.  Loom checks mutual exclusion, direct handoff and
-//! priority restoration.
+//! `owner == self`.  A ceiling raises the owner even with no waiters.  Loom
+//! checks mutual exclusion, direct handoff, priority restoration and ceiling
+//! elevation.
 
 use loom::sync::atomic::{AtomicUsize, Ordering};
 use loom::sync::{Arc, Condvar, Mutex};
@@ -18,14 +19,20 @@ struct State {
     owner: Option<usize>,
     owner_eprio: u8,
     waiters: Vec<(usize, u8)>,
+    ceiling: u8,
 }
 
 impl State {
     fn new() -> Self {
+        Self::with_ceiling(0)
+    }
+
+    fn with_ceiling(ceiling: u8) -> Self {
         Self {
             owner: None,
             owner_eprio: 0,
             waiters: Vec::new(),
+            ceiling,
         }
     }
 
@@ -39,7 +46,7 @@ impl State {
 
     fn refresh_owner_eprio(&mut self) {
         self.owner_eprio = match self.owner {
-            Some(owner) => BASE[owner].max(self.max_waiter()),
+            Some(owner) => BASE[owner].max(self.max_waiter()).max(self.ceiling),
             None => 0,
         };
     }
@@ -73,7 +80,7 @@ fn acquire(state: &Arc<Mutex<State>>, cv: &Arc<Condvar>, id: usize) {
             None => {
                 s.owner = Some(id);
                 s.refresh_owner_eprio();
-                assert_eq!(s.owner_eprio, BASE[id]);
+                assert_eq!(s.owner_eprio, BASE[id].max(s.ceiling));
                 drop(s);
                 return;
             }
@@ -83,7 +90,10 @@ fn acquire(state: &Arc<Mutex<State>>, cv: &Arc<Condvar>, id: usize) {
         if !s.waiters.iter().any(|&(waiter, _)| waiter == id) {
             s.waiters.push((id, BASE[id]));
             s.refresh_owner_eprio();
-            assert_eq!(s.owner_eprio, BASE[s.owner.unwrap()].max(s.max_waiter()));
+            assert_eq!(
+                s.owner_eprio,
+                BASE[s.owner.unwrap()].max(s.max_waiter()).max(s.ceiling)
+            );
         }
         s = cv.wait(s).unwrap();
     }
@@ -152,4 +162,38 @@ fn priority_selection_is_fifo_within_priority() {
     assert_eq!(take_highest(&mut waiters), Some((2, 16)));
     assert_eq!(take_highest(&mut waiters), Some((0, 8)));
     assert_eq!(take_highest(&mut waiters), None);
+}
+
+
+#[test]
+fn priority_ceiling_raises_the_holder() {
+    model(|| {
+        let state = Arc::new(Mutex::new(State::with_ceiling(24)));
+        let cv = Arc::new(Condvar::new());
+
+        let low = {
+            let state = state.clone();
+            let cv = cv.clone();
+            thread::spawn(move || {
+                acquire(&state, &cv, 0);
+                assert_eq!(state.lock().unwrap().owner_eprio, 24);
+                release(&state, &cv, 0);
+            })
+        };
+        let high = {
+            let state = state.clone();
+            let cv = cv.clone();
+            thread::spawn(move || {
+                acquire(&state, &cv, 1);
+                assert_eq!(state.lock().unwrap().owner_eprio, 24);
+                release(&state, &cv, 1);
+            })
+        };
+
+        low.join().unwrap();
+        high.join().unwrap();
+        let s = state.lock().unwrap();
+        assert_eq!(s.owner, None);
+        assert_eq!(s.owner_eprio, 0);
+    });
 }
