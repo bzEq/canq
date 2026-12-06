@@ -20,7 +20,7 @@ milestone lands or its acceptance criteria change.
   service; all network tasks share the HIGH executor with the CYW43 driver.
   GP24 host-wake IRQs drive the CYW43 event wait, with a one-tick fallback.
 - Console: line-oriented UART shell with `net`, `wifi`, `tasks`, `mem`,
-  `work`, `uart` and `uptime` commands; RX is interrupt-driven.
+  `work`, `uart` and `uptime` commands; RX and TX are interrupt-driven.
 - Last verified hardware run: `[stress] ... ok`, `ALL TESTS PASSED`,
   workqueue self-test and `work` counters, Wi-Fi joined, DHCP lease acquired,
   ping replies, TCP echo round-trip, interactive shell commands, LED
@@ -38,7 +38,7 @@ milestone lands or its acceptance criteria change.
 | M5 | UART0 RX IRQ + Hazard3 interrupt-context fix | Done |
 | M6 | Deferred work queues: MPSC Treiber stacks, static pool, lazy cancellation | Done |
 | P0 | `embassy-net`: DHCP, ICMP ping, TCP echo | Done |
-| P1 | UART console/shell and a proper async UART driver | Done |
+| P1 | UART console/shell and interrupt-driven UART driver | Done |
 | P2 | RTOS hardening: workqueue stress, slab allocator, timer IDs, PI, load balancing | In progress |
 | P3 | User mode, syscalls, per-task address spaces | Planned |
 | P4 | Hardware-in-loop CI, watchdog, runtime Wi-Fi provisioning | Planned |
@@ -241,6 +241,8 @@ This is a large, separate branch; do not mix it with driver work.
 - Run `./build-rp2350.sh` and `./run32.sh` before claiming a milestone.
 - Run `make stress` for workqueue changes; run both QEMU targets for core or
   scheduler changes.
+- Run `./build-rp2350.sh` and a hardware boot for UART, IRQ or driver
+  changes.
 - Hardware results must include the exact serial lines used as evidence.
 - No commit or push without an explicit request.
 - Update this file and `README.md` when a milestone changes state.
