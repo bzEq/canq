@@ -1348,8 +1348,11 @@ fn waitpid_test() -> ! {
         exit(106);
     }
     let got = waitpid(pid, &mut status, 0);
-    if got != pid || status != 7 {
+    if got != pid {
         exit(107);
+    }
+    if status != 7 {
+        exit(109);
     }
     if waitpid(-1, &mut status, 0) >= 0 {
         exit(108);

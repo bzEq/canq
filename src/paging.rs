@@ -382,7 +382,8 @@ pub fn unmap_page(va: usize) -> Result<u64, PagingError> {
 /// global mappings); a non-zero ASID only flushes that process's entries.
 pub(crate) fn shootdown_range(va: usize, pages: usize, asid: u16, mask: usize) {
     assert!(va % PAGE_SIZE == 0);
-    assert!(pages > 0 && pages <= MAX_SHOOTDOWN_PAGES);
+    // `pages == 0` is the full-flush request used after a COW fork.
+    assert!(pages <= MAX_SHOOTDOWN_PAGES);
     assert!(irqs_enabled(), "shootdown requires IRQs enabled");
     let me = this_cpu().id as usize;
     assert!(mask & (1usize << me) != 0, "shootdown mask must include self");
@@ -459,6 +460,13 @@ pub(crate) fn shootdown(va: usize, asid: u16, mask: usize) {
     shootdown_range(va, 1, asid, mask);
 }
 
+/// Flush every TLB entry on every hart in `mask`.  Used after a COW fork
+/// write-protects a range of parent pages; flushing one page at a time would
+/// cost one IPI round-trip per page.
+pub(crate) fn shootdown_all(mask: usize) {
+    shootdown_range(0, 0, 0, mask);
+}
+
 fn flush_range(start: usize, pages: usize, asid: u16) {
     let mut i = 0;
     while i < pages {
@@ -474,8 +482,12 @@ pub fn handle_shootdown_ipi() {
     let me = this_cpu().id as usize;
     for (slot_index, slot) in SLOTS.iter().enumerate() {
         if let Some(request) = slot.try_ack(me) {
-            debug_assert!(request.pages > 0 && request.pages <= MAX_SHOOTDOWN_PAGES);
-            flush_range(request.start, request.pages, request.asid as u16);
+            debug_assert!(request.pages <= MAX_SHOOTDOWN_PAGES);
+            if request.pages == 0 {
+                flush_tlb();
+            } else {
+                flush_range(request.start, request.pages, request.asid as u16);
+            }
             // Record before the pending decrement so a trace reader can
             // order every ack before the initiator's DONE event.
             crate::trace::record(

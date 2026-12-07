@@ -129,6 +129,9 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
             match cause {
                 // Environment call from U-mode.
                 8 => crate::user::handle_ecall(frame),
+                // A store fault on a copy-on-write page is resolved by
+                // copying the page and retrying the instruction.
+                15 if crate::user::handle_cow_fault(frame.stval) => {}
                 // Instruction/load/store faults, illegal instruction,
                 // misaligned fetch/load, breakpoint: user tasks are killed.
                 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 12 | 13 | 15 => {
@@ -140,10 +143,17 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 ),
             }
         } else {
-            panic!(
-                "unexpected kernel exception: scause={:#x} sepc={:#x} stval={:#x}",
-                scause, frame.sepc, frame.stval
-            );
+            // The kernel's copy_to_user/signal setup can store into a COW
+            // user page while SUM is enabled.  Resolve the same way and
+            // retry the kernel instruction.
+            if cause == 15 && crate::user::handle_cow_fault(frame.stval) {
+                // handled
+            } else {
+                panic!(
+                    "unexpected kernel exception: scause={:#x} sepc={:#x} stval={:#x}",
+                    scause, frame.sepc, frame.stval
+                );
+            }
         }
     }
 

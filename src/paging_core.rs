@@ -15,13 +15,17 @@ pub const PTE_U: u64 = 1 << 4;
 pub const PTE_G: u64 = 1 << 5;
 pub const PTE_A: u64 = 1 << 6;
 pub const PTE_D: u64 = 1 << 7;
+/// Software-only copy-on-write marker in the RSW field.  The MMU ignores it;
+/// a writable page shared by a fork has W cleared and this bit set so the
+/// first store faults and copies the page.
+pub const PTE_COW: u64 = 1 << 8;
 
 /// Software-only marker for a PROT_NONE VMA page.  It never reaches a PTE:
 /// the page has no leaf entry and the kernel allocates one when the page is
 /// mprotect'ed back to an accessible protection.
 pub const PTE_SW_NONE: u64 = 1 << 63;
 
-const PTE_FLAG_MASK: u64 = 0xff;
+const PTE_FLAG_MASK: u64 = 0x1ff;
 const PTE_PPN_SHIFT: u64 = 10;
 const PTE_PPN_BITS: u64 = 44;
 const PTE_PPN_MASK: u64 = (1u64 << PTE_PPN_BITS) - 1;
@@ -58,6 +62,10 @@ impl PteFlags {
 
     pub const fn user(&self) -> bool {
         self.0 & PTE_U != 0
+    }
+
+    pub const fn cow(&self) -> bool {
+        self.0 & PTE_COW != 0
     }
 
     /// Kernel mappings are global: they are shared by every address space
@@ -273,7 +281,7 @@ impl PageTable {
         Some((pte_pa(pte) | (va & (PAGE_SIZE - 1)), pte_flags(pte)))
     }
 
-    fn walk_leaf<M: PageTableMemory>(
+    pub fn walk_leaf<M: PageTableMemory>(
         &self,
         mem: &M,
         va: usize,
@@ -334,7 +342,8 @@ pub fn pte_is_leaf(pte: u64) -> bool {
 
 fn valid_flags(flags: PteFlags, allow_wx: bool) -> bool {
     let f = flags.0;
-    if f & !(PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_G | PTE_A | PTE_D) != 0 {
+    if f & !(PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_G | PTE_A | PTE_D | PTE_COW) != 0
+    {
         return false;
     }
     if f & PTE_V == 0 {
@@ -346,6 +355,10 @@ fn valid_flags(flags: PteFlags, allow_wx: bool) -> bool {
     }
     // W^X, except for anonymous JIT mappings.
     if !allow_wx && f & PTE_W != 0 && f & PTE_X != 0 {
+        return false;
+    }
+    // A COW page must be read-only; otherwise the MMU would never fault.
+    if f & PTE_COW != 0 && f & PTE_W != 0 {
         return false;
     }
     true

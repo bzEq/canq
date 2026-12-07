@@ -539,14 +539,15 @@ GTK3 window path.
   The thread test runs two harts in one mm with concurrent `munmap`s, has the
   remote helper fault after the main thread's shootdown, then lets a second
   helper exit first and verifies the main thread can still use the shared mm.
-  The fork test verifies private page copies and that `wait(pid)` returns the
-  child's status.  Additional kernel checks force a partial `mmap` rollback,
-  race two overlapping `munmap` calls, and verify page-table reclamation.
+  The fork test verifies COW sharing, a private copy after a write, and that
+  `wait(pid)` returns the child's status.  Additional kernel checks force a
+  partial `mmap` rollback, race two overlapping `munmap` calls, and verify
+  page-table reclamation.
 - Limitations: `fork` requires a single-threaded process, the fixed 64-entry
   VMA table returns ENOMEM when full (mapping rollback is tested), a fixed
-  1 GiB user window, no demand paging or COW, and minimal `execve`.  Signals
-  use Canq's compact frame rather than the Linux `ucontext`; static and
-  dynamic musl TLS is initialized from the auxv, and
+  1 GiB user window, no demand paging (fork shares pages copy-on-write), and
+  minimal `execve`.  Signals use Canq's compact frame rather than the Linux
+  `ucontext`; static and dynamic musl TLS is initialized from the auxv, and
   ET_DYN executables, `PT_INTERP` and file-backed shared libraries are
   supported; writable data lives in `/tmp` (volatile) or `/persist`
   (write-through, fixed 16 files of 64 KiB).  `munmap` is restricted to the
@@ -559,7 +560,9 @@ GTK3 window path.
 
 - `fork` is implemented for a single-threaded process (`mm.refs == 1`):
   `AddressSpace::fork_copy()` allocates a new root, ASID and page tables,
-  copies every user leaf page, and duplicates the VMA table.
+  shares every allocator-backed user leaf page (writable pages become
+  read-only copy-on-write mappings and the frame reference count rises),
+  and duplicates the VMA table.
   The parent returns the child task id; the child resumes after the `ecall`
   with `a0 = 0`.  Forked children run on the parent's CPU.
 - Each `Task` records its parent, a fixed eight-slot `ChildTable`, and an
@@ -583,8 +586,11 @@ GTK3 window path.
   processes cannot `fork`/`exec` yet.
 - `AddressSpace::fork_copy()` is serialized by the per-mm range lock, so a
   concurrent mapping operation cannot change the source page tables during
-  the copy.  The parent and child have private physical pages; a child write
-  is not visible to the parent.
+  the copy.  A full TLB shootdown publishes the new write-protection before
+  fork returns.  The parent and child share read-only physical pages; the
+  first write by either side allocates a private copy, so a child write is
+  not visible to the parent.  Task-table, child-table and kernel-stack
+  exhaustion roll the spawn back and are reported to user mode as `EAGAIN`.
 
 ## Linux threads and futexes
 
@@ -1012,9 +1018,10 @@ paths are backed by six layers:
   explicit.
 - **Fork-copy equivalence and fault injection**: with test verification
   enabled, `AddressSpace::fork_copy` walks both page tables and checks every
-  mapping's flags, contents, fresh physical frame and leaf count.  An
+  mapping's flags, shared frame reference count and leaf count.  An
   allocation budget fails the copy at every table/page allocation point; the
-  test checks that the source is untouched and no frames leak.  Separately,
+  test checks that the source mappings and contents are intact and no frames
+  leak.  Separately,
   the next shootdown IPI can be dropped or duplicated: the bounded retry path
   must still collect exactly one acknowledgement per target.
 - **Syscall fuzzing**: the kernel self-test runs a fixed-seed 10,000
@@ -1190,7 +1197,7 @@ specs/
   TlbShootdownWitness.tla reachability witnesses for batching/concurrency
   TlbShootdown*.cfg main, concurrency and batching configurations
   Timer.tla       TLA+ model of blocking sleep and timer wakeups
-  AddressSpaceCopy.tla TLA+ model of fork's deep copy
+  AddressSpaceCopy.tla TLA+ model of fork's copy-on-write page sharing
   Fork.tla        TLA+ model of fork/wait/exit-status lifecycle
   WorkStealing.tla TLA+ model of idle-runqueue task stealing
   Canq.tla        TLA+ model of the scheduler + turnstile
@@ -1215,8 +1222,9 @@ specs/
   writable tmpfs and `/persist` files, `brk`, PROT_NONE reservations, file-backed `mmap`
   and the Linux numbers listed above).  Signals, process groups and terminal
   job control are present, with a compact non-Linux signal frame.  There is
-  no demand paging and no COW; the image, stack, heap, `/tmp`, `/persist`
-  and anonymous mappings are fully resident.  `/persist` holds 16 entries of
+  no demand paging; fork and vfork share allocator-backed pages
+  copy-on-write, while the image, stack, heap, `/tmp`, `/persist` and
+  anonymous mappings are fully resident.  `/persist` holds 16 entries of
   at most 64 KiB in a fixed 1 MiB pool and is not a general-purpose disk
   filesystem, but it survives reboots.  `/tmp` is the same size and is
   volatile.  These pools are enough for the Clang smoke-test object and

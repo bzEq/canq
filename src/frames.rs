@@ -5,6 +5,7 @@
 //! here; the bump allocator in `alloc.rs` still serves small kernel objects.
 
 use core::ptr::addr_of;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
 use crate::sync::IrqSpinLock;
@@ -28,6 +29,42 @@ extern "C" {
 
 static ALLOC: IrqSpinLock<FrameAllocator<BITMAP_WORDS>> =
     IrqSpinLock::new(FrameAllocator::new(MEMORY_START, N_FRAMES));
+
+/// Reference count per physical frame.  A frame mapped by more than one
+/// address space (COW fork) is freed only by the last `free_frame`; the
+/// page-table walkers can therefore keep calling `free_frame` without
+/// knowing whether a page is shared.
+static REFS: [AtomicU16; N_FRAMES] = [const { AtomicU16::new(0) }; N_FRAMES];
+
+#[inline]
+fn frame_index(frame: PhysFrame) -> usize {
+    (frame.address() - MEMORY_START) / FRAME_SIZE
+}
+
+/// Number of mappings that currently reference `frame`.
+pub fn refs(frame: PhysFrame) -> usize {
+    let index = frame_index(frame);
+    if index >= N_FRAMES {
+        return 0;
+    }
+    REFS[index].load(Ordering::Acquire) as usize
+}
+
+/// Add a mapping reference for a shared page.  The caller must already own
+/// one reference; `NotAllocated` means the frame is not allocator-owned
+/// (for example a tmpfs page or the framebuffer).
+pub fn share_frame(frame: PhysFrame) -> Result<(), FrameError> {
+    let index = frame_index(frame);
+    if index >= N_FRAMES {
+        return Err(FrameError::Reserved);
+    }
+    let old = REFS[index].fetch_add(1, Ordering::AcqRel);
+    if old == 0 {
+        REFS[index].fetch_sub(1, Ordering::AcqRel);
+        return Err(FrameError::NotAllocated);
+    }
+    Ok(())
+}
 
 /// One-time initialization on the boot hart, before any task is created.
 pub fn init() {
@@ -66,20 +103,57 @@ pub fn stats() -> (usize, usize, usize) {
 }
 
 pub fn alloc_frame() -> Option<PhysFrame> {
-    ALLOC.lock().alloc()
+    let frame = ALLOC.lock().alloc()?;
+    REFS[frame_index(frame)].store(1, Ordering::Release);
+    Some(frame)
 }
 
+/// Drop one reference to `frame`; free it when the last reference goes away.
 pub fn free_frame(frame: PhysFrame) -> Result<(), FrameError> {
-    ALLOC.lock().free(frame)
+    let index = frame_index(frame);
+    if index >= N_FRAMES {
+        return ALLOC.lock().free(frame);
+    }
+    loop {
+        let old = REFS[index].load(Ordering::Acquire);
+        if old == 0 {
+            // Not allocator-owned, or already freed.  Let the allocator
+            // report Reserved/NotAllocated exactly as before.
+            return ALLOC.lock().free(frame);
+        }
+        if old > 1 {
+            if REFS[index]
+                .compare_exchange_weak(
+                    old,
+                    old - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+            continue;
+        }
+        // old == 1: this is the last mapping; claim it before freeing.
+        if REFS[index]
+            .compare_exchange_weak(1, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return ALLOC.lock().free(frame);
+        }
+    }
 }
 
-/// Allocate a task stack (8 contiguous frames, identity mapped).
+/// Try to allocate a task stack (8 contiguous frames, identity mapped).
+pub fn try_alloc_stack() -> Option<*mut u8> {
+    let frame = ALLOC.lock().alloc_contiguous(STACK_FRAMES)?;
+    Some(frame.address() as *mut u8)
+}
+
+/// Allocate a task stack for a kernel task; boot-time callers may panic.
 pub fn alloc_stack() -> *mut u8 {
-    let frame = ALLOC
-        .lock()
-        .alloc_contiguous(STACK_FRAMES)
-        .expect("out of physical memory for a task stack");
-    frame.address() as *mut u8
+    try_alloc_stack().expect("out of physical memory for a task stack")
 }
 
 /// Free a stack returned by `alloc_stack`; null (idle/boot stack) is ignored.

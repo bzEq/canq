@@ -21,7 +21,7 @@ use crate::frames;
 use crate::paging::{self, KernelMem};
 use crate::paging_core::{
     pte_flags, pte_is_leaf, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE,
-    PTE_V,
+    PTE_COW, PTE_V, PTE_W,
 };
 use crate::refcount::RefCount;
 use crate::slab_kernel;
@@ -422,21 +422,6 @@ impl ForkMem {
         }
     }
 
-    /// Allocate a fresh leaf frame and copy the source page into it.
-    fn alloc_page(&mut self, src_pa: usize) -> Option<usize> {
-        if !self.consume() {
-            return None;
-        }
-        let frame = frames::alloc_frame()?;
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                src_pa as *const u8,
-                frame.address() as *mut u8,
-                PAGE_SIZE,
-            );
-        }
-        Some(frame.address())
-    }
 }
 
 impl PageTableMemory for ForkMem {
@@ -908,7 +893,14 @@ impl AddressSpace {
                     let (_, flags) = pt
                         .translate(&mem, va)
                         .expect("VMA page has no PTE");
-                    assert_eq!(flags, region.flags, "PTE/VMA flags disagree");
+                    // A writable VMA may be represented by a read-only COW
+                    // PTE after fork; the first store copies the page.
+                    let expected = if region.flags.writable() && flags.cow() {
+                        PteFlags::new((region.flags.bits() & !PTE_W) | PTE_COW)
+                    } else {
+                        region.flags
+                    };
+                    assert_eq!(flags, expected, "PTE/VMA flags disagree");
                 }
                 va += PAGE_SIZE;
             }
@@ -1008,22 +1000,51 @@ impl AddressSpace {
                     let src_l0 = pte_pa(pte);
                     let mut j = 0;
                     while j < 512 {
-                        let leaf = mem.read_pte(src_l0, j);
-                        if leaf & PTE_V != 0 {
+                        let va = USER_BASE + (i << 21) + (j << 12);
+                        // Take MM_LOCK for the parent-side transition so a
+                        // concurrent COW fault cannot change the leaf between
+                        // the read, the refcount bump and the write-back.
+                        let leaf;
+                        let child_leaf;
+                        let pa;
+                        let shared;
+                        {
+                            let _guard = MM_LOCK.lock();
+                            leaf = mem.read_pte(src_l0, j);
+                            if leaf & PTE_V == 0 {
+                                j += 1;
+                                continue;
+                            }
                             assert!(pte_is_leaf(leaf), "non-leaf in L0 table");
-                            let new_pa = match mem.alloc_page(pte_pa(leaf)) {
-                                Some(pa) => pa,
-                                None => {
+                            pa = pte_pa(leaf);
+                            shared =
+                                crate::ramfb::is_fb_phys(pa) || crate::tmpfs::is_phys(pa);
+                            child_leaf = if shared {
+                                leaf
+                            } else {
+                                if frames::share_frame(PhysFrame::from_address(pa)).is_err() {
+                                    drop(_guard);
                                     unsafe { AddressSpace::destroy(dst) };
                                     return None;
                                 }
+                                if leaf & PTE_W != 0 {
+                                    // Both sides become read-only; the first
+                                    // store copies the page.
+                                    let cow = (leaf & !PTE_W) | PTE_COW;
+                                    mem.write_pte(src_l0, j, cow);
+                                    cow
+                                } else {
+                                    leaf
+                                }
                             };
-                            let va = USER_BASE + (i << 21) + (j << 12);
-                            if dst_pt.copy_leaf(&mut mem, va, leaf, new_pa).is_err() {
-                                let _ = frames::free_frame(PhysFrame::from_address(new_pa));
-                                unsafe { AddressSpace::destroy(dst) };
-                                return None;
+                        }
+
+                        if dst_pt.copy_leaf(&mut mem, va, child_leaf, pa).is_err() {
+                            if !shared {
+                                let _ = frames::free_frame(PhysFrame::from_address(pa));
                             }
+                            unsafe { AddressSpace::destroy(dst) };
+                            return None;
                         }
                         j += 1;
                     }
@@ -1031,6 +1052,16 @@ impl AddressSpace {
                 i += 1;
             }
         }
+
+        // The parent's writable mappings are read-only now.  Flush stale
+        // writable TLB entries on every hart that has this mm loaded before
+        // the fork can return to user mode.
+        let me = this_cpu().id as usize;
+        let mask = {
+            let _guard = MM_LOCK.lock();
+            self.active_mask() | (1usize << me)
+        };
+        paging::shootdown_all(mask);
 
         unsafe {
             (*dst).entry = self.entry;
@@ -1069,6 +1100,70 @@ impl AddressSpace {
         Some(dst)
     }
 
+    /// Resolve a user store fault on a copy-on-write page.  Returns true
+    /// when the fault was handled and the store can be retried.
+    pub fn cow_fault(&self, stval: usize) -> bool {
+        let va = stval & !(PAGE_SIZE - 1);
+        let pt = PageTable::from_root(self.root);
+        let mut mem = KernelMem;
+        let mask;
+        let mut old_pa = 0usize;
+        let mut cow = false;
+        {
+            let _guard = MM_LOCK.lock();
+            let (table, index, pte) = match pt.walk_leaf(&mem, va) {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
+            if pte & crate::paging_core::PTE_U == 0 {
+                return false;
+            }
+            let me = this_cpu().id as usize;
+            mask = self.active_mask() | (1usize << me);
+            if pte & PTE_COW == 0 {
+                // A writable PTE that still faults is a stale TLB entry from
+                // before the fork write-protected the page.  A read-only PTE
+                // without COW is a genuine protection fault.
+                if pte & PTE_W == 0 {
+                    return false;
+                }
+            } else {
+                cow = true;
+                old_pa = pte_pa(pte);
+                let frame = match frames::alloc_frame() {
+                    Some(frame) => frame,
+                    None => return false,
+                };
+                let new_pa = frame.address();
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        old_pa as *const u8,
+                        new_pa as *mut u8,
+                        PAGE_SIZE,
+                    );
+                }
+                let flags = pte_flags(pte);
+                let new_pte = crate::paging_core::pte_from_pa(
+                    new_pa,
+                    PteFlags::new((flags.bits() & !PTE_COW) | PTE_W),
+                );
+                mem.write_pte(table, index, new_pte);
+            }
+        }
+
+        // Flush every hart that has this mm loaded before the old frame can
+        // be released; a stale read TLB entry must not outlive the frame.
+        let irq = crate::cpu::irq_save();
+        crate::cpu::enable_irqs();
+        paging::shootdown(va, self.asid, mask);
+        crate::cpu::irq_restore(irq);
+
+        if cow {
+            let _ = frames::free_frame(PhysFrame::from_address(old_pa));
+        }
+        true
+    }
+
     /// Test-only deep comparison of a forked address space: same mappings,
     /// flags and page contents, fresh leaf frames, no destination aliases,
     /// and identical mmap allocator state.
@@ -1081,7 +1176,6 @@ impl AddressSpace {
         let dst_mem = KernelMem;
         let src_l1 = pte_pa(src_mem.read_pte(self.root, USER_ROOT_INDEX));
         let dst_l1 = pte_pa(dst_mem.read_pte(unsafe { (*dst).root }, USER_ROOT_INDEX));
-        let mut dst_pas = [0usize; 1024];
         let mut count = 0usize;
 
         if src_l1 != 0 {
@@ -1099,21 +1193,23 @@ impl AddressSpace {
                             let va = USER_BASE + (i << 21) + (j << 12);
                             let (pa, flags) = unsafe { (*dst).translate(va) }
                                 .expect("fork_copy: destination mapping missing");
-                            assert_eq!(flags, pte_flags(leaf), "fork_copy: flags changed");
-                            assert_ne!(pa, pte_pa(leaf), "fork_copy: shared leaf frame");
-                            let src_bytes = unsafe {
-                                core::slice::from_raw_parts(pte_pa(leaf) as *const u8, PAGE_SIZE)
-                            };
-                            let dst_bytes = unsafe {
-                                core::slice::from_raw_parts(pa as *const u8, PAGE_SIZE)
-                            };
-                            assert_eq!(src_bytes, dst_bytes, "fork_copy: content mismatch");
-                            assert!(count < dst_pas.len(), "too many pages to verify");
-                            assert!(
-                                !dst_pas[..count].contains(&pa),
-                                "fork_copy: duplicate destination frame"
+                            assert_eq!(
+                                pa,
+                                pte_pa(leaf),
+                                "fork_copy: COW page was copied eagerly"
                             );
-                            dst_pas[count] = pa;
+                            assert_eq!(
+                                flags, pte_flags(leaf),
+                                "fork_copy: destination flags changed"
+                            );
+                            if !crate::ramfb::is_fb_phys(pa)
+                                && !crate::tmpfs::is_phys(pa)
+                            {
+                                assert!(
+                                    frames::refs(PhysFrame::from_address(pa)) >= 2,
+                                    "fork_copy: shared frame refcount not raised"
+                                );
+                            }
                             count += 1;
                         }
                         j += 1;
@@ -1136,11 +1232,6 @@ impl AddressSpace {
                         let leaf = dst_mem.read_pte(dst_l0, j);
                         if leaf & PTE_V != 0 {
                             assert!(pte_is_leaf(leaf), "destination non-leaf");
-                            let pa = pte_pa(leaf);
-                            assert!(
-                                dst_pas[..count].contains(&pa),
-                                "fork_copy: extra destination frame"
-                            );
                             dst_count += 1;
                         }
                         j += 1;
@@ -3017,8 +3108,28 @@ impl AddressSpace {
                 mask = self.active_mask() | (1usize << me);
                 let mut i = 0;
                 while i < n {
-                    pt.protect(&mut mem, chunk_start + i * PAGE_SIZE, flags)
+                    let va = chunk_start + i * PAGE_SIZE;
+                    pt.protect(&mut mem, va, flags)
                         .expect("mprotect lost a validated PTE");
+                    if flags.writable() {
+                        let (pa, _) = pt
+                            .translate(&mem, va)
+                            .expect("mprotect lost a validated PTE");
+                        if !crate::ramfb::is_fb_phys(pa)
+                            && !crate::tmpfs::is_phys(pa)
+                            && frames::refs(PhysFrame::from_address(pa)) > 1
+                        {
+                            // The page is still shared with another address
+                            // space.  Keep W clear and let the first store
+                            // copy it.
+                            pt.protect(
+                                &mut mem,
+                                va,
+                                PteFlags::new((flags.bits() & !PTE_W) | PTE_COW),
+                            )
+                            .expect("mprotect COW write");
+                        }
+                    }
                     i += 1;
                 }
             }

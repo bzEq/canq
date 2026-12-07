@@ -133,6 +133,10 @@ trap_entry:
 .global enter_user
 trap_return:
 enter_user:
+    # Close the interrupt window while the user frame is being restored.
+    # A timer here would save its trap frame over the frame we are reading
+    # and could return to U-mode with the trampoline address in sepc.
+    csrci sstatus, 2
     mv sp, a0
     ld t0, TF_SEPC(sp)
     csrw sepc, t0

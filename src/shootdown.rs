@@ -75,7 +75,7 @@ impl<const HARTS: usize> ShootdownSlot<HARTS> {
     /// Returns the new generation.
     pub fn publish(&self, mask: usize, start: usize, pages: usize, asid: usize) -> u64 {
         assert!(self.busy.load(Ordering::Acquire), "publish on idle slot");
-        assert!(pages > 0 && pages <= MAX_SHOOTDOWN_PAGES);
+        assert!(pages <= MAX_SHOOTDOWN_PAGES);
         assert!(mask != 0);
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);

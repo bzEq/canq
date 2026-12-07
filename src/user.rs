@@ -829,7 +829,7 @@ fn spawn_user_argv_impl(
     frame.regs[10] = args.len();
     frame.regs[11] = argv;
     frame.regs[12] = envp;
-    sched::spawn_user_task(
+    let task = sched::spawn_user_task(
         cpu,
         name,
         prio,
@@ -848,7 +848,9 @@ fn spawn_user_argv_impl(
             signal_parent: core::ptr::null_mut(),
             vfork_parent: core::ptr::null_mut(),
         },
-    )
+    );
+    assert!(!task.is_null(), "user: failed to spawn the initial task");
+    task
 }
 
 extern "C" fn user_entry(_kernel_arg: usize) {
@@ -953,7 +955,9 @@ pub(crate) fn copy_to_user(ptr: usize, src: &[u8]) -> Result<(), isize> {
     let mut page = ptr & !(PAGE_SIZE - 1);
     while page < end {
         match unsafe { (*as_).translate(page) } {
-            Some((_, flags)) if flags.user() && flags.writable() => {}
+            // A COW page is writable from the process's point of view; the
+            // first S-mode store faults and the trap handler copies it.
+            Some((_, flags)) if flags.user() && (flags.writable() || flags.cow()) => {}
             _ => return Err(EFAULT),
         }
         page += PAGE_SIZE;
@@ -4014,6 +4018,9 @@ fn sys_linux_clone(
             vfork_parent: core::ptr::null_mut(),
         },
     );
+    if child.is_null() {
+        return EAGAIN;
+    }
     unsafe { (*child).fpu = (*parent).fpu };
 
     let tid = unsafe { (*child).id as u32 };
@@ -4970,6 +4977,9 @@ fn sys_clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
             vfork_parent: core::ptr::null_mut(),
         },
     );
+    if child.is_null() {
+        return EAGAIN;
+    }
     let id = unsafe { (*child).id as isize };
     sched::task_release(child);
     id
@@ -5032,6 +5042,9 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
             vfork_parent: parent,
         },
     );
+    if child.is_null() {
+        return EAGAIN;
+    }
     unsafe { (*child).fpu = (*parent).fpu };
     crate::cpu::enable_irqs();
     while !unsafe { (*parent).vfork_done.load(Ordering::Acquire) } {
@@ -5110,6 +5123,9 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
             vfork_parent: core::ptr::null_mut(),
         },
     );
+    if child.is_null() {
+        return EAGAIN;
+    }
     unsafe { (*child).fpu = (*parent).fpu };
     sched::check_children(parent);
     let id = unsafe { (*child).id as isize };
@@ -5321,6 +5337,20 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
     frame.sepc += 4; // ecall is always a 4-byte instruction
 }
 
+/// Resolve a user store fault on a COW page.  Returns false when this is
+/// not a COW fault, leaving the fatal-fault path to report it.
+pub fn handle_cow_fault(stval: usize) -> bool {
+    let task = current_task();
+    if task.is_null() {
+        return false;
+    }
+    let mm = unsafe { (*task).mm };
+    if mm.is_null() {
+        return false;
+    }
+    unsafe { (*mm).cow_fault(stval) }
+}
+
 pub fn handle_user_fault(frame: &TrapFrame) -> ! {
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     LAST_FAULT_STVAL.store(frame.stval, Ordering::Release);
@@ -5507,10 +5537,28 @@ fn fork_copy_stress_test() {
             unsafe { (pa as *mut u64).write_volatile(seed ^ i as u64) };
             i += 1;
         }
+        let (parent_before, _) = unsafe { (*as_).translate(base) }.expect("stress parent map");
         let child = unsafe { (*as_).fork_copy() }.expect("user: stress fork_copy");
+        let (child_before, _) = unsafe { (*child).translate(base) }.expect("stress child map");
+        assert_eq!(
+            child_before, parent_before,
+            "user: fork did not share the COW page"
+        );
+        assert!(
+            unsafe { (*child).cow_fault(base) },
+            "user: child COW fault was not resolved"
+        );
         let (child_pa, _) = unsafe { (*child).translate(base) }.expect("stress child map");
+        assert_ne!(
+            child_pa, parent_before,
+            "user: COW fault did not install a private page"
+        );
         unsafe { (child_pa as *mut u64).write_volatile(0xdead_beef) };
         let (parent_pa, _) = unsafe { (*as_).translate(base) }.expect("stress parent map");
+        assert_eq!(
+            parent_pa, parent_before,
+            "user: child COW changed the parent page table"
+        );
         assert_eq!(
             unsafe { (parent_pa as *const u64).read_volatile() },
             seed,

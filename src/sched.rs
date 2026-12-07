@@ -384,17 +384,17 @@ pub fn in_task() -> bool {
     !current.is_null() && current != cpu.idle.load(Ordering::Relaxed)
 }
 
-fn register_task(t: *mut Task) {
+fn register_task(t: *mut Task) -> bool {
     let mut tasks = TASKS.lock();
     let mut i = 0;
     while i < MAX_TASKS {
         if tasks[i].is_none() {
             tasks[i] = Some(t);
-            return;
+            return true;
         }
         i += 1;
     }
-    panic!("task table full");
+    false
 }
 
 fn unregister_task(t: *mut Task) {
@@ -610,12 +610,39 @@ pub fn pgrp_tasks(pgid: u32, out: &mut [*mut Task]) -> usize {
 const _: () = assert!(core::mem::size_of::<Task>() <= crate::slab::MAX_BLOCK);
 const _: () = assert!(core::mem::align_of::<Task>() <= 64);
 
+/// Roll back a task that was allocated but never activated.  The task table
+/// slot, address-space reference, kernel stack and task object are all
+/// dropped; the caller returns `EAGAIN` to user mode.
+unsafe fn abort_spawn(t: *mut Task) {
+    (*t).state.store(TASK_DEAD, Ordering::Release);
+    (*t).parent.store(core::ptr::null_mut(), Ordering::Release);
+    unregister_task(t);
+
+    let mm = (*t).mm;
+    (*t).mm = core::ptr::null_mut();
+    if !mm.is_null() {
+        if crate::mm::AddressSpace::release(mm) {
+            crate::mm::AddressSpace::destroy(mm);
+            crate::mm::note_reaped();
+        }
+    }
+    let kstack = (*t).kstack;
+    (*t).kstack = core::ptr::null_mut();
+    if !kstack.is_null() {
+        crate::frames::free_stack(kstack);
+    }
+    // No other reference exists yet: not registered, not in a child table
+    // and not on a runqueue.  Drop the live (and optional pin) references.
+    (*t).refs.store(1, Ordering::Release);
+    task_release(t);
+}
+
 unsafe fn alloc_task_struct(
     cpu: usize,
     name: &'static str,
     prio: u8,
     stealable: bool,
-) -> *mut Task {
+) -> Option<*mut Task> {
     let p = slab_kernel::alloc(
         core::mem::size_of::<Task>(),
         core::mem::align_of::<Task>(),
@@ -672,8 +699,15 @@ unsafe fn alloc_task_struct(
             free_link: LinkedListLink::new(),
         },
     );
-    register_task(p);
-    p
+    if !register_task(p) {
+        slab_kernel::free(
+            p as *mut u8,
+            core::mem::size_of::<Task>(),
+            core::mem::align_of::<Task>(),
+        );
+        return None;
+    }
+    Some(p)
 }
 
 /// Build the initial switch frame so that the first `__switch_to` into
@@ -696,7 +730,8 @@ unsafe fn init_context(stack_top: usize, entry: extern "C" fn(usize), arg: usize
 /// Create the idle context for a hart. Its kernel stack is the hart's
 /// boot stack; the saved sp is filled in the first time it switches away.
 pub fn create_idle(cpu: usize) -> *mut Task {
-    let t = unsafe { alloc_task_struct(cpu, "idle", PRIO_IDLE, false) };
+    let t = unsafe { alloc_task_struct(cpu, "idle", PRIO_IDLE, false) }
+        .expect("idle task table full");
     unsafe {
         (*t).state.store(TASK_RUNNING, Ordering::Relaxed);
         (*t).on_cpu.store(cpu as u32, Ordering::Release);
@@ -774,7 +809,10 @@ fn spawn_with_mm_impl(
     pin: bool,
 ) -> *mut Task {
     assert!(prio > PRIO_IDLE && prio <= PRIO_MAX, "invalid task priority");
-    let t = unsafe { alloc_task_struct(cpu, name, prio, stealable) };
+    let t = match unsafe { alloc_task_struct(cpu, name, prio, stealable) } {
+        Some(t) => t,
+        None => panic!("task table full"),
+    };
     if pin {
         unsafe { (*t).refs.fetch_add(1, Ordering::Relaxed) };
     }
@@ -836,14 +874,33 @@ pub fn spawn_user_task(
         !ctx.stealable,
         "user address-space migration is not supported yet"
     );
-    let t = unsafe { alloc_task_struct(cpu, name, prio, ctx.stealable) };
+    let t = match unsafe { alloc_task_struct(cpu, name, prio, ctx.stealable) } {
+        Some(t) => t,
+        None => {
+            unsafe {
+                if crate::mm::AddressSpace::release(mm) {
+                    crate::mm::AddressSpace::destroy(mm);
+                    crate::mm::note_reaped();
+                }
+            }
+            return core::ptr::null_mut();
+        }
+    };
     if ctx.pin {
         unsafe { (*t).refs.fetch_add(1, Ordering::Relaxed) };
     }
-    let stack = crate::frames::alloc_stack();
+    // Publish the address space on the task before any fallible step so the
+    // abort path releases exactly the reference this spawn took over.
+    unsafe { (*t).mm = mm; }
+    let stack = match crate::frames::try_alloc_stack() {
+        Some(stack) => stack,
+        None => {
+            unsafe { abort_spawn(t) };
+            return core::ptr::null_mut();
+        }
+    };
     unsafe {
         (*t).kstack = stack;
-        (*t).mm = mm;
         (*t).exec_path.lock().set((*mm).exec_path());
         (*t).user_entry = ctx.entry;
         (*t).user_sp = ctx.sp;
@@ -886,10 +943,10 @@ pub fn spawn_user_task(
             // or the orphan reaper drops it.
             (*t).refs.fetch_add(1, Ordering::Relaxed);
             let parent = &*ctx.parent;
-            parent
-                .children
-                .add(t)
-                .expect("parent child table full");
+            if parent.children.add(t).is_none() {
+                abort_spawn(t);
+                return core::ptr::null_mut();
+            }
             check_children(ctx.parent);
         }
     }
