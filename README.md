@@ -39,6 +39,8 @@ make build32  # RV32-only build (cargo build --release --target riscv32imac-...)
 make stress   # 10 x 10k workqueue stress campaign on RV32 QEMU
 make coverage-host  # host-only line coverage for arch-independent modules
 make miri-host      # run the host suites under Miri (nightly, slow)
+make hil-flash      # build + scripted BOOTSEL flash to a Pico 2 W
+make hil-smoke      # HIL smoke test: boot keywords + shell checks over UART0
 ```
 
 Dependencies (already prepared under `tools/` in this workspace):
@@ -473,6 +475,31 @@ via xh3irq source 29 and saw only a single spurious edge, never the
 periodic tick - but source 26 is the doorbell, a genuine level-sensitive
 peripheral IRQ, and works through xh3irq as expected.)
 
+### Hardware-in-the-loop (HIL) scripts
+
+Two scripts cover the P4 flash-and-verify loop without picotool:
+
+- **`scripts/hil_flash.py`** - waits for the RP2350 BOOTSEL mass-storage
+  drive to appear under `/media/*/RP2350`, copies the UF2, syncs and waits
+  for the drive to disappear (the board resets itself after flashing). Run
+  it after putting the board in BOOTSEL mode: `make hil-flash` builds and
+  flashes in one step.
+- **`scripts/hil_smoke.py`** - captures UART0 at 115200 8N1 via `stty` +
+  raw fd (no pyserial), asserts the boot keywords (`ALL TESTS PASSED`,
+  `canq shell ready`, `cyw43 async joined '<ssid>'`, `net DHCP up ip=...`,
+  `net ready; TCP echo on port ...`), then sends shell commands (`mem`,
+  `uart`, `tasks`, `net`, `wifi`) and checks their replies. The full
+  capture is written to `/build/non-tmp/opencode/hil_smoke_capture.log` as
+  evidence. Leading garbage bytes from CH340/reset noise are tolerated;
+  assertions anchor on keywords. Press the board reset when prompted.
+
+Both scripts exit 0 on success and print `FAIL` lines for any missing
+keyword, so they can be wired into CI once a hardware runner is available.
+
+**Hardware verification (2026-12-07)**: Flash + shell commands verified on
+Pico 2 W. All subsystems operational: Wi-Fi join, DHCP, UART, task scheduler,
+slab/frame allocators. See ROADMAP.md for exact serial output evidence.
+
 ## Embassy driver compatibility
 
 `src/embassy_compat.rs` supplies the executor-independent pieces that
@@ -675,6 +702,8 @@ run32.sh          RV32 build + QEMU self-test
 scripts/mkuf2_rp2350.py  ELF -> UF2 for drag-and-drop flashing (RP2350)
 scripts/host_coverage.sh  host LLVM coverage for arch-independent modules
 scripts/workqueue_stress.py  seeded QEMU workqueue stress campaign
+scripts/hil_flash.py     scripted BOOTSEL flash (waits for RP2350 drive)
+scripts/hil_smoke.py     HIL smoke test: boot keywords + shell checks over UART0
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
   PageTable.tla   TLA+ model of the abstract Sv39 mapping

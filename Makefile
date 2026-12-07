@@ -1,4 +1,4 @@
-.PHONY: build build32 run run32 check coverage-host miri-host tlc race stress stress-replay clean
+.PHONY: build build32 run run32 check coverage-host miri-host tlc race stress stress-replay hil-flash hil-smoke clean
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -52,6 +52,12 @@ stress:
 stress-replay:
 	@test -n "$(SEED)" || (echo "usage: make stress-replay SEED=<seed> [ITERS=<n>]" >&2; exit 2)
 	python3 scripts/workqueue_stress.py --replay --seed $(SEED) --iters $(or $(ITERS),10000)
+
+hil-flash:
+	./build-rp2350.sh && python3 scripts/hil_flash.py
+
+hil-smoke:
+	python3 scripts/hil_smoke.py
 
 clean:
 	cargo clean

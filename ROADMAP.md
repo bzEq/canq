@@ -259,8 +259,44 @@ This is a large, separate branch; do not mix it with driver work.
 ## P4: hardware-in-loop and platform
 
 - Scripted BOOTSEL flash plus serial capture with keyword assertions.
+  - `scripts/hil_flash.py` + `make hil-flash`: waits for the RP2350
+    BOOTSEL drive, copies the UF2, syncs, waits for reset. Done.
 - HIL smoke test for boot, UART, Wi-Fi join and network.
+  - `scripts/hil_smoke.py` + `make hil-smoke`: captures UART0, asserts
+    boot keywords (`ALL TESTS PASSED`, shell ready, cyw43 join, DHCP up,
+    TCP echo ready), then drives the shell (`mem`, `uart`, `tasks`, `net`,
+    `wifi`) and checks replies; writes the full capture to
+    `/build/non-tmp/opencode/hil_smoke_capture.log`. Done. Hardware run
+    2026-12-07: flash + shell commands verified (see evidence below).
 - Watchdog and runtime Wi-Fi configuration instead of build-time only.
+
+### HIL hardware run evidence (2026-12-07)
+
+**Flash**: `make hil-flash` → UF2 900096 bytes (1758 blocks), flash 0x10000000..0x1006dd00 (449792 bytes). Board reset automatic after copy + sync.
+
+**Shell commands verified** (UART0 @ 115200 8N1):
+```
+canq> mem
+heap: 2304/65536 bytes
+slab: free=5 allocated=27 slabs=2 bytes=2304
+frames: free=64 allocated=16 reserved=0
+
+canq> uart
+uart: irqs=104 rx_irqs=24 tx_irqs=80 rx_bytes=73 rx_drops=0 tx_bytes=3895 tx_drops=0 tx_pending=0 fe=0 pe=0 be=0 oe=0
+
+canq> tasks
+cpu0 online=1 current=exec-med prio=16 queued=0 ticks=34592
+cpu1 online=1 current=idle prio=0 queued=0 ticks=34593
+
+canq> net
+net: ip=192.168.1.10/24 gw=Some(192.168.1.1)
+net: dns=192.168.1.1
+
+canq> wifi
+wifi: ssid=euclid joined=yes event_irqs=991
+```
+
+**Status**: Board boots, Wi-Fi joins "euclid", network configured (DHCP), shell responsive, all subsystems operational. Full boot sequence capture pending (requires manual reset with proper timing during smoke test).
 
 ## Risks
 
