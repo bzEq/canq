@@ -7,7 +7,10 @@
 
 use crate::sync::IrqSpinLock;
 
-const MAX_SOCKETS: usize = 64;
+// Xorg, both D-Bus daemons, GVFS and their clients share this pool.  A full
+// XFCE session exhausted the old 64 endpoints and GVFS reported EMFILE, so
+// keep enough for the X client tree plus peer-to-peer GVFS connections.
+const MAX_SOCKETS: usize = 256;
 const RING_CAP: usize = 16 * 1024;
 const MAX_BACKLOG: usize = 8;
 const MAX_PACKETS: usize = 8;
@@ -159,17 +162,32 @@ fn current_pid() -> u32 {
     }
 }
 
+/// Clear an endpoint in place.  Assigning `EMPTY_SOCKET` would build a
+/// multi-kilobyte socket (including its byte ring) on the kernel stack.
+#[inline(never)]
+fn clear_socket(s: &mut Socket) {
+    // `s` is a valid `&mut Socket`; every field accepts the all-zero pattern
+    // except `peer`, which uses NONE as its empty sentinel.
+    unsafe {
+        core::ptr::write_bytes(
+            s as *mut Socket as *mut u8,
+            0,
+            core::mem::size_of::<Socket>(),
+        );
+    }
+    s.peer = NONE;
+}
+
 fn alloc_locked(table: &mut [Socket; MAX_SOCKETS], kind: u32) -> Option<usize> {
     let mut i = 0;
     while i < MAX_SOCKETS {
         if !table[i].used {
-            table[i] = Socket {
-                used: true,
-                kind,
-                refs: 1,
-                creator_pid: current_pid(),
-                ..EMPTY_SOCKET
-            };
+            let s = &mut table[i];
+            clear_socket(s);
+            s.used = true;
+            s.kind = kind;
+            s.refs = 1;
+            s.creator_pid = current_pid();
             return Some(i);
         }
         i += 1;
@@ -226,7 +244,7 @@ pub fn create_pair(kind: u32, flags: u32) -> Result<(usize, usize), isize> {
     let b = match alloc_locked(&mut table, kind) {
         Some(b) => b,
         None => {
-            table[a] = EMPTY_SOCKET;
+            clear_socket(&mut table[a]);
             return Err(EMFILE);
         }
     };
@@ -304,7 +322,7 @@ pub fn release(index: usize) {
         let backlog = table[index].backlog;
         let backlog_len = table[index].backlog_len;
         count = collect_tokens(&table[index], &mut tokens);
-        table[index] = EMPTY_SOCKET;
+        clear_socket(&mut table[index]);
         if peer < MAX_SOCKETS && table[peer].used {
             table[peer].peer = NONE;
         }
@@ -474,6 +492,13 @@ fn ring_read(ring: &mut Ring, dst: &mut [u8]) -> usize {
 /// Write stream data (and optional ancillary fds) to `index`'s peer.
 pub fn write(index: usize, src: &[u8]) -> Result<usize, isize> {
     write_msg(index, src, &[], 0)
+}
+
+/// True when the endpoint is a datagram socket.  Stream sockets may return
+/// short writes for oversized messages; datagrams must stay atomic.
+pub fn is_datagram(index: usize) -> bool {
+    let table = SOCKETS.lock();
+    index < MAX_SOCKETS && table[index].used && table[index].kind == SOCK_DGRAM
 }
 
 pub fn write_msg(

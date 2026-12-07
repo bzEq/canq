@@ -228,6 +228,27 @@ pub fn write_slave(index: usize, src: &[u8]) -> Result<usize, isize> {
         if pty.master_refs == 0 {
             return Err(EIO);
         }
+        if pty.termios.oflag & (tty::OPOST | tty::ONLCR) == (tty::OPOST | tty::ONLCR) {
+            // Output post-processing: terminals expect NL to arrive as CR-NL,
+            // otherwise every new line keeps the previous column.
+            let mut done = 0;
+            while done < src.len() {
+                let byte = src[done];
+                if byte == b'\n' {
+                    if pty.to_master.free() < 2 {
+                        break;
+                    }
+                    pty.to_master.write(b"\r\n");
+                } else {
+                    if pty.to_master.free() < 1 {
+                        break;
+                    }
+                    pty.to_master.write(&[byte]);
+                }
+                done += 1;
+            }
+            return if done == 0 { Err(EAGAIN) } else { Ok(done) };
+        }
         let n = pty.to_master.write(src);
         if n == 0 {
             Err(EAGAIN)

@@ -65,6 +65,6 @@ fi
 timeout=${CANQ_TIMEOUT:-120}
 
 exec env LD_LIBRARY_PATH="$lib" timeout "$timeout" "$qemu" \
-    -machine virt -smp 4 -m 1G "${display[@]}" \
+    -machine virt -smp 4 -m 2G "${display[@]}" \
     -bios "$bios" -L "$share" \
     -kernel "$kernel" "${initrd[@]}" "${append[@]}" "${disk[@]}" "${gfx[@]}" "${qmp[@]}"

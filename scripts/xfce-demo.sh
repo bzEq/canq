@@ -11,7 +11,9 @@ display=${CANQ_DEMO_DISPLAY:-vnc}
 vnc=${CANQ_DEMO_VNC:-127.0.0.1:1}
 
 cargo build --release
-if [ ! -f "$initrd" ] || [ "$PWD/scripts/xfce-demo-rcS.sh" -nt "$initrd" ]; then
+if [ ! -f "$initrd" ] \
+    || [ "$PWD/scripts/xfce-demo-rcS.sh" -nt "$initrd" ] \
+    || [ "$PWD/scripts/xfce-initramfs.py" -nt "$initrd" ]; then
     echo "building XFCE demo initramfs in $work ..."
     CANQ_XFCE_WORK="$work" \
     CANQ_XFCE_RCS="$PWD/scripts/xfce-demo-rcS.sh" \

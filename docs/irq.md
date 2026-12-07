@@ -95,7 +95,7 @@ thread: if a completion arrives between the thread's last used-ring read and
 its ISR acknowledgement, that bug would lose the next wake.
 
 The HIGH-priority `input-rx` kernel thread drains the used ring, copies events
-into a 64-entry software ring, re-arms the descriptors and notifies the
+into a 256-entry software ring, re-arms the descriptors and notifies the
 device.  `has_event()` and `read_raw()` only inspect that software ring; the
 timer no longer calls `virtio_input::poll()`.  Readers still yield on an empty
 event queue, so the input thread wakes the CPU through its ordinary
@@ -167,7 +167,8 @@ pointer events.
 - UART console TX is polled and `read_line()` yields until a line is ready;
   there is no console wait queue yet.
 - The `input-rx` thread is pinned to hart 0 and readers still yield on an
-  empty event ring; the software ring drops events when full.
+  empty event ring; a full software ring drops events, but counts the loss
+  and logs powers of two so overflow is no longer silent.
 - Only one virtio-blk request is in flight.  The block wait is bounded by a
   two-second timer, but there is no request queue or retry policy beyond
   returning `EIO`.

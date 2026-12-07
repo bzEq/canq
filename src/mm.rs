@@ -88,7 +88,11 @@ impl VmRegion {
     }
 }
 
-const MAX_FDS: usize = 64;
+// Xorg keeps a socket per client plus input/device descriptors, and GTK
+// clients hold many font, icon and D-Bus fds.  A full XFCE session exhausted
+// the old 64-entry table, so keep enough headroom for the session manager and
+// its clients.
+pub const MAX_FDS: usize = 256;
 const EBADF: isize = -9;
 const ENOENT: isize = -2;
 const EMFILE: isize = -24;
@@ -105,6 +109,10 @@ pub struct FdStat {
     pub dev: u64,
 }
 
+/// `Empty` must stay the first variant: a zeroed address-space object relies
+/// on a zeroed descriptor slot decoding as `Empty`.  `repr(u8)` turns that
+/// declaration-order assumption into a guaranteed discriminant.
+#[repr(u8)]
 #[derive(Clone, Copy)]
 enum FdKind {
     Empty,
@@ -155,21 +163,20 @@ enum FdKind {
     },
 }
 
-#[derive(Clone, Copy)]
 struct FdTable {
     entries: [FdKind; MAX_FDS],
     cloexec: [bool; MAX_FDS],
 }
 
-const fn init_fd_table() -> FdTable {
-    let mut table = FdTable {
-        entries: [FdKind::Empty; MAX_FDS],
-        cloexec: [false; MAX_FDS],
-    };
-    table.entries[0] = FdKind::ConsoleIn;
-    table.entries[1] = FdKind::ConsoleOut;
-    table.entries[2] = FdKind::ConsoleOut;
-    table
+/// Set up the standard descriptors in a zeroed `FdTable`.  The caller must
+/// have cleared the whole address-space object first: zero is `FdKind::Empty`
+/// and `false` for every `cloexec` entry.
+#[inline(never)]
+unsafe fn init_fd_table_in_place(dst: *mut FdTable) {
+    let entries = core::ptr::addr_of_mut!((*dst).entries).cast::<FdKind>();
+    entries.write(FdKind::ConsoleIn);
+    entries.add(1).write(FdKind::ConsoleOut);
+    entries.add(2).write(FdKind::ConsoleOut);
 }
 
 fn retain_entry(entry: &FdKind) {
@@ -282,12 +289,6 @@ pub fn scm_install(token: usize) -> Result<usize, isize> {
     Ok(fd)
 }
 
-fn retain_table(table: &FdTable) {
-    for entry in &table.entries {
-        retain_entry(entry);
-    }
-}
-
 const PROT_WRITE: usize = 1 << 1;
 const PROT_EXEC: usize = 1 << 2;
 
@@ -338,6 +339,11 @@ static REAPED: AtomicUsize = AtomicUsize::new(0);
 /// snapshot.  It is a leaf lock: it is never held while waiting for a
 /// shootdown acknowledgement.
 static MM_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+
+/// Scratch table for VMA removal, serialized by MM_LOCK.  Keeping it out of
+/// the per-call stack avoids a 12 KiB temporary on every munmap.
+static VMA_SCRATCH: IrqSpinLock<[Cell<VmRegion>; MAX_VMAS]> =
+    IrqSpinLock::new([const { Cell::new(VMA_EMPTY) }; MAX_VMAS]);
 
 /// Test-only switch: verify every fork copy against the source page tables.
 static VERIFY_FORK_COPY: AtomicBool = AtomicBool::new(false);
@@ -453,6 +459,45 @@ impl PageTableMemory for ForkMem {
 const _: () = assert!(core::mem::size_of::<AddressSpace>() <= crate::slab::MAX_BLOCK);
 const _: () = assert!(core::mem::align_of::<AddressSpace>() <= 64);
 
+/// Clear a freshly allocated address-space object in place.  A struct literal
+/// would be built on the kernel stack and then memcpy'd into the slab, which
+/// is too much stack during fork and exec.
+#[inline(never)]
+unsafe fn init_address_space_zero(p: *mut AddressSpace) {
+    core::ptr::write_bytes(
+        p as *mut u8,
+        0,
+        core::mem::size_of::<AddressSpace>(),
+    );
+}
+
+/// Write the few non-zero fields after the whole-object clear.  Kept out of
+/// line so the optimizer cannot merge these stores into the zeroing memset.
+#[inline(never)]
+unsafe fn init_address_space_scalars(p: *mut AddressSpace, root: usize, asid: u16) {
+    core::ptr::addr_of_mut!((*p).root).write(root);
+    core::ptr::addr_of_mut!((*p).asid).write(asid);
+    core::ptr::addr_of_mut!((*p).refs).write(RefCount::new(1));
+    core::ptr::addr_of_mut!((*p).mmap_lock).write(Mutex::new(()));
+    core::ptr::addr_of_mut!((*p).brk).write(Cell::new(USER_HEAP_BASE));
+}
+
+/// Initialize the descriptor table.  The whole-object clear left every slot
+/// empty and `cloexec` false; `Mutex::init_in_place` installs the turnstile's
+/// link sentinels before the three standard descriptors are written.
+#[inline(never)]
+unsafe fn init_address_space_fds(p: *mut AddressSpace) {
+    Mutex::init_in_place(core::ptr::addr_of_mut!((*p).fds), |dst| {
+        init_fd_table_in_place(dst)
+    });
+}
+
+unsafe fn init_address_space_in_place(p: *mut AddressSpace, root: usize, asid: u16) {
+    init_address_space_zero(p);
+    init_address_space_scalars(p, root, asid);
+    init_address_space_fds(p);
+}
+
 impl AddressSpace {
     /// Allocate a root table, copy the kernel's root entries into it, and
     /// leave the user window empty.  Must run after `paging::init()`.
@@ -495,32 +540,7 @@ impl AddressSpace {
             core::mem::align_of::<AddressSpace>(),
         ) as *mut AddressSpace;
         unsafe {
-            core::ptr::write(
-                p,
-                AddressSpace {
-                    root,
-                    asid,
-                    refs: RefCount::new(1),
-                    mmap_lock: Mutex::new(()),
-                    entry: 0,
-                    stack_top: 0,
-                    phdr: 0,
-                    phnum: 0,
-                    phentsize: 0,
-                    image_entry: 0,
-                    interp_base: 0,
-                    exec_path: [0; 64],
-                    exec_path_len: 0,
-                    cwd: [0; 64],
-                    cwd_len: 0,
-                    brk: Cell::new(USER_HEAP_BASE),
-                    vmas: [const { Cell::new(VMA_EMPTY) }; MAX_VMAS],
-                    vma_len: Cell::new(0),
-                    fds: Mutex::new(init_fd_table()),
-                    active: AtomicUsize::new(0),
-                    reclaim_pending: AtomicBool::new(false),
-                },
-            );
+            init_address_space_in_place(p, root, asid);
         }
         Some(p)
     }
@@ -614,53 +634,53 @@ impl AddressSpace {
 
         let len = self.vma_len.get();
         assert!(len <= MAX_VMAS);
-        let mut list = [VMA_EMPTY; MAX_VMAS];
-        let mut i = 0;
-        while i < len {
-            list[i] = self.vmas[i].get();
-            i += 1;
-        }
 
+        // Work directly on the VMA table; a full [VmRegion; MAX_VMAS]
+        // scratch list is 12 KiB of kernel stack on every mmap.
         let mut pos = 0;
-        while pos < len && list[pos].start < region.start {
+        while pos < len && self.vmas[pos].get().start < region.start {
             pos += 1;
         }
-        if pos > 0 && list[pos - 1].end() > region.start {
+        if pos > 0 && self.vmas[pos - 1].get().end() > region.start {
             return Err(MmapError::AddressInUse);
         }
-        if pos < len && region.end() > list[pos].start {
+        if pos < len && region.end() > self.vmas[pos].get().start {
             return Err(MmapError::AddressInUse);
         }
 
         // Extend the previous region, optionally swallowing the next one too.
-        if pos > 0
-            && list[pos - 1].end() == region.start
-            && list[pos - 1].flags == region.flags
-        {
-            list[pos - 1].pages += region.pages;
-            if pos < len
-                && list[pos - 1].end() == list[pos].start
-                && list[pos - 1].flags == list[pos].flags
-            {
-                list[pos - 1].pages += list[pos].pages;
-                let mut j = pos;
-                while j + 1 < len {
-                    list[j] = list[j + 1];
-                    j += 1;
+        if pos > 0 {
+            let mut prev = self.vmas[pos - 1].get();
+            if prev.end() == region.start && prev.flags == region.flags {
+                prev.pages += region.pages;
+                if pos < len {
+                    let next = self.vmas[pos].get();
+                    if prev.end() == next.start && prev.flags == next.flags {
+                        prev.pages += next.pages;
+                        let mut j = pos;
+                        while j + 1 < len {
+                            self.vmas[j].set(self.vmas[j + 1].get());
+                            j += 1;
+                        }
+                        self.vmas[pos - 1].set(prev);
+                        self.vma_len.set(len - 1);
+                        return Ok(());
+                    }
                 }
-                self.vma_write_locked(&list[..len - 1]);
-            } else {
-                self.vma_write_locked(&list[..len]);
+                self.vmas[pos - 1].set(prev);
+                return Ok(());
             }
-            return Ok(());
         }
 
         // Extend the next region backwards.
-        if pos < len && region.end() == list[pos].start && list[pos].flags == region.flags {
-            list[pos].start = region.start;
-            list[pos].pages += region.pages;
-            self.vma_write_locked(&list[..len]);
-            return Ok(());
+        if pos < len {
+            let mut next = self.vmas[pos].get();
+            if region.end() == next.start && next.flags == region.flags {
+                next.start = region.start;
+                next.pages += region.pages;
+                self.vmas[pos].set(next);
+                return Ok(());
+            }
         }
 
         if len == MAX_VMAS {
@@ -668,22 +688,12 @@ impl AddressSpace {
         }
         let mut j = len;
         while j > pos {
-            list[j] = list[j - 1];
+            self.vmas[j].set(self.vmas[j - 1].get());
             j -= 1;
         }
-        list[pos] = region;
-        self.vma_write_locked(&list[..len + 1]);
+        self.vmas[pos].set(region);
+        self.vma_len.set(len + 1);
         Ok(())
-    }
-
-    fn vma_write_locked(&self, list: &[VmRegion]) {
-        assert!(list.len() <= MAX_VMAS);
-        let mut i = 0;
-        while i < list.len() {
-            self.vmas[i].set(list[i]);
-            i += 1;
-        }
-        self.vma_len.set(list.len());
     }
 
     /// Number of regions left after removing `[start, end)`.
@@ -717,29 +727,29 @@ impl AddressSpace {
             return Err(MmapError::NoSpace);
         }
         let len = self.vma_len.get();
-        let mut list = [VMA_EMPTY; MAX_VMAS];
+        let scratch = VMA_SCRATCH.lock();
         let mut n = 0;
         let mut i = 0;
         while i < len {
             let region = self.vmas[i].get();
             if region.end() <= start || region.start >= end {
-                list[n] = region;
+                scratch[n].set(region);
                 n += 1;
             } else {
                 if region.start < start {
-                    list[n] = VmRegion {
+                    scratch[n].set(VmRegion {
                         start: region.start,
                         pages: (start - region.start) / PAGE_SIZE,
                         flags: region.flags,
-                    };
+                    });
                     n += 1;
                 }
                 if region.end() > end {
-                    list[n] = VmRegion {
+                    scratch[n].set(VmRegion {
                         start: end,
                         pages: (region.end() - end) / PAGE_SIZE,
                         flags: region.flags,
-                    };
+                    });
                     n += 1;
                 }
             }
@@ -748,7 +758,12 @@ impl AddressSpace {
         if n > MAX_VMAS {
             return Err(MmapError::NoSpace);
         }
-        self.vma_write_locked(&list[..n]);
+        i = 0;
+        while i < n {
+            self.vmas[i].set(scratch[i].get());
+            i += 1;
+        }
+        self.vma_len.set(n);
         Ok(())
     }
 
@@ -1033,9 +1048,20 @@ impl AddressSpace {
         }
         self.copy_vmas_to(dst);
         unsafe {
-            let fds = *self.fds.lock();
-            retain_table(&fds);
-            *(*dst).fds.lock() = fds;
+            // Copy entry by entry: with 256 fds the table is too large to
+            // stage on the kernel stack during fork.
+            let src = self.fds.lock();
+            let mut dst_table = (*dst).fds.lock();
+            let mut fd = 0;
+            while fd < MAX_FDS {
+                let entry = src.entries[fd];
+                if !matches!(entry, FdKind::Empty) {
+                    retain_entry(&entry);
+                }
+                dst_table.entries[fd] = entry;
+                dst_table.cloexec[fd] = src.cloexec[fd];
+                fd += 1;
+            }
         }
         if VERIFY_FORK_COPY.load(Ordering::Acquire) {
             self.verify_copy(dst);
@@ -1244,21 +1270,25 @@ impl AddressSpace {
 
     /// Move the descriptor table across `execve`, retaining shared pipes.
     pub fn inherit_fds(&self, old: &AddressSpace) {
-        let table = *old.fds.lock();
+        // Avoid staging the whole FdTable on the kernel stack; XFCE's larger
+        // descriptor table would otherwise crowd the trap frame.
+        let src = old.fds.lock();
         let mut dst = self.fds.lock();
         for entry in &mut dst.entries {
             if !matches!(entry, FdKind::Empty) {
                 release_entry(entry);
             }
         }
-        for fd in 0..MAX_FDS {
-            if matches!(table.entries[fd], FdKind::Empty) || table.cloexec[fd] {
+        let mut fd = 0;
+        while fd < MAX_FDS {
+            if matches!(src.entries[fd], FdKind::Empty) || src.cloexec[fd] {
                 dst.entries[fd] = FdKind::Empty;
             } else {
-                retain_entry(&table.entries[fd]);
-                dst.entries[fd] = table.entries[fd];
+                retain_entry(&src.entries[fd]);
+                dst.entries[fd] = src.entries[fd];
             }
             dst.cloexec[fd] = false;
+            fd += 1;
         }
     }
 

@@ -10,6 +10,7 @@ scripts/fetch-xfce.sh, or point CANQ_*_APKS at other package directories.
 """
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -61,6 +62,16 @@ XFDESKTOP_XML = r"""<?xml version="1.0" encoding="UTF-8"?>
       <property name="show-filesystem" type="bool" value="false"/>
       <property name="show-trash" type="bool" value="false"/>
     </property>
+  </property>
+</channel>
+"""
+
+XFWM4_XML = r"""<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <!-- Software compositing on ramfb leaves stale tiles behind moved
+         windows.  The session uses plain X11 drawing instead. -->
+    <property name="use_compositing" type="bool" value="false"/>
   </property>
 </channel>
 """
@@ -348,12 +359,41 @@ def main():
     os.makedirs(os.path.dirname(gtk_cfg), exist_ok=True)
     with open(gtk_cfg, "w") as f:
         f.write("[Settings]\ngtk-menu-images=false\ngtk-button-images=false\n")
+    # xfsettingsd publishes its own XSettings values and overrides the GTK
+    # settings.ini above.  With MenuImages/ButtonImages left at their packaged
+    # defaults, every menu item asks glycin for an icon; under emulation that
+    # stalls the applications menu and newly started clients.  Keep both
+    # image options off in the xsettings channel as well.
+    xsettings = os.path.join(
+        root, "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml"
+    )
+    if os.path.isfile(xsettings):
+        with open(xsettings) as f:
+            data = f.read()
+        data = re.sub(
+            r'(<property name="MenuImages" type="bool" value=")true(")',
+            r"\1false\2",
+            data,
+        )
+        data = re.sub(
+            r'(<property name="ButtonImages" type="bool" value=")true(")',
+            r"\1false\2",
+            data,
+        )
+        with open(xsettings, "w") as f:
+            f.write(data)
     desktop_cfg = os.path.join(
         root, "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfdesktop.xml"
     )
     os.makedirs(os.path.dirname(desktop_cfg), exist_ok=True)
     with open(desktop_cfg, "w") as f:
         f.write(XFDESKTOP_XML)
+    wm_cfg = os.path.join(
+        root, "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
+    )
+    os.makedirs(os.path.dirname(wm_cfg), exist_ok=True)
+    with open(wm_cfg, "w") as f:
+        f.write(XFWM4_XML)
 
     # The initramfs VFS keeps only directories that contain a file.
     for rel in (

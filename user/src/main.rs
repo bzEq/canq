@@ -2010,7 +2010,7 @@ fn gfx_test() -> ! {
     if ioctl(tfd, 0x8018_4540, abs.as_mut_ptr() as usize) != 0 {
         exit(233);
     }
-    if i32::from_ne_bytes(abs[8..12].try_into().unwrap()) != 1023 {
+    if i32::from_ne_bytes(abs[8..12].try_into().unwrap()) != 32767 {
         exit(234);
     }
     let _ = close_fd(tfd);
@@ -2541,6 +2541,26 @@ fn ipc_test() -> ! {
     let _ = close_fd(a);
     let _ = close_fd(b);
 
+    // The desktop needs more than the old 64-endpoint global socket pool and
+    // 64-fd per-process table (Xorg, D-Bus, GVFS and their clients).
+    let mut pool = [0i32; 100];
+    let mut i = 0;
+    while i < 50 {
+        let mut pair = [0i32; 2];
+        if syscall4(199, AF_UNIX, SOCK_STREAM, 0, pair.as_mut_ptr() as usize) != 0 {
+            exit(345);
+        }
+        pool[i * 2] = pair[0];
+        pool[i * 2 + 1] = pair[1];
+        i += 1;
+    }
+    i = 0;
+    while i < 100 {
+        let _ = close_fd(pool[i] as isize);
+        i += 1;
+    }
+    write(b"[user] ipc: 50 socketpairs\n");
+
     // pipe2 with O_NONBLOCK.
     let mut pp = [0i32; 2];
     if syscall3(59, pp.as_mut_ptr() as usize, 0x800, 0) != 0 {
@@ -2996,6 +3016,20 @@ fn ipc_test() -> ! {
     if n != 4 || packet[0] != 0 || &packet[1..4] != b"pty" {
         exit(334);
     }
+    // With packet mode off, OPOST|ONLCR must turn NL into CR-NL or terminal
+    // emulators keep the previous column and print a staircase.
+    let zero = 0u32;
+    if ioctl(master, 0x5420, &zero as *const u32 as usize) != 0 {
+        exit(337);
+    }
+    if write_fd(slave, b"a\nb\n") != 4 {
+        exit(338);
+    }
+    let mut cooked = [0u8; 8];
+    let n = read_fd(master, &mut cooked);
+    if n != 6 || &cooked[..6] != b"a\r\nb\r\n" {
+        exit(340);
+    }
     let _ = close_fd(master);
     let _ = close_fd(slave);
 
@@ -3073,6 +3107,71 @@ fn ipc_test() -> ! {
         || out[0] != 0x5a
     {
         exit(344);
+    }
+    let _ = close_fd(sv[0] as isize);
+    let _ = close_fd(sv[1] as isize);
+
+    // A stream sendmsg larger than the staging buffer must return a short
+    // count, not EMSGSIZE: Xlib sends large requests (for example
+    // _NET_WM_ICON) this way and treats EMSGSIZE as a fatal IO error.
+    let mut sv = [0i32; 2];
+    if syscall4(199, AF_UNIX, SOCK_STREAM, 0, sv.as_mut_ptr() as usize) != 0 {
+        exit(346);
+    }
+    let large = [0xa5u8; 20 * 1024];
+    let mut large_iov = [0u8; 16];
+    large_iov[0..8].copy_from_slice(&(large.as_ptr() as usize as u64).to_ne_bytes());
+    large_iov[8..16].copy_from_slice(&(large.len() as u64).to_ne_bytes());
+    let mut large_msg = [0u8; 56];
+    large_msg[16..24].copy_from_slice(&(large_iov.as_ptr() as usize as u64).to_ne_bytes());
+    large_msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+    let sent = syscall3(211, sv[0] as usize, large_msg.as_ptr() as usize, 0);
+    if sent != 16 * 1024 {
+        exit(347);
+    }
+    let mut large_out = [0u8; 20 * 1024];
+    let mut large_out_iov = [0u8; 16];
+    large_out_iov[0..8].copy_from_slice(&(large_out.as_mut_ptr() as usize as u64).to_ne_bytes());
+    large_out_iov[8..16].copy_from_slice(&(large_out.len() as u64).to_ne_bytes());
+    let mut large_out_msg = [0u8; 56];
+    large_out_msg[16..24]
+        .copy_from_slice(&(large_out_iov.as_ptr() as usize as u64).to_ne_bytes());
+    large_out_msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+    if syscall3(212, sv[1] as usize, large_out_msg.as_ptr() as usize, 0) != 16 * 1024
+        || large_out[0] != 0xa5
+    {
+        exit(348);
+    }
+    let _ = close_fd(sv[0] as isize);
+    let _ = close_fd(sv[1] as isize);
+
+    // recvfrom on a stream socket with a buffer larger than the kernel's
+    // staging area must return the available bytes instead of EMSGSIZE.
+    // Glycin reads its D-Bus socket this way; a stale EMSGSIZE later
+    // surfaced as Xlib's "Fatal IO error 90" in the panel.
+    let mut sv = [0i32; 2];
+    if syscall4(199, AF_UNIX, SOCK_STREAM | 0x800, 0, sv.as_mut_ptr() as usize) != 0 {
+        exit(349);
+    }
+    let chunk = [0x7eu8; 4096];
+    if write_fd(sv[0] as isize, &chunk) != chunk.len() as isize {
+        exit(350);
+    }
+    let mut recv_buf = [0u8; 20 * 1024];
+    let received = syscall6(
+        207,
+        sv[1] as usize,
+        recv_buf.as_mut_ptr() as usize,
+        recv_buf.len(),
+        0,
+        0,
+        0,
+    );
+    if received != chunk.len() as isize {
+        exit(351);
+    }
+    if recv_buf[0] != 0x7e || recv_buf[chunk.len() - 1] != 0x7e {
+        exit(352);
     }
     let _ = close_fd(sv[0] as isize);
     let _ = close_fd(sv[1] as isize);

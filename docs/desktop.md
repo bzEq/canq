@@ -27,7 +27,7 @@ decoded image required several kernel fixes:
 - A short `writev` now returns the bytes already written instead of `EAGAIN`.
   XCB retries from that count; the old behaviour resent the completed iovecs,
   corrupting large X requests such as `_NET_WM_ICON`.
-- The global socket and pipe pools were raised to 64 and 32 entries.
+- The global socket pool holds 256 entries and the pipe pool 128.
 
 `scripts/gtk-smoke.py` now also runs `gdk-pixbuf-pixdata` over a PNG and an
 SVG icon and loads a PNG window icon with `gtk_window_set_icon_from_file`, so
@@ -70,10 +70,13 @@ Kernel limits and interfaces added for the desktop:
 
 - `MAX_VMAS` is 512; GTK applications map hundreds of font, icon and locale
   regions before their first window.
-- Kernel task stacks are 64 KiB so the VMA and descriptor copies in
-  `execve` have room.
-- `MAX_FDS` is 64 per process; the epoll/eventfd/timerfd/signalfd pools were
-  raised to 32/32/32/16 objects.
+- Kernel task stacks are 64 KiB.  Address spaces are zeroed in place and
+  descriptor tables are copied entry by entry, so a 27 KiB `AddressSpace`
+  or a 14 KiB `FdTable` is never staged on the stack during `fork`/`exec`.
+- `MAX_FDS` is 256 per process and the global AF_UNIX pool holds 256
+  endpoints, covering Xorg's per-client sockets plus the D-Bus/GVFS trees.
+  The epoll/eventfd/timerfd/signalfd pools were raised to 32/32/32/16
+  objects.
 - `faccessat2` is implemented so GIO can query files with
   `AT_SYMLINK_NOFOLLOW`/`AT_EACCESS` flags.
 - `linkat` creates real hard links on `/tmp`, `/run` and `/dev/shm`.  libICE
@@ -87,10 +90,22 @@ Kernel limits and interfaces added for the desktop:
 - The per-process child table holds 64 entries.  A session keeps several
   long-lived clients while also spawning short-lived glycin loaders; a full
   table makes `fork` return `EAGAIN` and logs the parent and slot count.
+- The XSettings channel sets `MenuImages` and `ButtonImages` to false.
+  Leaving them at the packaged defaults lets xfsettingsd override the
+  `/etc/gtk-3.0/settings.ini` values, so every menu entry asks glycin for an
+  icon; under emulation that stalls the applications menu and newly started
+  clients for many seconds.
+- `EVIOCGABS` reports the virtio tablet's real 0..32767 absolute range
+  instead of the old 1023/767 values, so Xorg maps the pointer correctly.
+  The input event ring holds 256 events and counts overflow, so bursts are
+  absorbed and any remaining loss is reported instead of silent.
 
-`xfce4-session` now starts the whole desktop itself.  It sets
+`xfce4-session` starts the whole desktop itself in the smoke.  It sets
 `SESSION_MANAGER`, writes `.ICEauthority`, and starts the failsafe clients
-in priority order.  `xfwm4` still has a long, syscall-heavy startup before it
+in priority order.  The interactive smoke and the human demo start the
+panel, xfwm4 and xfdesktop directly instead; under emulation the session
+manager's ICE startup timeout can tear the failsafe session down after the
+clients have started.  `xfwm4` still has a long, syscall-heavy startup before it
 publishes `_NET_CURRENT_DESKTOP`, so the smoke waits up to 400 seconds for
 that property.  The image replaces the xfwm4 button XPMs with 1x1
 placeholders to keep the decorations flat.
@@ -98,7 +113,7 @@ placeholders to keep the decorations flat.
 The session rcS also runs `xfce-wm-watchdog.sh`.  XFCE 4.18 starts its
 failsafe clients once and does not respawn them after a runtime crash, so the
 watchdog starts `xfwm4 --replace --compositor=off` when the window manager
-disappears.
+disappears and restarts `xfce4-panel` when the panel exits.
 
 The image runs a minimal system bus with UPower as its only service.  There
 is no udisks2, polkit agent or ConsoleKit, so volume monitoring and
@@ -286,9 +301,12 @@ vncviewer 127.0.0.1:1
 ```
 
 The script builds a separate demo initramfs under
-`/tmp/opencode/canq-xfce-demo`, boots the session, and opens Thunar and a
-terminal with a few sample files.  Set `CANQ_DEMO_DISPLAY=gtk` for a local
-QEMU window or `CANQ_DEMO_VNC=127.0.0.1:2` to change the VNC endpoint.
+`/tmp/opencode/canq-xfce-demo`, boots the desktop, and opens Thunar and a
+terminal with a few sample files.  The demo starts the panel, xfwm4 and
+xfdesktop directly; under emulation the out-of-process glycin loaders can
+stall a client's icon setup, so the panel may be restarted while the loaders
+run.  Set `CANQ_DEMO_DISPLAY=gtk` for a local QEMU window or
+`CANQ_DEMO_VNC=127.0.0.1:2` to change the VNC endpoint.
 
 The framebuffer is 3 MiB (1024x768x4) and is mapped into the kernel's BSS;
 user mappings point at those physical pages, so `munmap`/address-space

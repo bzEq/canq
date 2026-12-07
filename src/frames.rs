@@ -9,9 +9,9 @@ use core::ptr::addr_of;
 use crate::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
 use crate::sync::IrqSpinLock;
 
-/// QEMU virt RAM layout (must match run.sh: -m 1G; Clang needs the room).
+/// QEMU virt RAM layout (must match run.sh: -m 2G; Clang needs the room).
 pub const MEMORY_START: usize = 0x8000_0000;
-pub const MEMORY_SIZE: usize = 1024 * 1024 * 1024;
+pub const MEMORY_SIZE: usize = 2 * 1024 * 1024 * 1024;
 pub const MEMORY_END: usize = MEMORY_START + MEMORY_SIZE;
 pub const N_FRAMES: usize = MEMORY_SIZE / FRAME_SIZE;
 pub const BITMAP_WORDS: usize = (N_FRAMES + 63) / 64;

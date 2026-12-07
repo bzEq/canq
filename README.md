@@ -340,8 +340,8 @@ GTK3 window path.
 
 ## Physical memory
 
-- `src/frame_alloc.rs` is a bitmap frame allocator: 4 KiB frames, 1 GiB of
-  RAM (262144 frames, 4096 words for the allocation bitmap and 4096 for the
+- `src/frame_alloc.rs` is a bitmap frame allocator: 4 KiB frames, 2 GiB of
+  RAM (524288 frames, 8192 words for the allocation bitmap and 8192 for the
   reservation bitmap), round-robin single-frame allocation and contiguous
   allocation for stacks.
 - `src/frames.rs` reserves OpenSBI (the first 2 MiB) and the kernel image
@@ -1233,8 +1233,8 @@ specs/
   shared address space, which is enough for `posix_spawn` in GTK.
   `/dev`, `/proc`, tmpfs and `/persist` directories are implemented; mounts
   are fixed at boot, hard links are limited to the in-memory stores, and
-  there is one global console/termios state.  Shell pipelines use eight fixed
-  4 KiB pipes.
+  there is one global console/termios state.  Shell pipelines use 128 fixed
+  4 KiB pipes, and the AF_UNIX pool holds 256 endpoints.
   Signal support covers the common POSIX set, `SA_SIGINFO` and `SA_RESTART`;
   alternate stacks, SIGTTOU/TOSTOP and Linux-compatible `ucontext` frames
   are not implemented.  Applets that need directory renames or a writable
@@ -1255,7 +1255,8 @@ specs/
   a 31-pixel panel and xfdesktop, with a minimal system bus, UPower, core
   GVfs daemons and a reduced Tumbler thumbnailer; `make xfce-interactive`
   types into an xfce4-terminal, clicks the desktop and Thunar through QMP,
-  and verifies that the xfwm4 watchdog replaces a crashed window manager.
+  and verifies that the xfwm4 watchdog replaces a crashed window manager;
+  the same watchdog restarts xfce4-panel if it exits.
   `/tmp`
   provides 16 MiB (64 x 256 KiB slots), `/dev/shm` 8 MiB (32 x 256 KiB
   slots), `/run` 1 MiB, and

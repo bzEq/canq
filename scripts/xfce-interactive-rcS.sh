@@ -209,6 +209,31 @@ if [ -z "$new_wm" ] || [ -z "$new_check" ] || [ "$new_check" = "$old_check" ]; t
     echo "xfce-smoke: wm-watchdog-failed"
 fi
 
+# Runtime recovery: the watchdog must also restart a crashed panel.
+old_panel=$(/bin/pidof xfce4-panel)
+echo "xfce-smoke: panel-watchdog-old-pid=$old_panel"
+if [ -n "$old_panel" ]; then
+    echo "xfce-smoke: panel-watchdog-killing"
+    /bin/kill -9 $old_panel
+    echo "xfce-smoke: panel-watchdog-killed"
+fi
+i=0
+new_panel=
+while [ $i -lt 60 ]; do
+    sleep 1
+    new_panel=$(/bin/pidof xfce4-panel)
+    if [ -n "$new_panel" ] && [ "$new_panel" != "$old_panel" ]; then
+        break
+    fi
+    i=$((i + 1))
+done
+echo "xfce-smoke: panel-watchdog-new-pid=$new_panel"
+if [ -n "$new_panel" ] && [ "$new_panel" != "$old_panel" ]; then
+    echo "xfce-smoke: panel-watchdog-ok"
+else
+    echo "xfce-smoke: panel-watchdog-failed"
+fi
+
 echo "xfce-smoke: xviewable-after:"
 /bin/xviewable
 echo "xfce-smoke: thunar-output:"

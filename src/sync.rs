@@ -336,6 +336,14 @@ impl<T> Mutex<T> {
         self.data.get()
     }
 
+    /// Initialize a mutex in place and let `init` fill the protected value
+    /// directly.  This avoids constructing a large `T` on the kernel stack
+    /// and then moving it into the mutex with a memcpy.
+    pub unsafe fn init_in_place(dst: *mut Self, init: impl FnOnce(*mut T)) {
+        core::ptr::addr_of_mut!((*dst).turnstile).write(Turnstile::new());
+        init(core::ptr::addr_of_mut!((*dst).data).cast::<T>());
+    }
+
     pub fn lock(&self) -> MutexGuard<'_, T> {
         let flags = irq_save();
         let cur = current_task();

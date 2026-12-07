@@ -853,6 +853,10 @@ fn spawn_user_argv_impl(
 
 extern "C" fn user_entry(_kernel_arg: usize) {
     let t = current_task();
+    // Do not let a timer trap land between restoring the user frame and the
+    // final sret; a preempted enter_user can otherwise resume with the
+    // kernel trampoline address in sepc.
+    let _flags = crate::cpu::irq_save();
     let mm = unsafe { (*t).mm };
     assert!(!mm.is_null(), "user task without address space");
 
@@ -1370,6 +1374,12 @@ fn sys_writev(fd: usize, iov_ptr: usize, count: usize) -> isize {
                 return n;
             }
             total += n as usize;
+            if (n as usize) < len {
+                // A non-blocking socket accepted only part of this iovec.
+                // Do not skip ahead to the next one: that would reorder and
+                // corrupt the stream.  The caller retries the remainder.
+                break;
+            }
         }
         i += 1;
     }
@@ -2538,9 +2548,6 @@ fn sys_sendto(
     addr: usize,
     addrlen: usize,
 ) -> isize {
-    if len > MAX_USER_WRITE {
-        return EMSGSIZE;
-    }
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EFAULT;
@@ -2548,6 +2555,15 @@ fn sys_sendto(
     let Some(index) = (unsafe { (*as_).socket_fd(fd) }) else {
         return EBADF;
     };
+    let datagram = crate::unix_socket::is_datagram(index);
+    let len = if !datagram && len > MAX_USER_WRITE {
+        MAX_USER_WRITE
+    } else {
+        len
+    };
+    if len > MAX_USER_WRITE {
+        return EMSGSIZE;
+    }
     let mut data = [0u8; MAX_USER_WRITE];
     if let Err(error) = copy_from_user(buf, &mut data[..len]) {
         return error;
@@ -2592,9 +2608,6 @@ fn sys_recvfrom(
     addr: usize,
     addrlen: usize,
 ) -> isize {
-    if len > MAX_USER_READ {
-        return EMSGSIZE;
-    }
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EFAULT;
@@ -2602,6 +2615,15 @@ fn sys_recvfrom(
     let Some(index) = (unsafe { (*as_).socket_fd(fd) }) else {
         return EBADF;
     };
+    let datagram = crate::unix_socket::is_datagram(index);
+    let len = if !datagram && len > MAX_USER_READ {
+        MAX_USER_READ
+    } else {
+        len
+    };
+    if len > MAX_USER_READ {
+        return EMSGSIZE;
+    }
     let mut data = [0u8; MAX_USER_READ];
     let mut fds = [0usize; 4];
     loop {
@@ -2845,7 +2867,12 @@ fn iov_total(iov_ptr: usize, iov_len: usize) -> Result<usize, isize> {
     Ok(total)
 }
 
-fn gather_iov(iov_ptr: usize, iov_len: usize, dst: &mut [u8]) -> Result<usize, isize> {
+fn gather_iov(
+    iov_ptr: usize,
+    iov_len: usize,
+    dst: &mut [u8],
+    allow_short: bool,
+) -> Result<usize, isize> {
     if iov_len > 64 || (iov_ptr == 0 && iov_len != 0) {
         return Err(EINVAL);
     }
@@ -2856,8 +2883,19 @@ fn gather_iov(iov_ptr: usize, iov_len: usize, dst: &mut [u8]) -> Result<usize, i
         copy_from_user(iov_ptr + i * 16, &mut raw)?;
         let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
         let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
-        if total + len > dst.len() {
-            return Err(EMSGSIZE);
+        // `total <= dst.len()` is an invariant here, so the subtraction
+        // cannot underflow even when the user supplies a huge iovec length.
+        if len > dst.len() - total {
+            if !allow_short {
+                return Err(EMSGSIZE);
+            }
+            let room = dst.len() - total;
+            if room == 0 {
+                break;
+            }
+            copy_from_user(base, &mut dst[total..total + room])?;
+            total = dst.len();
+            break;
         }
         copy_from_user(base, &mut dst[total..total + len])?;
         total += len;
@@ -2890,6 +2928,7 @@ fn sys_sendmsg(fd: usize, msg_ptr: usize, _flags: usize) -> isize {
     let Some(index) = (unsafe { (*as_).socket_fd(fd) }) else {
         return EBADF;
     };
+    let datagram = crate::unix_socket::is_datagram(index);
     let hdr = match read_msghdr(msg_ptr) {
         Ok(hdr) => hdr,
         Err(error) => return error,
@@ -2901,7 +2940,7 @@ fn sys_sendmsg(fd: usize, msg_ptr: usize, _flags: usize) -> isize {
     let control = u64::from_ne_bytes(hdr[32..40].try_into().unwrap()) as usize;
     let control_len = u64::from_ne_bytes(hdr[40..48].try_into().unwrap()) as usize;
     let mut data = [0u8; MAX_USER_WRITE];
-    let n = match gather_iov(iov, iov_len, &mut data) {
+    let n = match gather_iov(iov, iov_len, &mut data, !datagram) {
         Ok(n) => n,
         Err(error) => return error,
     };
@@ -3570,7 +3609,8 @@ fn input_ioctl(index: usize, request: usize, arg: usize) -> isize {
         0x40..=0x7f => {
             let mut info = [0u8; 24];
             let axis = nr - 0x40;
-            let max: i32 = if axis == 0 { 1023 } else if axis == 1 { 767 } else { 0 };
+            // QEMU's virtio-tablet reports ABS_X/ABS_Y in 0..32767.
+            let max: i32 = if axis <= 1 { 32767 } else { 0 };
             info[8..12].copy_from_slice(&max.to_ne_bytes());
             let n = core::cmp::min(size, info.len());
             match copy_to_user(arg, &info[..n]) {
@@ -4418,7 +4458,9 @@ fn sys_setsid() -> isize {
 }
 
 fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> isize {
-    if nfds > 32 {
+    // Linux rejects only nfds above RLIMIT_NOFILE.  The old fixed 32-entry
+    // cap made desktop processes fail once they polled a few more sources.
+    if nfds > crate::mm::MAX_FDS {
         return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
@@ -5284,23 +5326,43 @@ pub fn handle_user_fault(frame: &TrapFrame) -> ! {
     LAST_FAULT_STVAL.store(frame.stval, Ordering::Release);
     USER_DONE.fetch_add(1, Ordering::Release);
     let task = current_task();
-    let (id, name, mm, root, entry) = if task.is_null() {
-        (0, "?", core::ptr::null_mut(), 0, 0)
+    let (id, tgid, name, mm, root, entry, path_buf, path_len) = if task.is_null() {
+        (0, 0, "?", core::ptr::null_mut(), 0, 0, [0u8; 64], 0)
     } else {
         unsafe {
             let mm = (*task).mm;
             let root = if mm.is_null() { 0 } else { (*mm).root() };
-            ((*task).id, (*task).name, mm, root, (*task).user_entry)
+            let mut path_buf = [0u8; 64];
+            let path_len;
+            {
+                let path_guard = (*task).exec_path.lock();
+                let bytes = path_guard.get();
+                path_len = bytes.len().min(path_buf.len());
+                path_buf[..path_len].copy_from_slice(&bytes[..path_len]);
+            }
+            (
+                (*task).id,
+                (*task).tgid.load(Ordering::Acquire),
+                (*task).name,
+                mm,
+                root,
+                (*task).user_entry,
+                path_buf,
+                path_len,
+            )
         }
     };
+    let path = core::str::from_utf8(&path_buf[..path_len]).unwrap_or("?");
     crate::println!(
-        "[user] fatal trap: scause={:#x} sepc={:#x} stval={:#x} sstatus={:#x} id={} name={} hart={} mm={:#x} root={:#x} entry={:#x} (task killed)",
+        "[user] fatal trap: scause={:#x} sepc={:#x} stval={:#x} sstatus={:#x} id={} tgid={} name={} path={} hart={} mm={:#x} root={:#x} entry={:#x} (task killed)",
         frame.scause,
         frame.sepc,
         frame.stval,
         frame.sstatus,
         id,
+        tgid,
         name,
+        path,
         crate::cpu::this_cpu().id,
         mm as usize,
         root,

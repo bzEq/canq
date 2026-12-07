@@ -60,11 +60,14 @@ fi
 /usr/lib/xfce4/xfconf/xfconfd > /tmp/xfconfd.out 2>&1 &
 echo "xfce-smoke: xfconfd-pid=$!"
 sleep 1
-# Detach the session from the init shell's terminal so it cannot hold up the
-# shell when the desktop is still running.
-/bin/busybox setsid /usr/bin/xfce4-session > /tmp/xfce-session.out 2>&1 &
-session_pid=$!
-echo "xfce-smoke: session-pid=$session_pid"
+# Start the desktop clients directly.  xfce4-session tears down its ICE
+# session after the startup timeout under emulation, which also removes the
+# panel; the interactive smoke uses the same direct-start path.
+/usr/bin/xfce4-panel > /tmp/panel.out 2>&1 &
+echo "xfce-smoke: panel-pid=$!"
+sleep 2
+/usr/bin/xfwm4 --compositor=off > /tmp/xfwm4.out 2>&1 &
+echo "xfce-smoke: wm-pid=$!"
 i=0
 while [ $i -lt 80 ]; do
     if /bin/xrootprop 2>/dev/null | grep -q "_NET_CURRENT_DESKTOP: format"; then
@@ -74,9 +77,9 @@ while [ $i -lt 80 ]; do
     i=$((i + 1))
     sleep 5
 done
-# xfce4-session 4.18 starts failsafe clients once and does not respawn them
-# after a runtime crash.  Keep a small watchdog next to the session.
-/bin/sh /etc/xfce-wm-watchdog.sh "$session_pid" > /tmp/xfwm4-watchdog.out 2>&1 &
+# XFCE 4.18 starts its failsafe clients once and does not respawn them after
+# a runtime crash.  Keep a small watchdog next to the desktop.
+/bin/sh /etc/xfce-wm-watchdog.sh > /tmp/xfwm4-watchdog.out 2>&1 &
 echo "xfce-smoke: wm-watchdog-pid=$!"
 sleep 5
 echo "xfce-smoke: xviewable:"
@@ -86,10 +89,14 @@ if grep -q "MIT-MAGIC-COOKIE-1" /tmp/home/.ICEauthority 2>/dev/null; then
 else
     echo "xfce-smoke: iceauth-missing"
 fi
+/usr/bin/xfdesktop > /tmp/desktop.out 2>&1 &
+echo "xfce-smoke: desktop-pid=$!"
+# Let xfdesktop paint the root window before the demo clients add load.
+sleep 20
 /usr/bin/thunar /tmp/home/Desktop > /tmp/demo-thunar.out 2>&1 &
 echo "xfce-demo: thunar-pid=$!"
 /usr/bin/xfce4-terminal --disable-server --title='Canq Demo' --geometry=90x28+80+80 > /tmp/demo-terminal.out 2>&1 &
 echo "xfce-demo: terminal-pid=$!"
 echo "xfce-smoke: session-output:"
-cat /tmp/xfce-session.out
+cat /tmp/panel.out /tmp/xfwm4.out /tmp/desktop.out 2>/dev/null
 echo "xfce-smoke: ready"

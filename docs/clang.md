@@ -105,7 +105,7 @@ Acceptance: Clang reads `/hello.c` and writes/renames `/tmp/hello.o`.
 
 **Status: implemented for the smoke test.**
 
-- QEMU boots with 1 GiB of RAM; the per-process user stack is 1 MiB and the
+- QEMU boots with 2 GiB of RAM; the per-process user stack is 1 MiB and the
   user window is 1 GiB (image + stack, 64 MiB .. 768 MiB mmap window, 256 MiB
   `brk` heap at the top).
 - Linux `brk` and `mmap` support mallocng's guard-page and lazy

@@ -46,7 +46,9 @@ const STATUS_DRIVER_OK: u32 = 4;
 const QUEUE_SIZE: usize = 8;
 const PAGE_SIZE: usize = 4096;
 const EVENT_SIZE: usize = 8;
-const RING_SIZE: usize = 64;
+// The software ring absorbs bursts while Xorg is descheduled.  64 entries
+// were exhausted by continuous pointer motion under emulation.
+const RING_SIZE: usize = 256;
 const MAX_DEVICES: usize = 2;
 const DESC_F_WRITE: u16 = 2;
 
@@ -114,6 +116,7 @@ static INPUT: IrqSpinLock<Input> = IrqSpinLock::new(Input {
 
 static INPUT_WAKE: Semaphore = Semaphore::new(0);
 static INPUT_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+static INPUT_DROPS: AtomicUsize = AtomicUsize::new(0);
 static IRQ_BASES: [AtomicUsize; MAX_DEVICES] = [const { AtomicUsize::new(0) }; MAX_DEVICES];
 static IRQ_SOURCES: [AtomicUsize; MAX_DEVICES] = [const { AtomicUsize::new(0) }; MAX_DEVICES];
 
@@ -189,6 +192,10 @@ fn classify(name: &[u8], ordinal: usize) -> Kind {
 
 fn push_event(ring: &mut EventRing, event: Event) {
     if ring.len == RING_SIZE {
+        let drops = INPUT_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+        if drops.is_power_of_two() {
+            crate::println!("[virtio-input] event ring full: dropped {drops}");
+        }
         return;
     }
     let tail = ring.tail;

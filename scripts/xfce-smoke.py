@@ -122,6 +122,11 @@ def prepare() -> None:
     else:
         shutil.copyfile(RCS, os.path.join(root, "etc", "rcS"))
     os.chmod(os.path.join(root, "etc", "rcS"), 0o755)
+    # The cached root may predate watchdog changes; always refresh it so the
+    # smoke exercises the script in the current checkout.
+    watchdog = os.path.join(ROOT, "scripts", "xfce-wm-watchdog.sh")
+    shutil.copyfile(watchdog, os.path.join(root, "etc", "xfce-wm-watchdog.sh"))
+    os.chmod(os.path.join(root, "etc", "xfce-wm-watchdog.sh"), 0o755)
     subprocess.run(
         [
             sys.executable,
@@ -340,6 +345,7 @@ def main():
         checks["thunar mapped"] = "xfce-smoke: thunar-mapped" in text
         checks["thunar click"] = "xfce-smoke: thunar-click-ok" in text
         checks["wm watchdog"] = "xfce-smoke: wm-watchdog-ok" in text
+        checks["panel watchdog"] = "xfce-smoke: panel-watchdog-ok" in text
     else:
         checks["ICE auth configured"] = "xfce-smoke: iceauth-ok" in text
     for name, ok in checks.items():
