@@ -157,6 +157,14 @@ fi
 # Runtime recovery: the watchdog must replace a crashed window manager.
 old_wm=$(/bin/pidof xfwm4)
 old_check=$(/bin/xrootprop | sed -n 's/^_NET_SUPPORTING_WM_CHECK: window=//p')
+# Xorg may reuse the old check-window id for the replacement WM.  A value
+# equal to old_check is still valid when the window now belongs to a live
+# xfwm4 instance; only a stale id (window gone) means the WM did not
+# republish the property.
+wm_check_owned() {
+    [ -n "$1" ] || return 1
+    /bin/xviewable 2>/dev/null | grep -q "$1.*xfwm4"
+}
 echo "xfce-smoke: wm-watchdog-old-pid=$old_wm old-check=$old_check"
 if [ -n "$old_wm" ]; then
     echo "xfce-smoke: wm-watchdog-killing"
@@ -195,7 +203,8 @@ if [ -n "$new_wm" ]; then
                 _NET_SUPPORTING_WM_CHECK:*) new_check=${line##*window=} ;;
             esac
         done < /tmp/rootprop.out
-        if [ -n "$new_check" ] && [ "$new_check" != "$old_check" ]; then
+        if [ -n "$new_check" ] \
+            && { [ "$new_check" != "$old_check" ] || wm_check_owned "$new_check"; }; then
             echo "xfce-smoke: wm-watchdog-ok"
             break
         fi
@@ -205,7 +214,8 @@ if [ -n "$new_wm" ]; then
 fi
 echo "xfce-smoke: wm-watchdog-pids=$(/bin/pidof xfwm4)"
 cat /tmp/xfwm4-watchdog.out
-if [ -z "$new_wm" ] || [ -z "$new_check" ] || [ "$new_check" = "$old_check" ]; then
+if [ -z "$new_wm" ] || [ -z "$new_check" ] \
+    || { [ "$new_check" = "$old_check" ] && ! wm_check_owned "$new_check"; }; then
     echo "xfce-smoke: wm-watchdog-failed"
 fi
 
