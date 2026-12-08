@@ -9,8 +9,9 @@ descriptors serves `openat`/`read`/`close`/`lseek`/`fstat`/`getdents64`, and
 `execve` loads ELF files by path.  Anonymous `mmap`, lazy page allocation,
 `mprotect`/`munmap` and `brk` work.  `execve` passes real `argv`/`envp` and
 an unhandled user fault only kills the task.  Alpine's static musl BusyBox
-runs through the VFS and prints `echo` output, which validates the initial
-Linux process ABI.  Writable tmpfs, signals, sockets and display/input
+runs through the VFS, prints `echo` output and executes `sh -c 'echo
+shell-ok'`, which validates the initial Linux process ABI and the shell
+startup path.  Writable tmpfs, signals, sockets and display/input
 drivers are still missing, so the XFCE image cannot run yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see

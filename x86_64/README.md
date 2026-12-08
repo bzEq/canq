@@ -88,7 +88,9 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   offending task; `execve` builds a Linux `argc`/`argv`/`envp`/`auxv` stack
   from the caller's vectors.  With `x86_64/user/fetch-busybox.sh` the smoke
   image includes Alpine's static BusyBox, which runs `echo
-  canq-busybox-ok` with inherited descriptors and exits cleanly.
+  canq-busybox-ok` with inherited descriptors and exits cleanly.  The same
+  probe runs `busybox sh -c 'echo shell-ok'`, exercising the shell applet and
+  its builtins.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.

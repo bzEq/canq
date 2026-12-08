@@ -303,6 +303,29 @@ pub extern "C" fn user_main() -> i32 {
             return fail(113, b"canq-user: busybox failed\n");
         }
         write(1, b"canq-user: busybox ok\n");
+
+        let sh_args = [
+            b"/bin/busybox\0".as_ptr() as u64,
+            b"sh\0".as_ptr() as u64,
+            b"-c\0".as_ptr() as u64,
+            b"echo shell-ok\0".as_ptr() as u64,
+            0u64,
+        ];
+        let sh_pid = fork();
+        if sh_pid == 0 {
+            execve(b"/bin/busybox\0", sh_args.as_ptr(), bus_env.as_ptr());
+            exit(121);
+        }
+        let mut sh_status = 0i32;
+        let sh_reaped = wait4(sh_pid, &mut sh_status);
+        write(1, b"canq-user: sh pid=");
+        write_u64(sh_reaped as u64);
+        write(1, b" status=");
+        write_u64(sh_status as u32 as u64);
+        write(1, b"\n");
+        if sh_status != 0 {
+            return fail(114, b"canq-user: sh failed\n");
+        }
     }
     42
 }

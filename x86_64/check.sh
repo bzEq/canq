@@ -105,6 +105,8 @@ grep -q "canq-user: user fault killed the child" "$LOG" \
 if grep -q "canq-x86: vfs /bin/busybox" "$LOG"; then
     grep -q "canq-busybox-ok" "$LOG" || fail "static BusyBox echo failed"
     grep -q "canq-user: busybox ok" "$LOG" || fail "static BusyBox probe failed"
+    grep -q "shell-ok" "$LOG" || fail "BusyBox sh -c output missing"
+    grep -q "canq-user: sh pid=.* status=0" "$LOG" || fail "BusyBox sh failed"
 fi
 grep -q "canq-x86: ELF init ok: pid=.* status=42" "$LOG" \
     || fail "ELF init did not exit cleanly"
