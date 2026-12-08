@@ -2,9 +2,10 @@
 //!
 //! Tasks are pinned to a CPU and live in per-CPU run queues.  A global
 //! scheduler lock protects the task table and queues; context switches happen
-//! after releasing it.  APs start as idle tasks and are woken by a targeted
-//! reschedule IPI.  User tasks currently stay on the BSP; AP timer preemption
-//! waits for per-CPU tick accounting.
+//! after releasing it.  APs start as idle tasks, run pinned work woken by a
+//! targeted reschedule IPI, and are timer-preempted using per-CPU LAPIC tick
+//! counts.  User tasks still stay on the BSP; cross-CPU TLB shootdown and user
+//! task migration remain future work.
 
 use core::arch::{asm, global_asm};
 use core::ptr;
@@ -120,6 +121,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static EXITED: AtomicU64 = AtomicU64::new(0);
 static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
+static PREEMPTIONS_CPU: [AtomicU64; percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; percpu::MAX_CPUS];
 
 fn task(index: usize) -> *mut Task {
     assert!(index < MAX_TASKS, "task index out of range");
@@ -419,8 +422,14 @@ pub fn on_timer() {
         queue_len(cpu) != 0
     } {
         PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+        PREEMPTIONS_CPU[cpu].fetch_add(1, Ordering::Relaxed);
         yield_now();
     }
+}
+
+/// Timer preemptions observed on one CPU.
+pub fn cpu_preemptions(cpu: usize) -> u64 {
+    PREEMPTIONS_CPU[cpu].load(Ordering::Relaxed)
 }
 
 /// IPI hook: run a newly queued task, or round-robin to it.
@@ -726,6 +735,10 @@ pub fn preempt_self_test() {
 static AP_RAN: [AtomicBool; percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; percpu::MAX_CPUS];
 static AP_LAPIC: [AtomicU64; percpu::MAX_CPUS] = [const { AtomicU64::new(0) }; percpu::MAX_CPUS];
+static AP_TIMER_OK: [AtomicBool; percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; percpu::MAX_CPUS];
+static AP_PREEMPTED: [AtomicBool; percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; percpu::MAX_CPUS];
 static AP_DONE: AtomicU64 = AtomicU64::new(0);
 
 fn ap_worker() {
@@ -738,6 +751,22 @@ fn ap_worker() {
         return;
     }
     AP_LAPIC[cpu].store(unsafe { (*pc).lapic_id }, Ordering::Release);
+
+    let preempt_before = cpu_preemptions(cpu);
+    let tick_before = apic::ticks();
+    cpu::interrupts_enable();
+    let tsc_start = cpu::rdtsc();
+    while apic::ticks().wrapping_sub(tick_before) < 2 {
+        if cpu::rdtsc().wrapping_sub(tsc_start) > 10_000_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let timer_ok = apic::ticks().wrapping_sub(tick_before) >= 2;
+    let was_preempted = cpu_preemptions(cpu).wrapping_sub(preempt_before) != 0;
+
+    AP_TIMER_OK[cpu].store(timer_ok, Ordering::Release);
+    AP_PREEMPTED[cpu].store(was_preempted, Ordering::Release);
     AP_RAN[cpu].store(true, Ordering::Release);
     AP_DONE.fetch_add(1, Ordering::Release);
 }
@@ -762,6 +791,8 @@ pub fn ap_self_test(ap_count: usize) {
     for cpu in 1..=ap_count {
         AP_RAN[cpu].store(false, Ordering::Release);
         AP_LAPIC[cpu].store(0, Ordering::Release);
+        AP_TIMER_OK[cpu].store(false, Ordering::Release);
+        AP_PREEMPTED[cpu].store(false, Ordering::Release);
         unsafe {
             spawn_on(cpu, ap_worker);
         }
@@ -799,6 +830,14 @@ pub fn ap_self_test(ap_count: usize) {
             expected,
             "AP {cpu} ran on the wrong LAPIC"
         );
+        assert!(
+            AP_TIMER_OK[cpu].load(Ordering::Acquire),
+            "AP {cpu} timer did not tick"
+        );
+        assert!(
+            AP_PREEMPTED[cpu].load(Ordering::Acquire),
+            "AP {cpu} task was not timer-preempted"
+        );
     }
     assert!(
         EXITED.load(Ordering::Acquire).saturating_sub(before_exited) >= ap_count as u64,
@@ -806,7 +845,7 @@ pub fn ap_self_test(ap_count: usize) {
     );
 
     crate::println!(
-        "canq-x86: ap task self-test ok: cpus={ap_count} switches={}",
+        "canq-x86: ap task self-test ok: cpus={ap_count} timer=yes preempted=yes switches={}",
         SWITCHES.load(Ordering::Relaxed)
     );
 }

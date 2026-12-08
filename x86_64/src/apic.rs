@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::addr::{LAPIC_MMIO_BASE, LAPIC_MMIO_PHYS};
 use crate::cpu::{inb, outb, rdmsr, rdtsc, wrmsr};
+use crate::percpu;
 
 const APIC_BASE_MSR: u32 = 0x1b;
 
@@ -19,7 +20,6 @@ const LAPIC_TIMER_INITIAL: u32 = 0x380;
 const LAPIC_TIMER_CURRENT: u32 = 0x390;
 const LAPIC_TIMER_DIVIDE: u32 = 0x3e0;
 
-static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static PIT_TICKS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -68,11 +68,15 @@ pub unsafe fn init_bsp() -> u64 {
     id as u64
 }
 
-/// Initialize an AP LAPIC without starting its timer.
+/// Initialize an AP LAPIC and start a fallback periodic timer.  The BSP
+/// calibrates its own period; APs only need a stable preemption tick, and
+/// ticks are counted per CPU.
 pub unsafe fn init_ap() {
     write(LAPIC_SPIV, 0x1ff);
     write(LAPIC_TPR, 0);
-    write(LAPIC_TIMER_LVT, 1 << 16); // masked
+    write(LAPIC_TIMER_DIVIDE, 0x3); // divide by 16, same as the BSP
+    write(LAPIC_TIMER_LVT, (1 << 17) | 32); // periodic, vector 32
+    write(LAPIC_TIMER_INITIAL, 1_000_000);
 }
 
 unsafe fn calibrate_timer() -> u32 {
@@ -114,7 +118,12 @@ unsafe fn calibrate_timer() -> u32 {
 }
 
 pub fn timer_tick() {
-    TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+    let pc = unsafe { percpu::current() };
+    if !pc.is_null() {
+        unsafe {
+            (*pc).timer_ticks += 1;
+        }
+    }
     unsafe {
         eoi();
     }
@@ -185,8 +194,14 @@ pub unsafe fn send_ipi_to(lapic_id: u8, vector: u8) {
     }
 }
 
+/// LAPIC timer ticks observed on the current CPU.
 pub fn ticks() -> u64 {
-    TIMER_TICKS.load(Ordering::Relaxed)
+    let pc = unsafe { percpu::current() };
+    if pc.is_null() {
+        0
+    } else {
+        unsafe { (*pc).timer_ticks }
+    }
 }
 
 /// Wait for `delta` timer ticks.  The caller must have interrupts enabled;

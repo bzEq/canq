@@ -21,14 +21,15 @@ pub struct DoubleFaultStack([u8; DOUBLE_FAULT_STACK_SIZE]);
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PerCpu {
-    pub user_rsp: u64,   // 0
-    pub kernel_rsp: u64, // 8
-    pub cpu_index: u64,  // 16
-    pub lapic_id: u64,   // 24
-    pub apic_base: u64,  // 32
-    pub online: u64,     // 40
-    pub ipi_count: u64,  // 48
-    pub current_as: u64, // 56
+    pub user_rsp: u64,    // 0
+    pub kernel_rsp: u64,  // 8
+    pub cpu_index: u64,   // 16
+    pub lapic_id: u64,    // 24
+    pub apic_base: u64,   // 32
+    pub online: u64,      // 40
+    pub ipi_count: u64,   // 48
+    pub current_as: u64,  // 56
+    pub timer_ticks: u64, // 64
 }
 
 impl PerCpu {
@@ -41,6 +42,7 @@ impl PerCpu {
         online: 0,
         ipi_count: 0,
         current_as: 0,
+        timer_ticks: 0,
     };
 }
 

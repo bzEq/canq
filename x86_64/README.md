@@ -24,7 +24,8 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
 - Per-CPU TSS/TR and double-fault IST stacks.
 - SMP AP bring-up through the Limine MP handoff; APs register per-CPU idle
   tasks, run pinned kernel tasks from per-CPU run queues, and wake through
-  targeted reschedule IPIs.
+  targeted reschedule IPIs.  AP LAPIC timers use per-CPU tick counts for
+  preemption.
 - IOAPIC MMIO through `ioremap`; PIT IRQ0 is routed to a separate vector and
   remains active during user mode.
 - VMALLOC bump allocator with `ioremap` and guard-page kernel stacks; each
@@ -38,9 +39,10 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   exercises the COW fault path from user mode.
 - Per-CPU task scheduler: per-CPU run queues, AP idle tasks, targeted IPI
   wakeups, per-task VMALLOC guard-page stacks, saved context switching,
-  cooperative yielding and BSP timer preemption; per-task CR3, `TSS.RSP0` and
-  syscall stack.  Self-tests cover shared/private-root kernel threads, timer
-  preemption and one pinned kernel task per AP.  User tasks stay on the BSP.
+  cooperative yielding and per-CPU LAPIC-timer preemption; per-task CR3,
+  `TSS.RSP0` and syscall stack.  Self-tests cover shared/private-root kernel
+  threads, BSP/AP timer preemption and one pinned kernel task per AP.  User
+  tasks stay on the BSP.
 - Ring-3 tasks on the scheduler: two tasks from forked address spaces run the
   same code, trigger COW, are timer-preempted, and exit through the exit
   syscall; the kernel verifies isolated data pages and frame reclamation.
@@ -117,8 +119,8 @@ probes in all-probes mode.
 
 ## Next
 
-- Scheduler stage 4: AP LAPIC-timer preemption with per-CPU tick accounting,
-  cross-CPU TLB shootdown, and user-task migration across CPUs.
+- Scheduler stage 5: cross-CPU TLB shootdown and user-task migration across
+  CPUs.
 - Production `fork`/`exec`/wait/exit syscalls and per-process teardown on top
   of the task and address-space core.
 - Generic IOAPIC IRQ routing and drivers (keyboard, serial, virtio).
