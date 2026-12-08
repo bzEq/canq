@@ -88,6 +88,7 @@ struct Task {
     /// Owning process, or 0 for kernel tasks and raw user test tasks.
     pid: u64,
     exit_status: i64,
+    fs_base: u64,
 }
 
 impl Task {
@@ -105,6 +106,7 @@ impl Task {
         migrate_to: None,
         pid: 0,
         exit_status: 0,
+        fs_base: 0,
     };
 }
 
@@ -125,6 +127,98 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static PREEMPT_ENABLED: AtomicBool = AtomicBool::new(false);
 static SCHED_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 static TASKS: SyncUnsafeCell<[Task; MAX_TASKS]> = SyncUnsafeCell::new([Task::EMPTY; MAX_TASKS]);
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct FpuState([u8; 512]);
+
+static FPU: SyncUnsafeCell<[FpuState; MAX_TASKS]> =
+    SyncUnsafeCell::new([FpuState([0; 512]); MAX_TASKS]);
+
+fn fpu_state(index: usize) -> *mut u8 {
+    assert!(index < MAX_TASKS, "FPU slot out of range");
+    unsafe { FPU.get().cast::<FpuState>().add(index).cast::<u8>() }
+}
+
+unsafe fn init_fpu_state(index: usize) {
+    let mut mxcsr: u32 = 0x1f80;
+    asm!(
+        "fninit",
+        "ldmxcsr [{}]",
+        "fxsave64 [{}]",
+        in(reg) &mut mxcsr,
+        in(reg) fpu_state(index),
+        options(nostack),
+    );
+}
+
+/// Copy the running task's saved FPU state into `task_id`'s slot.
+pub fn copy_fpu_from_current(task_id: u64) {
+    if task_id == 0 {
+        return;
+    }
+    let cpu = this_cpu();
+    let prev = CURRENT[cpu].load(Ordering::Acquire);
+    {
+        let _guard = SCHED_LOCK.lock();
+        let tasks = TASKS.get().cast::<Task>();
+        for index in 0..MAX_TASKS {
+            if unsafe { (*tasks.add(index)).id } == task_id
+                && unsafe { (*tasks.add(index)).state } != TaskState::Unused
+            {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        fpu_state(prev),
+                        fpu_state(index),
+                        core::mem::size_of::<FpuState>(),
+                    );
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Save the running task's SSE/x87 state from the interrupt/syscall path.
+#[no_mangle]
+pub extern "C" fn task_fpu_save() {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    if index >= MAX_TASKS {
+        return;
+    }
+    unsafe {
+        asm!("fxsave64 [{}]", in(reg) fpu_state(index), options(nostack));
+    }
+}
+
+/// Restore the running task's SSE/x87 state before returning to user mode.
+#[no_mangle]
+pub extern "C" fn task_fpu_restore() {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    if index >= MAX_TASKS {
+        return;
+    }
+    unsafe {
+        asm!("fxrstor64 [{}]", in(reg) fpu_state(index), options(nostack));
+    }
+}
+
+/// Save the running task's SSE/x87 state so a forked child can inherit it.
+pub fn save_current_fpu() {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe {
+        asm!("fxsave64 [{}]", in(reg) fpu_state(index), options(nostack));
+    }
+}
 static QUEUES: SyncUnsafeCell<RunQueues> = SyncUnsafeCell::new(RunQueues::EMPTY);
 static PENDING_MIGRATION: SyncUnsafeCell<[Option<usize>; percpu::MAX_CPUS]> =
     SyncUnsafeCell::new([None; percpu::MAX_CPUS]);
@@ -252,10 +346,12 @@ pub fn init() {
             migrate_to: None,
             pid: 0,
             exit_status: 0,
+            fs_base: 0,
         };
         CURRENT[0].store(0, Ordering::Release);
         unsafe {
             (*QUEUES.get()).len[0] = 0;
+            init_fpu_state(0);
         }
     }
 }
@@ -296,9 +392,11 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             migrate_to: None,
             pid: 0,
             exit_status: 0,
+            fs_base: 0,
         };
         CURRENT[cpu_index].store(cpu_index, Ordering::Release);
         (*QUEUES.get()).len[cpu_index] = 0;
+        init_fpu_state(cpu_index);
     }
     activate_stack(cpu_index);
 }
@@ -359,6 +457,7 @@ pub unsafe fn spawn_on(cpu: usize, entry: fn()) -> u64 {
         ptr::null_mut(),
         cpu,
         0,
+        0,
     )
 }
 
@@ -376,6 +475,7 @@ pub unsafe fn spawn_in(entry: fn(), root: u64) -> u64 {
         root != crate::page_table::kernel_root(),
         ptr::null_mut(),
         this_cpu(),
+        0,
         0,
     )
 }
@@ -421,6 +521,7 @@ pub unsafe fn spawn_user_on(
         aspace,
         cpu,
         0,
+        0,
     )
 }
 
@@ -448,6 +549,7 @@ pub unsafe fn spawn_user_process_on(
         aspace,
         cpu,
         pid,
+        0,
     )
 }
 
@@ -473,6 +575,7 @@ pub unsafe fn spawn_forked_user_on(
         aspace,
         cpu,
         pid,
+        current_fs_base(),
     )
 }
 
@@ -483,6 +586,7 @@ unsafe fn spawn_raw(
     aspace: *mut crate::mm::AddressSpace,
     cpu: usize,
     pid: u64,
+    fs_base: u64,
 ) -> u64 {
     assert!(
         INITIALIZED.load(Ordering::Acquire),
@@ -531,7 +635,9 @@ unsafe fn spawn_raw(
             migrate_to: None,
             pid,
             exit_status: 0,
+            fs_base,
         };
+        init_fpu_state(index);
         queue_push(cpu, index);
     }
 
@@ -789,6 +895,10 @@ pub fn yield_now() {
         }
         SWITCHES.fetch_add(1, Ordering::Relaxed);
         unsafe {
+            (*task(prev)).fs_base = cpu::read_fs_base();
+            cpu::write_fs_base((*task(next)).fs_base);
+            asm!("fxsave64 [{}]", in(reg) fpu_state(prev), options(nostack));
+            asm!("fxrstor64 [{}]", in(reg) fpu_state(next), options(nostack));
             task_context_switch(ptr::addr_of_mut!((*task(prev)).rsp), next_rsp);
         }
         let wake_target = {
@@ -839,6 +949,22 @@ pub fn exit_current(status: i64) -> ! {
 
     crate::println!("canq-x86: task {index} exited with no runnable task");
     cpu::halt()
+}
+
+/// FS base of the running task.
+pub fn current_fs_base() -> u64 {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe { (*task(index)).fs_base }
+}
+
+/// Update the running task's FS base after arch_prctl.
+pub fn set_current_fs_base(base: u64) {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe {
+        (*task(index)).fs_base = base;
+    }
 }
 
 /// Owning process of the running task, or 0 for kernel/raw user tasks.

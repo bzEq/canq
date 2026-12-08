@@ -6,6 +6,8 @@ root=$(cd .. && pwd)
 dest=${1:-"$root/target/user"}
 version=1.37.0-r15
 musl_version=1.2.5-r12
+jq_version=1.8.2-r0
+onig_version=6.9.9-r0
 mirror=${CANQ_ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
 base="$mirror/v3.21/main/x86_64"
 
@@ -46,5 +48,21 @@ fetch_verify "$base/musl-$musl_version.apk" \
 mkdir -p "$tmp/musl"
 tar xzf "$tmp/musl.apk" -C "$tmp/musl" lib/ld-musl-x86_64.so.1 2>/dev/null
 cp "$tmp/musl/lib/ld-musl-x86_64.so.1" "$dest/ld-musl"
+
+fetch_verify "$base/jq-$jq_version.apk" \
+    d3626f9ac6fd0f9c37d9241aca69814526bd97e64b9ddafb5eaffc405a7a5dc8 \
+    "$tmp/jq.apk"
+mkdir -p "$tmp/jq"
+tar xzf "$tmp/jq.apk" -C "$tmp/jq" usr/bin/jq usr/lib/libjq.so.1.0.4 2>/dev/null
+cp "$tmp/jq/usr/bin/jq" "$dest/jq"
+cp "$tmp/jq/usr/lib/libjq.so.1.0.4" "$dest/libjq.so.1"
+chmod +x "$dest/jq"
+
+fetch_verify "$base/oniguruma-$onig_version.apk" \
+    a8c4198e3951e66c4927c8915fc0fb10c628a73dbdb312c6b58f7e6452bfabe2 \
+    "$tmp/onig.apk"
+mkdir -p "$tmp/onig"
+tar xzf "$tmp/onig.apk" -C "$tmp/onig" usr/lib/libonig.so.5.4.0 2>/dev/null
+cp "$tmp/onig/usr/lib/libonig.so.5.4.0" "$dest/libonig.so.5"
 
 echo "userland probes installed in $dest"

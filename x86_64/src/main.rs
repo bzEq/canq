@@ -824,6 +824,7 @@ pub extern "C" fn kmain() -> ! {
     crate::println!("canq-x86: entered via Limine");
     unsafe {
         cpu::mask_pic();
+        cpu::enable_sse();
     }
     let start = cpu::rdtsc();
 

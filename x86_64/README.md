@@ -97,7 +97,12 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   is resolved through the VFS, and the interpreter gets `AT_PHDR`, `AT_ENTRY`
   and `AT_BASE`.  The optional Alpine fetch also supplies musl's
   `ld-musl-x86_64.so.1`; dynamic BusyBox prints `dyn-busybox-ok` through the
-  real dynamic loader.
+  real dynamic loader.  File-backed `MAP_FIXED` mappings load shared
+  libraries, and `jq --version` runs with `libjq`/`libonig` from the VFS.
+- FPU state: every task owns a 512-byte FXSAVE area, saved and restored on
+  context switches, syscalls and interrupts.  Fresh anonymous pages are
+  zeroed before the fault returns, so userland allocators see Linux
+  semantics.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -116,8 +121,8 @@ Requirements:
   `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`).
 - `xorriso`, GNU `as`/`ld` and Python 3 for the test initramfs.
 - Optional: `x86_64/user/fetch-alpine.sh` adds static and dynamic musl
-  BusyBox plus the musl dynamic loader to the initramfs and enables the
-  userland probes in the smoke test.
+  BusyBox, the musl dynamic loader, and `jq`/`libjq`/`libonig` to the
+  initramfs and enables the userland probes in the smoke test.
 
 The default `LIMINE_DIR` is the local Limine binary directory.  Override it
 when the files live elsewhere:

@@ -377,5 +377,32 @@ pub extern "C" fn user_main() -> i32 {
         }
         write(1, b"canq-user: dynamic busybox ok\n");
     }
+
+    let jq_fd = openat(b"/usr/bin/jq\0");
+    if jq_fd >= 0 {
+        close(jq_fd as u64);
+        let jq_args = [
+            b"jq\0".as_ptr() as u64,
+            b"--version\0".as_ptr() as u64,
+            0u64,
+        ];
+        let jq_env = [b"PATH=/\0".as_ptr() as u64, 0u64];
+        let jq_pid = fork();
+        if jq_pid == 0 {
+            execve(b"/usr/bin/jq\0", jq_args.as_ptr(), jq_env.as_ptr());
+            exit(123);
+        }
+        let mut jq_status = 0i32;
+        let jq_reaped = wait4(jq_pid, &mut jq_status);
+        write(1, b"canq-user: jq pid=");
+        write_u64(jq_reaped as u64);
+        write(1, b" status=");
+        write_u64(jq_status as u32 as u64);
+        write(1, b"\n");
+        if jq_status != 0 {
+            return fail(116, b"canq-user: jq failed\n");
+        }
+        write(1, b"canq-user: jq ok\n");
+    }
     42
 }

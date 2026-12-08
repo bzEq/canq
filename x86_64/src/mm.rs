@@ -81,6 +81,14 @@ impl AddressSpace {
         assert!(start < end, "empty VMA");
         assert!(end <= USER_TOP + 1, "VMA outside the user half");
         assert!(self.vma_count < MAX_VMAS, "too many VMAs");
+        for vma in &self.vmas[..self.vma_count] {
+            assert!(
+                end <= vma.start || start >= vma.end,
+                "overlapping VMA {start:#x}..{end:#x} vs {:#x}..{:#x}",
+                vma.start,
+                vma.end
+            );
+        }
         let mut slot = self.vma_count;
         for index in 0..self.vma_count {
             if start < self.vmas[index].start {
@@ -141,16 +149,8 @@ impl AddressSpace {
         self.reserve_mmap(size, prot)
     }
 
-    /// Reserve a private file mapping and populate it by copying `data`.
-    pub unsafe fn mmap_file(
-        &mut self,
-        size: u64,
-        prot: u32,
-        data: &[u8],
-        offset: u64,
-    ) -> Option<u64> {
-        let size = align_up(size, PAGE_SIZE);
-        let va = self.reserve_mmap(size, prot)?;
+    /// Populate a file mapping at a previously reserved range.
+    unsafe fn map_file_pages(&mut self, va: u64, size: u64, prot: u32, data: &[u8], offset: u64) {
         let mut source = frames::PageSource;
         let mut pt = PageTableBuilder::from_root(HHDM_BASE, &mut source, self.root, false);
         let mut page = va;
@@ -178,7 +178,58 @@ impl AddressSpace {
             page += PAGE_SIZE;
             file_offset = file_offset.saturating_add(PAGE_SIZE as usize);
         }
+    }
+
+    /// Reserve a private file mapping and populate it by copying `data`.
+    pub unsafe fn mmap_file(
+        &mut self,
+        size: u64,
+        prot: u32,
+        data: &[u8],
+        offset: u64,
+    ) -> Option<u64> {
+        let size = align_up(size, PAGE_SIZE);
+        let va = self.reserve_mmap(size, prot)?;
+        self.map_file_pages(va, size, prot, data, offset);
         Some(va)
+    }
+
+    /// Map a file at a fixed address, replacing any existing VMAs.
+    pub unsafe fn mmap_file_at(
+        &mut self,
+        addr: u64,
+        size: u64,
+        prot: u32,
+        data: &[u8],
+        offset: u64,
+    ) -> bool {
+        let size = align_up(size, PAGE_SIZE);
+        if addr < USER_MMAP_BASE
+            || addr
+                .checked_add(size)
+                .map_or(true, |end| end > USER_MMAP_LIMIT)
+        {
+            return false;
+        }
+        let _ = self.unmap_range(addr, addr + size);
+        self.add_vma(addr, addr + size, prot);
+        self.map_file_pages(addr, size, prot, data, offset);
+        true
+    }
+
+    /// Reserve a fixed anonymous range, replacing any existing VMAs.
+    pub fn mmap_anon_at(&mut self, addr: u64, size: u64, prot: u32) -> bool {
+        let size = align_up(size, PAGE_SIZE);
+        if addr < USER_MMAP_BASE
+            || addr
+                .checked_add(size)
+                .map_or(true, |end| end > USER_MMAP_LIMIT)
+        {
+            return false;
+        }
+        let _ = self.unmap_range(addr, addr + size);
+        self.add_vma(addr, addr + size, prot);
+        true
     }
 
     /// Remove an mmap/brk range, freeing present leaf frames.
@@ -221,11 +272,13 @@ impl AddressSpace {
         let mut count = 0usize;
         for vma in &self.vmas[..self.vma_count] {
             if vma.end <= start || vma.start >= end {
+                assert!(count < MAX_VMAS, "VMA table overflow while splitting");
                 rebuilt[count] = *vma;
                 count += 1;
                 continue;
             }
             if vma.start < start {
+                assert!(count < MAX_VMAS, "VMA table overflow while splitting");
                 rebuilt[count] = Vma {
                     start: vma.start,
                     end: start,
@@ -234,6 +287,7 @@ impl AddressSpace {
                 count += 1;
             }
             if vma.end > end {
+                assert!(count < MAX_VMAS, "VMA table overflow while splitting");
                 rebuilt[count] = Vma {
                     start: end,
                     end: vma.end,
@@ -301,6 +355,7 @@ impl AddressSpace {
         let Some(frame) = frames::alloc_frame() else {
             return false;
         };
+        zero_frame(HHDM_BASE, frame);
         let mut flags = PTE_PRESENT | PTE_USER;
         if prot & PROT_WRITE != 0 {
             flags |= PTE_WRITE;

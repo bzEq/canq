@@ -132,6 +132,7 @@ isr_common:
     push r14
     push r15
 
+    call task_fpu_save
     mov rbp, rsp
     and rsp, -16
     mov rdi, [rbp + 15*8]
@@ -140,6 +141,7 @@ isr_common:
     mov rcx, [rbp + 18*8]
     call interrupt_dispatch
     mov rsp, rbp
+    call task_fpu_restore
 
     pop r15
     pop r14

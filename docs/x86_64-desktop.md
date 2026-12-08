@@ -13,7 +13,11 @@ an unhandled user fault only kills the task.  Alpine's static musl BusyBox
 runs through the VFS, prints `echo` output and executes `sh -c 'echo
 shell-ok'`, which validates the initial Linux process ABI and the shell
 startup path.  A second probe loads Alpine's dynamic PIE BusyBox with musl's
-`ld-musl-x86_64.so.1` as PT_INTERP, so the real dynamic loader path works.  Writable tmpfs, signals, sockets and display/input
+`ld-musl-x86_64.so.1` as PT_INTERP, so the real dynamic loader path works.
+A `jq --version` probe then loads `libjq` and `libonig` as shared libraries
+through file-backed `MAP_FIXED` mappings.  Anonymous faults return zeroed
+pages and each task has its own FXSAVE area, matching Linux allocator and
+floating-point expectations.  Writable tmpfs, signals, sockets and display/input
 drivers are still missing, so the XFCE image cannot run yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see

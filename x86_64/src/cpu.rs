@@ -97,6 +97,14 @@ pub unsafe fn write_cr3(value: u64) {
     asm!("mov cr3, {}", in(reg) value, options(nomem, nostack, preserves_flags));
 }
 
+pub unsafe fn read_fs_base() -> u64 {
+    rdmsr(0xc000_0100)
+}
+
+pub unsafe fn write_fs_base(base: u64) {
+    wrmsr(0xc000_0100, base);
+}
+
 pub unsafe fn read_cr4() -> u64 {
     let value: u64;
     asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));

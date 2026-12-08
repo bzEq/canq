@@ -114,6 +114,10 @@ if grep -q "canq-x86: vfs /bin/busybox.dyn" "$LOG"; then
     grep -q "dyn-busybox-ok" "$LOG" || fail "dynamic BusyBox output missing"
     grep -q "canq-user: dynamic busybox ok" "$LOG" || fail "dynamic BusyBox failed"
 fi
+if grep -q "canq-x86: vfs /usr/bin/jq" "$LOG"; then
+    grep -q "jq-1.8.2" "$LOG" || fail "jq version output missing"
+    grep -q "canq-user: jq ok" "$LOG" || fail "jq shared-library load failed"
+fi
 grep -q "canq-x86: ELF init ok: pid=.* status=42" "$LOG" \
     || fail "ELF init did not exit cleanly"
 grep -q "canq-x86: boot stage trace complete" "$LOG" || fail "boot did not complete"

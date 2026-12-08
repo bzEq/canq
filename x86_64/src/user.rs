@@ -481,10 +481,12 @@ syscall_entry:
     push r14
     push r15
 
+    call task_fpu_save
     mov rbp, rsp
     mov rdi, rsp
     call syscall_dispatch
     mov rsp, rbp
+    call task_fpu_restore
 
     pop r15
     pop r14
@@ -535,6 +537,8 @@ const SYS_FSTAT: u64 = 5;
 const SYS_LSEEK: u64 = 8;
 const SYS_MMAP: u64 = 9;
 const SYS_MPROTECT: u64 = 10;
+const SYS_READV: u64 = 19;
+const SYS_WRITEV: u64 = 20;
 const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
@@ -618,6 +622,8 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             )
         },
         SYS_MPROTECT => unsafe { sys_mprotect(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_WRITEV => unsafe { sys_writev(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_READV => unsafe { sys_readv(frame.rdi, frame.rsi, frame.rdx) },
         SYS_MUNMAP => unsafe { sys_munmap(frame.rdi, frame.rsi) },
         SYS_BRK => unsafe { sys_brk(frame.rdi) },
         SYS_GETDENTS64 => unsafe { sys_getdents64(frame.rdi, frame.rsi, frame.rdx) },
@@ -963,6 +969,7 @@ unsafe fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
     match code {
         ARCH_SET_FS => {
             cpu::wrmsr(FS_BASE, addr);
+            crate::task::set_current_fs_base(addr);
             0
         }
         ARCH_GET_FS => {
@@ -1062,12 +1069,103 @@ unsafe fn sys_getrandom(ptr: u64, len: u64, _flags: u64) -> i64 {
     len as i64
 }
 
+unsafe fn read_iovec(iov_ptr: u64, index: u64) -> Result<(u64, u64), i64> {
+    let mut raw = [0u8; 16];
+    if !crate::mm::read_user_bytes(iov_ptr + index * 16, &mut raw) {
+        return Err(-EFAULT);
+    }
+    let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+    let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
+    Ok((base, len))
+}
+
+unsafe fn sys_writev(fd: u64, iov_ptr: u64, count: u64) -> i64 {
+    if count > 64 {
+        return -EINVAL;
+    }
+    let pid = crate::task::current_pid();
+    let console_fd = if pid == 0 {
+        fd == 1 || fd == 2
+    } else {
+        match crate::proc::fd_get(pid, fd) {
+            Some(desc) if desc.console => true,
+            Some(_) => return -EROFS,
+            None => return -EBADF,
+        }
+    };
+    if !console_fd {
+        return -EBADF;
+    }
+
+    let mut total = 0i64;
+    for index in 0..count {
+        let (base, len) = match read_iovec(iov_ptr, index) {
+            Ok(pair) => pair,
+            Err(error) => return if total != 0 { total } else { error },
+        };
+        if len == 0 {
+            continue;
+        }
+        let written = write_console(base, len);
+        if written < 0 {
+            return if total != 0 { total } else { written };
+        }
+        total += written;
+        if (written as u64) < len {
+            break;
+        }
+    }
+    total
+}
+
+unsafe fn sys_readv(fd: u64, iov_ptr: u64, count: u64) -> i64 {
+    if count > 64 {
+        return -EINVAL;
+    }
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if desc.console {
+        return 0;
+    }
+    let Some(data) = crate::vfs::data(desc.index) else {
+        return -EBADF;
+    };
+    let mut offset = desc.offset as usize;
+    let mut total = 0i64;
+    for index in 0..count {
+        let (base, len) = match read_iovec(iov_ptr, index) {
+            Ok(pair) => pair,
+            Err(error) => return if total != 0 { total } else { error },
+        };
+        if offset >= data.len() {
+            break;
+        }
+        let n = core::cmp::min(len, (data.len() - offset) as u64) as usize;
+        if n == 0 {
+            continue;
+        }
+        if !crate::mm::write_user_bytes(base, &data[offset..offset + n]) {
+            return if total != 0 { total } else { -EFAULT };
+        }
+        offset += n;
+        total += n as i64;
+    }
+    crate::proc::fd_set_offset(pid, fd, offset as u64);
+    total
+}
+
 unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
     const MAP_SHARED: u64 = 1;
     const MAP_PRIVATE: u64 = 2;
     const MAP_FIXED: u64 = 0x10;
     const MAP_ANONYMOUS: u64 = 0x20;
-    if addr != 0 || flags & MAP_FIXED != 0 {
+    let fixed = flags & MAP_FIXED != 0;
+    if !fixed && addr != 0 {
+        return -EINVAL;
+    }
+    if fixed && addr % PAGE_SIZE != 0 {
         return -EINVAL;
     }
     if flags & (MAP_SHARED | MAP_PRIVATE) == 0 {
@@ -1082,6 +1180,13 @@ unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: 
     }
 
     if flags & MAP_ANONYMOUS != 0 {
+        if fixed {
+            return if (*aspace).mmap_anon_at(addr, len, prot as u32) {
+                addr as i64
+            } else {
+                -ENOMEM
+            };
+        }
         return match (*aspace).mmap_anon(len, prot as u32) {
             Some(va) => va as i64,
             None => -ENOMEM,
@@ -1101,6 +1206,13 @@ unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: 
     let Some(data) = crate::vfs::data(desc.index) else {
         return -ENODEV;
     };
+    if fixed {
+        return if (*aspace).mmap_file_at(addr, len, prot as u32, data, offset) {
+            addr as i64
+        } else {
+            -ENOMEM
+        };
+    }
     match (*aspace).mmap_file(len, prot as u32, data, offset) {
         Some(va) => va as i64,
         None => -ENOMEM,
@@ -1209,7 +1321,10 @@ unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
     cpu::write_cr3((*aspace).root);
 
     let context = frame.fork_context();
-    crate::task::spawn_forked_user_on(this_cpu(), context, (*child).root, child, child_pid);
+    crate::task::save_current_fpu();
+    let child_task =
+        crate::task::spawn_forked_user_on(this_cpu(), context, (*child).root, child, child_pid);
+    crate::task::copy_fpu_from_current(child_task);
     child_pid as i64
 }
 
@@ -1950,9 +2065,11 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let has_busybox = crate::vfs::lookup(b"/bin/busybox").is_some();
     let has_dyn_busybox = crate::vfs::lookup(b"/bin/busybox.dyn").is_some()
         && crate::vfs::lookup(b"/lib/ld-musl-x86_64.so.1").is_some();
-    let expected_exits = 3 + has_busybox as u64 * 2 + has_dyn_busybox as u64;
-    let expected_forks = 2 + has_busybox as u64 * 2 + has_dyn_busybox as u64;
-    let expected_waits = 2 + has_busybox as u64 * 2 + has_dyn_busybox as u64;
+    let has_jq = crate::vfs::lookup(b"/usr/bin/jq").is_some();
+    let extra = has_busybox as u64 * 2 + has_dyn_busybox as u64 + has_jq as u64;
+    let expected_exits = 3 + extra;
+    let expected_forks = 2 + extra;
+    let expected_waits = 2 + extra;
     wait_user_exits(expected_exits, elf_exited_before, "ELF init");
     assert_eq!(
         crate::proc::forks(),

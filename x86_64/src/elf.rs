@@ -217,7 +217,7 @@ unsafe fn build_stack(
     // Keep the final stack pointer 16-byte aligned.  All entries are 8 bytes.
     let qwords = auxv.len() * 2 + 1 + envp.count + 1 + arg_count + 1;
     let unpadded = sp - (qwords * 8) as u64;
-    sp -= (16 - (unpadded % 16)) % 16;
+    sp -= unpadded % 16;
 
     for &(kind, value) in auxv.iter().rev() {
         push_u64(root, &mut sp, value)?;

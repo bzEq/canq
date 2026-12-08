@@ -39,6 +39,11 @@ if [ -f target/user/busybox.dyn ] && [ -f target/user/ld-musl ]; then
     extra+=(bin/busybox.dyn target/user/busybox.dyn)
     extra+=(lib/ld-musl-x86_64.so.1 target/user/ld-musl)
 fi
+if [ -f target/user/jq ]; then
+    extra+=(usr/bin/jq target/user/jq)
+    extra+=(usr/lib/libjq.so.1 target/user/libjq.so.1)
+    extra+=(usr/lib/libonig.so.5 target/user/libonig.so.5)
+fi
 python3 user/mkcpio.py target/user/initramfs.cpio \
     init target/user/init \
     hello target/user/hello \
