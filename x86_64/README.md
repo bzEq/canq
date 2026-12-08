@@ -109,6 +109,10 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   every bar and the 1280x800 mode.  `/dev/fb0` exposes the framebuffer with
   `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO`, and a shared mmap maps the
   physical scanout; the userland test writes and reads back a pixel.
+- Writable overlay: `/tmp`, `/run`, `/var` and `/dev` accept regular files
+  and subdirectories, with `mkdir`/`rmdir`/`unlink` and truncating opens.
+  `/dev/null` discards writes and `/dev/zero` returns zeroed reads; the
+  userland probe exercises create, write, read-back, unlink and both devices.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -190,8 +194,8 @@ probes in all-probes mode.
 
 ## Next
 
-- Add a writable tmpfs with directories/symlinks, AF_UNIX sockets and the
-  remaining POSIX surface, then bring up Xorg on `/dev/fb0`; see
+- Add symlinks, AF_UNIX sockets and the remaining POSIX surface, then bring
+  up Xorg on `/dev/fb0`; see
   [`../docs/x86_64-desktop.md`](../docs/x86_64-desktop.md).
 - Grow the x86_64 Linux syscall ABI (user copy, `mmap`/`mprotect`/`munmap`,
   descriptors, `futex`, signals) toward the platform-neutral VFS and desktop

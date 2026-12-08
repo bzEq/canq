@@ -549,6 +549,9 @@ const SYS_MADVISE: u64 = 28;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_UNAME: u64 = 63;
+const SYS_MKDIR: u64 = 83;
+const SYS_RMDIR: u64 = 84;
+const SYS_UNLINK: u64 = 87;
 const SYS_FCNTL: u64 = 72;
 const SYS_GETCWD: u64 = 79;
 const SYS_GETUID: u64 = 102;
@@ -571,7 +574,9 @@ const SYS_GETTID: u64 = 186;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
+const SYS_UNLINKAT: u64 = 263;
 const SYS_DUP3: u64 = 292;
+const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_CANQ_REMAP: u64 = 4096;
 
@@ -584,6 +589,8 @@ const O_TRUNC: u64 = 0x200;
 const O_DIRECTORY: u64 = 0x1_0000;
 
 const ENOENT: i64 = 2;
+const EACCES: i64 = 13;
+const EEXIST: i64 = 17;
 const EBADF: i64 = 9;
 const ECHILD: i64 = 10;
 const EAGAIN: i64 = 11;
@@ -661,6 +668,11 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             }
         }
         SYS_UNAME => unsafe { sys_uname(frame.rdi) },
+        SYS_MKDIR => unsafe { sys_mkdir(frame.rdi) },
+        SYS_MKDIRAT => unsafe { sys_mkdir(frame.rsi) },
+        SYS_RMDIR => unsafe { sys_unlink(frame.rdi, true) },
+        SYS_UNLINK => unsafe { sys_unlink(frame.rdi, false) },
+        SYS_UNLINKAT => unsafe { sys_unlink(frame.rsi, frame.rdx & 0x200 != 0) },
         SYS_FCNTL => sys_fcntl(frame.rdi, frame.rsi, frame.rdx),
         SYS_GETCWD => unsafe { sys_getcwd(frame.rdi, frame.rsi) },
         SYS_ACCESS => unsafe { sys_access(frame.rdi) },
@@ -800,12 +812,33 @@ unsafe fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
         return -EBADF;
     };
     if desc.console {
-        write_console(buf, len)
-    } else if crate::vfs::is_fb(desc.index) {
-        -EINVAL
-    } else {
-        -EROFS
+        return write_console(buf, len);
     }
+    if crate::vfs::is_null(desc.index) || crate::vfs::is_zero(desc.index) {
+        return len as i64;
+    }
+    if crate::vfs::is_fb(desc.index) {
+        return -EINVAL;
+    }
+    if desc.index & 0xff00 != 0x8000 {
+        return -EROFS;
+    }
+
+    let mut chunk = [0u8; 256];
+    let mut done = 0u64;
+    while done < len {
+        let n = core::cmp::min(chunk.len() as u64, len - done) as usize;
+        if !crate::mm::read_user_bytes(buf + done, &mut chunk[..n]) {
+            return if done != 0 { done as i64 } else { -EFAULT };
+        }
+        let written = crate::vfs::write(desc.index, desc.offset + done, &chunk[..n]);
+        done += written as u64;
+        if written != n {
+            break;
+        }
+    }
+    crate::proc::fd_set_offset(pid, fd, desc.offset + done);
+    done as i64
 }
 
 /// `read(fd, buf, len)` from the read-only initramfs.
@@ -816,6 +849,21 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     };
     if desc.console {
         return 0;
+    }
+    if crate::vfs::is_null(desc.index) {
+        return 0;
+    }
+    if crate::vfs::is_zero(desc.index) {
+        let chunk = [0u8; 256];
+        let mut done = 0u64;
+        while done < len {
+            let n = core::cmp::min(chunk.len() as u64, len - done) as usize;
+            if !crate::mm::write_user_bytes(buf + done, &chunk[..n]) {
+                return if done != 0 { done as i64 } else { -EFAULT };
+            }
+            done += n as u64;
+        }
+        return done as i64;
     }
     if crate::vfs::is_fb(desc.index) {
         return -EINVAL;
@@ -845,16 +893,32 @@ unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 
         Ok(len) => len,
         Err(error) => return error,
     };
-    let Some(index) = crate::vfs::lookup(&path[..len]) else {
-        return -ENOENT;
+    let index = match crate::vfs::lookup(&path[..len]) {
+        Some(index) => index,
+        None => {
+            if flags & O_CREAT == 0 {
+                return -ENOENT;
+            }
+            match crate::vfs::create(&path[..len]) {
+                Some(index) => index,
+                None => return -EACCES,
+            }
+        }
     };
     if crate::vfs::is_dir(index) {
         if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 {
             return -EISDIR;
         }
-    } else if crate::vfs::is_fb(index) {
+    } else if crate::vfs::is_fb(index) || crate::vfs::is_null(index) || crate::vfs::is_zero(index) {
         if flags & O_DIRECTORY != 0 {
             return -ENOTDIR;
+        }
+    } else if index & 0xff00 == 0x8000 {
+        if flags & O_DIRECTORY != 0 {
+            return -ENOTDIR;
+        }
+        if flags & O_TRUNC != 0 {
+            crate::vfs::truncate(index);
         }
     } else {
         if flags & O_DIRECTORY != 0 {
@@ -916,11 +980,11 @@ fn fill_stat(index: u16) -> [u8; 144] {
     let mut stat = [0u8; 144];
     let (mode, size) = if crate::vfs::is_dir(index) {
         (0o040755u32, 0u64)
-    } else if crate::vfs::is_fb(index) {
+    } else if crate::vfs::is_fb(index) || crate::vfs::is_null(index) || crate::vfs::is_zero(index) {
         (0o020666u32, 0u64)
     } else {
         (
-            0o100755u32,
+            0o100644u32,
             crate::vfs::data(index).map_or(0, |data| data.len() as u64),
         )
     };
@@ -1026,6 +1090,40 @@ unsafe fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         }
         FBIOPUT_VSCREENINFO => 0,
         _ => -ENOTTY,
+    }
+}
+
+unsafe fn sys_mkdir(path_ptr: u64) -> i64 {
+    let mut path = [0u8; 64];
+    let len = match resolve_path(path_ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    match crate::vfs::create_dir(&path[..len]) {
+        Some(_) => 0,
+        None => -EEXIST,
+    }
+}
+
+unsafe fn sys_unlink(path_ptr: u64, require_dir: bool) -> i64 {
+    let mut path = [0u8; 64];
+    let len = match resolve_path(path_ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    let Some(index) = crate::vfs::lookup(&path[..len]) else {
+        return -ENOENT;
+    };
+    if require_dir && !crate::vfs::is_dir(index) {
+        return -ENOTDIR;
+    }
+    if !require_dir && crate::vfs::is_dir(index) {
+        return -EISDIR;
+    }
+    if crate::vfs::unlink(&path[..len]) {
+        0
+    } else {
+        -EACCES
     }
 }
 
@@ -1194,6 +1292,9 @@ unsafe fn sys_readv(fd: u64, iov_ptr: u64, count: u64) -> i64 {
         return -EBADF;
     };
     if desc.console {
+        return 0;
+    }
+    if crate::vfs::is_null(desc.index) {
         return 0;
     }
     if crate::vfs::is_fb(desc.index) {

@@ -100,6 +100,8 @@ grep -q "canq-user: file mmap ok" "$LOG" \
     || fail "file-backed mmap failed"
 grep -q "canq-user: fbdev ok" "$LOG" \
     || fail "fbdev ioctl/mmap test failed"
+grep -q "canq-user: tmpfs and devices ok" "$LOG" \
+    || fail "tmpfs/device test failed"
 grep -q "canq-user: /hello status 7" "$LOG" \
     || fail "VFS /hello exec/wait failed"
 grep -q "canq-user: mmap/brk ok" "$LOG" \

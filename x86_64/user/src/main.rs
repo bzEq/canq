@@ -23,6 +23,9 @@ const SYS_EXECVE: u64 = 59;
 const SYS_WAIT4: u64 = 61;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
+const SYS_MKDIR: u64 = 83;
+const SYS_RMDIR: u64 = 84;
+const SYS_UNLINK: u64 = 87;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const PROT_READ: u64 = 1;
@@ -272,6 +275,47 @@ pub extern "C" fn user_main() -> i32 {
         }
         close(fb_fd as u64);
     }
+
+    let tmp_fd = openat_flags(b"/tmp/canq-test\0", 0x42);
+    if tmp_fd < 0 {
+        return fail(118, b"canq-user: tmpfs create failed\n");
+    }
+    if write(tmp_fd as u64, b"tmpfs-ok") != 8 {
+        return fail(119, b"canq-user: tmpfs write failed\n");
+    }
+    close(tmp_fd as u64);
+    let tmp_fd = openat_flags(b"/tmp/canq-test\0", 0);
+    let mut readback = [0u8; 8];
+    if tmp_fd < 0 || read(tmp_fd as u64, &mut readback) != 8 || &readback != b"tmpfs-ok" {
+        return fail(120, b"canq-user: tmpfs readback failed\n");
+    }
+    close(tmp_fd as u64);
+    if syscall3(SYS_UNLINK, b"/tmp/canq-test\0".as_ptr() as u64, 0, 0) != 0 {
+        return fail(121, b"canq-user: tmpfs unlink failed\n");
+    }
+    if openat_flags(b"/tmp/canq-test\0", 0) >= 0 {
+        return fail(122, b"canq-user: unlinked file still present\n");
+    }
+    if syscall3(SYS_MKDIR, b"/tmp/canq-dir\0".as_ptr() as u64, 0o755, 0) != 0 {
+        return fail(123, b"canq-user: mkdir failed\n");
+    }
+    if syscall3(SYS_RMDIR, b"/tmp/canq-dir\0".as_ptr() as u64, 0, 0) != 0 {
+        return fail(124, b"canq-user: rmdir failed\n");
+    }
+
+    let null_fd = openat_flags(b"/dev/null\0", 1);
+    if null_fd < 0 || write(null_fd as u64, b"null") != 4 {
+        return fail(125, b"canq-user: /dev/null write failed\n");
+    }
+    close(null_fd as u64);
+    let zero_fd = openat_flags(b"/dev/zero\0", 0);
+    let mut zeros = [0xaau8; 64];
+    if zero_fd < 0 || read(zero_fd as u64, &mut zeros) != 64 || zeros.iter().any(|&byte| byte != 0)
+    {
+        return fail(126, b"canq-user: /dev/zero read failed\n");
+    }
+    close(zero_fd as u64);
+    write(1, b"canq-user: tmpfs and devices ok\n");
 
     let mapping = mmap(3 * 4096, PROT_READ | PROT_WRITE);
     if mapping < 0 {

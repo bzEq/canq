@@ -20,8 +20,11 @@ pages and each task has its own FXSAVE area, matching Linux allocator and
 floating-point expectations.  The Limine framebuffer is mapped and painted
 with colour bars; `x86_64/display-check.py` verifies the QMP screenshot.
 `/dev/fb0` provides the fbdev ioctls and a shared physical mapping, which is
-the display interface Xorg's fbdev driver expects.  Writable tmpfs, signals, sockets and display/input
-drivers are still missing, so the XFCE image cannot run yet.
+the display interface Xorg's fbdev driver expects.  A writable overlay
+provides `/tmp`, `/run`, `/var` and `/dev` files with `mkdir`/`rmdir`/
+`unlink`, and `/dev/null`/`/dev/zero` behave as expected.  Symlinks,
+signals, sockets and input drivers are still missing, so the XFCE image
+cannot run yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
 [`desktop.md`](desktop.md).  The x86_64 goal is the same desktop with x86_64
@@ -47,9 +50,10 @@ Current state: `build.sh` builds a no_std Rust `/init` plus an assembly
 reads `/motd`, forks, execs `/hello`, waits for status 7 and exits with status
 42; the smoke test checks all of it.  Anonymous mappings and `brk` are in
 place, and the optional `user/fetch-alpine.sh` probe runs static and dynamic
-musl BusyBox.  The dynamic loader works, so the next steps are writable
-tmpfs, file-backed `mmap`, `clone`/`futex`, signals, and the fbdev/evdev
-drivers that Xorg needs.
+musl BusyBox.  The dynamic loader and file-backed mappings work, a writable
+overlay covers the directories Xorg expects, and `/dev/fb0` is available.
+The next steps are symlinks, `clone`/`futex`, signals, and the evdev driver
+that Xorg needs.
 
 ### 2. Linux syscall ABI
 
@@ -75,7 +79,10 @@ Acceptance: the RISC-V syscall smoke programs compile for x86_64 and pass.
 ### 3. Filesystems
 
 - Initramfs-backed tmpfs with create/unlink/mkdir/rename/hard-link support.
-- `/dev` nodes for the console, framebuffer, evdev and PTYs.
+  The x86_64 overlay currently supports regular files, directories,
+  `mkdir`/`rmdir`/`unlink` and truncate; symlinks and rename are pending.
+- `/dev` nodes for the console, framebuffer, evdev and PTYs.  `/dev/fb0`,
+  `/dev/null` and `/dev/zero` are present.
 - A procfs subset for `/proc/self`, `/proc/cmdline` and `/proc/mounts`.
 
 The platform-neutral VFS, tmpfs, devfs, procfs and socket code in `src/`
