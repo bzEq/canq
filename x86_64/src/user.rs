@@ -1,5 +1,9 @@
-//! Minimal ring-3 test: build a user PML4, enter user mode, and handle a
-//! write syscall followed by an exit syscall.
+//! Ring-3 test tasks and the x86_64 syscall entry path.
+//!
+//! User programs use the Linux x86_64 syscall ABI.  The current test images
+//! exercise `write`, `getpid`, `fork`, `execve`, `wait4` and
+//! `exit`/`exit_group`; `execve` resolves against an embedded image registry
+//! until an initramfs VFS exists.
 
 use core::arch::{asm, global_asm};
 use core::ptr;
@@ -25,30 +29,66 @@ static USER_AS: SyncUnsafeCell<AddressSpace> = SyncUnsafeCell::new(AddressSpace:
 static SHADOW_AS: SyncUnsafeCell<AddressSpace> = SyncUnsafeCell::new(AddressSpace::EMPTY);
 static USER_EXITS: AtomicU64 = AtomicU64::new(0);
 
-// The syscall ABI is intentionally tiny:
-//   rax = 1: write the byte in rdi
-//   rax = 2: exit and halt
-//   rax = 3: remap the data page with a 0x43 marker and shoot down its TLB
+// User programs use the Linux x86_64 syscall ABI:
+//   rax = 0 read, 1 write, 39 getpid, 57 fork, 59 execve, 60 exit,
+//   61 wait4, 231 exit_group, 4096 remap (Canq test syscall).
 //
-// The delay loop before the first syscall keeps the CPU in ring 3 long enough
-// for the 100 Hz LAPIC timer to interrupt it, exercising TSS.RSP0 and the
-// user-mode interrupt entry path.  The two data-page stores exercise the COW
-// fault path: the first store copies the page, the second only proves the PTE
-// is writable again.
-const USER_CODE: [u8; 41] = [
-    0xb9, 0x00, 0x00, 0x00, 0x04, // mov ecx, 0x04000000
-    0xff, 0xc9, // dec ecx
-    0x75, 0xfc, // jnz -4
-    0xb8, 0x00, 0x00, 0x60, 0x00, // mov eax, 0x600000
-    0xc6, 0x00, 0x41, // mov byte [rax], 0x41
-    0xc6, 0x00, 0x42, // mov byte [rax], 0x42
-    0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
-    0xbf, b'U', 0x00, 0x00, 0x00, // mov edi, 'U'
-    0x0f, 0x05, // syscall
-    0xb8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2
-    0x0f, 0x05, // syscall
-    0xeb, 0xfe, // jmp $
-];
+// The first program stays in ring 3 long enough for the LAPIC timer to
+// interrupt it, writes two bytes through the COW data page, then exits.
+
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_basic_code_start
+    .global user_basic_code_end
+user_basic_code_start:
+    mov ecx, 0x04000000
+1:
+    dec ecx
+    jnz 1b
+
+    mov eax, 0x600000
+    mov byte ptr [rax], 0x41
+    mov byte ptr [rax], 0x42
+
+    mov byte ptr [rsp - 8], 'U'
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rsp - 8]
+    mov edx, 1
+    syscall
+
+    mov eax, 60
+    xor edi, edi
+    syscall
+2:
+    jmp 2b
+user_basic_code_end:
+    .section .text
+"#
+);
+
+extern "C" {
+    static user_basic_code_start: u8;
+    static user_basic_code_end: u8;
+    static user_remap_code_start: u8;
+    static user_remap_code_end: u8;
+    static user_fork_code_start: u8;
+    static user_fork_code_end: u8;
+    static user_exec_code_start: u8;
+    static user_exec_code_end: u8;
+}
+
+fn blob(start: &'static u8, end: &'static u8) -> &'static [u8] {
+    unsafe {
+        let len = end as *const u8 as usize - start as *const u8 as usize;
+        core::slice::from_raw_parts(start as *const u8, len)
+    }
+}
+
+fn basic_code() -> &'static [u8] {
+    unsafe { blob(&user_basic_code_start, &user_basic_code_end) }
+}
 
 global_asm!(
     r#"
@@ -74,21 +114,19 @@ user_remap_code_start:
     dec ecx
     jnz 1b
 
-    mov eax, 0x601000
-    mov byte ptr [rax], 0xee
-    mov eax, 1
     mov edi, 'F'
-    syscall
-    mov eax, 2
+    call 9f
+    mov eax, 60
+    mov edi, 1
     syscall
 
 3:
     mov eax, 0x601000
     mov byte ptr [rax], 0x43
-    mov eax, 1
     mov edi, 'R'
-    syscall
-    mov eax, 2
+    call 9f
+    mov eax, 60
+    xor edi, edi
     syscall
 
 2:
@@ -101,40 +139,47 @@ user_remap_code_start:
     dec ecx
     jnz 4b
 
-    mov eax, 0x601000
-    mov byte ptr [rax], 0xee
-    mov eax, 1
     mov edi, 'T'
-    syscall
-    mov eax, 2
+    call 9f
+    mov eax, 60
+    mov edi, 1
     syscall
 
 5:
-    mov eax, 3
+    mov eax, 4096
     syscall
-    mov eax, 1
+    test rax, rax
+    jnz 6f
     mov edi, 'M'
-    syscall
-    mov eax, 2
+    call 9f
+    mov eax, 60
+    xor edi, edi
     syscall
 6:
-    jmp 6b
+    mov edi, 'E'
+    call 9f
+    mov eax, 60
+    mov edi, 1
+    syscall
+
+    // write(1, &dil, 1), preserving rax across the call.
+9:
+    push rax
+    mov byte ptr [rsp - 8], dil
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rsp - 8]
+    mov edx, 1
+    syscall
+    pop rax
+    ret
 user_remap_code_end:
     .section .text
 "#
 );
 
-extern "C" {
-    static user_remap_code_start: u8;
-    static user_remap_code_end: u8;
-}
-
 fn remap_code() -> &'static [u8] {
-    unsafe {
-        let start = &user_remap_code_start as *const u8;
-        let end = &user_remap_code_end as *const u8;
-        core::slice::from_raw_parts(start, end as usize - start as usize)
-    }
+    unsafe { blob(&user_remap_code_start, &user_remap_code_end) }
 }
 
 global_asm!(
@@ -143,90 +188,108 @@ global_asm!(
     .global user_fork_code_start
     .global user_fork_code_end
 user_fork_code_start:
-    mov eax, 5
+    mov eax, 57
     syscall
     test rax, rax
+    js 3f
     jz 2f
 
-    // Parent: wait for the child, verify its status, then exec image 1.
+    // Parent: wait for the child, verify its exit status, then exec /exec.
     mov r12, rax
 1:
-    mov eax, 6
+    mov eax, 61
     mov rdi, -1
     mov esi, 0x600000
     xor edx, edx
+    xor r10d, r10d
     syscall
     cmp rax, r12
     jne 3f
     mov eax, dword ptr [0x600000]
-    cmp eax, 42
+    cmp eax, 0x2a00
     jne 3f
-    mov eax, 1
     mov edi, 'K'
-    syscall
-    mov eax, 7
-    mov edi, 1
+    call 9f
+    lea rdi, [rip + 8f]
     xor esi, esi
+    xor edx, edx
+    mov eax, 59
     syscall
 
 3:
-    mov eax, 1
     mov edi, 'F'
-    syscall
-    mov eax, 2
+    call 9f
+    mov eax, 60
     mov edi, 99
     syscall
 
 2:
     // Child: announce itself and exit with status 42.
-    mov eax, 1
     mov edi, 'C'
-    syscall
-    mov eax, 2
+    call 9f
+    mov eax, 60
     mov edi, 42
     syscall
+
+8:
+    .ascii "/exec\0"
+
+9:
+    push rax
+    mov byte ptr [rsp - 8], dil
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rsp - 8]
+    mov edx, 1
+    syscall
+    pop rax
+    ret
 user_fork_code_end:
 
     .global user_exec_code_start
     .global user_exec_code_end
 user_exec_code_start:
-    mov eax, 1
     mov edi, 'X'
-    syscall
-    mov eax, 2
+    call 9f
+    mov eax, 60
     mov edi, 21
     syscall
+9:
+    push rax
+    mov byte ptr [rsp - 8], dil
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rsp - 8]
+    mov edx, 1
+    syscall
+    pop rax
+    ret
 user_exec_code_end:
     .section .text
 "#
 );
 
-extern "C" {
-    static user_fork_code_start: u8;
-    static user_fork_code_end: u8;
-    static user_exec_code_start: u8;
-    static user_exec_code_end: u8;
-}
-
 fn fork_code() -> &'static [u8] {
-    unsafe {
-        let start = &user_fork_code_start as *const u8;
-        let end = &user_fork_code_end as *const u8;
-        core::slice::from_raw_parts(start, end as usize - start as usize)
-    }
+    unsafe { blob(&user_fork_code_start, &user_fork_code_end) }
 }
 
 fn exec_code() -> &'static [u8] {
-    unsafe {
-        let start = &user_exec_code_start as *const u8;
-        let end = &user_exec_code_end as *const u8;
-        core::slice::from_raw_parts(start, end as usize - start as usize)
+    unsafe { blob(&user_exec_code_start, &user_exec_code_end) }
+}
+
+fn image_id_for_path(path: &[u8]) -> Option<u64> {
+    match path {
+        b"/init" => Some(0),
+        b"/exec" => Some(1),
+        b"/fork" => Some(2),
+        b"/remap" => Some(3),
+        _ => None,
     }
 }
 
 fn image_code(id: u64) -> Option<&'static [u8]> {
     match id {
-        0 => Some(&USER_CODE),
+        0 => Some(basic_code()),
         1 => Some(exec_code()),
         2 => Some(fork_code()),
         3 => Some(remap_code()),
@@ -454,52 +517,58 @@ extern "C" {
     fn syscall_entry();
 }
 
+const SYS_READ: u64 = 0;
+const SYS_WRITE: u64 = 1;
+const SYS_GETPID: u64 = 39;
+const SYS_FORK: u64 = 57;
+const SYS_EXECVE: u64 = 59;
+const SYS_EXIT: u64 = 60;
+const SYS_WAIT4: u64 = 61;
+const SYS_EXIT_GROUP: u64 = 231;
+const SYS_CANQ_REMAP: u64 = 4096;
+
+const ENOENT: i64 = 2;
+const EBADF: i64 = 9;
+const ECHILD: i64 = 10;
+const EAGAIN: i64 = 11;
+const EFAULT: i64 = 14;
+const EINVAL: i64 = 22;
+const ENOSYS: i64 = 38;
+
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
     let frame = unsafe { &mut *frame };
-    trace::record(trace::SYSCALL_ENTER, frame.rax, frame.rdi, 0);
-    match frame.rax {
-        1 => {
-            console::putc(frame.rdi as u8);
-            frame.rax = 0;
-            trace::record(trace::SYSCALL_EXIT, 1, frame.rax, 0);
-        }
-        2 => {
+    let nr = frame.rax;
+    trace::record(trace::SYSCALL_ENTER, nr, frame.rdi, 0);
+
+    let result = match nr {
+        SYS_READ => -ENOSYS,
+        SYS_WRITE => unsafe { sys_write(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_GETPID => crate::task::current_pid() as i64,
+        SYS_FORK => unsafe { sys_fork(frame) },
+        SYS_EXECVE => unsafe { sys_execve(frame.rdi, frame) },
+        SYS_WAIT4 => unsafe { sys_wait4(frame.rdi as i64, frame.rsi, frame.rdx, frame.r10) },
+        SYS_EXIT | SYS_EXIT_GROUP => {
             let status = frame.rdi as i64;
-            trace::record(trace::SYSCALL_EXIT, 2, status as u64, 0);
+            trace::record(trace::SYSCALL_EXIT, nr, status as u64, 0);
             USER_EXITS.fetch_add(1, Ordering::Release);
             crate::task::exit_current(status);
         }
-        3 => {
-            let ok = unsafe { remap_data_page() };
-            frame.rax = if ok { 0 } else { u64::MAX };
-            trace::record(trace::SYSCALL_EXIT, 3, frame.rax, 0);
+        SYS_CANQ_REMAP => {
+            if unsafe { remap_data_page() } {
+                0
+            } else {
+                -EAGAIN
+            }
         }
-        4 => {
-            frame.rax = crate::task::current_pid();
-            trace::record(trace::SYSCALL_EXIT, 4, frame.rax, 0);
+        _ => {
+            crate::println!("canq-x86: unimplemented syscall {nr}");
+            -ENOSYS
         }
-        5 => {
-            let result = unsafe { sys_fork(frame) };
-            frame.rax = result as u64;
-            trace::record(trace::SYSCALL_EXIT, 5, frame.rax, 0);
-        }
-        6 => {
-            let result = unsafe { sys_wait(frame.rdi as i64, frame.rsi, frame.rdx) };
-            frame.rax = result as u64;
-            trace::record(trace::SYSCALL_EXIT, 6, frame.rax, 0);
-        }
-        7 => {
-            let result = unsafe { sys_exec(frame.rdi, frame.rsi, frame) };
-            frame.rax = result as u64;
-            trace::record(trace::SYSCALL_EXIT, 7, frame.rax, 0);
-        }
-        nr => {
-            trace::record(trace::SYSCALL_EXIT, nr, u64::MAX, 0);
-            crate::println!("canq-x86: unknown syscall {nr}");
-            cpu::halt();
-        }
-    }
+    };
+
+    frame.rax = result as u64;
+    trace::record(trace::SYSCALL_EXIT, nr, frame.rax, 0);
 }
 
 fn this_cpu() -> usize {
@@ -511,21 +580,45 @@ fn this_cpu() -> usize {
     }
 }
 
+/// `write(fd, buf, len)`: descriptors 1 and 2 are the serial console.
+unsafe fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
+    if fd != 1 && fd != 2 {
+        return -EBADF;
+    }
+    if len > 1024 * 1024 {
+        return -EINVAL;
+    }
+
+    let mut chunk = [0u8; 256];
+    let mut done = 0u64;
+    while done < len {
+        let n = core::cmp::min(chunk.len() as u64, len - done) as usize;
+        if !crate::mm::read_user_bytes(buf.wrapping_add(done), &mut chunk[..n]) {
+            return if done != 0 { done as i64 } else { -EFAULT };
+        }
+        for byte in &chunk[..n] {
+            console::putc(*byte);
+        }
+        done += n as u64;
+    }
+    done as i64
+}
+
 /// `fork`: copy the current address space and resume in a new process with
 /// `rax = 0` in the child.
 unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
     let pid = crate::task::current_pid();
     if pid == 0 || crate::proc::task_count(pid) != 1 {
-        return -1;
+        return -EAGAIN;
     }
     let aspace = crate::mm::current();
     if aspace.is_null() || (*aspace).active_elsewhere() {
-        return -1;
+        return -EAGAIN;
     }
 
     let mut source = crate::frames::PageSource;
     let Some((child_pid, child)) = crate::proc::fork_child(pid, aspace, &mut source) else {
-        return -1;
+        return -EAGAIN;
     };
 
     // The parent's writable pages are now read-only COW entries.
@@ -536,15 +629,14 @@ unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
     child_pid as i64
 }
 
-/// `wait(pid, status_ptr, options)`: reap a zombie child, yielding while the
-/// child is still running.
-unsafe fn sys_wait(want: i64, status_ptr: u64, options: u64) -> i64 {
-    if options != 0 {
-        return -1;
+/// `wait4(pid, status, options, rusage)`.
+unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
+    if options & !1 != 0 {
+        return -EINVAL;
     }
     let parent = crate::task::current_pid();
     if parent == 0 {
-        return -1;
+        return -ECHILD;
     }
 
     loop {
@@ -554,32 +646,71 @@ unsafe fn sys_wait(want: i64, status_ptr: u64, options: u64) -> i64 {
                 status,
                 aspace,
             } => {
-                let ok = status_ptr == 0 || crate::mm::write_user_u64(status_ptr, status as u64);
+                let mut ok = true;
+                if status_ptr != 0 {
+                    let wait_status = ((status as u64) & 0xff) << 8;
+                    ok = crate::mm::write_user_u64(status_ptr, wait_status);
+                }
+                if ok && rusage != 0 {
+                    let zero = [0u8; 144];
+                    ok = crate::mm::write_user_bytes(rusage, &zero);
+                }
                 if !aspace.is_null() {
                     (*aspace).destroy();
                 }
-                return if ok { pid as i64 } else { -1 };
+                return if ok { pid as i64 } else { -EFAULT };
             }
-            crate::proc::WaitOutcome::Running => crate::task::yield_now(),
-            crate::proc::WaitOutcome::NoChild => return -1,
+            crate::proc::WaitOutcome::Running => {
+                if options & 1 != 0 {
+                    return 0;
+                }
+                crate::task::yield_now();
+            }
+            crate::proc::WaitOutcome::NoChild => return -ECHILD,
         }
     }
 }
 
-/// `exec(image_id, arg)`: replace the current process image with an embedded
-/// user image.  The address-space object is kept (tasks reference it by
-/// pointer) but its root and VMAs are replaced.
-unsafe fn sys_exec(image_id: u64, arg: u64, frame: &mut SyscallFrame) -> i64 {
+/// `execve(path, argv, envp)`: until a VFS exists, resolve the path against
+/// the embedded image registry.
+unsafe fn sys_execve(path_ptr: u64, frame: &mut SyscallFrame) -> i64 {
+    if path_ptr == 0 {
+        return -EFAULT;
+    }
+    let mut path = [0u8; 64];
+    let mut len = 0;
+    while len < path.len() {
+        if !crate::mm::read_user_bytes(path_ptr + len as u64, &mut path[len..len + 1]) {
+            return -EFAULT;
+        }
+        if path[len] == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len == path.len() {
+        return -EINVAL;
+    }
+    let Some(image_id) = image_id_for_path(&path[..len]) else {
+        return -ENOENT;
+    };
+    sys_exec_image(image_id, 0, frame)
+}
+
+/// Replace the current process image with an embedded user image.  The
+/// address-space object is kept (tasks reference it by pointer) but its root
+/// and VMAs are replaced.
+unsafe fn sys_exec_image(image_id: u64, arg: u64, frame: &mut SyscallFrame) -> i64 {
     let pid = crate::task::current_pid();
     if pid == 0 || !crate::proc::can_exec(pid) {
-        return -1;
+        return -EAGAIN;
     }
     let aspace = crate::mm::current();
     if aspace.is_null() || (*aspace).active_elsewhere() {
-        return -1;
+        return -EAGAIN;
     }
     let Some(code) = image_code(image_id) else {
-        return -1;
+        return -ENOENT;
     };
 
     let image = build_image(
@@ -614,9 +745,12 @@ pub extern "C" fn syscall_bad_rip(rip: u64) -> ! {
 /// # Safety
 /// The GDT must already be loaded with the kernel/user selectors.
 unsafe fn setup_syscall_msrs() {
+    // SYSRET derives CS from STAR[63:48] + 16 and SS from STAR[63:48] + 8.
+    // Using USER_CS_RPL3 - 16 as the base yields CS=0x23 and SS=0x1b, so the
+    // selectors in an interrupt frame taken after SYSRET are valid for IRET.
     cpu::wrmsr(
         MSR_STAR,
-        ((gdt::KERNEL_DS as u64) << 48) | ((gdt::KERNEL_CS as u64) << 32),
+        (((gdt::USER_CS_RPL3 - 16) as u64) << 48) | ((gdt::KERNEL_CS as u64) << 32),
     );
     cpu::wrmsr(MSR_LSTAR, syscall_entry as usize as u64);
     cpu::wrmsr(MSR_FMASK, 0x40700);
@@ -867,7 +1001,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let as_ptr = USER_AS.get();
 
     // Phase 1: fork-copy, separate user page-table roots.
-    let image = build_image(source, kernel_root, &USER_CODE);
+    let image = build_image(source, kernel_root, basic_code());
     install_aspace(as_ptr, image.root);
     let shadow = SHADOW_AS.get();
     *shadow = AddressSpace::EMPTY;
@@ -912,7 +1046,10 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
             "AP user task was not timer-preempted"
         );
     }
-    assert_eq!(user_cow, 2, "unexpected user COW fault count");
+    assert_eq!(
+        user_cow, 4,
+        "unexpected user COW fault count (data + stack pages)"
+    );
     let user_smp = if child_cpu != 0 { "yes" } else { "no" };
 
     let parent_data =
@@ -954,7 +1091,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
 
     // Phase 2: two threads share one root and one AddressSpace.
     let stats_same_before = crate::frames::stats();
-    let shared = build_image(source, kernel_root, &USER_CODE);
+    let shared = build_image(source, kernel_root, basic_code());
     install_aspace(as_ptr, shared.root);
 
     USER_EXITS.store(0, Ordering::Release);

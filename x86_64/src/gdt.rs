@@ -9,7 +9,6 @@ use crate::sync::SyncUnsafeCell;
 const GDT_ENTRIES: usize = 5 + 2 * percpu::MAX_CPUS;
 
 pub const KERNEL_CS: u16 = 0x08;
-pub const KERNEL_DS: u16 = 0x10;
 pub const USER_DS: u16 = 0x18;
 pub const USER_CS: u16 = 0x20;
 pub const TSS_SELECTOR: u16 = 0x28;

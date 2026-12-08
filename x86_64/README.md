@@ -60,11 +60,15 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   old translation down, and verifies the reader observes `0x43`.
 - Process table: fixed-size process entries own an address space and count
   their tasks.  `fork` copies the caller's address space with COW and resumes
-  the child at the same user instruction with `rax = 0`; `wait` yields until a
-  child is a zombie, copies its status out and reaps its address space;
-  `exec` replaces the current embedded image and tears down the old page
-  tables after switching CR3; `exit` records a status and orphans are reaped
-  after their last task switches away.
+  the child at the same user instruction with `rax = 0`; `wait4` yields until
+  a child is a zombie, copies the Linux wait status out and reaps its address
+  space; `execve` replaces the current embedded image and tears down the old
+  page tables after switching CR3; `exit`/`exit_group` record a status and
+  orphans are reaped after their last task switches away.
+- Linux x86_64 syscall ABI: `write`, `getpid`, `fork`, `execve`, `wait4`,
+  `exit`/`exit_group` and the Canq remap probe use the standard register and
+  error conventions; user pointers are validated page by page and COW pages
+  are resolved before kernel writes.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -142,7 +146,8 @@ probes in all-probes mode.
 ## Next
 
 - Load an ELF64 userland from a Limine initramfs module and replace the
-  embedded test images with real `execve` images.
+  embedded test images with real `execve` images; see
+  [`../docs/x86_64-desktop.md`](../docs/x86_64-desktop.md).
 - Grow the x86_64 Linux syscall ABI (user copy, `mmap`/`mprotect`/`munmap`,
   descriptors, `futex`, signals) toward the platform-neutral VFS and desktop
   stack.

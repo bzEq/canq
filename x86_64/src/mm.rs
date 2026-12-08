@@ -151,7 +151,8 @@ impl AddressSpace {
     /// Resolve a write fault on a COW page by copying it and making the
     /// current address space's leaf writable again.
     pub unsafe fn cow_fault(&mut self, va: u64) -> bool {
-        let mapping = match walk(self.root, va, HHDM_BASE) {
+        let page = va & !(PAGE_SIZE - 1);
+        let mapping = match walk(self.root, page, HHDM_BASE) {
             Some(mapping) => mapping,
             None => return false,
         };
@@ -172,16 +173,16 @@ impl AddressSpace {
         );
 
         let new_flags = (mapping.flags | PTE_WRITE) & !PTE_COW;
-        if !remap_4k(self.root, va, HHDM_BASE, new_pa, new_flags) {
+        if !remap_4k(self.root, page, HHDM_BASE, new_pa, new_flags) {
             let _ = frames::free_frame(new_pa);
             return false;
         }
 
         let _ = frames::free_frame(old_pa);
         if self.active_elsewhere() {
-            crate::tlb::invalidate(va);
+            crate::tlb::invalidate(page);
         } else {
-            crate::cpu::invlpg(va);
+            crate::cpu::invlpg(page);
         }
         COW_FAULTS.fetch_add(1, Ordering::Relaxed);
         true
@@ -304,6 +305,42 @@ pub unsafe fn write_user_bytes(va: u64, bytes: &[u8]) -> bool {
             n,
         );
         offset_in += n;
+        cur = cur.wrapping_add(n as u64);
+    }
+    true
+}
+
+/// Translate one readable user page.
+unsafe fn user_read_page(address_space: *mut AddressSpace, va: u64) -> Option<(u64, u64)> {
+    let page = va & !(PAGE_SIZE - 1);
+    (*address_space).find(va)?;
+    let mapping = walk((*address_space).root, page, HHDM_BASE)?;
+    if mapping.level != 1 || mapping.flags & PTE_USER == 0 || mapping.flags & PTE_PRESENT == 0 {
+        return None;
+    }
+    Some((mapping.phys & PTE_ADDR_MASK, va - page))
+}
+
+/// Read bytes from a user address in the current address space.
+pub unsafe fn read_user_bytes(va: u64, bytes: &mut [u8]) -> bool {
+    let address_space = current();
+    if address_space.is_null() {
+        return false;
+    }
+
+    let mut offset_out = 0usize;
+    let mut cur = va;
+    while offset_out < bytes.len() {
+        let Some((pa, page_offset)) = user_read_page(address_space, cur) else {
+            return false;
+        };
+        let n = core::cmp::min(PAGE_SIZE - page_offset, (bytes.len() - offset_out) as u64) as usize;
+        ptr::copy_nonoverlapping(
+            (HHDM_BASE + pa + page_offset) as *const u8,
+            bytes.as_mut_ptr().add(offset_out),
+            n,
+        );
+        offset_out += n;
         cur = cur.wrapping_add(n as u64);
     }
     true
