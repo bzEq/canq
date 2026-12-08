@@ -424,6 +424,31 @@ impl SyscallFrame {
         }
     }
 
+    /// Build the child context for `clone`: return after the syscall with
+    /// `rax = 0` on `child_stack`.
+    fn clone_context(&self, child_stack: u64) -> UserContext {
+        UserContext {
+            r15: self.r15,
+            r14: self.r14,
+            r13: self.r13,
+            r12: self.r12,
+            r11: 0,
+            r10: self.r10,
+            r9: self.r9,
+            r8: self.r8,
+            rbx: self.rbx,
+            rbp: self.rbp,
+            rdi: self.rdi,
+            rsi: self.rsi,
+            rdx: self.rdx,
+            rcx: 0,
+            rax: 0,
+            rip: self.user_rip,
+            rflags: self.user_rflags,
+            rsp: child_stack,
+        }
+    }
+
     /// Reset the return frame for an exec'd image at `entry`/`rsp`.
     fn reset_for_exec_at(&mut self, entry: u64, rsp: u64) {
         self.r15 = 0;
@@ -566,11 +591,13 @@ const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_GETRANDOM: u64 = 318;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_GETPID: u64 = 39;
+const SYS_CLONE: u64 = 56;
 const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
 const SYS_EXIT: u64 = 60;
 const SYS_WAIT4: u64 = 61;
 const SYS_GETTID: u64 = 186;
+const SYS_FUTEX: u64 = 202;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
@@ -579,6 +606,20 @@ const SYS_DUP3: u64 = 292;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_CANQ_REMAP: u64 = 4096;
+
+const CLONE_VM: u64 = 0x0000_0100;
+const CLONE_SIGHAND: u64 = 0x0000_0800;
+const CLONE_THREAD: u64 = 0x0001_0000;
+const CLONE_SETTLS: u64 = 0x0008_0000;
+const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+const FUTEX_WAIT: u64 = 0;
+const FUTEX_WAKE: u64 = 1;
+const FUTEX_WAIT_BITSET: u64 = 9;
+const FUTEX_WAKE_BITSET: u64 = 10;
+const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
 
 const AT_FDCWD: i64 = -100;
 const O_WRONLY: u64 = 1;
@@ -607,6 +648,7 @@ const ESPIPE: i64 = 29;
 const ENOTTY: i64 = 25;
 const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
+const ETIMEDOUT: i64 = 110;
 
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
@@ -638,15 +680,24 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             crate::task::yield_now();
             0
         }
-        SYS_GETPID | SYS_GETTID => crate::task::current_pid() as i64,
+        SYS_GETPID => crate::task::current_pid() as i64,
+        SYS_GETTID => crate::task::current_tid() as i64,
         SYS_GETPPID => crate::proc::parent_of(crate::task::current_pid()) as i64,
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
         SYS_ARCH_PRCTL => unsafe { sys_arch_prctl(frame.rdi, frame.rsi) },
-        SYS_SET_TID_ADDRESS => crate::task::current_pid() as i64,
+        SYS_SET_TID_ADDRESS => {
+            crate::task::set_current_clear_child_tid(frame.rdi);
+            crate::task::current_tid() as i64
+        }
         SYS_SET_ROBUST_LIST => 0,
         SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK => 0,
         SYS_IOCTL => unsafe { sys_ioctl(frame.rdi, frame.rsi, frame.rdx) },
         SYS_MADVISE => 0,
+        SYS_FUTEX => unsafe {
+            sys_futex(
+                frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+            )
+        },
         SYS_DUP => match crate::proc::fd_dup(crate::task::current_pid(), frame.rdi) {
             Some(fd) => fd as i64,
             None => -EBADF,
@@ -678,13 +729,21 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_ACCESS => unsafe { sys_access(frame.rdi) },
         SYS_CLOCK_GETTIME => unsafe { sys_clock_gettime(frame.rdi, frame.rsi) },
         SYS_GETRANDOM => unsafe { sys_getrandom(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_CLONE => unsafe { sys_clone(frame) },
         SYS_FORK => unsafe { sys_fork(frame) },
         SYS_EXECVE => unsafe { sys_execve(frame.rdi, frame.rsi, frame.rdx, frame) },
         SYS_WAIT4 => unsafe { sys_wait4(frame.rdi as i64, frame.rsi, frame.rdx, frame.r10) },
-        SYS_EXIT | SYS_EXIT_GROUP => {
+        SYS_EXIT => {
             let status = frame.rdi as i64;
             trace::record(trace::SYSCALL_EXIT, nr, status as u64, 0);
             USER_EXITS.fetch_add(1, Ordering::Release);
+            crate::task::exit_current(status);
+        }
+        SYS_EXIT_GROUP => {
+            let status = frame.rdi as i64;
+            trace::record(trace::SYSCALL_EXIT, nr, status as u64, 0);
+            USER_EXITS.fetch_add(1, Ordering::Release);
+            crate::task::exit_other_threads(status);
             crate::task::exit_current(status);
         }
         SYS_CANQ_REMAP => {
@@ -1479,6 +1538,219 @@ unsafe fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
 
 /// `fork`: copy the current address space and resume in a new process with
 /// `rax = 0` in the child.
+static NEXT_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x10000);
+
+#[derive(Clone, Copy)]
+struct FutexWaiter {
+    used: bool,
+    root: u64,
+    va: u64,
+    task: u64,
+    bitset: u32,
+}
+
+impl FutexWaiter {
+    const EMPTY: Self = Self {
+        used: false,
+        root: 0,
+        va: 0,
+        task: 0,
+        bitset: 0,
+    };
+}
+
+const MAX_FUTEX_WAITERS: usize = 64;
+static FUTEX_WAITERS: crate::sync::SyncUnsafeCell<[FutexWaiter; MAX_FUTEX_WAITERS]> =
+    crate::sync::SyncUnsafeCell::new([FutexWaiter::EMPTY; MAX_FUTEX_WAITERS]);
+static FUTEX_LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(());
+
+unsafe fn sys_clone(frame: &SyscallFrame) -> i64 {
+    let flags = frame.rdi;
+    let child_stack = frame.rsi;
+    let parent_tid = frame.rdx;
+    let child_tid = frame.r10;
+    let tls = frame.r8;
+
+    let pid = crate::task::current_pid();
+    if pid == 0 {
+        return -EINVAL;
+    }
+    if flags & CLONE_THREAD == 0 {
+        if flags & !0x11 == 0 {
+            return sys_fork(frame);
+        }
+        return -EINVAL;
+    }
+    if flags & (CLONE_VM | CLONE_SIGHAND) != (CLONE_VM | CLONE_SIGHAND) {
+        return -EINVAL;
+    }
+    if child_stack == 0 || child_stack % 16 != 0 {
+        return -EINVAL;
+    }
+    let aspace = crate::mm::current();
+    if aspace.is_null() {
+        return -EINVAL;
+    }
+    if !crate::proc::thread_create(pid) {
+        return -EAGAIN;
+    }
+
+    let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    let context = frame.clone_context(child_stack);
+    let fs_base = if flags & CLONE_SETTLS != 0 {
+        tls
+    } else {
+        crate::task::current_fs_base()
+    };
+    let clear = if flags & CLONE_CHILD_CLEARTID != 0 {
+        child_tid
+    } else {
+        0
+    };
+    crate::task::save_current_fpu();
+    crate::task::spawn_thread_user_on(
+        this_cpu(),
+        context,
+        (*aspace).root,
+        aspace,
+        pid,
+        tid,
+        fs_base,
+        clear,
+    );
+
+    if flags & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
+        if !crate::mm::write_user_bytes(parent_tid, &(tid as u32).to_ne_bytes()) {
+            return -EFAULT;
+        }
+    }
+    if flags & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
+        if !crate::mm::write_user_bytes(child_tid, &(tid as u32).to_ne_bytes()) {
+            return -EFAULT;
+        }
+    }
+    tid as i64
+}
+
+unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, _uaddr2: u64, val3: u64) -> i64 {
+    let aspace = crate::mm::current();
+    if aspace.is_null() || uaddr % 4 != 0 {
+        return -EINVAL;
+    }
+    let root = (*aspace).root;
+    let cmd = op & 0x7f;
+
+    match cmd {
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+            if timeout != 0 {
+                return -ETIMEDOUT;
+            }
+            let bitset = if cmd == FUTEX_WAIT_BITSET {
+                val3 as u32
+            } else {
+                FUTEX_BITSET_MATCH_ANY
+            };
+            let task = crate::task::current_task_id();
+            let mut full = false;
+            {
+                let _guard = FUTEX_LOCK.lock();
+                let mut bytes = [0u8; 4];
+                if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
+                    return -EFAULT;
+                }
+                if u32::from_ne_bytes(bytes) != val as u32 {
+                    return -EAGAIN;
+                }
+                let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
+                let mut slot = None;
+                for (index, waiter) in waiters.iter().enumerate() {
+                    if !waiter.used {
+                        slot = Some(index);
+                        break;
+                    }
+                }
+                if let Some(index) = slot {
+                    waiters[index] = FutexWaiter {
+                        used: true,
+                        root,
+                        va: uaddr,
+                        task,
+                        bitset,
+                    };
+                } else {
+                    full = true;
+                }
+            }
+            if full {
+                return -EAGAIN;
+            }
+            crate::task::block_current();
+            0
+        }
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+            let bitset = if cmd == FUTEX_WAKE_BITSET {
+                val3 as u32
+            } else {
+                FUTEX_BITSET_MATCH_ANY
+            };
+            let limit = core::cmp::min(val as usize, MAX_FUTEX_WAITERS);
+            let mut wake = [0u64; MAX_FUTEX_WAITERS];
+            let mut count = 0usize;
+            {
+                let _guard = FUTEX_LOCK.lock();
+                let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
+                for waiter in waiters.iter_mut() {
+                    if count == limit {
+                        break;
+                    }
+                    if waiter.used
+                        && waiter.root == root
+                        && waiter.va == uaddr
+                        && waiter.bitset & bitset != 0
+                    {
+                        waiter.used = false;
+                        wake[count] = waiter.task;
+                        count += 1;
+                    }
+                }
+            }
+            for task in &wake[..count] {
+                crate::task::wake_task(*task);
+            }
+            count as i64
+        }
+        _ => -ENOSYS,
+    }
+}
+
+/// Clear a thread's `CLONE_CHILD_CLEARTID` word and wake joiners.
+///
+/// # Safety
+/// The current address space must still be active.
+pub unsafe fn clear_child_tid(addr: u64) {
+    let _ = crate::mm::write_user_bytes(addr, &0u32.to_ne_bytes());
+    let Some(aspace) = crate::mm::current().as_ref() else {
+        return;
+    };
+    let root = aspace.root;
+    let mut wake = [0u64; MAX_FUTEX_WAITERS];
+    let mut count = 0usize;
+    {
+        let _guard = FUTEX_LOCK.lock();
+        let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
+        for waiter in waiters.iter_mut() {
+            if waiter.used && waiter.root == root && waiter.va == addr {
+                waiter.used = false;
+                wake[count] = waiter.task;
+                count += 1;
+            }
+        }
+    }
+    for task in &wake[..count] {
+        crate::task::wake_task(*task);
+    }
+}
+
 unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
     let pid = crate::task::current_pid();
     if pid == 0 || crate::proc::task_count(pid) != 1 {
@@ -1499,9 +1771,7 @@ unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
 
     let context = frame.fork_context();
     crate::task::save_current_fpu();
-    let child_task =
-        crate::task::spawn_forked_user_on(this_cpu(), context, (*child).root, child, child_pid);
-    crate::task::copy_fpu_from_current(child_task);
+    crate::task::spawn_forked_user_on(this_cpu(), context, (*child).root, child, child_pid);
     child_pid as i64
 }
 

@@ -145,6 +145,24 @@ pub unsafe fn create(parent: u64, root: u64, aspace: *mut AddressSpace) -> Optio
     Some(pid)
 }
 
+/// Account for a new thread in `pid`.  Returns false when the process is
+/// not live.
+pub fn thread_create(pid: u64) -> bool {
+    if pid == KERNEL_PID {
+        return false;
+    }
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &mut *table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            p.tasks = p.tasks.saturating_add(1);
+            return true;
+        }
+    }
+    false
+}
+
 /// Fork `parent_as` into a new process owned by `parent`.
 ///
 /// Returns the new pid and its address space, or `None` when the process

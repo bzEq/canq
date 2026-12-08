@@ -9,6 +9,7 @@
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
@@ -18,9 +19,12 @@ const SYS_MMAP: u64 = 9;
 const SYS_MPROTECT: u64 = 10;
 const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
+const SYS_CLONE: u64 = 56;
 const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
 const SYS_WAIT4: u64 = 61;
+const SYS_EXIT: u64 = 60;
+const SYS_FUTEX: u64 = 202;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIR: u64 = 83;
@@ -31,6 +35,8 @@ const AT_FDCWD: u64 = (-100i64) as u64;
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
 const MAP_PRIVATE_ANON: u64 = 0x22;
+
+static THREAD_WORD: AtomicU32 = AtomicU32::new(0);
 
 global_asm!(
     r#"
@@ -75,6 +81,25 @@ fn syscall4(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             in("rsi") b,
             in("rdx") c,
             in("r10") d,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    result as i64
+}
+
+fn syscall5(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
+    let mut result = nr;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") result,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            in("r8") e,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack)
@@ -316,6 +341,50 @@ pub extern "C" fn user_main() -> i32 {
     }
     close(zero_fd as u64);
     write(1, b"canq-user: tmpfs and devices ok\n");
+
+    let thread_stack = mmap(64 * 1024, PROT_READ | PROT_WRITE);
+    if thread_stack < 0 {
+        return fail(127, b"canq-user: thread stack mmap failed\n");
+    }
+    THREAD_WORD.store(0, Ordering::SeqCst);
+    let flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000;
+    let thread = syscall5(
+        SYS_CLONE,
+        flags,
+        thread_stack as u64 + 64 * 1024,
+        0,
+        0,
+        0,
+    );
+    if thread == 0 {
+        THREAD_WORD.store(1, Ordering::SeqCst);
+        syscall3(SYS_FUTEX, (&THREAD_WORD as *const AtomicU32) as u64, 1, 1);
+        syscall3(SYS_EXIT, 0, 0, 0);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    if thread < 0 {
+        return fail(128, b"canq-user: clone failed\n");
+    }
+    let mut spins = 0u64;
+    while THREAD_WORD.load(Ordering::SeqCst) == 0 {
+        let rc = syscall3(
+            SYS_FUTEX,
+            (&THREAD_WORD as *const AtomicU32) as u64,
+            0,
+            0,
+        );
+        if rc < 0 && rc != -11 && rc != -4 {
+            return fail(129, b"canq-user: futex wait failed\n");
+        }
+        spins += 1;
+        if spins > 10_000_000 {
+            return fail(130, b"canq-user: futex wait timed out\n");
+        }
+    }
+    munmap(thread_stack as u64, 64 * 1024);
+    write(1, b"canq-user: clone and futex ok\n");
 
     let mapping = mmap(3 * 4096, PROT_READ | PROT_WRITE);
     if mapping < 0 {

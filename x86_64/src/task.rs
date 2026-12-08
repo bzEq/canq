@@ -69,6 +69,7 @@ enum TaskState {
     Unused,
     Ready,
     Running,
+    Blocked,
     Exited,
 }
 
@@ -87,8 +88,12 @@ struct Task {
     migrate_to: Option<usize>,
     /// Owning process, or 0 for kernel tasks and raw user test tasks.
     pid: u64,
+    /// Thread id reported by `gettid`; equals `pid` for the main thread.
+    tid: u64,
     exit_status: i64,
     fs_base: u64,
+    /// `CLONE_CHILD_CLEARTID` address, cleared when the thread exits.
+    clear_child_tid: u64,
 }
 
 impl Task {
@@ -105,8 +110,10 @@ impl Task {
         cpu: 0,
         migrate_to: None,
         pid: 0,
+        tid: 0,
         exit_status: 0,
         fs_base: 0,
+        clear_child_tid: 0,
     };
 }
 
@@ -150,33 +157,6 @@ unsafe fn init_fpu_state(index: usize) {
         in(reg) fpu_state(index),
         options(nostack),
     );
-}
-
-/// Copy the running task's saved FPU state into `task_id`'s slot.
-pub fn copy_fpu_from_current(task_id: u64) {
-    if task_id == 0 {
-        return;
-    }
-    let cpu = this_cpu();
-    let prev = CURRENT[cpu].load(Ordering::Acquire);
-    {
-        let _guard = SCHED_LOCK.lock();
-        let tasks = TASKS.get().cast::<Task>();
-        for index in 0..MAX_TASKS {
-            if unsafe { (*tasks.add(index)).id } == task_id
-                && unsafe { (*tasks.add(index)).state } != TaskState::Unused
-            {
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        fpu_state(prev),
-                        fpu_state(index),
-                        core::mem::size_of::<FpuState>(),
-                    );
-                }
-                return;
-            }
-        }
-    }
 }
 
 /// Save the running task's SSE/x87 state from the interrupt/syscall path.
@@ -345,8 +325,10 @@ pub fn init() {
             cpu: 0,
             migrate_to: None,
             pid: 0,
+            tid: 0,
             exit_status: 0,
             fs_base: 0,
+            clear_child_tid: 0,
         };
         CURRENT[0].store(0, Ordering::Release);
         unsafe {
@@ -391,8 +373,10 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             cpu: cpu_index,
             migrate_to: None,
             pid: 0,
+            tid: 0,
             exit_status: 0,
             fs_base: 0,
+            clear_child_tid: 0,
         };
         CURRENT[cpu_index].store(cpu_index, Ordering::Release);
         (*QUEUES.get()).len[cpu_index] = 0;
@@ -458,6 +442,8 @@ pub unsafe fn spawn_on(cpu: usize, entry: fn()) -> u64 {
         cpu,
         0,
         0,
+        0,
+        0,
     )
 }
 
@@ -475,6 +461,8 @@ pub unsafe fn spawn_in(entry: fn(), root: u64) -> u64 {
         root != crate::page_table::kernel_root(),
         ptr::null_mut(),
         this_cpu(),
+        0,
+        0,
         0,
         0,
     )
@@ -522,6 +510,8 @@ pub unsafe fn spawn_user_on(
         cpu,
         0,
         0,
+        0,
+        0,
     )
 }
 
@@ -549,6 +539,8 @@ pub unsafe fn spawn_user_process_on(
         aspace,
         cpu,
         pid,
+        pid,
+        0,
         0,
     )
 }
@@ -575,7 +567,40 @@ pub unsafe fn spawn_forked_user_on(
         aspace,
         cpu,
         pid,
+        pid,
         current_fs_base(),
+        0,
+    )
+}
+
+/// Create a ring-3 thread that shares `pid`'s address space and file table.
+///
+/// # Safety
+/// Same requirements as [`spawn_user_on`]; the context must describe a valid
+/// user instruction pointer and stack in `aspace`.
+pub unsafe fn spawn_thread_user_on(
+    cpu: usize,
+    context: crate::user::UserContext,
+    root: u64,
+    aspace: *mut crate::mm::AddressSpace,
+    pid: u64,
+    tid: u64,
+    fs_base: u64,
+    clear_child_tid: u64,
+) -> u64 {
+    assert!(!aspace.is_null(), "thread without an address space");
+    assert!(cpu < percpu::MAX_CPUS, "thread CPU out of range");
+    assert!(pid != 0 && tid != 0, "thread without a pid/tid");
+    spawn_raw(
+        TaskStart::ForkedUser(context),
+        root,
+        false,
+        aspace,
+        cpu,
+        pid,
+        tid,
+        fs_base,
+        clear_child_tid,
     )
 }
 
@@ -586,7 +611,9 @@ unsafe fn spawn_raw(
     aspace: *mut crate::mm::AddressSpace,
     cpu: usize,
     pid: u64,
+    tid: u64,
     fs_base: u64,
+    clear_child_tid: u64,
 ) -> u64 {
     assert!(
         INITIALIZED.load(Ordering::Acquire),
@@ -634,10 +661,20 @@ unsafe fn spawn_raw(
             cpu,
             migrate_to: None,
             pid,
+            tid,
             exit_status: 0,
             fs_base,
+            clear_child_tid,
         };
         init_fpu_state(index);
+        if matches!(start, TaskStart::ForkedUser(_)) && pid != 0 {
+            let parent = CURRENT[cpu].load(Ordering::Acquire);
+            ptr::copy_nonoverlapping(
+                fpu_state(parent),
+                fpu_state(index),
+                core::mem::size_of::<FpuState>(),
+            );
+        }
         queue_push(cpu, index);
     }
 
@@ -937,6 +974,12 @@ pub extern "C" fn task_start() -> ! {
 pub fn exit_current(status: i64) -> ! {
     let cpu = this_cpu();
     let index = CURRENT[cpu].load(Ordering::Acquire);
+    let clear = unsafe { (*task(index)).clear_child_tid };
+    if clear != 0 {
+        unsafe {
+            crate::user::clear_child_tid(clear);
+        }
+    }
     {
         let _guard = SCHED_LOCK.lock();
         unsafe {
@@ -959,6 +1002,15 @@ pub fn current_fs_base() -> u64 {
 }
 
 /// Update the running task's FS base after arch_prctl.
+/// Set the `CLONE_CHILD_CLEARTID` address of the running task.
+pub fn set_current_clear_child_tid(addr: u64) {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe {
+        (*task(index)).clear_child_tid = addr;
+    }
+}
+
 pub fn set_current_fs_base(base: u64) {
     let cpu = this_cpu();
     let index = CURRENT[cpu].load(Ordering::Acquire);
@@ -972,6 +1024,98 @@ pub fn current_pid() -> u64 {
     let cpu = this_cpu();
     let index = CURRENT[cpu].load(Ordering::Acquire);
     unsafe { (*task(index)).pid }
+}
+
+/// Scheduler id of the running task.
+pub fn current_task_id() -> u64 {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe { (*task(index)).id }
+}
+
+/// Thread id of the running task.
+pub fn current_tid() -> u64 {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe { (*task(index)).tid }
+}
+
+/// Mark the running task blocked and switch away.  A waker must call
+/// [`wake_task`] to queue it again.
+pub fn block_current() {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    {
+        let _guard = SCHED_LOCK.lock();
+        unsafe {
+            let t = &mut *task(index);
+            if t.state == TaskState::Running {
+                t.state = TaskState::Blocked;
+            }
+        }
+    }
+    yield_now();
+}
+
+/// Wake a blocked task by id, queueing it on its pinned CPU.
+pub fn wake_task(id: u64) -> bool {
+    let mut target = None;
+    {
+        let _guard = SCHED_LOCK.lock();
+        let tasks = TASKS.get().cast::<Task>();
+        for index in 0..MAX_TASKS {
+            let t = unsafe { &mut *tasks.add(index) };
+            if t.id == id && t.state == TaskState::Blocked {
+                t.state = TaskState::Ready;
+                queue_push(t.cpu, index);
+                target = Some(t.cpu);
+                break;
+            }
+        }
+    }
+    if let Some(cpu) = target {
+        wake(cpu);
+        true
+    } else {
+        false
+    }
+}
+
+/// Mark every other task of the running process as exited.
+pub fn exit_other_threads(status: i64) {
+    let cpu = this_cpu();
+    let pid = current_pid();
+    if pid == 0 {
+        return;
+    }
+    let current = CURRENT[cpu].load(Ordering::Acquire);
+    let mut wake_cpus = [false; percpu::MAX_CPUS];
+    {
+        let _guard = SCHED_LOCK.lock();
+        let tasks = TASKS.get().cast::<Task>();
+        for index in 0..MAX_TASKS {
+            if index == current {
+                continue;
+            }
+            let t = unsafe { &mut *tasks.add(index) };
+            if t.pid != pid || t.state == TaskState::Unused {
+                continue;
+            }
+            if t.state == TaskState::Ready {
+                queue_remove(t.cpu, index);
+            }
+            if t.state == TaskState::Running {
+                wake_cpus[t.cpu] = true;
+            }
+            t.exit_status = status;
+            t.state = TaskState::Exited;
+        }
+    }
+    for (index, needed) in wake_cpus.iter().enumerate() {
+        if *needed && index != cpu {
+            wake(index);
+        }
+    }
 }
 
 /// Update the page-table root recorded for the running task.

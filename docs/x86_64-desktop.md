@@ -22,9 +22,10 @@ with colour bars; `x86_64/display-check.py` verifies the QMP screenshot.
 `/dev/fb0` provides the fbdev ioctls and a shared physical mapping, which is
 the display interface Xorg's fbdev driver expects.  A writable overlay
 provides `/tmp`, `/run`, `/var` and `/dev` files with `mkdir`/`rmdir`/
-`unlink`, and `/dev/null`/`/dev/zero` behave as expected.  Symlinks,
-signals, sockets and input drivers are still missing, so the XFCE image
-cannot run yet.
+`unlink`, and `/dev/null`/`/dev/zero` behave as expected.  Threads created
+with `clone` share the address space and file table, and futex wait/wake
+backs musl's pthread primitives.  Signals, sockets and input drivers are
+still missing, so the XFCE image cannot run yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
 [`desktop.md`](desktop.md).  The x86_64 goal is the same desktop with x86_64
@@ -51,9 +52,9 @@ reads `/motd`, forks, execs `/hello`, waits for status 7 and exits with status
 42; the smoke test checks all of it.  Anonymous mappings and `brk` are in
 place, and the optional `user/fetch-alpine.sh` probe runs static and dynamic
 musl BusyBox.  The dynamic loader and file-backed mappings work, a writable
-overlay covers the directories Xorg expects, and `/dev/fb0` is available.
-The next steps are symlinks, `clone`/`futex`, signals, and the evdev driver
-that Xorg needs.
+overlay covers the directories Xorg expects, `/dev/fb0` is available, and
+clone/futex threads work.  The next steps are signals, AF_UNIX sockets and
+the evdev driver that Xorg needs.
 
 ### 2. Linux syscall ABI
 

@@ -113,6 +113,11 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   and subdirectories, with `mkdir`/`rmdir`/`unlink` and truncating opens.
   `/dev/null` discards writes and `/dev/zero` returns zeroed reads; the
   userland probe exercises create, write, read-back, unlink and both devices.
+- Threads: `clone` creates tasks that share the address space and file table,
+  with per-thread FS bases and `CLONE_CHILD_CLEARTID`.  `futex` wait/wake
+  blocks and wakes tasks; `gettid` reports per-thread ids, and `exit_group`
+  marks sibling threads.  The userland probe starts a thread, signals the
+  parent through a futex and joins implicitly through exit.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -194,7 +199,7 @@ probes in all-probes mode.
 
 ## Next
 
-- Add symlinks, AF_UNIX sockets and the remaining POSIX surface, then bring
+- Add signals, AF_UNIX sockets and the remaining POSIX surface, then bring
   up Xorg on `/dev/fb0`; see
   [`../docs/x86_64-desktop.md`](../docs/x86_64-desktop.md).
 - Grow the x86_64 Linux syscall ABI (user copy, `mmap`/`mprotect`/`munmap`,
