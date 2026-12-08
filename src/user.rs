@@ -5273,6 +5273,12 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
     let a3 = frame.regs[13];
     let a4 = frame.regs[14];
     let a5 = frame.regs[15];
+    crate::trace::record(
+        crate::trace::SYSCALL_ENTER,
+        nr as u64,
+        a0 as u64,
+        0,
+    );
 
     if nr == LINUX_RT_SIGRETURN {
         crate::signal::rt_sigreturn(frame);

@@ -28,6 +28,9 @@ fi
 if [ -n "${CANQ_TRACE:-}" ]; then
     appendix+=("canq.trace")
 fi
+if [ -n "${CANQ_TRACE_ALL:-}" ]; then
+    appendix+=("canq.trace.all")
+fi
 if [ -n "${CANQ_FUZZ_SEED:-}" ]; then
     appendix+=("canq.fuzz=$CANQ_FUZZ_SEED")
 fi

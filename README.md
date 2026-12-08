@@ -1015,7 +1015,10 @@ paths are backed by six layers:
   shootdown/timer models: every target acks once before retire, no ack comes
   from an untargeted hart, and no timer expires before its deadline.  The
   trace smoke also fails on ring overflow, so the validated window is
-  explicit.
+  explicit.  The design for a general low-overhead probe framework, per-CPU
+  binary rings, aggregations and latency histograms is in
+  [`docs/trace.md`](docs/trace.md); the current ring is its
+  protocol-validation subset.
 - **Fork-copy equivalence and fault injection**: with test verification
   enabled, `AddressSpace::fork_copy` walks both page tables and checks every
   mapping's flags, shared frame reference count and leaf count.  An

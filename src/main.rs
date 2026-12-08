@@ -209,11 +209,19 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     }
     crate::fs::init_index();
     crate::trace::set_enabled(crate::fs::trace_requested());
+    crate::trace::set_all_probes(crate::fs::trace_all_requested());
+    crate::trace::boot(crate::trace::BOOT_START, hartid as u64, dtb as u64);
     let dtb_size = crate::fs::dtb_size();
     if dtb_size != 0 {
         frames::reserve_phys(dtb, dtb + dtb_size);
     }
     frames::self_test();
+    let (free_frames, _, reserved_frames) = frames::stats();
+    crate::trace::boot(
+        crate::trace::BOOT_FRAMES,
+        free_frames as u64,
+        reserved_frames as u64,
+    );
 
     // Idle contexts for every hart (their stacks are the boot stacks).
     for c in 0..MAX_CPUS {
@@ -229,6 +237,7 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     paging::init();
     paging::enable();
     paging::self_test();
+    crate::trace::boot(crate::trace::BOOT_PAGING, 0, 0);
 
     // The PLIC lives in device MMIO, so it is reachable only after paging.
     irq::init();
@@ -238,6 +247,11 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
         "console: UART0 RX interrupt registration failed"
     );
     crate::println!("canq: UART0 RX interrupt enabled (PLIC source 10)");
+    crate::trace::boot(
+        crate::trace::BOOT_IRQ,
+        console::UART0_SOURCE as u64,
+        0,
+    );
     tmpfs::self_test();
 
     if ramfb::init() {
@@ -265,6 +279,7 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     } else {
         crate::println!("canq: no virtio-blk device; /persist is volatile");
     }
+    crate::trace::boot(crate::trace::BOOT_DEVICES, inputs as u64, 0);
 
     // The kernel is fully initialized. OpenSBI only entered us on the
     // boot hart, so start the others through SBI HSM; each one enters
@@ -276,11 +291,13 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
             crate::println!("canq: hart {h} start -> {err}");
         }
     }
+    crate::trace::boot(crate::trace::BOOT_SMP, MAX_CPUS as u64, hartid as u64);
     // OpenSBI's warm init may have cleared this hart's S-mode PLIC enables
     // and SEIE while starting the others; re-arm after the HSM calls.
     irq::init_local();
 
     crate::println!("canq: entering scheduler on hart {hartid}");
+    crate::trace::boot(crate::trace::BOOT_SCHEDULER, hartid as u64, 0);
     sched::idle_loop()
 }
 

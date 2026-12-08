@@ -1108,6 +1108,7 @@ impl AddressSpace {
         let mut mem = KernelMem;
         let mask;
         let mut old_pa = 0usize;
+        let mut new_pa = 0usize;
         let mut cow = false;
         {
             let _guard = MM_LOCK.lock();
@@ -1134,20 +1135,21 @@ impl AddressSpace {
                     Some(frame) => frame,
                     None => return false,
                 };
-                let new_pa = frame.address();
+                let fresh_pa = frame.address();
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         old_pa as *const u8,
-                        new_pa as *mut u8,
+                        fresh_pa as *mut u8,
                         PAGE_SIZE,
                     );
                 }
                 let flags = pte_flags(pte);
                 let new_pte = crate::paging_core::pte_from_pa(
-                    new_pa,
+                    fresh_pa,
                     PteFlags::new((flags.bits() & !PTE_COW) | PTE_W),
                 );
                 mem.write_pte(table, index, new_pte);
+                new_pa = fresh_pa;
             }
         }
 
@@ -1160,6 +1162,12 @@ impl AddressSpace {
 
         if cow {
             let _ = frames::free_frame(PhysFrame::from_address(old_pa));
+            crate::trace::record(
+                crate::trace::MM_COW,
+                va as u64,
+                old_pa as u64,
+                new_pa as u64,
+            );
         }
         true
     }

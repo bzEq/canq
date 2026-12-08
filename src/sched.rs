@@ -1323,6 +1323,12 @@ pub fn schedule() {
             (*n).cpu.store(cpu.id, Ordering::Release);
             (*n).on_cpu.store(cpu.id, Ordering::Release);
             cpu.current.store(n, Ordering::Relaxed);
+            crate::trace::record(
+                crate::trace::SCHED_SWITCH,
+                (*prev).id as u64,
+                (*n).id as u64,
+                cpu.id as u64,
+            );
             next = n;
         }
     }
@@ -1534,6 +1540,12 @@ pub unsafe fn wake_after_handoff(t: *mut Task) {
         }
         break;
     }
+    crate::trace::record(
+        crate::trace::SCHED_WAKEUP,
+        (*t).id as u64,
+        cpu as u64,
+        0,
+    );
     if cpu == this_cpu().id as usize {
         // The woken task may outrank whatever is running right now.
         let cur = current_task();
