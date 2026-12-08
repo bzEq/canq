@@ -111,6 +111,17 @@ pub fn stats() -> (usize, usize, usize) {
     (a.free_frames(), a.allocated_frames(), a.reserved_frames())
 }
 
+/// Keep a boot module's physical range out of the frame allocator.
+pub fn reserve_module(base: u64, size: u64) {
+    if size == 0 {
+        return;
+    }
+    let start = (base / FRAME_SIZE as u64) as usize;
+    let end = ((base + size + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize;
+    let mut alloc = ALLOC.lock();
+    alloc.reserve_range(start, end);
+    crate::println!("canq-x86: reserved module frames {start}..{end}");
+}
 pub fn free_frames() -> usize {
     ALLOC.lock().free_frames()
 }

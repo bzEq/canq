@@ -25,10 +25,18 @@ ISO=target/canq-x86.iso
 
 cargo build --release
 
+mkdir -p target/user
+as --64 -o target/user/init.o user/init.S
+ld -nostdlib -static -z max-page-size=0x1000 -T user/user.ld \
+    -o target/user/init target/user/init.o
+python3 user/mkcpio.py target/user/initramfs.cpio init target/user/init
+
 rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot" "$ISO_ROOT/EFI/BOOT"
 cp "$KERNEL" "$ISO_ROOT/boot/canq-x86"
+cp target/user/initramfs.cpio "$ISO_ROOT/boot/initramfs.cpio"
 cp limine.conf "$ISO_ROOT/limine.conf"
+printf '    MODULE_PATH: boot():/boot/initramfs.cpio\n' >> "$ISO_ROOT/limine.conf"
 if [ -n "${CANQ_CMDLINE:-}" ]; then
     printf '    cmdline: %s\n' "$CANQ_CMDLINE" >> "$ISO_ROOT/limine.conf"
 fi

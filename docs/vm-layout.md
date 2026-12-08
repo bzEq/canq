@@ -15,8 +15,9 @@ BSP and APs that trigger COW concurrently, same-address-space threads sharing
 one PML4 and writable data page, ready- and running-task migration between
 per-CPU run queues with a context-save handshake, a user remap syscall that
 exercises cross-CPU TLB shootdown, a fixed-size process table with
-`fork`/`wait4`/`execve`/`exit`, a Linux x86_64 syscall ABI, and a minimal
-user PML4 with `SYSCALL`/`SYSRET`.  Full user address-space management (`fork` from
+`fork`/`wait4`/`execve`/`exit`, a Linux x86_64 syscall ABI, a Limine
+initramfs with an ELF64 `/init`, and a minimal user PML4 with
+`SYSCALL`/`SYSRET`.  Full user address-space management (`fork` from
 multi-threaded processes, signals, ASIDs), ELF loading and the Linux syscall
 ABI, shootdown in the user unmap/mprotect paths, a VMALLOC free path,
 PERCPU-region mappings and generic IRQ routing remain future work.

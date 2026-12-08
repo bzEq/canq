@@ -27,6 +27,7 @@ const EFER_SCE: u64 = 1;
 
 static USER_AS: SyncUnsafeCell<AddressSpace> = SyncUnsafeCell::new(AddressSpace::EMPTY);
 static SHADOW_AS: SyncUnsafeCell<AddressSpace> = SyncUnsafeCell::new(AddressSpace::EMPTY);
+static ELF_AS: SyncUnsafeCell<AddressSpace> = SyncUnsafeCell::new(AddressSpace::EMPTY);
 static USER_EXITS: AtomicU64 = AtomicU64::new(0);
 
 // User programs use the Linux x86_64 syscall ABI:
@@ -1257,6 +1258,41 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     crate::println!(
         "canq-x86: fork/wait/exec ok: pid={pid} forks=1 waits=1 execs=1 statuses=42,21"
     );
+
+    // Phase 5: load /init as ELF64 from the Limine initramfs.
+    let archive = crate::initramfs().unwrap_or_else(|| panic!("initramfs module missing"));
+    let init_elf = crate::initramfs::lookup(archive, b"init")
+        .unwrap_or_else(|| panic!("initramfs has no init"));
+    let stats_elf_before = crate::frames::stats();
+    let loaded = unsafe { crate::elf::load(source, kernel_root, init_elf) }
+        .unwrap_or_else(|error| panic!("ELF init load failed: {error}"));
+    let elf_root = loaded.aspace.root;
+    let elf_entry = loaded.entry;
+    let elf_stack = loaded.stack;
+    let elf_as = ELF_AS.get();
+    *elf_as = loaded.aspace;
+
+    crate::proc::reset_stats();
+    USER_EXITS.store(0, Ordering::Release);
+    let elf_exited_before = crate::task::exited();
+    let elf_pid = crate::proc::create(0, elf_root, elf_as).expect("process table full for init");
+    let elf_task =
+        crate::task::spawn_user_process_on(0, elf_entry, elf_stack, 0, elf_root, elf_as, elf_pid);
+    crate::println!(
+        "canq-x86: ELF init PML4={elf_root:#x} pid={elf_pid} task={elf_task} entry={elf_entry:#x} rsp={elf_stack:#x} bytes={}",
+        init_elf.len()
+    );
+
+    wait_user_exits(1, elf_exited_before, "ELF init");
+    assert_eq!(crate::proc::last_exit(), 7, "ELF init exit status");
+    assert_eq!(crate::proc::live_count(), 0, "ELF init process leaked");
+    assert_eq!((*elf_as).root, 0, "ELF init address space was not reaped");
+    assert_eq!(
+        crate::frames::stats(),
+        stats_elf_before,
+        "ELF init leaked frames"
+    );
+    crate::println!("canq-x86: ELF init ok: pid={elf_pid} entry={elf_entry:#x} status=7");
 
     if trace::enabled() {
         trace::dump();

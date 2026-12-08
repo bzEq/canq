@@ -132,6 +132,12 @@ impl<'a> PageTableBuilder<'a> {
         frame
     }
 
+    /// Allocate a zeroed 4 KiB data frame through this builder's source.
+    /// This keeps page-table and leaf allocation on the same `FrameSource`.
+    pub fn alloc_zeroed_frame(&mut self) -> u64 {
+        self.alloc_table()
+    }
+
     fn table_flags(user: bool) -> u64 {
         let mut flags = PTE_PRESENT | PTE_WRITE;
         if user {

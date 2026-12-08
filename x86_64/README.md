@@ -69,6 +69,11 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   `exit`/`exit_group` and the Canq remap probe use the standard register and
   error conventions; user pointers are validated page by page and COW pages
   are resolved before kernel writes.
+- Initramfs and ELF64: `build.sh` packs a static `/init` into a newc CPIO
+  module, the kernel reserves the Limine module range, extracts the file and
+  loads its `PT_LOAD` segments with W^X permissions, a four-page stack and a
+  Linux-style `argc`/`argv`/`envp`/`auxv` block.  The boot smoke test runs
+  the ELF init and verifies its exit status.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -84,7 +89,7 @@ Requirements:
 - Rust target `x86_64-unknown-none`.
 - Limine 12.x host tool and boot files (`limine`, `limine-bios.sys`,
   `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`).
-- `xorriso`.
+- `xorriso`, GNU `as`/`ld` and Python 3 for the test initramfs.
 
 The default `LIMINE_DIR` is the local Limine binary directory.  Override it
 when the files live elsewhere:
@@ -145,8 +150,8 @@ probes in all-probes mode.
 
 ## Next
 
-- Load an ELF64 userland from a Limine initramfs module and replace the
-  embedded test images with real `execve` images; see
+- Replace the embedded test images with ELF images from the initramfs and
+  implement path-based `execve` plus a tmpfs; see
   [`../docs/x86_64-desktop.md`](../docs/x86_64-desktop.md).
 - Grow the x86_64 Linux syscall ABI (user copy, `mmap`/`mprotect`/`munmap`,
   descriptors, `futex`, signals) toward the platform-neutral VFS and desktop

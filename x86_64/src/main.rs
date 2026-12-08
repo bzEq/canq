@@ -5,10 +5,12 @@ mod addr;
 mod apic;
 mod console;
 mod cpu;
+mod elf;
 mod frame_alloc;
 mod frames;
 mod gdt;
 mod idt;
+mod initramfs;
 mod ioapic;
 mod mm;
 mod page_table;
@@ -155,6 +157,57 @@ struct ExecutableCmdlineResponse {
     cmdline: *const u8,
 }
 
+#[repr(C)]
+struct ModuleRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *mut ModuleResponse,
+    internal_module_count: u64,
+    internal_modules: *mut *mut InternalModule,
+}
+
+#[repr(C)]
+struct ModuleResponse {
+    revision: u64,
+    module_count: u64,
+    modules: *mut *mut LimineFile,
+}
+
+#[repr(C)]
+struct LimineUuid {
+    a: u32,
+    b: u16,
+    c: u16,
+    d: [u8; 8],
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct LimineFile {
+    revision: u64,
+    address: *mut u8,
+    size: u64,
+    path: *const u8,
+    string: *const u8,
+    media_type: u32,
+    unused: u32,
+    tftp_ipv4: [u8; 4],
+    tftp_port: u32,
+    partition_index: u32,
+    mbr_disk_id: u32,
+    gpt_disk_uuid: LimineUuid,
+    gpt_part_uuid: LimineUuid,
+    part_uuid: LimineUuid,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct InternalModule {
+    path: *const u8,
+    string: *const u8,
+    flags: u64,
+}
+
 #[used]
 #[link_section = ".limine_requests_start"]
 static LIMINE_START: [u64; 4] = [
@@ -268,6 +321,21 @@ static mut EXECUTABLE_CMDLINE_REQUEST: ExecutableCmdlineRequest = ExecutableCmdl
 };
 
 #[used]
+#[link_section = ".limine_requests"]
+static mut MODULE_REQUEST: ModuleRequest = ModuleRequest {
+    id: [
+        COMMON_MAGIC_0,
+        COMMON_MAGIC_1,
+        0x3e7e_2797_02be_32af,
+        0xca1c_4f3b_d128_0cee,
+    ],
+    revision: 0,
+    response: core::ptr::null_mut(),
+    internal_module_count: 0,
+    internal_modules: core::ptr::null_mut(),
+};
+
+#[used]
 #[link_section = ".limine_requests_end"]
 static LIMINE_END: [u64; 2] = [0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62];
 
@@ -338,6 +406,8 @@ struct BootInfo {
     mp_cpus: *mut *mut MpInfo,
     cmdline: [u8; 256],
     cmdline_len: usize,
+    initramfs_phys: u64,
+    initramfs_size: u64,
 }
 
 static BOOT_INFO: SyncUnsafeCell<BootInfo> = SyncUnsafeCell::new(BootInfo {
@@ -352,6 +422,8 @@ static BOOT_INFO: SyncUnsafeCell<BootInfo> = SyncUnsafeCell::new(BootInfo {
     mp_cpus: core::ptr::null_mut(),
     cmdline: [0; 256],
     cmdline_len: 0,
+    initramfs_phys: 0,
+    initramfs_size: 0,
 });
 
 static KERNEL_PHYS_BASE: AtomicU64 = AtomicU64::new(0);
@@ -446,6 +518,16 @@ fn boot_info() -> &'static BootInfo {
 fn boot_info_mut() -> &'static mut BootInfo {
     // Safety: single boot CPU, interrupts disabled.
     unsafe { &mut *BOOT_INFO.get() }
+}
+
+/// The Limine initramfs module, mapped through the HHDM.
+pub fn initramfs() -> Option<&'static [u8]> {
+    let info = boot_info();
+    if info.initramfs_size == 0 {
+        return None;
+    }
+    let ptr = (HHDM_BASE + info.initramfs_phys) as *const u8;
+    Some(unsafe { core::slice::from_raw_parts(ptr, info.initramfs_size as usize) })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -885,6 +967,45 @@ pub extern "C" fn kmain() -> ! {
         count
     };
 
+    let (initramfs_phys, initramfs_size) = unsafe {
+        let mut found = (0u64, 0u64);
+        let response = (*addr_of!(MODULE_REQUEST)).response;
+        if response.is_null() {
+            crate::println!("canq-x86: no Limine modules");
+        } else {
+            let count = (*response).module_count as usize;
+            for index in 0..count {
+                let file = *(*response).modules.add(index);
+                if file.is_null() {
+                    continue;
+                }
+                let raw = (*file).address as u64;
+                let size = (*file).size;
+                let phys = if raw >= HHDM_BASE {
+                    raw - HHDM_BASE
+                } else {
+                    raw
+                };
+                let path = cstr((*file).path);
+                crate::println!(
+                    "canq-x86: module {index} {path} addr={raw:#x} phys={phys:#x} size={size}"
+                );
+                if path.ends_with("initramfs.cpio") && found.1 == 0 {
+                    found = (phys, size);
+                }
+            }
+        }
+        let info = boot_info_mut();
+        info.initramfs_phys = found.0;
+        info.initramfs_size = found.1;
+        found
+    };
+    if initramfs_size == 0 {
+        crate::println!("canq-x86: no initramfs module loaded");
+    } else {
+        crate::println!("canq-x86: initramfs phys={initramfs_phys:#x} size={initramfs_size}");
+    }
+
     let info = boot_info();
     crate::println!("canq-x86: memory map: {memmap_count} entries (copied)");
     for entry in &info.memmap[..memmap_count] {
@@ -916,6 +1037,9 @@ pub extern "C" fn kmain() -> ! {
 
     let entries = &info.memmap[..memmap_count];
     frames::init(entries);
+    if info.initramfs_size != 0 {
+        frames::reserve_module(info.initramfs_phys, info.initramfs_size);
+    }
     stage("frames", start);
 
     let mut page_source = frames::PageSource;
