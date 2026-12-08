@@ -7,8 +7,8 @@
 //! counts.  Ring-3 tasks can be pinned to any CPU, and Ready or Running tasks
 //! can migrate between per-CPU queues; a running handoff defers the queue
 //! insert until the old CPU has saved the task's context.  `tlb` provides
-//! cross-CPU shootdown; wiring it into user unmap/COW paths remains future
-//! work.
+//! cross-CPU shootdown and the user remap syscall uses it; wiring it into the
+//! remaining user unmap/COW paths is future work.
 
 use core::arch::{asm, global_asm};
 use core::ptr;
@@ -60,7 +60,7 @@ extern "C" {
 enum TaskStart {
     None,
     Kernel(fn()),
-    User { rip: u64, rsp: u64 },
+    User { rip: u64, rsp: u64, arg: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -378,10 +378,11 @@ pub unsafe fn spawn_in(entry: fn(), root: u64) -> u64 {
 pub unsafe fn spawn_user(
     rip: u64,
     rsp: u64,
+    arg: u64,
     root: u64,
     aspace: *mut crate::mm::AddressSpace,
 ) -> u64 {
-    spawn_user_on(this_cpu(), rip, rsp, root, aspace)
+    spawn_user_on(this_cpu(), rip, rsp, arg, root, aspace)
 }
 
 /// Create a ring-3 task pinned to `cpu`.  The address-space object and its
@@ -395,12 +396,13 @@ pub unsafe fn spawn_user_on(
     cpu: usize,
     rip: u64,
     rsp: u64,
+    arg: u64,
     root: u64,
     aspace: *mut crate::mm::AddressSpace,
 ) -> u64 {
     assert!(!aspace.is_null(), "user task without an address space");
     assert!(cpu < percpu::MAX_CPUS, "user task CPU out of range");
-    spawn_raw(TaskStart::User { rip, rsp }, root, false, aspace, cpu)
+    spawn_raw(TaskStart::User { rip, rsp, arg }, root, false, aspace, cpu)
 }
 
 unsafe fn spawn_raw(
@@ -732,7 +734,7 @@ pub extern "C" fn task_start() -> ! {
     let index = CURRENT[cpu].load(Ordering::Acquire);
     match unsafe { (*task(index)).start } {
         TaskStart::Kernel(entry) => entry(),
-        TaskStart::User { rip, rsp } => unsafe { crate::user::enter_user(rip, rsp) },
+        TaskStart::User { rip, rsp, arg } => unsafe { crate::user::enter_user(rip, rsp, arg) },
         TaskStart::None => {}
     }
     exit_current()

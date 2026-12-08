@@ -19,6 +19,7 @@ pub const KERNEL_IMAGE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 
 pub const USER_CODE_BASE: u64 = 0x0000_0000_0040_0000;
 pub const USER_DATA_BASE: u64 = 0x0000_0000_0060_0000;
+pub const USER_REPORT_BASE: u64 = 0x0000_0000_0060_1000;
 pub const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_0000;
 
 // First VMALLOC pages, used for the local APIC and IOAPIC MMIO windows during

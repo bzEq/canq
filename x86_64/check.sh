@@ -86,6 +86,8 @@ grep -Eq "canq-x86: user mode ok .*ap_user_preemptions=[1-9][0-9]*" "$LOG" \
     || fail "AP user task was not timer-preempted"
 grep -q "canq-x86: same-as threads ok: .*cpus=0,1 migrated=yes cow_faults=0 refs=1" "$LOG" \
     || fail "same-address-space thread test failed"
+grep -q "canq-x86: user remap ok: .*cpus=0,1 data=0x43 report=0x43" "$LOG" \
+    || fail "user-page TLB remap test failed"
 grep -q "canq-x86: boot stage trace complete" "$LOG" || fail "boot did not complete"
 if grep -q "PANIC" "$LOG"; then
     fail "panic in serial log"

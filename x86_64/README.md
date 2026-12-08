@@ -55,6 +55,9 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   its context is saved.  The self-test migrates a yielded worker to an AP and
   a running worker from an AP back to the BSP; the second same-AS thread is
   migrated before it starts.
+- User-page TLB remap: a remapper waits until a reader thread on an AP has
+  cached the old data mapping, remaps the page through a syscall, shoots the
+  old translation down, and verifies the reader observes `0x43`.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -131,8 +134,8 @@ probes in all-probes mode.
 
 ## Next
 
-- Wire TLB shootdown into user `unmap`/COW/teardown paths and test a
-  user-visible remap.
+- Wire TLB shootdown into user `unmap`/COW/teardown paths (the remap syscall
+  already uses it) and add a user-visible unmap test.
 - Production `fork`/`exec`/wait/exit syscalls and per-process teardown on top
   of the task and address-space core.
 - Generic IOAPIC IRQ routing and drivers (keyboard, serial, virtio).

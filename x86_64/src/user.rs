@@ -5,11 +5,13 @@ use core::arch::{asm, global_asm};
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::addr::{HHDM_BASE, KERNEL_BASE, USER_CODE_BASE, USER_DATA_BASE, USER_STACK_TOP};
+use crate::addr::{
+    HHDM_BASE, KERNEL_BASE, USER_CODE_BASE, USER_DATA_BASE, USER_REPORT_BASE, USER_STACK_TOP,
+};
 use crate::mm::{AddressSpace, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::page_table::{
-    copy_kernel_half, walk, zero_frame, FrameSource, PageTableBuilder, PTE_ADDR_MASK, PTE_COW,
-    PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE,
+    copy_kernel_half, remap_4k, walk, zero_frame, FrameSource, PageTableBuilder, PAGE_SIZE,
+    PTE_ADDR_MASK, PTE_COW, PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE,
 };
 use crate::sync::SyncUnsafeCell;
 use crate::{console, cpu, gdt, trace};
@@ -26,6 +28,7 @@ static USER_EXITS: AtomicU64 = AtomicU64::new(0);
 // The syscall ABI is intentionally tiny:
 //   rax = 1: write the byte in rdi
 //   rax = 2: exit and halt
+//   rax = 3: remap the data page with a 0x43 marker and shoot down its TLB
 //
 // The delay loop before the first syscall keeps the CPU in ring 3 long enough
 // for the 100 Hz LAPIC timer to interrupt it, exercising TSS.RSP0 and the
@@ -47,8 +50,96 @@ const USER_CODE: [u8; 41] = [
     0xeb, 0xfe, // jmp $
 ];
 
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_remap_code_start
+    .global user_remap_code_end
+user_remap_code_start:
+    test rdi, rdi
+    jz 2f
+
+    // Reader: populate the TLB with the old mapping, then publish 0x42.
+    mov eax, 0x600000
+    mov dl, [rax]
+    mov eax, 0x601000
+    mov byte ptr [rax], 0x42
+
+    mov ecx, 0x02000000
+1:
+    mov eax, 0x600000
+    mov dl, [rax]
+    cmp dl, 0x43
+    je 3f
+    dec ecx
+    jnz 1b
+
+    mov eax, 0x601000
+    mov byte ptr [rax], 0xee
+    mov eax, 1
+    mov edi, 'F'
+    syscall
+    mov eax, 2
+    syscall
+
+3:
+    mov eax, 0x601000
+    mov byte ptr [rax], 0x43
+    mov eax, 1
+    mov edi, 'R'
+    syscall
+    mov eax, 2
+    syscall
+
+2:
+    // Remapper: wait for the reader's first read and then remap the page.
+    mov ecx, 0x04000000
+4:
+    mov eax, 0x601000
+    cmp byte ptr [rax], 0x42
+    je 5f
+    dec ecx
+    jnz 4b
+
+    mov eax, 0x601000
+    mov byte ptr [rax], 0xee
+    mov eax, 1
+    mov edi, 'T'
+    syscall
+    mov eax, 2
+    syscall
+
+5:
+    mov eax, 3
+    syscall
+    mov eax, 1
+    mov edi, 'M'
+    syscall
+    mov eax, 2
+    syscall
+6:
+    jmp 6b
+user_remap_code_end:
+    .section .text
+"#
+);
+
+extern "C" {
+    static user_remap_code_start: u8;
+    static user_remap_code_end: u8;
+}
+
+fn remap_code() -> &'static [u8] {
+    unsafe {
+        let start = &user_remap_code_start as *const u8;
+        let end = &user_remap_code_end as *const u8;
+        core::slice::from_raw_parts(start, end as usize - start as usize)
+    }
+}
+
 /// Layout of the values pushed by syscall_entry, in increasing memory order.
 #[repr(C)]
+#[allow(dead_code)]
 pub(crate) struct SyscallFrame {
     r15: u64,
     r14: u64,
@@ -165,6 +256,11 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             USER_EXITS.fetch_add(1, Ordering::Release);
             crate::task::exit_current();
         }
+        3 => {
+            let ok = unsafe { remap_data_page() };
+            frame.rax = if ok { 0 } else { u64::MAX };
+            trace::record(trace::SYSCALL_EXIT, 3, frame.rax, 0);
+        }
         nr => {
             trace::record(trace::SYSCALL_EXIT, nr, u64::MAX, 0);
             crate::println!("canq-x86: unknown syscall {nr}");
@@ -194,12 +290,51 @@ unsafe fn setup_syscall_msrs() {
     cpu::wrmsr(0xc000_0080, efer | EFER_SCE);
 }
 
+/// Replace the current address space's data page with a fresh writable frame
+/// containing `0x43`, then shoot down stale translations on other CPUs.
+unsafe fn remap_data_page() -> bool {
+    let aspace = crate::mm::current();
+    if aspace.is_null() {
+        return false;
+    }
+    let root = (*aspace).root;
+    let mapping = match walk(root, USER_DATA_BASE, HHDM_BASE) {
+        Some(mapping) => mapping,
+        None => return false,
+    };
+    if mapping.level != 1 {
+        return false;
+    }
+
+    let old_pa = mapping.phys & PTE_ADDR_MASK;
+    let new_pa = match crate::frames::alloc_frame() {
+        Some(frame) => frame,
+        None => return false,
+    };
+    ptr::copy_nonoverlapping(
+        (HHDM_BASE + old_pa) as *const u8,
+        (HHDM_BASE + new_pa) as *mut u8,
+        PAGE_SIZE as usize,
+    );
+    ptr::write_volatile((HHDM_BASE + new_pa) as *mut u8, 0x43);
+
+    let flags = (mapping.flags | PTE_WRITE) & !PTE_COW;
+    if !remap_4k(root, USER_DATA_BASE, HHDM_BASE, new_pa, flags) {
+        let _ = crate::frames::free_frame(new_pa);
+        return false;
+    }
+
+    crate::tlb::invalidate(USER_DATA_BASE);
+    let _ = crate::frames::free_frame(old_pa);
+    true
+}
+
 /// Enter ring 3 on the current task's kernel stack.
 ///
 /// # Safety
 /// The current CR3 must be the task's root, the GDT/TSS must be loaded, and
 /// the per-CPU GS base must hold the kernel per-CPU pointer.
-pub unsafe fn enter_user(rip: u64, rsp: u64) -> ! {
+pub unsafe fn enter_user(rip: u64, rsp: u64, arg: u64) -> ! {
     setup_syscall_msrs();
     asm!(
         "mov ds, ax",
@@ -215,6 +350,7 @@ pub unsafe fn enter_user(rip: u64, rsp: u64) -> ! {
         "push {rip}",
         "swapgs",
         "iretq",
+        in("rdi") arg,
         ss = in(reg) gdt::USER_DS_RPL3 as u64,
         rsp = in(reg) rsp,
         rflags = in(reg) 0x202u64,
@@ -231,9 +367,14 @@ struct UserImage {
     root: u64,
     pages: u64,
     data_frame: u64,
+    report_frame: u64,
 }
 
-unsafe fn build_image(source: &mut dyn FrameSource, kernel_root: u64) -> UserImage {
+unsafe fn build_image(source: &mut dyn FrameSource, kernel_root: u64, code: &[u8]) -> UserImage {
+    assert!(
+        code.len() <= crate::page_table::PAGE_SIZE as usize,
+        "user code too large"
+    );
     let root = crate::frames::alloc_frame().expect("out of frames for user page table");
     zero_frame(HHDM_BASE, root);
     copy_kernel_half(root, kernel_root, HHDM_BASE);
@@ -241,9 +382,9 @@ unsafe fn build_image(source: &mut dyn FrameSource, kernel_root: u64) -> UserIma
     let code_frame = crate::frames::alloc_frame().expect("out of frames for user code");
     zero_frame(HHDM_BASE, code_frame);
     ptr::copy_nonoverlapping(
-        USER_CODE.as_ptr(),
+        code.as_ptr(),
         (HHDM_BASE + code_frame) as *mut u8,
-        USER_CODE.len(),
+        code.len(),
     );
 
     let stack_lo = crate::frames::alloc_frame().expect("out of frames for user stack");
@@ -252,13 +393,20 @@ unsafe fn build_image(source: &mut dyn FrameSource, kernel_root: u64) -> UserIma
     zero_frame(HHDM_BASE, stack_hi);
 
     let data_frame = crate::frames::alloc_frame().expect("out of frames for user data");
+    let report_frame = crate::frames::alloc_frame().expect("out of frames for user report");
     zero_frame(HHDM_BASE, data_frame);
+    zero_frame(HHDM_BASE, report_frame);
 
     let mut user_pt = PageTableBuilder::from_root(HHDM_BASE, source, root, false);
     user_pt.map_4k(USER_CODE_BASE, code_frame, PTE_PRESENT | PTE_USER);
     user_pt.map_4k(
         USER_DATA_BASE,
         data_frame,
+        PTE_PRESENT | PTE_USER | PTE_WRITE | PTE_NX,
+    );
+    user_pt.map_4k(
+        USER_REPORT_BASE,
+        report_frame,
         PTE_PRESENT | PTE_USER | PTE_WRITE | PTE_NX,
     );
     user_pt.map_4k(
@@ -307,6 +455,7 @@ unsafe fn build_image(source: &mut dyn FrameSource, kernel_root: u64) -> UserIma
         root,
         pages,
         data_frame,
+        report_frame,
     }
 }
 
@@ -324,6 +473,11 @@ unsafe fn install_aspace(aspace: *mut AddressSpace, root: u64) {
         PROT_READ | PROT_WRITE,
     );
     (*aspace).add_vma(
+        USER_REPORT_BASE,
+        USER_REPORT_BASE + crate::page_table::PAGE_SIZE,
+        PROT_READ | PROT_WRITE,
+    );
+    (*aspace).add_vma(
         USER_STACK_TOP - 2 * crate::page_table::PAGE_SIZE,
         USER_STACK_TOP,
         PROT_READ | PROT_WRITE,
@@ -331,7 +485,11 @@ unsafe fn install_aspace(aspace: *mut AddressSpace, root: u64) {
 }
 
 unsafe fn wait_user_exits(count: u64, exited_before: u64, what: &str) {
+    let start = cpu::rdtsc();
     while USER_EXITS.load(Ordering::Acquire) < count {
+        if cpu::rdtsc().wrapping_sub(start) > 15_000_000_000 {
+            panic!("{what}: timeout waiting for exits");
+        }
         crate::task::yield_now();
     }
     let start = cpu::rdtsc();
@@ -365,7 +523,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let as_ptr = USER_AS.get();
 
     // Phase 1: fork-copy, separate user page-table roots.
-    let image = build_image(source, kernel_root);
+    let image = build_image(source, kernel_root, &USER_CODE);
     install_aspace(as_ptr, image.root);
     let shadow = SHADOW_AS.get();
     *shadow = AddressSpace::EMPTY;
@@ -380,9 +538,15 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let cow_before = crate::mm::cow_faults();
     let exited_before = crate::task::exited();
 
-    let parent_task = crate::task::spawn_user(USER_CODE_BASE, user_rsp, image.root, as_ptr);
-    let child_task =
-        crate::task::spawn_user_on(child_cpu, USER_CODE_BASE, user_rsp, (*shadow).root, shadow);
+    let parent_task = crate::task::spawn_user(USER_CODE_BASE, user_rsp, 0, image.root, as_ptr);
+    let child_task = crate::task::spawn_user_on(
+        child_cpu,
+        USER_CODE_BASE,
+        user_rsp,
+        0,
+        (*shadow).root,
+        shadow,
+    );
     crate::println!(
         "canq-x86: user PML4={:#x} shadow={:#x} pages={} code={USER_CODE_BASE:#x} rsp={user_rsp:#x} tasks={parent_task},{child_task} cpus=0,{child_cpu}",
         image.root,
@@ -446,7 +610,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
 
     // Phase 2: two threads share one root and one AddressSpace.
     let stats_same_before = crate::frames::stats();
-    let shared = build_image(source, kernel_root);
+    let shared = build_image(source, kernel_root, &USER_CODE);
     install_aspace(as_ptr, shared.root);
 
     USER_EXITS.store(0, Ordering::Release);
@@ -455,8 +619,8 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let same_cow_before = crate::mm::cow_faults();
     let same_exited_before = crate::task::exited();
 
-    let thread_a = crate::task::spawn_user(USER_CODE_BASE, user_rsp, shared.root, as_ptr);
-    let thread_b = crate::task::spawn_user(USER_CODE_BASE, user_rsp, shared.root, as_ptr);
+    let thread_a = crate::task::spawn_user(USER_CODE_BASE, user_rsp, 0, shared.root, as_ptr);
+    let thread_b = crate::task::spawn_user(USER_CODE_BASE, user_rsp, 0, shared.root, as_ptr);
     let migrated = if child_cpu != 0 {
         crate::task::migrate(thread_b, child_cpu)
     } else {
@@ -509,6 +673,55 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     crate::println!(
         "canq-x86: same-as threads ok: root={:#x} tasks={thread_a},{thread_b} cpus=0,{child_cpu} migrated={migration} cow_faults=0 refs=1 preemptions={same_preemptions}",
         shared.root
+    );
+
+    // Phase 3: user-visible remap with a cross-CPU TLB shootdown.
+    let stats_remap_before = crate::frames::stats();
+    let remap = build_image(source, kernel_root, remap_code());
+    install_aspace(as_ptr, remap.root);
+
+    USER_EXITS.store(0, Ordering::Release);
+    let remap_exited_before = crate::task::exited();
+    let remapper = crate::task::spawn_user(USER_CODE_BASE, user_rsp, 0, remap.root, as_ptr);
+    let reader =
+        crate::task::spawn_user_on(child_cpu, USER_CODE_BASE, user_rsp, 1, remap.root, as_ptr);
+    crate::println!(
+        "canq-x86: user remap PML4={:#x} pages={} tasks={remapper},{reader} cpus=0,{child_cpu}",
+        remap.root,
+        remap.pages
+    );
+
+    wait_user_exits(2, remap_exited_before, "user remap tasks");
+
+    let data = walk((*as_ptr).root, USER_DATA_BASE, HHDM_BASE).expect("remap data page missing");
+    let report =
+        walk((*as_ptr).root, USER_REPORT_BASE, HHDM_BASE).expect("remap report page missing");
+    let data_pa = data.phys & PTE_ADDR_MASK;
+    let report_pa = report.phys & PTE_ADDR_MASK;
+    assert_eq!(report_pa, remap.report_frame);
+    assert_ne!(data_pa, remap.data_frame, "data page was not remapped");
+    assert!(data.flags & PTE_WRITE != 0 && data.flags & PTE_COW == 0);
+    assert_eq!(
+        crate::frames::refs(remap.data_frame),
+        0,
+        "old data frame still held after remap"
+    );
+    assert_eq!(ptr::read_volatile((HHDM_BASE + data_pa) as *const u8), 0x43);
+    assert_eq!(
+        ptr::read_volatile((HHDM_BASE + report_pa) as *const u8),
+        0x43,
+        "reader did not observe the remapped page"
+    );
+
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_remap_before,
+        "user remap test leaked frames"
+    );
+    crate::println!(
+        "canq-x86: user remap ok: root={:#x} tasks={remapper},{reader} cpus=0,{child_cpu} data=0x43 report=0x43",
+        remap.root
     );
 
     if trace::enabled() {
