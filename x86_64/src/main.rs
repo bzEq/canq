@@ -6,6 +6,7 @@ mod apic;
 mod console;
 mod cpu;
 mod elf;
+mod fb;
 mod frame_alloc;
 mod frames;
 mod gdt;
@@ -209,6 +210,43 @@ struct InternalModule {
     flags: u64,
 }
 
+#[repr(C)]
+struct FramebufferRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *mut FramebufferResponse,
+}
+
+#[repr(C)]
+struct FramebufferResponse {
+    revision: u64,
+    framebuffer_count: u64,
+    framebuffers: *mut *mut LimineFramebuffer,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct LimineFramebuffer {
+    address: *mut u8,
+    width: u64,
+    height: u64,
+    pitch: u64,
+    bpp: u16,
+    memory_model: u8,
+    red_mask_size: u8,
+    red_mask_shift: u8,
+    green_mask_size: u8,
+    green_mask_shift: u8,
+    blue_mask_size: u8,
+    blue_mask_shift: u8,
+    unused: [u8; 7],
+    edid_size: u64,
+    edid: *mut u8,
+    mode_count: u64,
+    modes: *mut *mut u8,
+    upright_rotation: u64,
+}
+
 #[used]
 #[link_section = ".limine_requests_start"]
 static LIMINE_START: [u64; 4] = [
@@ -337,6 +375,19 @@ static mut MODULE_REQUEST: ModuleRequest = ModuleRequest {
 };
 
 #[used]
+#[link_section = ".limine_requests"]
+static mut FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest {
+    id: [
+        COMMON_MAGIC_0,
+        COMMON_MAGIC_1,
+        0x9d58_27dc_d881_dd75,
+        0xa314_8604_f6fa_b11b,
+    ],
+    revision: 0,
+    response: core::ptr::null_mut(),
+};
+
+#[used]
 #[link_section = ".limine_requests_end"]
 static LIMINE_END: [u64; 2] = [0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62];
 
@@ -409,6 +460,17 @@ struct BootInfo {
     cmdline_len: usize,
     initramfs_phys: u64,
     initramfs_size: u64,
+    fb_phys: u64,
+    fb_width: u64,
+    fb_height: u64,
+    fb_pitch: u64,
+    fb_bpp: u16,
+    fb_red_size: u8,
+    fb_red_shift: u8,
+    fb_green_size: u8,
+    fb_green_shift: u8,
+    fb_blue_size: u8,
+    fb_blue_shift: u8,
 }
 
 static BOOT_INFO: SyncUnsafeCell<BootInfo> = SyncUnsafeCell::new(BootInfo {
@@ -425,6 +487,17 @@ static BOOT_INFO: SyncUnsafeCell<BootInfo> = SyncUnsafeCell::new(BootInfo {
     cmdline_len: 0,
     initramfs_phys: 0,
     initramfs_size: 0,
+    fb_phys: 0,
+    fb_width: 0,
+    fb_height: 0,
+    fb_pitch: 0,
+    fb_bpp: 0,
+    fb_red_size: 0,
+    fb_red_shift: 0,
+    fb_green_size: 0,
+    fb_green_shift: 0,
+    fb_blue_size: 0,
+    fb_blue_shift: 0,
 });
 
 static KERNEL_PHYS_BASE: AtomicU64 = AtomicU64::new(0);
@@ -1008,6 +1081,61 @@ pub extern "C" fn kmain() -> ! {
         crate::println!("canq-x86: initramfs phys={initramfs_phys:#x} size={initramfs_size}");
     }
 
+    let fb = unsafe {
+        let response = (*addr_of!(FRAMEBUFFER_REQUEST)).response;
+        if response.is_null() || (*response).framebuffer_count == 0 {
+            None
+        } else {
+            let entry = *(*response).framebuffers;
+            if entry.is_null() {
+                None
+            } else {
+                let raw = (*entry).address as u64;
+                let phys = if raw >= HHDM_BASE {
+                    raw - HHDM_BASE
+                } else {
+                    raw
+                };
+                Some((
+                    phys,
+                    (*entry).width,
+                    (*entry).height,
+                    (*entry).pitch,
+                    (*entry).bpp,
+                    (*entry).red_mask_size,
+                    (*entry).red_mask_shift,
+                    (*entry).green_mask_size,
+                    (*entry).green_mask_shift,
+                    (*entry).blue_mask_size,
+                    (*entry).blue_mask_shift,
+                ))
+            }
+        }
+    };
+    if let Some((phys, width, height, pitch, bpp, rs, rsh, gs, gsh, bs, bsh)) = fb {
+        let info = boot_info_mut();
+        info.fb_phys = phys;
+        info.fb_width = width;
+        info.fb_height = height;
+        info.fb_pitch = pitch;
+        info.fb_bpp = bpp;
+        info.fb_red_size = rs;
+        info.fb_red_shift = rsh;
+        info.fb_green_size = gs;
+        info.fb_green_shift = gsh;
+        info.fb_blue_size = bs;
+        info.fb_blue_shift = bsh;
+        crate::println!(
+            "canq-x86: framebuffer {}x{} pitch={} bpp={} phys={phys:#x} rgb={rs}/{gs}/{bs}",
+            width,
+            height,
+            pitch,
+            bpp
+        );
+    } else {
+        crate::println!("canq-x86: no Limine framebuffer");
+    }
+
     let info = boot_info();
     crate::println!("canq-x86: memory map: {memmap_count} entries (copied)");
     for entry in &info.memmap[..memmap_count] {
@@ -1337,6 +1465,9 @@ pub extern "C" fn kmain() -> ! {
     crate::println!(
         "canq-x86: kernel PML4 active, no identity map, hhdm={HHDM_BASE:#x}, kernel={KERNEL_BASE:#x}"
     );
+    unsafe {
+        fb::init(&mut page_source);
+    }
     stage("user setup", start);
     unsafe {
         user::run(&mut page_source, root);

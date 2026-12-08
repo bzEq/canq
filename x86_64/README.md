@@ -103,6 +103,10 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   context switches, syscalls and interrupts.  Fresh anonymous pages are
   zeroed before the fault returns, so userland allocators see Linux
   semantics.
+- Framebuffer: the Limine framebuffer request is mapped through VMALLOC with
+  UC attributes and painted with an eight-bar colour pattern at boot.
+  `display-check.py` boots the image, captures a QMP screenshot and verifies
+  every bar and the 1280x800 mode.  Userland `/dev/fb0`/fbdev comes next.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -168,6 +172,7 @@ qemu-system-x86_64 -machine q35 -m 2G -smp 4 -enable-kvm -cpu host \
 CANQ_NO_KVM=1 ./check.sh   # TCG
 CANQ_UEFI=1 ./check.sh     # OVMF
 ./trace-check.sh           # canq.trace and canq.trace.all
+python3 display-check.py   # QMP screenshot and colour-bar check
 ```
 
 The smoke script builds the ISO, boots it under QEMU, and checks the serial log

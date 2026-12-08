@@ -17,7 +17,8 @@ startup path.  A second probe loads Alpine's dynamic PIE BusyBox with musl's
 A `jq --version` probe then loads `libjq` and `libonig` as shared libraries
 through file-backed `MAP_FIXED` mappings.  Anonymous faults return zeroed
 pages and each task has its own FXSAVE area, matching Linux allocator and
-floating-point expectations.  Writable tmpfs, signals, sockets and display/input
+floating-point expectations.  The Limine framebuffer is mapped and painted
+with colour bars; `x86_64/display-check.py` verifies the QMP screenshot.  Writable tmpfs, signals, sockets and display/input
 drivers are still missing, so the XFCE image cannot run yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
@@ -80,8 +81,9 @@ should be moved behind an x86_64 arch layer rather than reimplemented.
 
 ### 4. Devices
 
-- QEMU `ramfb` through fw_cfg DMA; `/dev/fb0` with the fbdev ioctls and
-  shared mmap used by the RISC-V Xorg path.
+- `/dev/fb0` on the Limine framebuffer with the fbdev ioctls and shared mmap
+  used by the RISC-V Xorg path.  The framebuffer itself is already mapped and
+  painted at boot.
 - PCI enumeration on q35 and virtio-input (modern or legacy PCI) with an
   evdev event ring; PS/2 keyboard/mouse as a fallback.
 - UART RX interrupts, PIT/HPET/LAPIC timekeeping and an RTC.
