@@ -13,6 +13,10 @@ use core::panic::PanicInfo;
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_CLOSE: u64 = 3;
+const SYS_MMAP: u64 = 9;
+const SYS_MPROTECT: u64 = 10;
+const SYS_MUNMAP: u64 = 11;
+const SYS_BRK: u64 = 12;
 const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
 const SYS_WAIT4: u64 = 61;
@@ -20,6 +24,9 @@ const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
+const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
+const MAP_PRIVATE_ANON: u64 = 0x22;
 
 global_asm!(
     r#"
@@ -70,6 +77,50 @@ fn syscall4(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         );
     }
     result as i64
+}
+
+fn syscall6(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    let mut result = nr;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") result,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            in("r8") e,
+            in("r9") f,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    result as i64
+}
+
+fn mmap(len: u64, prot: u64) -> i64 {
+    syscall6(
+        SYS_MMAP,
+        0,
+        len,
+        prot,
+        MAP_PRIVATE_ANON,
+        (-1i64) as u64,
+        0,
+    )
+}
+
+fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
+    syscall3(SYS_MPROTECT, addr, len, prot)
+}
+
+fn munmap(addr: u64, len: u64) -> i64 {
+    syscall3(SYS_MUNMAP, addr, len, 0)
+}
+
+fn brk(addr: u64) -> i64 {
+    syscall3(SYS_BRK, addr, 0, 0)
 }
 
 fn write(fd: u64, bytes: &[u8]) -> i64 {
@@ -142,6 +193,35 @@ pub extern "C" fn user_main() -> i32 {
     }
     write(1, b"canq-user: motd: ");
     write(1, &buffer[..n as usize]);
+
+    let mapping = mmap(3 * 4096, PROT_READ | PROT_WRITE);
+    if mapping < 0 {
+        return fail(105, b"canq-user: mmap failed\n");
+    }
+    let base = mapping as u64;
+    unsafe {
+        core::ptr::write_volatile(base as *mut u8, 0x5a);
+        core::ptr::write_volatile((base + 4096) as *mut u8, 0x5b);
+    }
+    if unsafe { core::ptr::read_volatile(base as *const u8) } != 0x5a
+        || unsafe { core::ptr::read_volatile((base + 4096) as *const u8) } != 0x5b
+    {
+        return fail(106, b"canq-user: mmap contents mismatch\n");
+    }
+    if mprotect(base, 4096, PROT_READ) != 0 || munmap(base + 8192, 4096) != 0 {
+        return fail(107, b"canq-user: mprotect/munmap failed\n");
+    }
+    let break_start = brk(0);
+    if break_start <= 0 || brk(break_start as u64 + 8192) != break_start + 8192 {
+        return fail(108, b"canq-user: brk failed\n");
+    }
+    unsafe {
+        core::ptr::write_volatile(break_start as *mut u8, 0xa5);
+    }
+    if unsafe { core::ptr::read_volatile(break_start as *const u8) } != 0xa5 {
+        return fail(109, b"canq-user: brk contents mismatch\n");
+    }
+    write(1, b"canq-user: mmap/brk ok\n");
 
     let pid = fork();
     if pid == 0 {

@@ -79,6 +79,11 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   packed in the CPIO module; `execve` loads an ELF by path.  The no_std Rust
   init reads `/motd`, forks, execs `/hello` from the initramfs and waits for
   its status, all under the Linux x86_64 ABI.
+- Anonymous memory: `mmap` reserves a VMA in the 4 GiB window and pages are
+  allocated lazily by the page-fault path; `mprotect` rewrites leaf rights,
+  `munmap` frees present pages and trims VMAs, and `brk` grows a 32 MiB heap
+  window.  The userland test maps, writes, protects, unmaps and uses the
+  program break.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.

@@ -530,6 +530,10 @@ const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
 const SYS_FSTAT: u64 = 5;
 const SYS_LSEEK: u64 = 8;
+const SYS_MMAP: u64 = 9;
+const SYS_MPROTECT: u64 = 10;
+const SYS_MUNMAP: u64 = 11;
+const SYS_BRK: u64 = 12;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_GETPID: u64 = 39;
 const SYS_FORK: u64 = 57;
@@ -555,6 +559,7 @@ const ENOENT: i64 = 2;
 const EBADF: i64 = 9;
 const ECHILD: i64 = 10;
 const EAGAIN: i64 = 11;
+const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const ENOEXEC: i64 = 8;
 const ENOTDIR: i64 = 20;
@@ -580,6 +585,14 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_FSTAT => unsafe { sys_fstat(frame.rdi, frame.rsi) },
         SYS_NEWFSTATAT => unsafe { sys_fstatat(frame.rdi as i64, frame.rsi, frame.rdx, frame.r10) },
         SYS_LSEEK => unsafe { sys_lseek(frame.rdi, frame.rsi as i64, frame.rdx) },
+        SYS_MMAP => unsafe {
+            sys_mmap(
+                frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+            )
+        },
+        SYS_MPROTECT => unsafe { sys_mprotect(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_MUNMAP => unsafe { sys_munmap(frame.rdi, frame.rsi) },
+        SYS_BRK => unsafe { sys_brk(frame.rdi) },
         SYS_GETDENTS64 => unsafe { sys_getdents64(frame.rdi, frame.rsi, frame.rdx) },
         SYS_SCHED_YIELD => {
             crate::task::yield_now();
@@ -877,6 +890,68 @@ unsafe fn sys_fstatat(_dirfd: i64, path_ptr: u64, stat_ptr: u64, flags: u64) -> 
         return -EFAULT;
     }
     0
+}
+
+unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, offset: u64) -> i64 {
+    const MAP_PRIVATE: u64 = 2;
+    const MAP_ANONYMOUS: u64 = 0x20;
+    if addr != 0 || offset != 0 {
+        return -EINVAL;
+    }
+    if flags & (MAP_PRIVATE | MAP_ANONYMOUS) != MAP_PRIVATE | MAP_ANONYMOUS
+        || flags & !(MAP_PRIVATE | MAP_ANONYMOUS) != 0
+    {
+        return -EINVAL;
+    }
+    if prot & !((PROT_READ | PROT_WRITE | PROT_EXEC) as u64) != 0 {
+        return -EINVAL;
+    }
+    let aspace = crate::mm::current();
+    if aspace.is_null() {
+        return -ENOMEM;
+    }
+    match (*aspace).mmap_anon(len, prot as u32) {
+        Some(va) => va as i64,
+        None => -ENOMEM,
+    }
+}
+
+unsafe fn sys_munmap(addr: u64, len: u64) -> i64 {
+    let aspace = crate::mm::current();
+    if aspace.is_null() || !(*aspace).unmap_range(addr, addr.wrapping_add(len)) {
+        return -EINVAL;
+    }
+    0
+}
+
+unsafe fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
+    if prot & !((PROT_READ | PROT_WRITE | PROT_EXEC) as u64) != 0 {
+        return -EINVAL;
+    }
+    let aspace = crate::mm::current();
+    if aspace.is_null() || !(*aspace).protect_range(addr, addr.wrapping_add(len), prot as u32) {
+        return -EINVAL;
+    }
+    0
+}
+
+unsafe fn sys_brk(addr: u64) -> i64 {
+    let aspace = crate::mm::current();
+    if aspace.is_null() {
+        return -ENOMEM;
+    }
+    let current = (*aspace).brk;
+    if current == 0 {
+        return 0;
+    }
+    if addr == 0 {
+        return current as i64;
+    }
+    if addr < crate::addr::USER_BRK_BASE || addr > crate::addr::USER_BRK_LIMIT {
+        return current as i64;
+    }
+    (*aspace).brk = addr;
+    addr as i64
 }
 
 unsafe fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
@@ -1318,6 +1393,7 @@ unsafe fn install_aspace(aspace: *mut AddressSpace, root: u64) {
         USER_STACK_TOP,
         PROT_READ | PROT_WRITE,
     );
+    (*aspace).map_brk_window();
 }
 
 unsafe fn wait_user_exits(count: u64, exited_before: u64, what: &str) {

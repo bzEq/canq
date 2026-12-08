@@ -274,6 +274,7 @@ pub unsafe fn load(
     const STACK_PAGES: u64 = 4;
     let stack_lo = USER_STACK_TOP - STACK_PAGES * PAGE_SIZE;
     aspace.add_vma(stack_lo, USER_STACK_TOP, PROT_READ | PROT_WRITE);
+    aspace.map_brk_window();
     let mut page = stack_lo;
     while page < USER_STACK_TOP {
         let frame = pt.alloc_zeroed_frame();

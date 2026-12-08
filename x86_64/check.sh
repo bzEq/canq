@@ -98,6 +98,8 @@ grep -q "canq-user: motd: Welcome to Canq x86_64." "$LOG" \
     || fail "VFS /motd read failed"
 grep -q "canq-user: /hello status 7" "$LOG" \
     || fail "VFS /hello exec/wait failed"
+grep -q "canq-user: mmap/brk ok" "$LOG" \
+    || fail "anonymous mmap/brk test failed"
 grep -q "canq-x86: ELF init ok: pid=.* status=42" "$LOG" \
     || fail "ELF init did not exit cleanly"
 grep -q "canq-x86: boot stage trace complete" "$LOG" || fail "boot did not complete"

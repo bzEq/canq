@@ -21,6 +21,11 @@ pub const USER_CODE_BASE: u64 = 0x0000_0000_0040_0000;
 pub const USER_DATA_BASE: u64 = 0x0000_0000_0060_0000;
 pub const USER_REPORT_BASE: u64 = 0x0000_0000_0060_1000;
 pub const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_0000;
+/// Anonymous mappings grow up from 4 GiB; the heap window starts at 8 GiB.
+pub const USER_MMAP_BASE: u64 = 0x0000_0001_0000_0000;
+pub const USER_MMAP_LIMIT: u64 = 0x0000_0003_0000_0000;
+pub const USER_BRK_BASE: u64 = 0x0000_0002_0000_0000;
+pub const USER_BRK_LIMIT: u64 = USER_BRK_BASE + 32 * 1024 * 1024;
 
 // First VMALLOC pages, used for the local APIC and IOAPIC MMIO windows during
 // bring-up.

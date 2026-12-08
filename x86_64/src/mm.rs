@@ -9,14 +9,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::percpu;
 
-use crate::addr::{HHDM_BASE, USER_TOP};
+use crate::addr::{HHDM_BASE, USER_BRK_LIMIT, USER_MMAP_BASE, USER_MMAP_LIMIT, USER_TOP};
 use crate::frames;
 use crate::page_table::{
-    copy_kernel_half, protect_4k, remap_4k, teardown_user, walk, zero_frame, FrameSource,
-    PageTableBuilder, PAGE_SIZE, PTE_ADDR_MASK, PTE_COW, PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE,
+    align_up, copy_kernel_half, protect_4k, remap_4k, teardown_user, unmap_4k, walk, zero_frame,
+    FrameSource, PageTableBuilder, PAGE_SIZE, PTE_ADDR_MASK, PTE_COW, PTE_NX, PTE_PRESENT,
+    PTE_USER, PTE_WRITE,
 };
 
-pub const MAX_VMAS: usize = 8;
+pub const MAX_VMAS: usize = 32;
 
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
@@ -41,6 +42,8 @@ pub struct AddressSpace {
     pub root: u64,
     pub vmas: [Vma; MAX_VMAS],
     pub vma_count: usize,
+    /// Current program break, or 0 when the image does not use `brk`.
+    pub brk: u64,
     /// Bitmask of CPUs that currently have this address space in CR3.
     active: AtomicU64,
 }
@@ -50,6 +53,7 @@ impl AddressSpace {
         root: 0,
         vmas: [Vma::EMPTY; MAX_VMAS],
         vma_count: 0,
+        brk: 0,
         active: AtomicU64::new(0),
     };
 
@@ -72,12 +76,198 @@ impl AddressSpace {
         self.active.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
     }
 
+    /// Insert a VMA in address order.
     pub fn add_vma(&mut self, start: u64, end: u64, prot: u32) {
         assert!(start < end, "empty VMA");
         assert!(end <= USER_TOP + 1, "VMA outside the user half");
         assert!(self.vma_count < MAX_VMAS, "too many VMAs");
-        self.vmas[self.vma_count] = Vma { start, end, prot };
+        let mut slot = self.vma_count;
+        for index in 0..self.vma_count {
+            if start < self.vmas[index].start {
+                slot = index;
+                break;
+            }
+        }
+        for index in (slot..self.vma_count).rev() {
+            self.vmas[index + 1] = self.vmas[index];
+        }
+        self.vmas[slot] = Vma { start, end, prot };
         self.vma_count += 1;
+    }
+
+    /// Install the standard 32 MiB heap window and reset the program break.
+    pub fn map_brk_window(&mut self) {
+        self.add_vma(
+            crate::addr::USER_BRK_BASE,
+            USER_BRK_LIMIT,
+            PROT_READ | PROT_WRITE,
+        );
+        self.brk = crate::addr::USER_BRK_BASE;
+    }
+
+    /// Reserve an anonymous mapping in the mmap window.
+    pub fn mmap_anon(&mut self, size: u64, prot: u32) -> Option<u64> {
+        let size = align_up(size, PAGE_SIZE);
+        if size == 0 || size > USER_MMAP_LIMIT - USER_MMAP_BASE {
+            return None;
+        }
+        if self.vma_count == MAX_VMAS {
+            return None;
+        }
+
+        let mut candidate = USER_MMAP_BASE;
+        for vma in &self.vmas[..self.vma_count] {
+            if vma.end <= USER_MMAP_BASE {
+                continue;
+            }
+            if vma.start >= USER_MMAP_LIMIT {
+                break;
+            }
+            if candidate.saturating_add(size) <= vma.start {
+                break;
+            }
+            if candidate < vma.end {
+                candidate = align_up(vma.end, PAGE_SIZE);
+            }
+        }
+        if candidate.checked_add(size)? > USER_MMAP_LIMIT {
+            return None;
+        }
+        self.add_vma(candidate, candidate + size, prot);
+        Some(candidate)
+    }
+
+    /// Remove an mmap/brk range, freeing present leaf frames.
+    pub fn unmap_range(&mut self, start: u64, end: u64) -> bool {
+        if start >= end || start % PAGE_SIZE != 0 || end % PAGE_SIZE != 0 {
+            return false;
+        }
+        let mut covered = false;
+        for vma in &self.vmas[..self.vma_count] {
+            if start < vma.end && end > vma.start {
+                covered = true;
+                break;
+            }
+        }
+        if !covered {
+            return false;
+        }
+
+        let mut page = start;
+        while page < end {
+            if let Some(mapping) = unsafe { walk(self.root, page, HHDM_BASE) } {
+                if mapping.level == 1 {
+                    let pa = mapping.phys & PTE_ADDR_MASK;
+                    unsafe {
+                        if unmap_4k(self.root, page, HHDM_BASE).is_some() {
+                            let _ = frames::free_frame(pa);
+                        }
+                    }
+                    if self.active_elsewhere() {
+                        crate::tlb::invalidate(page);
+                    } else {
+                        crate::cpu::invlpg(page);
+                    }
+                }
+            }
+            page += PAGE_SIZE;
+        }
+
+        let mut rebuilt = [Vma::EMPTY; MAX_VMAS];
+        let mut count = 0usize;
+        for vma in &self.vmas[..self.vma_count] {
+            if vma.end <= start || vma.start >= end {
+                rebuilt[count] = *vma;
+                count += 1;
+                continue;
+            }
+            if vma.start < start {
+                rebuilt[count] = Vma {
+                    start: vma.start,
+                    end: start,
+                    prot: vma.prot,
+                };
+                count += 1;
+            }
+            if vma.end > end {
+                rebuilt[count] = Vma {
+                    start: end,
+                    end: vma.end,
+                    prot: vma.prot,
+                };
+                count += 1;
+            }
+        }
+        self.vmas = rebuilt;
+        self.vma_count = count;
+        true
+    }
+
+    /// Change the protection of a range that lies inside one VMA.
+    pub fn protect_range(&mut self, start: u64, end: u64, prot: u32) -> bool {
+        if start >= end || start % PAGE_SIZE != 0 || end % PAGE_SIZE != 0 {
+            return false;
+        }
+        let mut found = None;
+        for (index, vma) in self.vmas[..self.vma_count].iter().enumerate() {
+            if start >= vma.start && end <= vma.end {
+                found = Some(index);
+                break;
+            }
+        }
+        let Some(index) = found else {
+            return false;
+        };
+        self.vmas[index].prot = prot;
+
+        let mut page = start;
+        while page < end {
+            if let Some(mapping) = unsafe { walk(self.root, page, HHDM_BASE) } {
+                if mapping.level == 1 {
+                    let mut flags = mapping.flags & !(PTE_WRITE | PTE_NX);
+                    if prot & PROT_WRITE != 0 && mapping.flags & PTE_COW == 0 {
+                        flags |= PTE_WRITE;
+                    }
+                    if prot & PROT_EXEC == 0 {
+                        flags |= PTE_NX;
+                    }
+                    let _ = protect_4k(self.root, page, HHDM_BASE, flags);
+                    if self.active_elsewhere() {
+                        crate::tlb::invalidate(page);
+                    } else {
+                        crate::cpu::invlpg(page);
+                    }
+                }
+            }
+            page += PAGE_SIZE;
+        }
+        true
+    }
+
+    /// Resolve a not-present user fault by allocating a zeroed anonymous page.
+    pub unsafe fn anon_fault(&mut self, va: u64) -> bool {
+        let page = va & !(PAGE_SIZE - 1);
+        let Some(vma) = self.find(page) else {
+            return false;
+        };
+        let prot = vma.prot;
+        if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+            return false;
+        }
+        let Some(frame) = frames::alloc_frame() else {
+            return false;
+        };
+        let mut flags = PTE_PRESENT | PTE_USER;
+        if prot & PROT_WRITE != 0 {
+            flags |= PTE_WRITE;
+        }
+        if prot & PROT_EXEC == 0 {
+            flags |= PTE_NX;
+        }
+        let mut source = frames::PageSource;
+        let mut pt = PageTableBuilder::from_root(HHDM_BASE, &mut source, self.root, false);
+        pt.map_4k(page, frame, flags);
+        true
     }
 
     pub fn find(&self, va: u64) -> Option<&Vma> {
@@ -112,6 +302,7 @@ impl AddressSpace {
             root: child_root,
             vmas: self.vmas,
             vma_count: self.vma_count,
+            brk: self.brk,
             active: AtomicU64::new(0),
         };
 
@@ -200,6 +391,7 @@ impl AddressSpace {
             self.root = 0;
         }
         self.vma_count = 0;
+        self.brk = 0;
     }
 }
 
@@ -342,15 +534,21 @@ pub unsafe fn read_user_bytes(va: u64, bytes: &mut [u8]) -> bool {
 
 /// Page-fault entry for the IDT.  Returns true if the fault was resolved.
 pub fn page_fault(va: u64, error: u64, _rip: u64) -> bool {
-    // Present + write + user: a write to a read-only present user page.
-    if error & 0x7 != 0x7 {
-        return false;
-    }
     let address_space = current();
     if address_space.is_null() {
         return false;
     }
     let address_space = unsafe { &mut *address_space };
+
+    // Not present: allocate a zeroed anonymous page if a VMA covers it.
+    if error & 0x1 == 0 {
+        return unsafe { address_space.anon_fault(va) };
+    }
+
+    // Present + write + user: a write to a read-only present user page.
+    if error & 0x7 != 0x7 {
+        return false;
+    }
     let vma = match address_space.find(va) {
         Some(vma) => vma,
         None => return false,
