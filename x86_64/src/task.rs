@@ -61,6 +61,7 @@ enum TaskStart {
     None,
     Kernel(fn()),
     User { rip: u64, rsp: u64, arg: u64 },
+    ForkedUser(crate::user::UserContext),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,6 +85,9 @@ struct Task {
     aspace: *mut crate::mm::AddressSpace,
     cpu: usize,
     migrate_to: Option<usize>,
+    /// Owning process, or 0 for kernel tasks and raw user test tasks.
+    pid: u64,
+    exit_status: i64,
 }
 
 impl Task {
@@ -99,6 +103,8 @@ impl Task {
         aspace: ptr::null_mut(),
         cpu: 0,
         migrate_to: None,
+        pid: 0,
+        exit_status: 0,
     };
 }
 
@@ -244,6 +250,8 @@ pub fn init() {
             aspace: ptr::null_mut(),
             cpu: 0,
             migrate_to: None,
+            pid: 0,
+            exit_status: 0,
         };
         CURRENT[0].store(0, Ordering::Release);
         unsafe {
@@ -286,6 +294,8 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             aspace: ptr::null_mut(),
             cpu: cpu_index,
             migrate_to: None,
+            pid: 0,
+            exit_status: 0,
         };
         CURRENT[cpu_index].store(cpu_index, Ordering::Release);
         (*QUEUES.get()).len[cpu_index] = 0;
@@ -348,6 +358,7 @@ pub unsafe fn spawn_on(cpu: usize, entry: fn()) -> u64 {
         false,
         ptr::null_mut(),
         cpu,
+        0,
     )
 }
 
@@ -365,6 +376,7 @@ pub unsafe fn spawn_in(entry: fn(), root: u64) -> u64 {
         root != crate::page_table::kernel_root(),
         ptr::null_mut(),
         this_cpu(),
+        0,
     )
 }
 
@@ -402,7 +414,66 @@ pub unsafe fn spawn_user_on(
 ) -> u64 {
     assert!(!aspace.is_null(), "user task without an address space");
     assert!(cpu < percpu::MAX_CPUS, "user task CPU out of range");
-    spawn_raw(TaskStart::User { rip, rsp, arg }, root, false, aspace, cpu)
+    spawn_raw(
+        TaskStart::User { rip, rsp, arg },
+        root,
+        false,
+        aspace,
+        cpu,
+        0,
+    )
+}
+
+/// Create a ring-3 task that belongs to a process on `cpu`.
+///
+/// # Safety
+/// Same requirements as [`spawn_user_on`]; `pid` must name a live process
+/// whose address space is `aspace`.
+pub unsafe fn spawn_user_process_on(
+    cpu: usize,
+    rip: u64,
+    rsp: u64,
+    arg: u64,
+    root: u64,
+    aspace: *mut crate::mm::AddressSpace,
+    pid: u64,
+) -> u64 {
+    assert!(!aspace.is_null(), "user task without an address space");
+    assert!(cpu < percpu::MAX_CPUS, "user task CPU out of range");
+    assert!(pid != 0, "process task without a pid");
+    spawn_raw(
+        TaskStart::User { rip, rsp, arg },
+        root,
+        false,
+        aspace,
+        cpu,
+        pid,
+    )
+}
+
+/// Create a ring-3 task that resumes a forked user context on `cpu`.
+///
+/// # Safety
+/// Same requirements as [`spawn_user_on`]; the context must describe a valid
+/// user instruction pointer and stack in `aspace`.
+pub unsafe fn spawn_forked_user_on(
+    cpu: usize,
+    context: crate::user::UserContext,
+    root: u64,
+    aspace: *mut crate::mm::AddressSpace,
+    pid: u64,
+) -> u64 {
+    assert!(!aspace.is_null(), "forked task without an address space");
+    assert!(cpu < percpu::MAX_CPUS, "forked task CPU out of range");
+    assert!(pid != 0, "forked task without a pid");
+    spawn_raw(
+        TaskStart::ForkedUser(context),
+        root,
+        false,
+        aspace,
+        cpu,
+        pid,
+    )
 }
 
 unsafe fn spawn_raw(
@@ -411,6 +482,7 @@ unsafe fn spawn_raw(
     owns_root: bool,
     aspace: *mut crate::mm::AddressSpace,
     cpu: usize,
+    pid: u64,
 ) -> u64 {
     assert!(
         INITIALIZED.load(Ordering::Acquire),
@@ -457,6 +529,8 @@ unsafe fn spawn_raw(
             aspace,
             cpu,
             migrate_to: None,
+            pid,
+            exit_status: 0,
         };
         queue_push(cpu, index);
     }
@@ -633,6 +707,13 @@ unsafe fn reap_exited_locked(cpu: usize) {
             if t.owns_root {
                 crate::page_table::teardown_user(t.root, crate::addr::HHDM_BASE);
             }
+            if t.pid != 0 {
+                // The task has already switched away, so a process with no
+                // remaining tasks can release its address space here.
+                if let Some(aspace) = crate::proc::task_reaped(t.pid, t.exit_status) {
+                    (*aspace).destroy();
+                }
+            }
             *t = Task::EMPTY;
             EXITED.fetch_add(1, Ordering::Relaxed);
         }
@@ -685,6 +766,7 @@ pub fn yield_now() {
                         (*tasks.add(next)).root,
                         (*tasks.add(next)).aspace,
                         (*tasks.add(prev)).root,
+                        (*tasks.add(prev)).aspace,
                     ));
                 }
                 Some(_) => {
@@ -695,11 +777,11 @@ pub fn yield_now() {
         }
     }
 
-    if let Some((next, next_rsp, next_root, next_aspace, prev_root)) = next_info {
+    if let Some((next, next_rsp, next_root, next_aspace, prev_root, prev_aspace)) = next_info {
         unsafe {
             activate_stack(next);
         }
-        mm::set_current(next_aspace);
+        mm::switch_to(prev_aspace, next_aspace);
         if next_root != prev_root {
             unsafe {
                 cpu::write_cr3(next_root);
@@ -735,26 +817,47 @@ pub extern "C" fn task_start() -> ! {
     match unsafe { (*task(index)).start } {
         TaskStart::Kernel(entry) => entry(),
         TaskStart::User { rip, rsp, arg } => unsafe { crate::user::enter_user(rip, rsp, arg) },
+        TaskStart::ForkedUser(context) => unsafe { crate::user::enter_forked(context) },
         TaskStart::None => {}
     }
-    exit_current()
+    exit_current(0)
 }
 
-/// Mark the current task as exited and switch away.  Used by the exit syscall
-/// and by kernel threads whose entry function returns.
-pub fn exit_current() -> ! {
+/// Mark the current task as exited with `status` and switch away.
+pub fn exit_current(status: i64) -> ! {
     let cpu = this_cpu();
     let index = CURRENT[cpu].load(Ordering::Acquire);
     {
         let _guard = SCHED_LOCK.lock();
         unsafe {
-            (*task(index)).state = TaskState::Exited;
+            let t = &mut *task(index);
+            t.exit_status = status;
+            t.state = TaskState::Exited;
         }
     }
     yield_now();
 
     crate::println!("canq-x86: task {index} exited with no runnable task");
     cpu::halt()
+}
+
+/// Owning process of the running task, or 0 for kernel/raw user tasks.
+pub fn current_pid() -> u64 {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe { (*task(index)).pid }
+}
+
+/// Update the page-table root recorded for the running task.
+pub fn set_current_root(root: u64) {
+    let cpu = this_cpu();
+    {
+        let _guard = SCHED_LOCK.lock();
+        let index = CURRENT[cpu].load(Ordering::Acquire);
+        unsafe {
+            (*task(index)).root = root;
+        }
+    }
 }
 
 /// AP idle loop: yield queued work, then wait for the next interrupt.

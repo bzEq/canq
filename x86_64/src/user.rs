@@ -137,6 +137,171 @@ fn remap_code() -> &'static [u8] {
     }
 }
 
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_fork_code_start
+    .global user_fork_code_end
+user_fork_code_start:
+    mov eax, 5
+    syscall
+    test rax, rax
+    jz 2f
+
+    // Parent: wait for the child, verify its status, then exec image 1.
+    mov r12, rax
+1:
+    mov eax, 6
+    mov rdi, -1
+    mov esi, 0x600000
+    xor edx, edx
+    syscall
+    cmp rax, r12
+    jne 3f
+    mov eax, dword ptr [0x600000]
+    cmp eax, 42
+    jne 3f
+    mov eax, 1
+    mov edi, 'K'
+    syscall
+    mov eax, 7
+    mov edi, 1
+    xor esi, esi
+    syscall
+
+3:
+    mov eax, 1
+    mov edi, 'F'
+    syscall
+    mov eax, 2
+    mov edi, 99
+    syscall
+
+2:
+    // Child: announce itself and exit with status 42.
+    mov eax, 1
+    mov edi, 'C'
+    syscall
+    mov eax, 2
+    mov edi, 42
+    syscall
+user_fork_code_end:
+
+    .global user_exec_code_start
+    .global user_exec_code_end
+user_exec_code_start:
+    mov eax, 1
+    mov edi, 'X'
+    syscall
+    mov eax, 2
+    mov edi, 21
+    syscall
+user_exec_code_end:
+    .section .text
+"#
+);
+
+extern "C" {
+    static user_fork_code_start: u8;
+    static user_fork_code_end: u8;
+    static user_exec_code_start: u8;
+    static user_exec_code_end: u8;
+}
+
+fn fork_code() -> &'static [u8] {
+    unsafe {
+        let start = &user_fork_code_start as *const u8;
+        let end = &user_fork_code_end as *const u8;
+        core::slice::from_raw_parts(start, end as usize - start as usize)
+    }
+}
+
+fn exec_code() -> &'static [u8] {
+    unsafe {
+        let start = &user_exec_code_start as *const u8;
+        let end = &user_exec_code_end as *const u8;
+        core::slice::from_raw_parts(start, end as usize - start as usize)
+    }
+}
+
+fn image_code(id: u64) -> Option<&'static [u8]> {
+    match id {
+        0 => Some(&USER_CODE),
+        1 => Some(exec_code()),
+        2 => Some(fork_code()),
+        3 => Some(remap_code()),
+        _ => None,
+    }
+}
+
+/// User register state captured at `fork`, restored in the child.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UserContext {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    r11: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rbx: u64,
+    rbp: u64,
+    rdi: u64,
+    rsi: u64,
+    rdx: u64,
+    rcx: u64,
+    rax: u64,
+    rip: u64,
+    rflags: u64,
+    rsp: u64,
+}
+
+global_asm!(
+    r#"
+    .section .text
+    .global user_fork_trampoline
+user_fork_trampoline:
+    // rdi points at the UserContext; rbx keeps that pointer while the
+    // remaining user registers are restored.
+    mov rbx, rdi
+    mov ax, {user_ds}
+    mov ds, ax
+    mov es, ax
+
+    push {user_ds}
+    push qword ptr [rbx + 136]
+    push qword ptr [rbx + 128]
+    push {user_cs}
+    push qword ptr [rbx + 120]
+
+    mov r15, [rbx + 0]
+    mov r14, [rbx + 8]
+    mov r13, [rbx + 16]
+    mov r12, [rbx + 24]
+    mov r11, [rbx + 32]
+    mov r10, [rbx + 40]
+    mov r9,  [rbx + 48]
+    mov r8,  [rbx + 56]
+    mov rbp, [rbx + 72]
+    mov rsi, [rbx + 88]
+    mov rdx, [rbx + 96]
+    mov rcx, [rbx + 104]
+    mov rdi, [rbx + 80]
+    mov rax, [rbx + 112]
+    mov rbx, [rbx + 64]
+    swapgs
+    iretq
+"#,
+    user_ds = const gdt::USER_DS_RPL3 as u64,
+    user_cs = const gdt::USER_CS_RPL3 as u64,
+);
+
+extern "C" {
+    fn user_fork_trampoline(context: *const UserContext) -> !;
+}
+
 /// Layout of the values pushed by syscall_entry, in increasing memory order.
 #[repr(C)]
 #[allow(dead_code)]
@@ -168,6 +333,55 @@ const _: () = {
     assert!(core::mem::offset_of!(SyscallFrame, user_rflags) == 16 * 8);
     assert!(core::mem::offset_of!(SyscallFrame, user_rsp) == 17 * 8);
 };
+
+impl SyscallFrame {
+    /// Capture the user register state for a forked child.  The child returns
+    /// from the syscall with `rax = 0`.
+    fn fork_context(&self) -> UserContext {
+        UserContext {
+            r15: self.r15,
+            r14: self.r14,
+            r13: self.r13,
+            r12: self.r12,
+            r11: 0,
+            r10: self.r10,
+            r9: self.r9,
+            r8: self.r8,
+            rbx: self.rbx,
+            rbp: self.rbp,
+            rdi: self.rdi,
+            rsi: self.rsi,
+            rdx: self.rdx,
+            rcx: 0,
+            rax: 0,
+            rip: self.user_rip,
+            rflags: self.user_rflags,
+            rsp: self.user_rsp,
+        }
+    }
+
+    /// Reset the return frame for a freshly exec'd image.
+    fn reset_for_exec(&mut self, arg: u64) {
+        self.r15 = 0;
+        self.r14 = 0;
+        self.r13 = 0;
+        self.r12 = 0;
+        self.r11 = 0;
+        self.r10 = 0;
+        self.r9 = 0;
+        self.r8 = 0;
+        self.rbx = 0;
+        self.rbp = 0;
+        self.rdi = arg;
+        self.rsi = 0;
+        self.rdx = 0;
+        self.rcx = 0;
+        self.rax = 0;
+        self.user_rip = USER_CODE_BASE;
+        self.user_rflags = 0x202;
+        self.user_rsp = USER_STACK_TOP - 16;
+    }
+}
 
 global_asm!(
     r#"
@@ -251,15 +465,34 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             trace::record(trace::SYSCALL_EXIT, 1, frame.rax, 0);
         }
         2 => {
-            trace::record(trace::SYSCALL_EXIT, 2, 0, 0);
-            crate::println!();
+            let status = frame.rdi as i64;
+            trace::record(trace::SYSCALL_EXIT, 2, status as u64, 0);
             USER_EXITS.fetch_add(1, Ordering::Release);
-            crate::task::exit_current();
+            crate::task::exit_current(status);
         }
         3 => {
             let ok = unsafe { remap_data_page() };
             frame.rax = if ok { 0 } else { u64::MAX };
             trace::record(trace::SYSCALL_EXIT, 3, frame.rax, 0);
+        }
+        4 => {
+            frame.rax = crate::task::current_pid();
+            trace::record(trace::SYSCALL_EXIT, 4, frame.rax, 0);
+        }
+        5 => {
+            let result = unsafe { sys_fork(frame) };
+            frame.rax = result as u64;
+            trace::record(trace::SYSCALL_EXIT, 5, frame.rax, 0);
+        }
+        6 => {
+            let result = unsafe { sys_wait(frame.rdi as i64, frame.rsi, frame.rdx) };
+            frame.rax = result as u64;
+            trace::record(trace::SYSCALL_EXIT, 6, frame.rax, 0);
+        }
+        7 => {
+            let result = unsafe { sys_exec(frame.rdi, frame.rsi, frame) };
+            frame.rax = result as u64;
+            trace::record(trace::SYSCALL_EXIT, 7, frame.rax, 0);
         }
         nr => {
             trace::record(trace::SYSCALL_EXIT, nr, u64::MAX, 0);
@@ -267,6 +500,107 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             cpu::halt();
         }
     }
+}
+
+fn this_cpu() -> usize {
+    let pc = unsafe { crate::percpu::current() };
+    if pc.is_null() {
+        0
+    } else {
+        unsafe { (*pc).cpu_index as usize }
+    }
+}
+
+/// `fork`: copy the current address space and resume in a new process with
+/// `rax = 0` in the child.
+unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
+    let pid = crate::task::current_pid();
+    if pid == 0 || crate::proc::task_count(pid) != 1 {
+        return -1;
+    }
+    let aspace = crate::mm::current();
+    if aspace.is_null() || (*aspace).active_elsewhere() {
+        return -1;
+    }
+
+    let mut source = crate::frames::PageSource;
+    let Some((child_pid, child)) = crate::proc::fork_child(pid, aspace, &mut source) else {
+        return -1;
+    };
+
+    // The parent's writable pages are now read-only COW entries.
+    cpu::write_cr3((*aspace).root);
+
+    let context = frame.fork_context();
+    crate::task::spawn_forked_user_on(this_cpu(), context, (*child).root, child, child_pid);
+    child_pid as i64
+}
+
+/// `wait(pid, status_ptr, options)`: reap a zombie child, yielding while the
+/// child is still running.
+unsafe fn sys_wait(want: i64, status_ptr: u64, options: u64) -> i64 {
+    if options != 0 {
+        return -1;
+    }
+    let parent = crate::task::current_pid();
+    if parent == 0 {
+        return -1;
+    }
+
+    loop {
+        match crate::proc::try_wait(parent, want) {
+            crate::proc::WaitOutcome::Reaped {
+                pid,
+                status,
+                aspace,
+            } => {
+                let ok = status_ptr == 0 || crate::mm::write_user_u64(status_ptr, status as u64);
+                if !aspace.is_null() {
+                    (*aspace).destroy();
+                }
+                return if ok { pid as i64 } else { -1 };
+            }
+            crate::proc::WaitOutcome::Running => crate::task::yield_now(),
+            crate::proc::WaitOutcome::NoChild => return -1,
+        }
+    }
+}
+
+/// `exec(image_id, arg)`: replace the current process image with an embedded
+/// user image.  The address-space object is kept (tasks reference it by
+/// pointer) but its root and VMAs are replaced.
+unsafe fn sys_exec(image_id: u64, arg: u64, frame: &mut SyscallFrame) -> i64 {
+    let pid = crate::task::current_pid();
+    if pid == 0 || !crate::proc::can_exec(pid) {
+        return -1;
+    }
+    let aspace = crate::mm::current();
+    if aspace.is_null() || (*aspace).active_elsewhere() {
+        return -1;
+    }
+    let Some(code) = image_code(image_id) else {
+        return -1;
+    };
+
+    let image = build_image(
+        &mut crate::frames::PageSource,
+        crate::page_table::kernel_root(),
+        code,
+    );
+    let mut fresh = AddressSpace::EMPTY;
+    install_aspace(ptr::addr_of_mut!(fresh), image.root);
+
+    let old_root = (*aspace).root;
+    cpu::write_cr3(fresh.root);
+    fresh.mark_cpu(this_cpu());
+    *aspace = fresh;
+    let new_root = (*aspace).root;
+    crate::task::set_current_root(new_root);
+    crate::proc::note_exec(pid, new_root);
+    crate::page_table::teardown_user(old_root, HHDM_BASE);
+
+    frame.reset_for_exec(arg);
+    0
 }
 
 #[no_mangle]
@@ -361,6 +695,16 @@ pub unsafe fn enter_user(rip: u64, rsp: u64, arg: u64) -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+/// Resume a forked user context on a fresh kernel stack.
+///
+/// # Safety
+/// The current CR3 must be the forked address space and the context must
+/// describe mapped user code and stack.
+pub unsafe fn enter_forked(context: UserContext) -> ! {
+    setup_syscall_msrs();
+    user_fork_trampoline(&context);
 }
 
 struct UserImage {
@@ -722,6 +1066,59 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     crate::println!(
         "canq-x86: user remap ok: root={:#x} tasks={remapper},{reader} cpus=0,{child_cpu} data=0x43 report=0x43",
         remap.root
+    );
+
+    // Phase 4: production process lifecycle (fork, wait, exec, exit).
+    let stats_proc_before = crate::frames::stats();
+    let process_image = build_image(source, kernel_root, fork_code());
+    install_aspace(as_ptr, process_image.root);
+    crate::proc::reset_stats();
+
+    USER_EXITS.store(0, Ordering::Release);
+    let process_exited_before = crate::task::exited();
+    let pid = crate::proc::create(0, process_image.root, as_ptr).expect("process table full");
+    let process_task = crate::task::spawn_user_process_on(
+        0,
+        USER_CODE_BASE,
+        user_rsp,
+        0,
+        process_image.root,
+        as_ptr,
+        pid,
+    );
+    crate::println!(
+        "canq-x86: process PML4={:#x} pid={pid} task={process_task} fork/wait/exec",
+        process_image.root
+    );
+
+    wait_user_exits(2, process_exited_before, "process lifecycle");
+
+    assert_eq!(crate::proc::forks(), 1, "fork was not counted");
+    assert_eq!(crate::proc::waits(), 1, "wait did not reap the child");
+    assert_eq!(crate::proc::execs(), 1, "exec was not counted");
+    assert_eq!(
+        crate::proc::reaped(),
+        2,
+        "not all process tasks were reaped"
+    );
+    assert_eq!(
+        crate::proc::last_exit(),
+        21,
+        "exec image status was not seen"
+    );
+    assert_eq!(crate::proc::live_count(), 0, "process table entry leaked");
+    assert_eq!(
+        (*as_ptr).root,
+        0,
+        "orphan process address space was not reaped"
+    );
+    assert_eq!(
+        crate::frames::stats(),
+        stats_proc_before,
+        "process lifecycle leaked frames"
+    );
+    crate::println!(
+        "canq-x86: fork/wait/exec ok: pid={pid} forks=1 waits=1 execs=1 statuses=42,21"
     );
 
     if trace::enabled() {

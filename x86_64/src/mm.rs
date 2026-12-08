@@ -7,6 +7,8 @@
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::percpu;
+
 use crate::addr::{HHDM_BASE, USER_TOP};
 use crate::frames;
 use crate::page_table::{
@@ -39,6 +41,8 @@ pub struct AddressSpace {
     pub root: u64,
     pub vmas: [Vma; MAX_VMAS],
     pub vma_count: usize,
+    /// Bitmask of CPUs that currently have this address space in CR3.
+    active: AtomicU64,
 }
 
 impl AddressSpace {
@@ -46,7 +50,27 @@ impl AddressSpace {
         root: 0,
         vmas: [Vma::EMPTY; MAX_VMAS],
         vma_count: 0,
+        active: AtomicU64::new(0),
     };
+
+    /// CPUs with this address space currently loaded.
+    pub fn active_cpus(&self) -> u64 {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Is this address space loaded on a CPU other than the caller's?
+    pub fn active_elsewhere(&self) -> bool {
+        let cpu = current_cpu();
+        self.active_cpus() & !(1u64 << cpu) != 0
+    }
+
+    pub fn mark_cpu(&self, cpu: usize) {
+        self.active.fetch_or(1u64 << cpu, Ordering::AcqRel);
+    }
+
+    pub fn unmark_cpu(&self, cpu: usize) {
+        self.active.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
+    }
 
     pub fn add_vma(&mut self, start: u64, end: u64, prot: u32) {
         assert!(start < end, "empty VMA");
@@ -88,6 +112,7 @@ impl AddressSpace {
             root: child_root,
             vmas: self.vmas,
             vma_count: self.vma_count,
+            active: AtomicU64::new(0),
         };
 
         let mut child_pt = PageTableBuilder::from_root(HHDM_BASE, source, child_root, false);
@@ -153,13 +178,22 @@ impl AddressSpace {
         }
 
         let _ = frames::free_frame(old_pa);
-        crate::cpu::invlpg(va);
+        if self.active_elsewhere() {
+            crate::tlb::invalidate(va);
+        } else {
+            crate::cpu::invlpg(va);
+        }
         COW_FAULTS.fetch_add(1, Ordering::Relaxed);
         true
     }
 
     /// Free all user leaves, page-table frames and the root.
     pub unsafe fn destroy(&mut self) {
+        assert_eq!(
+            self.active.load(Ordering::Acquire),
+            0,
+            "destroying an address space that is still active"
+        );
         if self.root != 0 {
             teardown_user(self.root, HHDM_BASE);
             self.root = 0;
@@ -170,13 +204,41 @@ impl AddressSpace {
 
 static COW_FAULTS: AtomicU64 = AtomicU64::new(0);
 
-/// Store the current address space in this CPU's per-CPU block.
-pub fn set_current(address_space: *mut AddressSpace) {
-    let pc = unsafe { crate::percpu::current() };
-    if !pc.is_null() {
+fn current_cpu() -> usize {
+    let pc = unsafe { percpu::current() };
+    if pc.is_null() {
+        0
+    } else {
+        unsafe { (*pc).cpu_index as usize }
+    }
+}
+
+/// Store the current address space in this CPU's per-CPU block and update the
+/// active-CPU masks of the outgoing and incoming address spaces.
+pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
+    let pc = unsafe { percpu::current() };
+    if pc.is_null() {
+        return;
+    }
+    let cpu = unsafe { (*pc).cpu_index as usize };
+    if prev == next {
         unsafe {
-            (*pc).current_as = address_space as u64;
+            (*pc).current_as = next as u64;
         }
+        return;
+    }
+    if !prev.is_null() {
+        unsafe {
+            (*prev).unmark_cpu(cpu);
+        }
+    }
+    if !next.is_null() {
+        unsafe {
+            (*next).mark_cpu(cpu);
+        }
+    }
+    unsafe {
+        (*pc).current_as = next as u64;
     }
 }
 
@@ -190,6 +252,61 @@ pub fn current() -> *mut AddressSpace {
 
 pub fn cow_faults() -> u64 {
     COW_FAULTS.load(Ordering::Relaxed)
+}
+
+/// Translate one user page for a kernel write, resolving a COW page first.
+/// Returns the physical address and the offset inside the page.
+unsafe fn user_write_page(address_space: *mut AddressSpace, va: u64) -> Option<(u64, u64)> {
+    let page = va & !(PAGE_SIZE - 1);
+    let vma = (*address_space).find(va)?;
+    if vma.prot & PROT_WRITE == 0 {
+        return None;
+    }
+    let mut mapping = walk((*address_space).root, page, HHDM_BASE)?;
+    if mapping.level != 1 || mapping.flags & PTE_USER == 0 {
+        return None;
+    }
+    if mapping.flags & PTE_WRITE == 0 {
+        if mapping.flags & PTE_COW == 0 {
+            return None;
+        }
+        if !(*address_space).cow_fault(page) {
+            return None;
+        }
+        mapping = walk((*address_space).root, page, HHDM_BASE)?;
+    }
+    Some((mapping.phys & PTE_ADDR_MASK, va - page))
+}
+
+/// Write `value` to a user address.  The target must be a writable user
+/// mapping in the current address space; COW pages are resolved first.
+pub unsafe fn write_user_u64(va: u64, value: u64) -> bool {
+    write_user_bytes(va, &value.to_ne_bytes())
+}
+
+/// Write bytes to a user address, validating every page before the write.
+pub unsafe fn write_user_bytes(va: u64, bytes: &[u8]) -> bool {
+    let address_space = current();
+    if address_space.is_null() {
+        return false;
+    }
+
+    let mut offset_in = 0usize;
+    let mut cur = va;
+    while offset_in < bytes.len() {
+        let Some((pa, page_offset)) = user_write_page(address_space, cur) else {
+            return false;
+        };
+        let n = core::cmp::min(PAGE_SIZE - page_offset, (bytes.len() - offset_in) as u64) as usize;
+        ptr::copy_nonoverlapping(
+            bytes.as_ptr().add(offset_in),
+            (HHDM_BASE + pa + page_offset) as *mut u8,
+            n,
+        );
+        offset_in += n;
+        cur = cur.wrapping_add(n as u64);
+    }
+    true
 }
 
 /// Page-fault entry for the IDT.  Returns true if the fault was resolved.

@@ -14,10 +14,12 @@ cross-CPU TLB shootdown with IPI acknowledgements, ring-3 tasks pinned to the
 BSP and APs that trigger COW concurrently, same-address-space threads sharing
 one PML4 and writable data page, ready- and running-task migration between
 per-CPU run queues with a context-save handshake, a user remap syscall that
-exercises cross-CPU TLB shootdown, and a minimal user PML4 with
-`SYSCALL`/`SYSRET`.  Full user address-space management (`fork`/`exec`/
-signals, ASIDs), shootdown in the remaining user unmap/COW paths, a VMALLOC
-free path, PERCPU-region mappings and generic IRQ routing remain future work.
+exercises cross-CPU TLB shootdown, a fixed-size process table with
+`fork`/`wait`/`exec`/`exit`, and a minimal user PML4 with
+`SYSCALL`/`SYSRET`.  Full user address-space management (`fork` from
+multi-threaded processes, signals, ASIDs), ELF loading and the Linux syscall
+ABI, shootdown in the user unmap/mprotect paths, a VMALLOC free path,
+PERCPU-region mappings and generic IRQ routing remain future work.
 RISC-V QEMU and VisionFive 2 keep the identity-mapped Sv39 layout until the
 architecture split is complete.  This document describes only the x86_64
 layout.

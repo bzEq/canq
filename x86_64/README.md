@@ -58,6 +58,13 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
 - User-page TLB remap: a remapper waits until a reader thread on an AP has
   cached the old data mapping, remaps the page through a syscall, shoots the
   old translation down, and verifies the reader observes `0x43`.
+- Process table: fixed-size process entries own an address space and count
+  their tasks.  `fork` copies the caller's address space with COW and resumes
+  the child at the same user instruction with `rax = 0`; `wait` yields until a
+  child is a zombie, copies its status out and reaps its address space;
+  `exec` replaces the current embedded image and tears down the old page
+  tables after switching CR3; `exit` records a status and orphans are reaped
+  after their last task switches away.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -134,13 +141,14 @@ probes in all-probes mode.
 
 ## Next
 
-- Wire TLB shootdown into user `unmap`/COW/teardown paths (the remap syscall
-  already uses it) and add a user-visible unmap test.
-- Production `fork`/`exec`/wait/exit syscalls and per-process teardown on top
-  of the task and address-space core.
-- Generic IOAPIC IRQ routing and drivers (keyboard, serial, virtio).
+- Load an ELF64 userland from a Limine initramfs module and replace the
+  embedded test images with real `execve` images.
+- Grow the x86_64 Linux syscall ABI (user copy, `mmap`/`mprotect`/`munmap`,
+  descriptors, `futex`, signals) toward the platform-neutral VFS and desktop
+  stack.
+- Wire TLB shootdown into the user `unmap`/`mprotect` paths once those
+  syscalls exist and add a user-visible unmap test.
+- Generic IOAPIC IRQ routing and drivers (keyboard, serial, virtio, ramfb).
 - PERCPU-region mappings and a VMALLOC free path.
-- Full user address-space management: `fork`/`exec`, COW, `copy_to_user`/
-  `copy_from_user`, signals, and per-process page tables.
 - Move the platform-neutral kernel onto this boot path and extend trace
   probes as core subsystems arrive.

@@ -423,7 +423,8 @@ GTK3 window path.
   guard-page kernel stacks, a physical frame allocator with COW refcounts,
   a minimal VMA/COW address-space core, a per-CPU task scheduler with AP idle
   tasks, cross-CPU TLB shootdown, task migration, user remap, BSP/AP ring-3
-  COW tasks and same-AS threads, trace P0 rings with
+  COW tasks and same-AS threads, a fixed-size process table with
+  `fork`/`wait`/`exec`/`exit`, trace P0 rings with
   `canq.trace`/`canq.trace.all`, and a minimal ring-3 syscall test; its smoke
   tests are
   [`x86_64/check.sh`](x86_64/check.sh) and

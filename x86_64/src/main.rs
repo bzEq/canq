@@ -13,6 +13,7 @@ mod ioapic;
 mod mm;
 mod page_table;
 mod percpu;
+mod proc;
 mod smp;
 mod sync;
 mod task;

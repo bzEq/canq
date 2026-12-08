@@ -1,0 +1,95 @@
+# XFCE on x86_64: enablement plan
+
+**Status:** prerequisite port work.  The x86_64 boot path has a process table
+with `fork`/`wait`/`exec`/`exit`, COW address spaces, per-CPU scheduling and
+TLB shootdown, but it has no ELF loader, VFS, POSIX descriptor layer or
+display/input drivers yet.  It cannot run the XFCE image.
+
+The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
+[`desktop.md`](desktop.md).  The x86_64 goal is the same desktop with x86_64
+Alpine packages.  This document tracks the missing layers and their
+acceptance tests.
+
+## Workstreams
+
+### 1. Initial userland
+
+- Parse the Limine module list and expose the initramfs as a boot module.
+- Extract an uncompressed `newc` CPIO archive into an in-memory tmpfs.
+- Load a statically linked ELF64 image: validate the header, map `PT_LOAD`
+  segments with the right permissions, build `argv`/`envp`/`auxv` and enter
+  at `e_entry`.
+- Generate an x86_64 initramfs with a static musl init, a shell and coreutils.
+
+Acceptance: a Linux ABI `init` writes to the serial console and starts a
+shell; `x86_64/check.sh` still passes.
+
+### 2. Linux syscall ABI
+
+The x86_64 `syscall` instruction uses the Linux register convention
+(`rax` = number, `rdi`/`rsi`/`rdx`/`r10`/`r8`/`r9` = arguments).  Required
+groups, roughly in dependency order:
+
+- Memory: `brk`, `mmap`, `munmap`, `mprotect`, `mremap`, `madvise`,
+  `membarrier`, `arch_prctl` (FS/GS base), `set_tid_address`, `rseq`.
+- Descriptors: `openat`, `read`, `write`, `readv`/`writev`, `close`, `lseek`,
+  `fstat`/`newfstatat`, `getdents64`, `fcntl`, `dup3`, `pipe2`, `ioctl`.
+- Processes: `fork`/`vfork`/`clone`, `execve`, `wait4`, `exit_group`,
+  `getpid`/`getppid`, `getuid`/`getgid`, `kill`.
+- Time and waiting: `clock_gettime`, `nanosleep`, `poll`/`ppoll`,
+  `epoll_create1`/`epoll_ctl`/`epoll_pwait`, `eventfd2`, `timerfd_create`,
+  `futex`, `sched_yield`.
+- Signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `tgkill`.
+- IPC: AF_UNIX sockets, `sendmsg`/`recvmsg`, `shutdown`, `socketpair`, and
+  memfd/shm for Xorg and D-Bus.
+
+Acceptance: the RISC-V syscall smoke programs compile for x86_64 and pass.
+
+### 3. Filesystems
+
+- Initramfs-backed tmpfs with create/unlink/mkdir/rename/hard-link support.
+- `/dev` nodes for the console, framebuffer, evdev and PTYs.
+- A procfs subset for `/proc/self`, `/proc/cmdline` and `/proc/mounts`.
+
+The platform-neutral VFS, tmpfs, devfs, procfs and socket code in `src/`
+should be moved behind an x86_64 arch layer rather than reimplemented.
+
+### 4. Devices
+
+- QEMU `ramfb` through fw_cfg DMA; `/dev/fb0` with the fbdev ioctls and
+  shared mmap used by the RISC-V Xorg path.
+- PCI enumeration on q35 and virtio-input (modern or legacy PCI) with an
+  evdev event ring; PS/2 keyboard/mouse as a fallback.
+- UART RX interrupts, PIT/HPET/LAPIC timekeeping and an RTC.
+- Block storage later; the desktop image can boot entirely from the initramfs.
+
+### 5. Desktop
+
+- Xorg with the fbdev driver, XKB data, fonts and the `gtk-window` helper.
+- Session D-Bus, xfconfd, xfwm4, xfce4-panel, xfdesktop, Thunar and
+  xfce4-terminal from the x86_64 package set.
+- Port `scripts/xfce-initramfs.py` and `scripts/xfce-smoke.py` to select an
+  architecture, then add `x86_64/Makefile` targets mirroring `make
+  xfce-smoke`/`xfce-interactive`.
+
+Acceptance: `scripts/xfce-smoke.py` under QEMU q35 photographs the XFCE
+desktop, and the interactive test types into xfce4-terminal.
+
+## Milestones
+
+| Milestone | Kernel/userland | Test |
+| --- | --- | --- |
+| M1 | Limine initramfs + ELF64 + serial init | `x86_64/check.sh` |
+| M2 | descriptors, VFS, shell | `shell-smoke` equivalent |
+| M3 | ramfb + evdev + Xorg | `xorg-smoke` equivalent |
+| M4 | D-Bus + GLib + GTK | `gtk-smoke` equivalent |
+| M5 | XFCE session, panel, WM, terminal | `xfce-smoke` equivalent |
+
+## Order of work
+
+1. Keep the current embedded-image tests green while the ELF/initramfs path
+   is built beside them.
+2. Add user-memory validation and the Linux syscall table on x86_64.
+3. Port the minimum VFS/tmpfs layer and run a static musl `init`.
+4. Add ramfb and virtio-input, then bring up Xorg.
+5. Reuse the RISC-V desktop image scripts with x86_64 Alpine packages.
