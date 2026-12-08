@@ -22,6 +22,11 @@ fi
 KERNEL=target/x86_64-unknown-none/release/canq-x86
 ISO_ROOT=target/iso-root
 ISO=target/canq-x86.iso
+INITRAMFS=target/user/initramfs.cpio
+if [ -n "${CANQ_XORG:-}" ]; then
+    ISO=target/canq-x86-xorg.iso
+    INITRAMFS=target/xorg-initramfs.cpio
+fi
 
 cargo build --release
 
@@ -50,10 +55,15 @@ python3 user/mkcpio.py target/user/initramfs.cpio \
     motd user/motd.txt \
     "${extra[@]}"
 
+if [ -n "${CANQ_XORG:-}" ]; then
+    (cd desktop && cargo build --release)
+    python3 xorg-image.py
+fi
+
 rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot" "$ISO_ROOT/EFI/BOOT"
 cp "$KERNEL" "$ISO_ROOT/boot/canq-x86"
-cp target/user/initramfs.cpio "$ISO_ROOT/boot/initramfs.cpio"
+cp "$INITRAMFS" "$ISO_ROOT/boot/initramfs.cpio"
 cp limine.conf "$ISO_ROOT/limine.conf"
 printf '    MODULE_PATH: boot():/boot/initramfs.cpio\n' >> "$ISO_ROOT/limine.conf"
 if [ -n "${CANQ_CMDLINE:-}" ]; then

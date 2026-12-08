@@ -26,8 +26,11 @@ provides `/tmp`, `/run`, `/var` and `/dev` files with `mkdir`/`rmdir`/
 with `clone` share the address space and file table, and futex wait/wake
 backs musl's pthread primitives.  Signal handlers receive a Linux x86_64
 `rt_sigframe` and `rt_sigreturn` restores the interrupted context.  AF_UNIX
-sockets and input drivers are still missing, so the XFCE image cannot run
-yet.
+sockets, pipes, poll/select/epoll and nonblocking descriptors work, and
+Xorg 21.1 runs with the fbdev driver on `/dev/fb0`.  `xorg-check.py` starts
+Xorg, sets a red root with `xsetroot` and verifies an `xev` window in a QMP
+screenshot.  Input drivers and the XFCE/GTK stack are still missing, so the
+XFCE image cannot run yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
 [`desktop.md`](desktop.md).  The x86_64 goal is the same desktop with x86_64
@@ -55,8 +58,9 @@ reads `/motd`, forks, execs `/hello`, waits for status 7 and exits with status
 place, and the optional `user/fetch-alpine.sh` probe runs static and dynamic
 musl BusyBox.  The dynamic loader and file-backed mappings work, a writable
 overlay covers the directories Xorg expects, `/dev/fb0` is available, and
-clone/futex threads and signals work.  The next steps are AF_UNIX sockets,
-poll/epoll and the evdev driver that Xorg needs.
+clone/futex threads, signals, sockets and poll/epoll work.  Xorg's fbdev
+driver runs and clients can draw windows.  The next steps are evdev input,
+PTYs for xterm, and the D-Bus/GTK/XFCE stack.
 
 ### 2. Linux syscall ABI
 
@@ -93,11 +97,14 @@ should be moved behind an x86_64 arch layer rather than reimplemented.
 
 ### 4. Devices
 
-- `/dev/fb0` on the Limine framebuffer with the fbdev ioctls and shared mmap
-  used by the RISC-V Xorg path.  The framebuffer itself is already mapped and
-  painted at boot.
-- PCI enumeration on q35 and virtio-input (modern or legacy PCI) with an
-  evdev event ring; PS/2 keyboard/mouse as a fallback.
+- `/dev/fb0` on the Limine framebuffer with the fbdev ioctls and shared mmap.
+  Xorg's fbdev driver probes and drives it today.
+- Virtual evdev nodes (`/dev/event0`, `/dev/event1`) with the EVIOC
+  capability ioctls and an event ring, plus `/dev/input` enumeration.  The
+  Xorg `evdev` driver is already in the image but has no nodes to open.
+- PTYs for `xterm` and terminal applications.
+- PCI enumeration on q35 and virtio-input (modern or legacy PCI) as a later
+  alternative to virtual evdev; PS/2 keyboard/mouse as a fallback.
 - UART RX interrupts, PIT/HPET/LAPIC timekeeping and an RTC.
 - Block storage later; the desktop image can boot entirely from the initramfs.
 

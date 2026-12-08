@@ -7,7 +7,7 @@
 
 use core::arch::{asm, global_asm};
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::addr::{
     HHDM_BASE, KERNEL_BASE, USER_CODE_BASE, USER_DATA_BASE, USER_REPORT_BASE, USER_STACK_TOP,
@@ -507,9 +507,11 @@ syscall_entry:
     push r15
 
     call task_fpu_save
+    sti
     mov rbp, rsp
     mov rdi, rsp
     call syscall_dispatch
+    cli
     mov rsp, rbp
     call task_fpu_restore
 
@@ -569,7 +571,50 @@ const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_RT_SIGRETURN: u64 = 15;
+const SYS_STAT: u64 = 4;
+const SYS_LSTAT: u64 = 6;
+const SYS_READLINK: u64 = 89;
+const SYS_POLL: u64 = 7;
+const SYS_CHMOD: u64 = 90;
+const SYS_FCHMOD: u64 = 91;
+const SYS_CHOWN: u64 = 92;
+const SYS_FCHOWN: u64 = 93;
+const SYS_LCHOWN: u64 = 94;
+const SYS_UMASK: u64 = 95;
+const SYS_GETRLIMIT: u64 = 97;
+const SYS_GETRUSAGE: u64 = 98;
+const SYS_SETUID: u64 = 105;
+const SYS_SETGID: u64 = 106;
+const SYS_GETGROUPS: u64 = 115;
+const SYS_SETGROUPS: u64 = 116;
+const SYS_SETRESUID: u64 = 117;
+const SYS_GETRESUID: u64 = 118;
+const SYS_SETRESGID: u64 = 119;
+const SYS_GETRESGID: u64 = 120;
+const SYS_SETSID: u64 = 112;
+const SYS_SETPGID: u64 = 109;
+const SYS_GETPGID: u64 = 121;
+const SYS_GETSID: u64 = 124;
+const SYS_CLOCK_GETRES: u64 = 229;
 const SYS_IOCTL: u64 = 16;
+const SYS_PIPE: u64 = 22;
+const SYS_SELECT: u64 = 23;
+const SYS_NANOSLEEP: u64 = 35;
+const SYS_SOCKET: u64 = 41;
+const SYS_CONNECT: u64 = 42;
+const SYS_ACCEPT: u64 = 43;
+const SYS_SENDTO: u64 = 44;
+const SYS_RECVFROM: u64 = 45;
+const SYS_SENDMSG: u64 = 46;
+const SYS_RECVMSG: u64 = 47;
+const SYS_SHUTDOWN: u64 = 48;
+const SYS_BIND: u64 = 49;
+const SYS_LISTEN: u64 = 50;
+const SYS_GETSOCKNAME: u64 = 51;
+const SYS_GETPEERNAME: u64 = 52;
+const SYS_SOCKETPAIR: u64 = 53;
+const SYS_SETSOCKOPT: u64 = 54;
+const SYS_GETSOCKOPT: u64 = 55;
 const SYS_ACCESS: u64 = 21;
 const SYS_MADVISE: u64 = 28;
 const SYS_DUP: u64 = 32;
@@ -578,6 +623,8 @@ const SYS_UNAME: u64 = 63;
 const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
 const SYS_UNLINK: u64 = 87;
+const SYS_CHDIR: u64 = 80;
+const SYS_FCHDIR: u64 = 81;
 const SYS_FCNTL: u64 = 72;
 const SYS_GETCWD: u64 = 79;
 const SYS_GETUID: u64 = 102;
@@ -588,6 +635,13 @@ const SYS_GETPPID: u64 = 110;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_CLOCK_NANOSLEEP: u64 = 230;
+const SYS_GETTIMEOFDAY: u64 = 96;
+const SYS_GETITIMER: u64 = 36;
+const SYS_SETITIMER: u64 = 38;
+const SYS_SCHED_GETAFFINITY: u64 = 204;
+const SYS_SCHED_SETAFFINITY: u64 = 203;
+const SYS_MEMBARRIER: u64 = 324;
 const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_GETRANDOM: u64 = 318;
 const SYS_SCHED_YIELD: u64 = 24;
@@ -601,6 +655,14 @@ const SYS_WAIT4: u64 = 61;
 const SYS_GETTID: u64 = 186;
 const SYS_TKILL: u64 = 200;
 const SYS_TGKILL: u64 = 234;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_EPOLL_CTL: u64 = 233;
+const SYS_ACCEPT4: u64 = 288;
+const SYS_EPOLL_CREATE1: u64 = 291;
+const SYS_PRLIMIT64: u64 = 302;
+const SYS_PSELECT6: u64 = 270;
+const SYS_PIPE2: u64 = 293;
 const SYS_FUTEX: u64 = 202;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_EXIT_GROUP: u64 = 231;
@@ -610,6 +672,7 @@ const SYS_DUP3: u64 = 292;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_CANQ_REMAP: u64 = 4096;
+const SYS_CANQ_TRACE_DUMP: u64 = 4097;
 
 const CLONE_VM: u64 = 0x0000_0100;
 const CLONE_SIGHAND: u64 = 0x0000_0800;
@@ -632,6 +695,7 @@ const O_CREAT: u64 = 0x40;
 const O_EXCL: u64 = 0x80;
 const O_TRUNC: u64 = 0x200;
 const O_DIRECTORY: u64 = 0x1_0000;
+const O_NONBLOCK: u64 = 0x800;
 
 const ENOENT: i64 = 2;
 const EPERM: i64 = 1;
@@ -641,6 +705,7 @@ const EEXIST: i64 = 17;
 const EBADF: i64 = 9;
 const ECHILD: i64 = 10;
 const EAGAIN: i64 = 11;
+const EAFNOSUPPORT: i64 = 97;
 const ENOMEM: i64 = 12;
 const ENODEV: i64 = 19;
 const EFAULT: i64 = 14;
@@ -651,6 +716,7 @@ const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
 const EROFS: i64 = 30;
 const ESPIPE: i64 = 29;
+const ERANGE: i64 = 34;
 const ENOTTY: i64 = 25;
 const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
@@ -661,7 +727,6 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
     let frame = unsafe { &mut *frame };
     let nr = frame.rax;
     trace::record(trace::SYSCALL_ENTER, nr, frame.rdi, 0);
-
     let result = match nr {
         SYS_READ => unsafe { sys_read(frame.rdi, frame.rsi, frame.rdx) },
         SYS_WRITE => unsafe { sys_write(frame.rdi, frame.rsi, frame.rdx) },
@@ -705,6 +770,96 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_TKILL => unsafe { sys_tkill(frame.rdi, frame.rsi) },
         SYS_TGKILL => unsafe { sys_tgkill(frame.rdi, frame.rsi, frame.rdx) },
         SYS_IOCTL => unsafe { sys_ioctl(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_STAT | SYS_LSTAT => unsafe { sys_fstatat(AT_FDCWD, frame.rdi, frame.rsi, 0) },
+        SYS_READLINK => unsafe { sys_readlink(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_POLL => unsafe { sys_poll(frame.rdi, frame.rsi as u32, frame.rdx as i32) },
+        SYS_SOCKET => sys_socket(frame.rdi, frame.rsi),
+        SYS_CONNECT => unsafe { sys_connect(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_ACCEPT | SYS_ACCEPT4 => unsafe {
+            sys_accept(
+                frame.rdi,
+                frame.rsi,
+                frame.rdx,
+                frame.r10,
+                nr == SYS_ACCEPT4,
+            )
+        },
+        SYS_SENDTO => unsafe { sys_sendto(frame.rdi, frame.rsi, frame.rdx, frame.r10) },
+        SYS_RECVFROM => unsafe { sys_recvfrom(frame.rdi, frame.rsi, frame.rdx, frame.r10) },
+        SYS_SENDMSG => unsafe { sys_sendmsg(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_RECVMSG => unsafe { sys_recvmsg(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_BIND => unsafe { sys_bind(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_LISTEN => sys_listen(frame.rdi, frame.rsi),
+        SYS_GETSOCKNAME | SYS_GETPEERNAME => unsafe {
+            sys_sockname(frame.rdi, frame.rsi, frame.rdx, nr == SYS_GETPEERNAME)
+        },
+        SYS_SOCKETPAIR => unsafe { sys_socketpair(frame.rdi, frame.rsi, frame.rdx, frame.r10) },
+        SYS_SETSOCKOPT => unsafe {
+            sys_setsockopt(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8)
+        },
+        SYS_GETSOCKOPT => unsafe {
+            sys_getsockopt(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8)
+        },
+        SYS_SHUTDOWN => sys_shutdown(frame.rdi),
+        SYS_EPOLL_CREATE1 => sys_epoll_create1(frame.rdi),
+        SYS_EPOLL_CTL => unsafe { sys_epoll_ctl(frame.rdi, frame.rsi, frame.rdx, frame.r10) },
+        SYS_EPOLL_WAIT => unsafe {
+            sys_epoll_wait(frame.rdi, frame.rsi, frame.rdx, frame.r10 as i32)
+        },
+        SYS_EPOLL_PWAIT => unsafe {
+            sys_epoll_wait(frame.rdi, frame.rsi, frame.rdx, frame.r10 as i32)
+        },
+        SYS_GETITIMER => unsafe {
+            if frame.rsi != 0 {
+                let zero = [0u8; 32];
+                if !crate::mm::write_user_bytes(frame.rsi, &zero) {
+                    -EFAULT
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        },
+        SYS_SETITIMER => 0,
+        SYS_SCHED_GETAFFINITY => unsafe { sys_getaffinity(frame.rsi, frame.rdx) },
+        SYS_SCHED_SETAFFINITY => 0,
+        SYS_MEMBARRIER => 0,
+        SYS_PIPE | SYS_PIPE2 => unsafe { sys_pipe(frame.rdi, nr == SYS_PIPE2, frame.rsi) },
+        SYS_SELECT => unsafe { sys_select(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8) },
+        SYS_PSELECT6 => unsafe { sys_select(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8) },
+        SYS_UMASK => 0,
+        SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN => 0,
+        SYS_GETRLIMIT => unsafe { sys_getrlimit(frame.rdi, frame.rsi) },
+        SYS_PRLIMIT64 => unsafe { sys_prlimit64(frame.rdi, frame.rsi, frame.rdx, frame.r10) },
+        SYS_GETRUSAGE => unsafe {
+            let zero = [0u8; 144];
+            if frame.rsi != 0 && !crate::mm::write_user_bytes(frame.rsi, &zero) {
+                -EFAULT
+            } else {
+                0
+            }
+        },
+        SYS_SETUID | SYS_SETGID | SYS_SETGROUPS | SYS_SETRESUID | SYS_SETRESGID => 0,
+        SYS_GETGROUPS => 0,
+        SYS_GETRESUID | SYS_GETRESGID => unsafe {
+            if frame.rdi != 0
+                && (!crate::mm::write_user_bytes(frame.rdi, &0u32.to_ne_bytes())
+                    || !crate::mm::write_user_bytes(frame.rsi, &0u32.to_ne_bytes())
+                    || !crate::mm::write_user_bytes(frame.rdx, &0u32.to_ne_bytes()))
+            {
+                -EFAULT
+            } else {
+                0
+            }
+        },
+        SYS_SETSID => crate::task::current_pid() as i64,
+        SYS_SETPGID => 0,
+        SYS_GETPGID | SYS_GETSID => crate::task::current_pid() as i64,
+        SYS_CLOCK_GETRES => unsafe { sys_clock_getres(frame.rsi) },
+        SYS_NANOSLEEP => unsafe { sys_nanosleep(frame.rdi, frame.rsi) },
+        SYS_CLOCK_NANOSLEEP => unsafe { sys_nanosleep(frame.rdx, frame.r10) },
+        SYS_GETTIMEOFDAY => unsafe { sys_gettimeofday(frame.rdi, frame.rsi) },
         SYS_MADVISE => 0,
         SYS_FUTEX => unsafe {
             sys_futex(
@@ -739,6 +894,8 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_UNLINKAT => unsafe { sys_unlink(frame.rsi, frame.rdx & 0x200 != 0) },
         SYS_FCNTL => sys_fcntl(frame.rdi, frame.rsi, frame.rdx),
         SYS_GETCWD => unsafe { sys_getcwd(frame.rdi, frame.rsi) },
+        SYS_CHDIR => unsafe { sys_chdir(frame.rdi) },
+        SYS_FCHDIR => 0,
         SYS_ACCESS => unsafe { sys_access(frame.rdi) },
         SYS_CLOCK_GETTIME => unsafe { sys_clock_gettime(frame.rdi, frame.rsi) },
         SYS_GETRANDOM => unsafe { sys_getrandom(frame.rdi, frame.rsi, frame.rdx) },
@@ -765,6 +922,10 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             } else {
                 -EAGAIN
             }
+        }
+        SYS_CANQ_TRACE_DUMP => {
+            trace::dump();
+            0
         }
         _ => {
             crate::println!(
@@ -870,7 +1031,27 @@ fn normalize_path(path: &[u8], out: &mut [u8; 64]) -> Result<usize, i64> {
 
 unsafe fn resolve_path(ptr: u64, buf: &mut [u8; 64]) -> Result<usize, i64> {
     let (raw, len) = read_path(ptr)?;
-    normalize_path(&raw[..len], buf)
+    if raw[0] == b'/' {
+        return normalize_path(&raw[..len], buf);
+    }
+    let pid = crate::task::current_pid();
+    let mut cwd = [0u8; 64];
+    let cwd_len = crate::proc::getcwd(pid, &mut cwd);
+    let mut joined = [0u8; 128];
+    if cwd_len >= joined.len() {
+        return Err(-ENAMETOOLONG);
+    }
+    joined[..cwd_len].copy_from_slice(&cwd[..cwd_len]);
+    let mut used = cwd_len;
+    if used == 0 || joined[used - 1] != b'/' {
+        joined[used] = b'/';
+        used += 1;
+    }
+    if used + len > joined.len() {
+        return Err(-ENAMETOOLONG);
+    }
+    joined[used..used + len].copy_from_slice(&raw[..len]);
+    normalize_path(&joined[..used + len], buf)
 }
 
 /// `write(fd, buf, len)`: console descriptors go to the serial port.
@@ -889,13 +1070,16 @@ unsafe fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
     if desc.console {
         return write_console(buf, len);
     }
+    if desc.kind == crate::proc::KIND_SOCKET {
+        return socket_write(desc.index, buf, len, desc.flags);
+    }
     if crate::vfs::is_null(desc.index) || crate::vfs::is_zero(desc.index) {
         return len as i64;
     }
     if crate::vfs::is_fb(desc.index) {
         return -EINVAL;
     }
-    if desc.index & 0xff00 != 0x8000 {
+    if !crate::vfs::is_writable(desc.index) {
         return -EROFS;
     }
 
@@ -924,6 +1108,9 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     };
     if desc.console {
         return 0;
+    }
+    if desc.kind == crate::proc::KIND_SOCKET {
+        return socket_read(desc.index, buf, len, desc.flags);
     }
     if crate::vfs::is_null(desc.index) {
         return 0;
@@ -988,7 +1175,7 @@ unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 
         if flags & O_DIRECTORY != 0 {
             return -ENOTDIR;
         }
-    } else if index & 0xff00 == 0x8000 {
+    } else if crate::vfs::is_writable(index) {
         if flags & O_DIRECTORY != 0 {
             return -ENOTDIR;
         }
@@ -1004,18 +1191,31 @@ unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 
         }
     }
     match crate::proc::fd_alloc(pid, index) {
-        Some(fd) => fd as i64,
+        Some(fd) => {
+            crate::proc::fd_set_flags(pid, fd, flags & O_NONBLOCK);
+            fd as i64
+        }
         None => -EAGAIN,
     }
 }
 
 fn sys_close(fd: u64) -> i64 {
     let pid = crate::task::current_pid();
-    if crate::proc::fd_close(pid, fd) {
-        0
-    } else {
-        -EBADF
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if !crate::proc::fd_close(pid, fd) {
+        return -EBADF;
     }
+    crate::net::epoll_forget(pid, fd as i32);
+    if crate::proc::fd_refs(desc.kind, desc.index) == 0 {
+        if desc.kind == crate::proc::KIND_SOCKET {
+            crate::net::close(desc.index);
+        } else if desc.kind == crate::proc::KIND_EPOLL {
+            crate::net::epoll_close(desc.index);
+        }
+    }
+    0
 }
 
 unsafe fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
@@ -1023,7 +1223,7 @@ unsafe fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     let Some(desc) = crate::proc::fd_get(pid, fd) else {
         return -EBADF;
     };
-    if desc.console {
+    if desc.console || desc.kind != crate::proc::KIND_VFS {
         return -ESPIPE;
     }
     let Some(data) = crate::vfs::data(desc.index) else {
@@ -1069,7 +1269,16 @@ fn fill_stat(index: u16) -> [u8; 144] {
     put_u32(&mut stat, 24, mode);
     put_u32(&mut stat, 28, 0); // st_uid
     put_u32(&mut stat, 32, 0); // st_gid
-    put_u64(&mut stat, 40, 0); // st_rdev
+    let rdev = if crate::vfs::is_fb(index) {
+        29u64 << 8
+    } else if crate::vfs::is_null(index) {
+        (1u64 << 8) | 3
+    } else if crate::vfs::is_zero(index) {
+        (1u64 << 8) | 5
+    } else {
+        0
+    };
+    put_u64(&mut stat, 40, rdev); // st_rdev
     put_u64(&mut stat, 48, size);
     put_u64(&mut stat, 56, 4096); // st_blksize
     put_u64(&mut stat, 64, (size + 511) / 512);
@@ -1164,6 +1373,10 @@ unsafe fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             }
         }
         FBIOPUT_VSCREENINFO => 0,
+        0x4604 => 0, // FBIOGETCMAP (truecolor)
+        0x4605 => 0, // FBIOPUTCMAP
+        0x4606 => 0, // FBIOPAN_DISPLAY
+        0x4611 => 0, // FBIOBLANK
         _ => -ENOTTY,
     }
 }
@@ -1240,25 +1453,112 @@ unsafe fn sys_uname(ptr: u64) -> i64 {
     0
 }
 
-fn sys_fcntl(fd: u64, cmd: u64, _arg: u64) -> i64 {
-    if crate::proc::fd_get(crate::task::current_pid(), fd).is_none() {
+fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
         return -EBADF;
-    }
+    };
     match cmd {
-        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => 0, // F_GETFD/SETFD/GETFL/SETFL/...
-        8 | 9 | 10 => 0,
+        0 => match crate::proc::fd_dup(pid, fd) {
+            Some(new_fd) => new_fd as i64,
+            None => -EAGAIN,
+        },
+        1 => 0,                       // F_GETFD
+        2 => 0,                       // F_SETFD
+        3 => (desc.flags | 2) as i64, // F_GETFL: O_RDWR
+        4 => {
+            let flags = (desc.flags & !O_NONBLOCK) | (arg & O_NONBLOCK);
+            if crate::proc::fd_set_flags(pid, fd, flags) {
+                0
+            } else {
+                -EBADF
+            }
+        }
+        5 | 6 | 7 | 8 | 9 | 10 => 0,
         _ => -EINVAL,
     }
+}
+
+unsafe fn sys_readlink(path_ptr: u64, buf: u64, size: u64) -> i64 {
+    let mut path = [0u8; 64];
+    let len = match resolve_path(path_ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    let path = &path[..len];
+    let target: &[u8] = if path == b"/sys/class/graphics/fb0/device/subsystem" {
+        b"platform"
+    } else if let Some(rest) = path.strip_prefix(b"/proc/self/fd/") {
+        let mut fd = 0u64;
+        if rest.is_empty() {
+            return -ENOENT;
+        }
+        for &byte in rest {
+            if !byte.is_ascii_digit() {
+                return -ENOENT;
+            }
+            fd = fd.saturating_mul(10).saturating_add((byte - b'0') as u64);
+        }
+        let pid = crate::task::current_pid();
+        let Some(desc) = crate::proc::fd_get(pid, fd) else {
+            return -ENOENT;
+        };
+        if desc.console {
+            b"/dev/console"
+        } else if desc.kind == crate::proc::KIND_SOCKET {
+            b"socket:[0]"
+        } else if desc.kind == crate::proc::KIND_EPOLL {
+            b"anon_inode:[eventpoll]"
+        } else {
+            crate::vfs::path_of(desc.index)
+        }
+    } else if path == b"/proc/self/exe" {
+        b"/init"
+    } else {
+        return -EINVAL;
+    };
+    let n = core::cmp::min(target.len(), size as usize);
+    if !crate::mm::write_user_bytes(buf, &target[..n]) {
+        return -EFAULT;
+    }
+    n as i64
 }
 
 unsafe fn sys_getcwd(ptr: u64, size: u64) -> i64 {
     if ptr == 0 || size < 2 {
         return -EINVAL;
     }
-    if !crate::mm::write_user_bytes(ptr, b"/\0") {
+    let pid = crate::task::current_pid();
+    let mut cwd = [0u8; 64];
+    let len = crate::proc::getcwd(pid, &mut cwd);
+    if len + 1 > size as usize {
+        return -ERANGE;
+    }
+    let mut out = [0u8; 65];
+    out[..len].copy_from_slice(&cwd[..len]);
+    if !crate::mm::write_user_bytes(ptr, &out[..len + 1]) {
         return -EFAULT;
     }
-    1
+    (len + 1) as i64
+}
+
+unsafe fn sys_chdir(path_ptr: u64) -> i64 {
+    let mut path = [0u8; 64];
+    let len = match resolve_path(path_ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    let Some(index) = crate::vfs::lookup(&path[..len]) else {
+        return -ENOENT;
+    };
+    if !crate::vfs::is_dir(index) {
+        return -ENOTDIR;
+    }
+    if crate::proc::setcwd(crate::task::current_pid(), &path[..len]) {
+        0
+    } else {
+        -ENAMETOOLONG
+    }
 }
 
 unsafe fn sys_access(path_ptr: u64) -> i64 {
@@ -1272,6 +1572,38 @@ unsafe fn sys_access(path_ptr: u64) -> i64 {
     } else {
         -ENOENT
     }
+}
+
+unsafe fn sys_getrlimit(_resource: u64, ptr: u64) -> i64 {
+    if ptr == 0 {
+        return -EFAULT;
+    }
+    let mut raw = [0u8; 16];
+    raw[0..8].copy_from_slice(&(8 * 1024 * 1024u64).to_ne_bytes());
+    raw[8..16].copy_from_slice(&(8 * 1024 * 1024u64).to_ne_bytes());
+    if !crate::mm::write_user_bytes(ptr, &raw) {
+        return -EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_prlimit64(_pid: u64, _resource: u64, _new: u64, old: u64) -> i64 {
+    if old != 0 {
+        return sys_getrlimit(0, old);
+    }
+    0
+}
+
+unsafe fn sys_clock_getres(ptr: u64) -> i64 {
+    if ptr == 0 {
+        return 0;
+    }
+    let mut raw = [0u8; 16];
+    raw[8..16].copy_from_slice(&1i64.to_ne_bytes());
+    if !crate::mm::write_user_bytes(ptr, &raw) {
+        return -EFAULT;
+    }
+    0
 }
 
 unsafe fn sys_clock_gettime(_clock: u64, ts_ptr: u64) -> i64 {
@@ -1324,18 +1656,17 @@ unsafe fn sys_writev(fd: u64, iov_ptr: u64, count: u64) -> i64 {
         return -EINVAL;
     }
     let pid = crate::task::current_pid();
-    let console_fd = if pid == 0 {
-        fd == 1 || fd == 2
+    let desc = if pid == 0 {
+        if fd != 1 && fd != 2 {
+            return -EBADF;
+        }
+        crate::proc::FileDesc::CONSOLE
     } else {
         match crate::proc::fd_get(pid, fd) {
-            Some(desc) if desc.console => true,
-            Some(_) => return -EROFS,
+            Some(desc) => desc,
             None => return -EBADF,
         }
     };
-    if !console_fd {
-        return -EBADF;
-    }
 
     let mut total = 0i64;
     for index in 0..count {
@@ -1346,7 +1677,15 @@ unsafe fn sys_writev(fd: u64, iov_ptr: u64, count: u64) -> i64 {
         if len == 0 {
             continue;
         }
-        let written = write_console(base, len);
+        let written = if desc.console {
+            write_console(base, len)
+        } else if desc.kind == crate::proc::KIND_SOCKET {
+            socket_write(desc.index, base, len, desc.flags)
+        } else if desc.kind == crate::proc::KIND_VFS && crate::vfs::is_writable(desc.index) {
+            sys_write(fd, base, len)
+        } else {
+            -EROFS
+        };
         if written < 0 {
             return if total != 0 { total } else { written };
         }
@@ -1368,6 +1707,27 @@ unsafe fn sys_readv(fd: u64, iov_ptr: u64, count: u64) -> i64 {
     };
     if desc.console {
         return 0;
+    }
+    if desc.kind == crate::proc::KIND_SOCKET {
+        let mut total = 0i64;
+        for index in 0..count {
+            let (base, len) = match read_iovec(iov_ptr, index) {
+                Ok(pair) => pair,
+                Err(error) => return if total != 0 { total } else { error },
+            };
+            if len == 0 {
+                continue;
+            }
+            let read = socket_read(desc.index, base, len, desc.flags);
+            if read < 0 {
+                return if total != 0 { total } else { read };
+            }
+            total += read;
+            if (read as u64) < len {
+                break;
+            }
+        }
+        return total;
     }
     if crate::vfs::is_null(desc.index) {
         return 0;
@@ -1400,6 +1760,723 @@ unsafe fn sys_readv(fd: u64, iov_ptr: u64, count: u64) -> i64 {
     }
     crate::proc::fd_set_offset(pid, fd, offset as u64);
     total
+}
+
+const POLLIN: u32 = 1;
+const POLLOUT: u32 = 4;
+const POLLNVAL: u32 = 0x20;
+
+unsafe fn socket_read(index: u16, buf: u64, len: u64, flags: u64) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    let mut chunk = [0u8; 4096];
+    loop {
+        let want = core::cmp::min(chunk.len() as u64, len) as usize;
+        let n = crate::net::recv(index, &mut chunk[..want]);
+        if n == -crate::net::EAGAIN {
+            if flags & O_NONBLOCK != 0 {
+                return -EAGAIN;
+            }
+            crate::task::yield_now();
+            continue;
+        }
+        if n <= 0 {
+            return n;
+        }
+        if !crate::mm::write_user_bytes(buf, &chunk[..n as usize]) {
+            return -EFAULT;
+        }
+        return n;
+    }
+}
+
+unsafe fn socket_write(index: u16, buf: u64, len: u64, flags: u64) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    let mut chunk = [0u8; 4096];
+    let mut done = 0u64;
+    while done < len {
+        let want = core::cmp::min(chunk.len() as u64, len - done) as usize;
+        if !crate::mm::read_user_bytes(buf + done, &mut chunk[..want]) {
+            return if done != 0 { done as i64 } else { -EFAULT };
+        }
+        let n = crate::net::send(index, &chunk[..want]);
+        if n == -crate::net::EAGAIN {
+            if flags & O_NONBLOCK != 0 {
+                return if done != 0 { done as i64 } else { -EAGAIN };
+            }
+            crate::task::yield_now();
+            continue;
+        }
+        if n < 0 {
+            return if done != 0 { done as i64 } else { n };
+        }
+        done += n as u64;
+        if (n as usize) < want {
+            break;
+        }
+    }
+    done as i64
+}
+
+unsafe fn read_sockaddr(ptr: u64, len: u64) -> Result<([u8; 108], usize), i64> {
+    if ptr == 0 || len < 2 {
+        return Err(-EINVAL);
+    }
+    let mut raw = [0u8; 110];
+    let read = core::cmp::min(len, 110) as usize;
+    if !crate::mm::read_user_bytes(ptr, &mut raw[..read]) {
+        return Err(-EFAULT);
+    }
+    let family = u16::from_ne_bytes([raw[0], raw[1]]);
+    if family != crate::net::AF_UNIX {
+        return Err(-crate::net::EAFNOSUPPORT);
+    }
+    let mut path = [0u8; 108];
+    let path_len = core::cmp::min(read.saturating_sub(2), 108);
+    path[..path_len].copy_from_slice(&raw[2..2 + path_len]);
+    let used = if path_len > 0 && path[0] == 0 {
+        path_len
+    } else {
+        path[..path_len]
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(path_len)
+    };
+    Ok((path, used))
+}
+
+fn socket_fd(pid: u64, fd: u64) -> Result<crate::proc::FileDesc, i64> {
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return Err(-EBADF);
+    };
+    if desc.kind != crate::proc::KIND_SOCKET {
+        return Err(-crate::net::ENOTSOCK);
+    }
+    Ok(desc)
+}
+
+fn sys_socket(domain: u64, kind: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let index = crate::net::socket(domain as u16, kind as u16);
+    if index < 0 {
+        return index;
+    }
+    match crate::proc::fd_alloc_kind(pid, index as u16, crate::proc::KIND_SOCKET) {
+        Some(fd) => fd as i64,
+        None => -ENOMEM,
+    }
+}
+
+unsafe fn sys_connect(fd: u64, addr: u64, len: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let desc = match socket_fd(pid, fd) {
+        Ok(desc) => desc,
+        Err(error) => return error,
+    };
+    let (path, path_len) = match read_sockaddr(addr, len) {
+        Ok(pair) => pair,
+        Err(error) => return error,
+    };
+    crate::net::connect(desc.index, &path[..path_len])
+}
+
+unsafe fn sys_accept(fd: u64, addr: u64, addrlen_ptr: u64, flags: u64, _accept4: bool) -> i64 {
+    let pid = crate::task::current_pid();
+    let desc = match socket_fd(pid, fd) {
+        Ok(desc) => desc,
+        Err(error) => return error,
+    };
+    let nonblock = desc.flags & O_NONBLOCK != 0 || flags & O_NONBLOCK != 0;
+    loop {
+        let index = crate::net::accept(desc.index);
+        if index >= 0 {
+            let Some(new_fd) =
+                crate::proc::fd_alloc_kind(pid, index as u16, crate::proc::KIND_SOCKET)
+            else {
+                return -ENOMEM;
+            };
+            if flags & O_NONBLOCK != 0 {
+                crate::proc::fd_set_flags(pid, new_fd, O_NONBLOCK);
+            }
+            if addr != 0 {
+                if !crate::mm::write_user_bytes(addr, &crate::net::AF_UNIX.to_ne_bytes()) {
+                    return -EFAULT;
+                }
+                if addrlen_ptr != 0 {
+                    let used = 2u32;
+                    if !crate::mm::write_user_bytes(addrlen_ptr, &used.to_ne_bytes()) {
+                        return -EFAULT;
+                    }
+                }
+            }
+            return new_fd as i64;
+        }
+        if index != -EAGAIN {
+            return index;
+        }
+        if nonblock {
+            return -EAGAIN;
+        }
+        crate::task::yield_now();
+    }
+}
+
+unsafe fn sys_sendmsg(fd: u64, msg: u64, _flags: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let desc = match socket_fd(pid, fd) {
+        Ok(desc) => desc,
+        Err(error) => return error,
+    };
+    let mut header = [0u8; 56];
+    if !crate::mm::read_user_bytes(msg, &mut header) {
+        return -EFAULT;
+    }
+    let iov_ptr = u64::from_ne_bytes(header[16..24].try_into().unwrap());
+    let iov_len = u64::from_ne_bytes(header[24..32].try_into().unwrap());
+    let mut total = 0i64;
+    for index in 0..iov_len {
+        let (base, len) = match read_iovec(iov_ptr, index) {
+            Ok(pair) => pair,
+            Err(error) => return if total != 0 { total } else { error },
+        };
+        if len == 0 {
+            continue;
+        }
+        let written = socket_write(desc.index, base, len, desc.flags);
+        if written < 0 {
+            return if total != 0 { total } else { written };
+        }
+        total += written;
+        if (written as u64) < len {
+            break;
+        }
+    }
+    total
+}
+
+unsafe fn sys_recvmsg(fd: u64, msg: u64, _flags: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let desc = match socket_fd(pid, fd) {
+        Ok(desc) => desc,
+        Err(error) => return error,
+    };
+    let mut header = [0u8; 56];
+    if !crate::mm::read_user_bytes(msg, &mut header) {
+        return -EFAULT;
+    }
+    let iov_ptr = u64::from_ne_bytes(header[16..24].try_into().unwrap());
+    let iov_len = u64::from_ne_bytes(header[24..32].try_into().unwrap());
+    let mut total = 0i64;
+    for index in 0..iov_len {
+        let (base, len) = match read_iovec(iov_ptr, index) {
+            Ok(pair) => pair,
+            Err(error) => return if total != 0 { total } else { error },
+        };
+        if len == 0 {
+            continue;
+        }
+        let read = socket_read(desc.index, base, len, desc.flags);
+        if read < 0 {
+            return if total != 0 { total } else { read };
+        }
+        total += read;
+        if (read as u64) < len {
+            break;
+        }
+    }
+    header[40..48].copy_from_slice(&0u64.to_ne_bytes());
+    header[48..52].copy_from_slice(&0i32.to_ne_bytes());
+    if !crate::mm::write_user_bytes(msg, &header) {
+        return -EFAULT;
+    }
+    total
+}
+
+unsafe fn sys_getaffinity(ptr: u64, len: u64) -> i64 {
+    if ptr == 0 || len < 8 {
+        return -EINVAL;
+    }
+    let mut mask = [0u8; 8];
+    mask[0] = 0x0f;
+    let n = core::cmp::min(len as usize, 8);
+    if !crate::mm::write_user_bytes(ptr, &mask[..n]) {
+        return -EFAULT;
+    }
+    n as i64
+}
+
+unsafe fn sys_sendto(fd: u64, buf: u64, len: u64, _flags: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let desc = match socket_fd(pid, fd) {
+        Ok(desc) => desc,
+        Err(error) => return error,
+    };
+    socket_write(desc.index, buf, len, desc.flags)
+}
+
+unsafe fn sys_recvfrom(fd: u64, buf: u64, len: u64, _flags: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let desc = match socket_fd(pid, fd) {
+        Ok(desc) => desc,
+        Err(error) => return error,
+    };
+    socket_read(desc.index, buf, len, desc.flags)
+}
+
+unsafe fn sys_bind(fd: u64, addr: u64, len: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let desc = match socket_fd(pid, fd) {
+        Ok(desc) => desc,
+        Err(error) => return error,
+    };
+    let (path, path_len) = match read_sockaddr(addr, len) {
+        Ok(pair) => pair,
+        Err(error) => return error,
+    };
+    crate::net::bind(desc.index, &path[..path_len])
+}
+
+fn sys_listen(fd: u64, backlog: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let desc = match socket_fd(pid, fd) {
+        Ok(desc) => desc,
+        Err(error) => return error,
+    };
+    crate::net::listen(desc.index, backlog as u8)
+}
+
+unsafe fn sys_sockname(fd: u64, addr: u64, addrlen_ptr: u64, peer: bool) -> i64 {
+    let pid = crate::task::current_pid();
+    let desc = match socket_fd(pid, fd) {
+        Ok(desc) => desc,
+        Err(error) => return error,
+    };
+    if addr == 0 || addrlen_ptr == 0 {
+        return 0;
+    }
+    let mut requested = [0u8; 4];
+    if !crate::mm::read_user_bytes(addrlen_ptr, &mut requested) {
+        return -EFAULT;
+    }
+    let capacity = u32::from_ne_bytes(requested) as usize;
+    let mut name = [0u8; 108];
+    let path_len = if peer {
+        0
+    } else {
+        crate::net::bound_path(desc.index, &mut name).unwrap_or(0)
+    };
+    let mut out = [0u8; 110];
+    out[0..2].copy_from_slice(&crate::net::AF_UNIX.to_ne_bytes());
+    let copy = core::cmp::min(path_len, capacity.saturating_sub(2).min(108));
+    out[2..2 + copy].copy_from_slice(&name[..copy]);
+    let used = (2 + copy) as u32;
+    if !crate::mm::write_user_bytes(addr, &out[..2 + copy])
+        || !crate::mm::write_user_bytes(addrlen_ptr, &used.to_ne_bytes())
+    {
+        return -EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_socketpair(domain: u64, kind: u64, _protocol: u64, sv: u64) -> i64 {
+    let Some((first, second)) = crate::net::socketpair(domain as u16, kind as u16) else {
+        return -EAFNOSUPPORT;
+    };
+    let pid = crate::task::current_pid();
+    let Some(fd0) = crate::proc::fd_alloc_kind(pid, first, crate::proc::KIND_SOCKET) else {
+        return -ENOMEM;
+    };
+    let Some(fd1) = crate::proc::fd_alloc_kind(pid, second, crate::proc::KIND_SOCKET) else {
+        return -ENOMEM;
+    };
+    let mut pair = [0u8; 8];
+    pair[0..4].copy_from_slice(&(fd0 as i32).to_ne_bytes());
+    pair[4..8].copy_from_slice(&(fd1 as i32).to_ne_bytes());
+    if !crate::mm::write_user_bytes(sv, &pair) {
+        return -EFAULT;
+    }
+    0
+}
+
+fn sys_shutdown(fd: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    match socket_fd(pid, fd) {
+        Ok(_) => 0,
+        Err(error) => error,
+    }
+}
+
+unsafe fn sys_setsockopt(fd: u64, _level: u64, _name: u64, _value: u64, _len: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    match socket_fd(pid, fd) {
+        Ok(_) => 0,
+        Err(error) => error,
+    }
+}
+
+unsafe fn sys_getsockopt(fd: u64, _level: u64, name: u64, value: u64, len_ptr: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    if let Err(error) = socket_fd(pid, fd) {
+        return error;
+    }
+    if value == 0 || len_ptr == 0 {
+        return -EINVAL;
+    }
+    let mut len_raw = [0u8; 4];
+    if !crate::mm::read_user_bytes(len_ptr, &mut len_raw) {
+        return -EFAULT;
+    }
+    let len = u32::from_ne_bytes(len_raw) as usize;
+    if len < 4 {
+        return -EINVAL;
+    }
+    let answer: u32 = match name {
+        3 => 1,                               // SO_TYPE
+        4 => 0,                               // SO_ERROR
+        7 | 8 => crate::net::BUF_SIZE as u32, // SO_SNDBUF/SO_RCVBUF
+        30 => 0,                              // SO_ACCEPTCONN
+        _ => 0,
+    };
+    if !crate::mm::write_user_bytes(value, &answer.to_ne_bytes())
+        || !crate::mm::write_user_bytes(len_ptr, &4u32.to_ne_bytes())
+    {
+        return -EFAULT;
+    }
+    0
+}
+
+fn sys_epoll_create1(_flags: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let index = crate::net::epoll_create(pid);
+    if index < 0 {
+        return index;
+    }
+    match crate::proc::fd_alloc_kind(pid, index as u16, crate::proc::KIND_EPOLL) {
+        Some(fd) => fd as i64,
+        None => -ENOMEM,
+    }
+}
+
+unsafe fn sys_epoll_ctl(epfd: u64, op: u64, fd: u64, event_ptr: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, epfd) else {
+        return -EBADF;
+    };
+    if desc.kind != crate::proc::KIND_EPOLL {
+        return -EINVAL;
+    }
+    let mut events = 0u32;
+    let mut data = 0u64;
+    if event_ptr != 0 {
+        let mut raw = [0u8; 12];
+        if !crate::mm::read_user_bytes(event_ptr, &mut raw) {
+            return -EFAULT;
+        }
+        events = u32::from_ne_bytes(raw[0..4].try_into().unwrap());
+        data = u64::from_ne_bytes(raw[4..12].try_into().unwrap());
+    }
+    crate::net::epoll_ctl(desc.index, op, fd as i32, events, data)
+}
+
+fn ready_mask(pid: u64, fd: i64, events: u32) -> u32 {
+    if fd < 0 {
+        return 0;
+    }
+    let Some(desc) = crate::proc::fd_get(pid, fd as u64) else {
+        return POLLNVAL;
+    };
+    if desc.kind == crate::proc::KIND_SOCKET {
+        return crate::net::events(desc.index, events);
+    }
+    let mut ready = 0;
+    if events & POLLIN != 0 {
+        ready |= POLLIN;
+    }
+    if events & POLLOUT != 0 {
+        ready |= POLLOUT;
+    }
+    ready
+}
+
+#[derive(Clone, Copy)]
+struct PollFd {
+    fd: i32,
+    events: u16,
+    revents: u16,
+}
+
+unsafe fn poll_wait(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
+    let pid = crate::task::current_pid();
+    let deadline = if timeout_ms < 0 {
+        None
+    } else {
+        let ticks = crate::apic::pit_ticks();
+        Some(ticks + (timeout_ms as u64 + 9) / 10)
+    };
+    loop {
+        let mut count = 0;
+        for entry in fds.iter_mut() {
+            entry.revents = 0;
+            if entry.fd < 0 {
+                continue;
+            }
+            let ready = ready_mask(pid, entry.fd as i64, entry.events as u32);
+            entry.revents = ready as u16;
+            if ready != 0 {
+                count += 1;
+            }
+        }
+        if count != 0 {
+            return count;
+        }
+        if let Some(deadline) = deadline {
+            if crate::apic::pit_ticks() >= deadline {
+                return 0;
+            }
+        }
+        crate::task::yield_now();
+    }
+}
+
+unsafe fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i64 {
+    if nfds > 64 {
+        return -EINVAL;
+    }
+    let mut fds = [PollFd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; 64];
+    for index in 0..nfds as usize {
+        let mut raw = [0u8; 8];
+        if !crate::mm::read_user_bytes(fds_ptr + index as u64 * 8, &mut raw) {
+            return -EFAULT;
+        }
+        fds[index] = PollFd {
+            fd: i32::from_ne_bytes(raw[0..4].try_into().unwrap()),
+            events: u16::from_ne_bytes(raw[4..6].try_into().unwrap()),
+            revents: 0,
+        };
+    }
+    if nfds == 0 {
+        if timeout_ms > 0 {
+            let start = crate::apic::pit_ticks();
+            while crate::apic::pit_ticks() < start + (timeout_ms as u64 + 9) / 10 {
+                crate::task::yield_now();
+            }
+        }
+        return 0;
+    }
+    let ready = poll_wait(&mut fds[..nfds as usize], timeout_ms);
+    for index in 0..nfds as usize {
+        let mut raw = [0u8; 8];
+        raw[0..4].copy_from_slice(&fds[index].fd.to_ne_bytes());
+        raw[4..6].copy_from_slice(&fds[index].events.to_ne_bytes());
+        raw[6..8].copy_from_slice(&fds[index].revents.to_ne_bytes());
+        if !crate::mm::write_user_bytes(fds_ptr + index as u64 * 8, &raw) {
+            return -EFAULT;
+        }
+    }
+    ready as i64
+}
+
+fn tid() -> u64 {
+    crate::task::current_tid()
+}
+
+unsafe fn sys_epoll_wait(epfd: u64, events_ptr: u64, maxevents: u64, timeout_ms: i32) -> i64 {
+    let _ = tid();
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, epfd) else {
+        return -EBADF;
+    };
+    if desc.kind != crate::proc::KIND_EPOLL {
+        return -EINVAL;
+    }
+    let limit = core::cmp::min(maxevents as usize, crate::net::MAX_EPOLL_ENTRIES);
+    if limit == 0 {
+        return -EINVAL;
+    }
+    let deadline = if timeout_ms < 0 {
+        None
+    } else {
+        let ticks = crate::apic::pit_ticks();
+        Some(ticks + (timeout_ms as u64 + 9) / 10)
+    };
+    let mut raw_entries = [(0i32, 0u32, 0u64); crate::net::MAX_EPOLL_ENTRIES];
+    loop {
+        let count = crate::net::epoll_entries(desc.index, &mut raw_entries[..limit]);
+        let mut ready = 0usize;
+        for &(fd, events, data) in raw_entries[..count].iter() {
+            let mask = ready_mask(pid, fd as i64, events);
+            if mask == 0 {
+                continue;
+            }
+            let mut raw = [0u8; 12];
+            raw[0..4].copy_from_slice(&mask.to_ne_bytes());
+            raw[4..12].copy_from_slice(&data.to_ne_bytes());
+            if !crate::mm::write_user_bytes(events_ptr + ready as u64 * 12, &raw) {
+                return -EFAULT;
+            }
+            ready += 1;
+        }
+        if ready != 0 {
+            return ready as i64;
+        }
+        if let Some(deadline) = deadline {
+            if crate::apic::pit_ticks() >= deadline {
+                return 0;
+            }
+        }
+        crate::task::yield_now();
+    }
+}
+
+unsafe fn sys_pipe(fds_ptr: u64, pipe2: bool, flags: u64) -> i64 {
+    let (first, second) = match crate::net::socketpair(crate::net::AF_UNIX, crate::net::SOCK_STREAM)
+    {
+        Some(pair) => pair,
+        None => return -ENOMEM,
+    };
+    let pid = crate::task::current_pid();
+    let Some(fd0) = crate::proc::fd_alloc_kind(pid, first, crate::proc::KIND_SOCKET) else {
+        return -ENOMEM;
+    };
+    let Some(fd1) = crate::proc::fd_alloc_kind(pid, second, crate::proc::KIND_SOCKET) else {
+        return -ENOMEM;
+    };
+    if pipe2 && flags & O_NONBLOCK != 0 {
+        crate::proc::fd_set_flags(pid, fd0, O_NONBLOCK);
+        crate::proc::fd_set_flags(pid, fd1, O_NONBLOCK);
+    }
+    let mut pair = [0u8; 8];
+    pair[0..4].copy_from_slice(&(fd0 as i32).to_ne_bytes());
+    pair[4..8].copy_from_slice(&(fd1 as i32).to_ne_bytes());
+    if !crate::mm::write_user_bytes(fds_ptr, &pair) {
+        return -EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_select(
+    nfds: u64,
+    readfds: u64,
+    writefds: u64,
+    exceptfds: u64,
+    timeout_ptr: u64,
+) -> i64 {
+    let nfds = core::cmp::min(nfds, 64) as usize;
+    let mut sets = [[0u8; 128]; 3];
+    for (index, ptr) in [readfds, writefds, exceptfds].iter().enumerate() {
+        if *ptr != 0 && !crate::mm::read_user_bytes(*ptr, &mut sets[index]) {
+            return -EFAULT;
+        }
+    }
+    let mut timeout_ms = -1i32;
+    if timeout_ptr != 0 {
+        let mut raw = [0u8; 16];
+        if !crate::mm::read_user_bytes(timeout_ptr, &mut raw) {
+            return -EFAULT;
+        }
+        let sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+        let usec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+        let ms = sec.saturating_mul(1000) + (usec + 999) / 1000;
+        timeout_ms = if ms > i32::MAX as i64 {
+            i32::MAX
+        } else {
+            ms as i32
+        };
+    }
+
+    let mut fds = [PollFd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; 128];
+    let mut count = 0usize;
+    for fd in 0..nfds {
+        let mut events = 0u16;
+        if sets[0][fd / 8] & (1 << (fd % 8)) != 0 {
+            events |= POLLIN as u16;
+        }
+        if sets[1][fd / 8] & (1 << (fd % 8)) != 0 {
+            events |= POLLOUT as u16;
+        }
+        if sets[2][fd / 8] & (1 << (fd % 8)) != 0 {
+            events |= 0;
+        }
+        if events == 0 {
+            continue;
+        }
+        fds[count] = PollFd {
+            fd: fd as i32,
+            events,
+            revents: 0,
+        };
+        count += 1;
+    }
+    if count == 0 {
+        if timeout_ms > 0 {
+            let start = crate::apic::pit_ticks();
+            while crate::apic::pit_ticks() < start + (timeout_ms as u64 + 9) / 10 {
+                crate::task::yield_now();
+            }
+        }
+        return 0;
+    }
+    let ready = poll_wait(&mut fds[..count], timeout_ms);
+    let mut result_sets = [[0u8; 128]; 3];
+    for entry in fds[..count].iter() {
+        let fd = entry.fd as usize;
+        if entry.revents as u32 & POLLIN != 0 {
+            result_sets[0][fd / 8] |= 1 << (fd % 8);
+        }
+        if entry.revents as u32 & POLLOUT != 0 {
+            result_sets[1][fd / 8] |= 1 << (fd % 8);
+        }
+    }
+    for (index, ptr) in [readfds, writefds, exceptfds].iter().enumerate() {
+        if *ptr != 0 && !crate::mm::write_user_bytes(*ptr, &result_sets[index]) {
+            return -EFAULT;
+        }
+    }
+    ready as i64
+}
+
+unsafe fn sys_nanosleep(req: u64, _rem: u64) -> i64 {
+    if req == 0 {
+        return -EFAULT;
+    }
+    let mut raw = [0u8; 16];
+    if !crate::mm::read_user_bytes(req, &mut raw) {
+        return -EFAULT;
+    }
+    let sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+    let nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+    let ms = sec.saturating_mul(1000) + (nsec + 999_999) / 1_000_000;
+    let start = crate::apic::pit_ticks();
+    let ticks = (ms.max(0) as u64 + 9) / 10;
+    while crate::apic::pit_ticks() < start + ticks {
+        crate::task::yield_now();
+    }
+    0
+}
+
+unsafe fn sys_gettimeofday(tv: u64, _tz: u64) -> i64 {
+    if tv == 0 {
+        return 0;
+    }
+    let ticks = crate::apic::pit_ticks();
+    let mut raw = [0u8; 16];
+    raw[0..8].copy_from_slice(&((ticks / 100) as i64).to_ne_bytes());
+    raw[8..16].copy_from_slice(&(((ticks % 100) * 10_000) as i64).to_ne_bytes());
+    if !crate::mm::write_user_bytes(tv, &raw) {
+        return -EFAULT;
+    }
+    0
 }
 
 unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
@@ -1789,6 +2866,8 @@ unsafe fn deliver_pending(frame: &mut SyscallFrame) {
     }
 }
 
+static DESKTOP_MODE: AtomicBool = AtomicBool::new(false);
+
 static NEXT_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x10000);
 
 #[derive(Clone, Copy)]
@@ -2077,7 +3156,6 @@ unsafe fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, frame: &mut Sy
         Err(error) => return error,
     };
     let path = &path[..len];
-
     let argv = match crate::elf::StringTable::read(argv_ptr) {
         Ok(table) => table,
         Err(_) => return -EFAULT,
@@ -2759,6 +3837,14 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         "canq-x86: ELF init PML4={elf_root:#x} pid={elf_pid} task={elf_task} entry={elf_entry:#x} rsp={elf_stack:#x} bytes={}",
         init_elf.len()
     );
+
+    if crate::vfs::lookup(b"/desktop").is_some() {
+        DESKTOP_MODE.store(true, Ordering::Relaxed);
+        crate::println!("canq-x86: desktop init started pid={elf_pid}");
+        loop {
+            crate::task::yield_now();
+        }
+    }
 
     let has_busybox = crate::vfs::lookup(b"/bin/busybox").is_some();
     let has_dyn_busybox = crate::vfs::lookup(b"/bin/busybox.dyn").is_some()

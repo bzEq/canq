@@ -18,7 +18,7 @@ use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 use crate::{apic, cpu, frames, gdt, mm, percpu, vmalloc};
 
 const MAX_TASKS: usize = 32;
-const STACK_PAGES: usize = 4;
+const STACK_PAGES: usize = 32;
 
 global_asm!(
     r#"

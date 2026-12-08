@@ -122,6 +122,15 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   and `tgkill`.  Handlers get a Linux x86_64 `rt_sigframe` with a saved
   `ucontext`, and ignored/terminating defaults follow Linux.  The userland
   probe installs a SIGUSR1 handler and verifies delivery and return.
+- Sockets and polling: AF_UNIX stream sockets with path and abstract-name
+  bindings, `socketpair`, `pipe`/`pipe2`, `sendmsg`/`recvmsg`, `poll`,
+  `select`, `epoll_create1`/`epoll_ctl`/`epoll_wait`/`epoll_pwait`, and
+  nonblocking `fcntl`.  Descriptor references are shared across fork and
+  closed only when the last reference goes away.
+- Xorg: the fbdev driver probes `/dev/fb0`, maps the scanout and initialises
+  a 1280x800 screen.  The `xorg-image.py` initramfs carries Xorg 21.1,
+  fbdev, evdev, xkb and fonts; `xorg-check.py` starts Xorg, paints a red
+  root with `xsetroot` and verifies an `xev` window in a QMP screenshot.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -188,6 +197,9 @@ CANQ_NO_KVM=1 ./check.sh   # TCG
 CANQ_UEFI=1 ./check.sh     # OVMF
 ./trace-check.sh           # canq.trace and canq.trace.all
 python3 display-check.py   # QMP screenshot and colour-bar check
+./fetch-xorg.sh            # x86_64 Xorg package cache
+CANQ_XORG=1 ./build.sh     # target/canq-x86-xorg.iso
+python3 xorg-check.py      # boots Xorg and verifies a client window
 ```
 
 The smoke script builds the ISO, boots it under QEMU, and checks the serial log
@@ -203,8 +215,8 @@ probes in all-probes mode.
 
 ## Next
 
-- Add AF_UNIX sockets, poll/epoll and the remaining POSIX surface, then
-  bring up Xorg on `/dev/fb0`; see
+- Add evdev input and the remaining POSIX surface, then bring up the
+  XFCE session on `/dev/fb0`; see
   [`../docs/x86_64-desktop.md`](../docs/x86_64-desktop.md).
 - Grow the x86_64 Linux syscall ABI (user copy, `mmap`/`mprotect`/`munmap`,
   descriptors, `futex`, signals) toward the platform-neutral VFS and desktop

@@ -87,7 +87,7 @@ const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
 
 pub const MAX_STRING_ARGS: usize = 16;
-pub const MAX_STRING_LEN: usize = 128;
+pub const MAX_STRING_LEN: usize = 512;
 
 /// Fixed-size argument/environment table read from the old user stack.
 #[derive(Clone, Copy)]
@@ -448,7 +448,7 @@ pub unsafe fn load(
         None => (main.entry, 0),
     };
 
-    const STACK_PAGES: u64 = 4;
+    const STACK_PAGES: u64 = 256;
     let stack_lo = USER_STACK_TOP - STACK_PAGES * PAGE_SIZE;
     aspace.add_vma(stack_lo, USER_STACK_TOP, PROT_READ | PROT_WRITE);
     aspace.map_brk_window();

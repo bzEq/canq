@@ -519,6 +519,43 @@ pub unsafe fn unmap_4k(root: u64, virt: u64, hhdm: u64) -> Option<u64> {
     Some(old & PTE_ADDR_MASK)
 }
 
+/// Clear an empty page table for `virt` and return its frame.
+///
+/// # Safety
+/// The page tables must be mapped by `hhdm`; the caller must own `virt`.
+pub unsafe fn prune_empty_pt(root: u64, virt: u64, hhdm: u64) -> Option<u64> {
+    let read = |table: u64, index: usize| -> u64 {
+        ptr::read_volatile((hhdm + table + index as u64 * 8) as *const u64)
+    };
+    let write = |table: u64, index: usize, value: u64| {
+        ptr::write_volatile((hhdm + table + index as u64 * 8) as *mut u64, value);
+    };
+
+    let pml4e = read(root, pml4_index(virt));
+    if pml4e & PTE_PRESENT == 0 {
+        return None;
+    }
+    let pdpt = pml4e & PTE_ADDR_MASK;
+    let pdpte = read(pdpt, pdpt_index(virt));
+    if pdpte & PTE_PRESENT == 0 || pdpte & PTE_HUGE != 0 {
+        return None;
+    }
+    let pd = pdpte & PTE_ADDR_MASK;
+    let pde = read(pd, pd_index(virt));
+    if pde & PTE_PRESENT == 0 || pde & PTE_HUGE != 0 {
+        return None;
+    }
+    let pt = pde & PTE_ADDR_MASK;
+    for index in 0..512 {
+        if read(pt, index) & PTE_PRESENT != 0 {
+            return None;
+        }
+    }
+    write(pd, pd_index(virt), 0);
+    crate::cpu::invlpg(virt);
+    Some(pt)
+}
+
 /// Free all user-half leaves and page-table frames, then the PML4 root.
 ///
 /// # Safety
@@ -562,7 +599,7 @@ pub unsafe fn teardown_user(root: u64, hhdm: u64) {
                         continue;
                     }
                     let pa = pte & PTE_ADDR_MASK;
-                    crate::frames::free_frame(pa).expect("teardown: leaf free");
+                    let _ = crate::frames::free_frame(pa);
                 }
                 crate::frames::free_frame(pt).expect("teardown: PT free");
             }

@@ -37,26 +37,37 @@ impl SigAction {
     };
 }
 
+pub const KIND_VFS: u8 = 0;
+pub const KIND_SOCKET: u8 = 1;
+pub const KIND_EPOLL: u8 = 2;
+
 #[derive(Clone, Copy)]
 pub struct FileDesc {
     pub used: bool,
     pub console: bool,
+    pub kind: u8,
+    /// VFS node, socket id or epoll id depending on `kind`.
     pub index: u16,
     pub offset: u64,
+    pub flags: u64,
 }
 
 impl FileDesc {
     pub const EMPTY: Self = Self {
         used: false,
         console: false,
+        kind: KIND_VFS,
         index: 0,
         offset: 0,
+        flags: 0,
     };
     pub const CONSOLE: Self = Self {
         used: true,
         console: true,
+        kind: KIND_VFS,
         index: 0,
         offset: 0,
+        flags: 0,
     };
 }
 
@@ -85,6 +96,8 @@ struct Process {
     root: u64,
     aspace: *mut AddressSpace,
     fds: [FileDesc; MAX_FDS],
+    cwd: [u8; 128],
+    cwd_len: u8,
     sigactions: [SigAction; 65],
     pending: u64,
 }
@@ -99,6 +112,8 @@ impl Process {
         root: 0,
         aspace: ptr::null_mut(),
         fds: [FileDesc::EMPTY; MAX_FDS],
+        cwd: [b'/'; 128],
+        cwd_len: 1,
         sigactions: [SigAction::DEFAULT; 65],
         pending: 0,
     };
@@ -163,6 +178,8 @@ pub unsafe fn create(parent: u64, root: u64, aspace: *mut AddressSpace) -> Optio
         root,
         aspace,
         fds: console_fds(),
+        cwd: [b'/'; 128],
+        cwd_len: 1,
         sigactions: [SigAction::DEFAULT; 65],
         pending: 0,
     };
@@ -216,6 +233,8 @@ pub unsafe fn fork_child(
             root: 0,
             aspace: ptr::null_mut(),
             fds: console_fds(),
+            cwd: [b'/'; 128],
+            cwd_len: 1,
             sigactions: [SigAction::DEFAULT; 65],
             pending: 0,
         };
@@ -236,11 +255,15 @@ pub unsafe fn fork_child(
         let table = procs();
         let mut parent_fds = console_fds();
         let mut parent_actions = [SigAction::DEFAULT; 65];
+        let mut parent_cwd = [b'/'; 128];
+        let mut parent_cwd_len = 1u8;
         for parent_slot in 0..MAX_PROCS {
             let p = &*table.add(parent_slot);
             if p.state == State::Live && p.pid == parent {
                 parent_fds = p.fds;
                 parent_actions = p.sigactions;
+                parent_cwd = p.cwd;
+                parent_cwd_len = p.cwd_len;
                 break;
             }
         }
@@ -249,6 +272,8 @@ pub unsafe fn fork_child(
         p.root = (*child).root;
         p.aspace = child;
         p.fds = parent_fds;
+        p.cwd = parent_cwd;
+        p.cwd_len = parent_cwd_len;
         p.sigactions = parent_actions;
     }
 
@@ -529,6 +554,40 @@ pub fn take_pending(pid: u64, blocked: u64) -> Option<u64> {
     None
 }
 
+/// Copy the current working directory of `pid` into `out`.
+pub fn getcwd(pid: u64, out: &mut [u8]) -> usize {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            let len = core::cmp::min(p.cwd_len as usize, out.len());
+            out[..len].copy_from_slice(&p.cwd[..len]);
+            return len;
+        }
+    }
+    out[0] = b'/';
+    1
+}
+
+/// Set the current working directory of `pid`.
+pub fn setcwd(pid: u64, path: &[u8]) -> bool {
+    if path.is_empty() || path.len() >= 128 {
+        return false;
+    }
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &mut *table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            p.cwd[..path.len()].copy_from_slice(path);
+            p.cwd_len = path.len() as u8;
+            return true;
+        }
+    }
+    false
+}
+
 /// Parent pid of `pid`, or 0.
 pub fn parent_of(pid: u64) -> u64 {
     let _guard = LOCK.lock();
@@ -587,13 +646,69 @@ pub fn fd_alloc(pid: u64, index: u16) -> Option<u64> {
             p.fds[fd] = FileDesc {
                 used: true,
                 console: false,
+                kind: KIND_VFS,
                 index,
                 offset: 0,
+                flags: 0,
             };
             return Some(fd as u64);
         }
     }
     None
+}
+
+/// Allocate a descriptor for a socket or epoll id.
+pub fn fd_alloc_kind(pid: u64, index: u16, kind: u8) -> Option<u64> {
+    let _guard = LOCK.lock();
+    let slot = find_pid_locked(pid)?;
+    let p = unsafe { &mut *procs().add(slot) };
+    for fd in 3..MAX_FDS {
+        if !p.fds[fd].used {
+            p.fds[fd] = FileDesc {
+                used: true,
+                console: false,
+                kind,
+                index,
+                offset: 0,
+                flags: 0,
+            };
+            return Some(fd as u64);
+        }
+    }
+    None
+}
+
+/// Count open descriptors referring to `index` of `kind` in live processes.
+pub fn fd_refs(kind: u8, index: u16) -> usize {
+    let _guard = LOCK.lock();
+    let table = procs();
+    let mut count = 0;
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Free {
+            continue;
+        }
+        for desc in &p.fds {
+            if desc.used && desc.kind == kind && desc.index == index && !desc.console {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Replace the flags of an open descriptor.
+pub fn fd_set_flags(pid: u64, fd: u64, flags: u64) -> bool {
+    let _guard = LOCK.lock();
+    let Some(slot) = find_pid_locked(pid) else {
+        return false;
+    };
+    let p = unsafe { &mut *procs().add(slot) };
+    if fd as usize >= MAX_FDS || !p.fds[fd as usize].used {
+        return false;
+    }
+    p.fds[fd as usize].flags = flags;
+    true
 }
 
 /// Close a descriptor.  Returns false when it was not open.

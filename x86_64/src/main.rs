@@ -14,6 +14,7 @@ mod idt;
 mod initramfs;
 mod ioapic;
 mod mm;
+mod net;
 mod page_table;
 mod percpu;
 mod proc;
@@ -1408,7 +1409,7 @@ pub extern "C" fn kmain() -> ! {
 
     // Use a VMALLOC stack with an unmapped guard page for the BSP's syscall
     // and user-interrupt path.
-    const KERNEL_STACK_PAGES: usize = 4;
+    const KERNEL_STACK_PAGES: usize = 32;
     let kernel_stack_top = unsafe { vmalloc::kernel_stack(&mut page_source, KERNEL_STACK_PAGES) };
     let kernel_stack_guard = kernel_stack_top - (KERNEL_STACK_PAGES as u64 + 1) * PAGE_SIZE;
     if unsafe { walk(root, kernel_stack_guard, HHDM_BASE) }.is_some() {

@@ -65,7 +65,7 @@ pub unsafe fn ioremap(source: &mut dyn FrameSource, phys: u64, len: u64) -> u64 
 /// # Safety
 /// The kernel root must be the active address space.
 pub unsafe fn kernel_stack(source: &mut dyn FrameSource, pages: usize) -> u64 {
-    const MAX_STACK_PAGES: usize = 16;
+    const MAX_STACK_PAGES: usize = 32;
     assert!(
         pages > 0 && pages <= MAX_STACK_PAGES,
         "bad kernel stack size"
@@ -101,7 +101,7 @@ pub unsafe fn kernel_stack(source: &mut dyn FrameSource, pages: usize) -> u64 {
 /// The stack must have been allocated by [`kernel_stack`] with the same
 /// `pages`, no CPU may be using it, and the kernel root must be active.
 pub unsafe fn kernel_stack_free(top: u64, pages: usize) {
-    const MAX_STACK_PAGES: usize = 16;
+    const MAX_STACK_PAGES: usize = 32;
     assert!(
         pages > 0 && pages <= MAX_STACK_PAGES,
         "bad kernel stack size"
@@ -114,5 +114,10 @@ pub unsafe fn kernel_stack_free(top: u64, pages: usize) {
         let phys = crate::page_table::unmap_4k(crate::page_table::kernel_root(), virt, HHDM_BASE)
             .unwrap_or_else(|| panic!("kernel stack page is not mapped"));
         crate::frames::free_frame(phys).expect("free kernel stack frame");
+        if let Some(frame) =
+            crate::page_table::prune_empty_pt(crate::page_table::kernel_root(), virt, HHDM_BASE)
+        {
+            crate::frames::free_frame(frame).expect("free empty stack page table");
+        }
     }
 }

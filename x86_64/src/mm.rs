@@ -17,7 +17,7 @@ use crate::page_table::{
     PTE_PWT, PTE_USER, PTE_WRITE,
 };
 
-pub const MAX_VMAS: usize = 32;
+pub const MAX_VMAS: usize = 512;
 
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
@@ -329,38 +329,61 @@ impl AddressSpace {
         if start >= end || start % PAGE_SIZE != 0 || end % PAGE_SIZE != 0 {
             return false;
         }
-        let mut found = None;
-        for (index, vma) in self.vmas[..self.vma_count].iter().enumerate() {
-            if start >= vma.start && end <= vma.end {
-                found = Some(index);
-                break;
+        let mut index = 0usize;
+        while index < self.vma_count {
+            let vma = self.vmas[index];
+            if vma.end <= start || vma.start >= end {
+                index += 1;
+                continue;
             }
-        }
-        let Some(index) = found else {
-            return false;
-        };
-        self.vmas[index].prot = prot;
+            let s = core::cmp::max(start, vma.start);
+            let e = core::cmp::min(end, vma.end);
 
-        let mut page = start;
-        while page < end {
-            if let Some(mapping) = unsafe { walk(self.root, page, HHDM_BASE) } {
-                if mapping.level == 1 {
-                    let mut flags = mapping.flags & !(PTE_WRITE | PTE_NX);
-                    if prot & PROT_WRITE != 0 && mapping.flags & PTE_COW == 0 {
-                        flags |= PTE_WRITE;
-                    }
-                    if prot & PROT_EXEC == 0 {
-                        flags |= PTE_NX;
-                    }
-                    let _ = protect_4k(self.root, page, HHDM_BASE, flags);
-                    if self.active_elsewhere() {
-                        crate::tlb::invalidate(page);
-                    } else {
-                        crate::cpu::invlpg(page);
+            let mut page = s;
+            while page < e {
+                if let Some(mapping) = unsafe { walk(self.root, page, HHDM_BASE) } {
+                    if mapping.level == 1 {
+                        let mut flags = mapping.flags & !(PTE_WRITE | PTE_NX);
+                        if prot & PROT_WRITE != 0 && mapping.flags & PTE_COW == 0 {
+                            flags |= PTE_WRITE;
+                        }
+                        if prot & PROT_EXEC == 0 {
+                            flags |= PTE_NX;
+                        }
+                        let _ = protect_4k(self.root, page, HHDM_BASE, flags);
+                        if self.active_elsewhere() {
+                            crate::tlb::invalidate(page);
+                        } else {
+                            crate::cpu::invlpg(page);
+                        }
                     }
                 }
+                page += PAGE_SIZE;
             }
-            page += PAGE_SIZE;
+
+            if s == vma.start && e == vma.end {
+                self.vmas[index].prot = prot;
+                index += 1;
+                continue;
+            }
+
+            let pieces = (vma.start < s) as usize + 1 + (e < vma.end) as usize;
+            let remaining = self.vma_count - 1 + pieces;
+            if remaining > MAX_VMAS {
+                return false;
+            }
+            for slot in index..self.vma_count - 1 {
+                self.vmas[slot] = self.vmas[slot + 1];
+            }
+            self.vma_count -= 1;
+            if vma.start < s {
+                self.add_vma(vma.start, s, vma.prot);
+            }
+            self.add_vma(s, e, prot);
+            if e < vma.end {
+                self.add_vma(e, vma.end, vma.prot);
+            }
+            // The next VMA now sits at `index`; process it on the next loop.
         }
         true
     }
@@ -439,11 +462,19 @@ impl AddressSpace {
                     }
                     let pa = mapping.phys & PTE_ADDR_MASK;
                     let flags = mapping.flags;
-                    let child_flags;
+                    if frames::share_frame(pa).is_err() {
+                        // Device or MMIO mapping: not a tracked frame, so
+                        // share the physical page unchanged.
+                        child_pt.map_4k(va, pa, flags);
+                        va += PAGE_SIZE;
+                        continue;
+                    }
 
+                    let child_flags;
                     if flags & PTE_WRITE != 0 {
                         let cow_flags = (flags & !PTE_WRITE) | PTE_COW;
                         if protect_4k(self.root, va, HHDM_BASE, cow_flags).is_none() {
+                            let _ = frames::free_frame(pa);
                             return false;
                         }
                         child_flags = cow_flags;
@@ -451,7 +482,6 @@ impl AddressSpace {
                         child_flags = flags;
                     }
 
-                    frames::share_frame(pa).expect("fork_copy: share frame");
                     child_pt.map_4k(va, pa, child_flags);
                 }
                 va += PAGE_SIZE;

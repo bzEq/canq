@@ -15,8 +15,9 @@ pub const FB_INDEX: u16 = 0xff00;
 pub const NULL_INDEX: u16 = 0xfe00;
 pub const ZERO_INDEX: u16 = 0xfe01;
 const WRITABLE_BASE: u16 = 0x8000;
-const MAX_WRITABLE: usize = 32;
-const WRITABLE_CAP: usize = 4096;
+const MAX_WRITABLE: usize = 256;
+const FILE_CAP: usize = 128 * 1024;
+const POOL_SIZE: usize = 8 * 1024 * 1024;
 const MAX_PATH: usize = 128;
 
 #[derive(Clone, Copy)]
@@ -44,8 +45,9 @@ struct Writable {
     dir: bool,
     path: [u8; MAX_PATH],
     path_len: u8,
-    len: u16,
-    data: [u8; WRITABLE_CAP],
+    start: u32,
+    cap: u32,
+    len: u32,
 }
 
 impl Writable {
@@ -54,8 +56,9 @@ impl Writable {
         dir: false,
         path: [0; MAX_PATH],
         path_len: 0,
+        start: 0,
+        cap: 0,
         len: 0,
-        data: [0; WRITABLE_CAP],
     };
 
     fn path(&self) -> &[u8] {
@@ -66,6 +69,8 @@ impl Writable {
 static FILES: SyncUnsafeCell<[File; MAX_FILES]> = SyncUnsafeCell::new([File::EMPTY; MAX_FILES]);
 static WRITABLE: SyncUnsafeCell<[Writable; MAX_WRITABLE]> =
     SyncUnsafeCell::new([Writable::EMPTY; MAX_WRITABLE]);
+static POOL: SyncUnsafeCell<[u8; POOL_SIZE]> = SyncUnsafeCell::new([0; POOL_SIZE]);
+static POOL_NEXT: AtomicUsize = AtomicUsize::new(0);
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn files() -> &'static mut [File; MAX_FILES] {
@@ -76,15 +81,36 @@ fn writables() -> &'static mut [Writable; MAX_WRITABLE] {
     unsafe { &mut *WRITABLE.get() }
 }
 
+fn pool() -> &'static mut [u8] {
+    unsafe { &mut *POOL.get() }
+}
+
+fn ensure_storage(entry: &mut Writable) -> bool {
+    if entry.cap != 0 {
+        return true;
+    }
+    let start = POOL_NEXT.fetch_add(FILE_CAP, Ordering::AcqRel);
+    if start + FILE_CAP > POOL_SIZE {
+        return false;
+    }
+    entry.start = start as u32;
+    entry.cap = FILE_CAP as u32;
+    true
+}
+
 fn writable(index: u16) -> Option<&'static mut Writable> {
-    if index & 0xff00 != WRITABLE_BASE {
+    if index < WRITABLE_BASE || index as usize >= WRITABLE_BASE as usize + MAX_WRITABLE {
         return None;
     }
     let slot = (index - WRITABLE_BASE) as usize;
-    if slot >= MAX_WRITABLE || !writables()[slot].used {
+    if !writables()[slot].used {
         return None;
     }
     Some(&mut writables()[slot])
+}
+
+pub fn is_writable(index: u16) -> bool {
+    writable(index).is_some()
 }
 
 /// Populate the static table and create the writable roots.
@@ -115,7 +141,40 @@ pub fn init(archive: &'static [u8]) {
     });
     COUNT.store(count, Ordering::Release);
 
-    for dir in ["/tmp", "/run", "/var", "/var/run", "/root", "/dev"] {
+    // Materialize the implicit directory hierarchy so opendir/getdents work
+    // on initramfs paths.
+    for index in 0..count {
+        let path = table[index].path;
+        let path_len = table[index].path_len as usize;
+        for position in 1..path_len {
+            if path[position] == b'/' {
+                let _ = create_dir(&path[..position]);
+            }
+        }
+    }
+
+    for dir in [
+        "/tmp",
+        "/run",
+        "/var",
+        "/var/run",
+        "/var/log",
+        "/root",
+        "/dev",
+        "/etc",
+        "/etc/X11",
+        "/etc/X11/xorg.conf.d",
+        "/usr",
+        "/usr/lib",
+        "/usr/lib/xorg",
+        "/usr/lib/xorg/modules",
+        "/usr/lib/xorg/modules/drivers",
+        "/usr/lib/xorg/modules/input",
+        "/usr/lib/xorg/modules/extensions",
+        "/usr/share",
+        "/usr/share/X11",
+        "/usr/share/X11/xorg.conf.d",
+    ] {
         let _ = create_dir(dir.as_bytes());
     }
 }
@@ -221,7 +280,12 @@ pub fn data(index: u16) -> Option<&'static [u8]> {
             return None;
         }
         let len = entry.len as usize;
-        return Some(unsafe { core::slice::from_raw_parts(entry.data.as_ptr(), len) });
+        if len == 0 {
+            return Some(&[]);
+        }
+        return Some(unsafe {
+            core::slice::from_raw_parts(pool().as_ptr().add(entry.start as usize), len)
+        });
     }
     if index <= ROOT_INDEX || index as usize > COUNT.load(Ordering::Acquire) {
         return None;
@@ -299,16 +363,18 @@ pub fn write(index: u16, offset: u64, bytes: &[u8]) -> usize {
     let Some(entry) = writable(index) else {
         return 0;
     };
-    if entry.dir {
+    if entry.dir || !ensure_storage(entry) {
         return 0;
     }
     let offset = offset as usize;
-    if offset >= WRITABLE_CAP {
+    let cap = entry.cap as usize;
+    if offset >= cap {
         return 0;
     }
-    let n = core::cmp::min(bytes.len(), WRITABLE_CAP - offset);
-    entry.data[offset..offset + n].copy_from_slice(&bytes[..n]);
-    entry.len = entry.len.max((offset + n) as u16);
+    let n = core::cmp::min(bytes.len(), cap - offset);
+    let start = entry.start as usize;
+    pool()[start + offset..start + offset + n].copy_from_slice(&bytes[..n]);
+    entry.len = entry.len.max((offset + n) as u32);
     n
 }
 

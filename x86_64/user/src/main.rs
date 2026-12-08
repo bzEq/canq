@@ -14,7 +14,18 @@ use core::sync::atomic::{AtomicU32, Ordering};
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_CLOSE: u64 = 3;
+const SYS_POLL: u64 = 7;
 const SYS_IOCTL: u64 = 16;
+const SYS_PIPE2: u64 = 293;
+const SYS_SOCKET: u64 = 41;
+const SYS_CONNECT: u64 = 42;
+const SYS_ACCEPT: u64 = 43;
+const SYS_BIND: u64 = 49;
+const SYS_LISTEN: u64 = 50;
+const SYS_SOCKETPAIR: u64 = 53;
+const SYS_EPOLL_CREATE1: u64 = 291;
+const SYS_EPOLL_CTL: u64 = 233;
+const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_MMAP: u64 = 9;
@@ -440,6 +451,130 @@ pub extern "C" fn user_main() -> i32 {
         return fail(133, b"canq-user: signal delivery failed\n");
     }
     write(1, b"canq-user: signals ok\n");
+
+    let mut pair = [0i32; 2];
+    if syscall4(
+        SYS_SOCKETPAIR,
+        1,
+        1,
+        0,
+        pair.as_mut_ptr() as u64,
+    ) != 0
+    {
+        return fail(134, b"canq-user: socketpair failed\n");
+    }
+    if write(pair[0] as u64, b"socket-ok") != 9 {
+        return fail(135, b"canq-user: socket write failed\n");
+    }
+    let mut pollfd = [0u8; 8];
+    pollfd[0..4].copy_from_slice(&pair[1].to_ne_bytes());
+    pollfd[4..6].copy_from_slice(&1u16.to_ne_bytes());
+    if syscall3(SYS_POLL, pollfd.as_mut_ptr() as u64, 1, 1000) != 1
+        || u16::from_ne_bytes(pollfd[6..8].try_into().unwrap()) & 1 == 0
+    {
+        return fail(136, b"canq-user: poll failed\n");
+    }
+    let mut received = [0u8; 16];
+    let read_back = read(pair[1] as u64, &mut received);
+    if read_back != 9 || &received[..9] != b"socket-ok" {
+        return fail(137, b"canq-user: socket read failed\n");
+    }
+    close(pair[0] as u64);
+    close(pair[1] as u64);
+
+    let mut pipe = [0i32; 2];
+    if syscall5(
+        SYS_PIPE2,
+        pipe.as_mut_ptr() as u64,
+        0,
+        0,
+        0,
+        0,
+    ) != 0
+    {
+        return fail(138, b"canq-user: pipe failed\n");
+    }
+    if write(pipe[1] as u64, b"pipe") != 4 {
+        return fail(139, b"canq-user: pipe write failed\n");
+    }
+    let mut pipe_bytes = [0u8; 4];
+    if read(pipe[0] as u64, &mut pipe_bytes) != 4 || &pipe_bytes != b"pipe" {
+        return fail(140, b"canq-user: pipe read failed\n");
+    }
+    close(pipe[0] as u64);
+    close(pipe[1] as u64);
+
+    let mut address = [0u8; 110];
+    let socket_path = b"/tmp/canq.sock";
+    address[0..2].copy_from_slice(&1u16.to_ne_bytes());
+    address[2..2 + socket_path.len()].copy_from_slice(socket_path);
+    let address_len = (2 + socket_path.len() + 1) as u64;
+    let listener = syscall3(SYS_SOCKET, 1, 1, 0);
+    if listener < 0
+        || syscall3(SYS_BIND, listener as u64, address.as_ptr() as u64, address_len) != 0
+        || syscall3(SYS_LISTEN, listener as u64, 4, 0) != 0
+    {
+        return fail(141, b"canq-user: bind/listen failed\n");
+    }
+    let client = syscall3(SYS_SOCKET, 1, 1, 0);
+    if client < 0
+        || syscall3(SYS_CONNECT, client as u64, address.as_ptr() as u64, address_len) != 0
+    {
+        return fail(142, b"canq-user: connect failed\n");
+    }
+    let server = syscall3(SYS_ACCEPT, listener as u64, 0, 0);
+    if server < 0 {
+        return fail(143, b"canq-user: accept failed\n");
+    }
+    if write(client as u64, b"connected") != 9 {
+        return fail(144, b"canq-user: socket send failed\n");
+    }
+    let mut connected = [0u8; 16];
+    if read(server as u64, &mut connected) != 9 || &connected[..9] != b"connected" {
+        return fail(145, b"canq-user: socket recv failed\n");
+    }
+
+    let epoll = syscall3(SYS_EPOLL_CREATE1, 0, 0, 0);
+    if epoll < 0 {
+        return fail(146, b"canq-user: epoll_create1 failed\n");
+    }
+    let mut event = [0u8; 12];
+    event[0..4].copy_from_slice(&1u32.to_ne_bytes());
+    event[4..12].copy_from_slice(&0x1234_5678u64.to_ne_bytes());
+    if syscall4(
+        SYS_EPOLL_CTL,
+        epoll as u64,
+        1,
+        server as u64,
+        event.as_ptr() as u64,
+    ) != 0
+    {
+        return fail(147, b"canq-user: epoll_ctl failed\n");
+    }
+    if write(client as u64, b"epoll") != 5 {
+        return fail(148, b"canq-user: epoll send failed\n");
+    }
+    let mut epoll_events = [0u8; 12];
+    if syscall6(
+        SYS_EPOLL_WAIT,
+        epoll as u64,
+        epoll_events.as_mut_ptr() as u64,
+        1,
+        1000,
+        0,
+        0,
+    ) != 1
+    {
+        return fail(149, b"canq-user: epoll_wait failed\n");
+    }
+    if u64::from_ne_bytes(epoll_events[4..12].try_into().unwrap()) != 0x1234_5678 {
+        return fail(150, b"canq-user: epoll data mismatch\n");
+    }
+    close(epoll as u64);
+    close(server as u64);
+    close(client as u64);
+    close(listener as u64);
+    write(1, b"canq-user: sockets and polling ok\n");
 
     let mapping = mmap(3 * 4096, PROT_READ | PROT_WRITE);
     if mapping < 0 {
