@@ -41,11 +41,12 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   wakeups, per-task VMALLOC guard-page stacks, saved context switching,
   cooperative yielding and per-CPU LAPIC-timer preemption; per-task CR3,
   `TSS.RSP0` and syscall stack.  Self-tests cover shared/private-root kernel
-  threads, BSP/AP timer preemption and one pinned kernel task per AP.  User
-  tasks stay on the BSP.
-- Ring-3 tasks on the scheduler: two tasks from forked address spaces run the
-  same code, trigger COW, are timer-preempted, and exit through the exit
-  syscall; the kernel verifies isolated data pages and frame reclamation.
+  threads, BSP/AP timer preemption and one pinned kernel task per AP.
+- Ring-3 tasks on the scheduler: a parent task on the BSP and its fork-copy
+  child on an AP run the same code, trigger COW concurrently, are
+  timer-preempted, and exit through the exit syscall.  The kernel verifies
+  per-CPU execution, isolated data pages, COW/frame accounting and stack
+  reclamation.
 - Trace P0: per-CPU binary rings, a boot-stage ring, probe descriptors, the
   `canq.trace`/`canq.trace.all` switches, the legacy text dump, and x86
   IRQ/PIT/IPI/SMP/syscall probes.

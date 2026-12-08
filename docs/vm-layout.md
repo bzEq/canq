@@ -10,10 +10,11 @@ kernel stacks, a bitmap physical frame allocator with per-frame COW
 reference counts, a minimal VMA/COW address-space core with fork-copy and
 write-fault resolution, a per-CPU task scheduler with BSP/AP timer
 preemption, per-CPU tick counts, AP idle tasks and targeted reschedule IPIs,
-ring-3 tasks that trigger COW and exit through syscalls, and a minimal user
-PML4 with `SYSCALL`/`SYSRET`.  Full user address-space management (`fork`/
-`exec`/signals, ASIDs, TLB shootdowns), user-task migration, a VMALLOC free
-path, PERCPU-region mappings and generic IRQ routing remain future work.
+ring-3 tasks pinned to the BSP and APs that trigger COW concurrently and exit
+through syscalls, and a minimal user PML4 with `SYSCALL`/`SYSRET`.  Full user
+address-space management (`fork`/`exec`/signals, ASIDs, TLB shootdowns),
+user-task migration, a VMALLOC free path, PERCPU-region mappings and generic
+IRQ routing remain future work.
 RISC-V QEMU and VisionFive 2 keep the identity-mapped Sv39 layout until the
 architecture split is complete.  This document describes only the x86_64
 layout.

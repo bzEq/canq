@@ -4,8 +4,8 @@
 //! scheduler lock protects the task table and queues; context switches happen
 //! after releasing it.  APs start as idle tasks, run pinned work woken by a
 //! targeted reschedule IPI, and are timer-preempted using per-CPU LAPIC tick
-//! counts.  User tasks still stay on the BSP; cross-CPU TLB shootdown and user
-//! task migration remain future work.
+//! counts.  Ring-3 tasks can be pinned to any CPU; cross-CPU TLB shootdown and
+//! user task migration remain future work.
 
 use core::arch::{asm, global_asm};
 use core::ptr;
@@ -325,14 +325,26 @@ pub unsafe fn spawn_user(
     root: u64,
     aspace: *mut crate::mm::AddressSpace,
 ) -> u64 {
+    spawn_user_on(this_cpu(), rip, rsp, root, aspace)
+}
+
+/// Create a ring-3 task pinned to `cpu`.  The address-space object and its
+/// root stay owned by the caller; the scheduler only switches to them.
+///
+/// # Safety
+/// `cpu` must be online; `root` must contain the shared kernel half and the
+/// user mappings for `rip`/`rsp`; `aspace` must remain valid until the caller
+/// destroys it.
+pub unsafe fn spawn_user_on(
+    cpu: usize,
+    rip: u64,
+    rsp: u64,
+    root: u64,
+    aspace: *mut crate::mm::AddressSpace,
+) -> u64 {
     assert!(!aspace.is_null(), "user task without an address space");
-    spawn_raw(
-        TaskStart::User { rip, rsp },
-        root,
-        false,
-        aspace,
-        this_cpu(),
-    )
+    assert!(cpu < percpu::MAX_CPUS, "user task CPU out of range");
+    spawn_raw(TaskStart::User { rip, rsp }, root, false, aspace, cpu)
 }
 
 unsafe fn spawn_raw(
@@ -347,9 +359,6 @@ unsafe fn spawn_raw(
         "scheduler not initialized"
     );
     assert!(cpu < percpu::MAX_CPUS, "task CPU out of range");
-    if let TaskStart::User { .. } = start {
-        assert_eq!(cpu, 0, "user tasks are BSP-only for now");
-    }
 
     let mut source = frames::PageSource;
     let top = vmalloc::kernel_stack(&mut source, STACK_PAGES);
@@ -590,6 +599,11 @@ pub fn enable_preemption() {
 
 pub fn preemptions() -> u64 {
     PREEMPTIONS.load(Ordering::Relaxed)
+}
+
+/// Number of tasks fully switched away and reaped.
+pub fn exited() -> u64 {
+    EXITED.load(Ordering::Relaxed)
 }
 
 static COUNTER_A: AtomicU64 = AtomicU64::new(0);

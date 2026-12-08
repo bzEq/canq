@@ -422,7 +422,7 @@ GTK3 window path.
   interrupt paths, SMP AP bring-up with IPIs, VMALLOC `ioremap` and
   guard-page kernel stacks, a physical frame allocator with COW refcounts,
   a minimal VMA/COW address-space core, a per-CPU task scheduler with AP idle
-  tasks and ring-3 COW tasks, trace P0 rings with
+  tasks and BSP/AP ring-3 COW tasks, trace P0 rings with
   `canq.trace`/`canq.trace.all`, and a minimal ring-3 syscall test; its smoke
   tests are
   [`x86_64/check.sh`](x86_64/check.sh) and

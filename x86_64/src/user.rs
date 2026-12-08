@@ -12,7 +12,7 @@ use crate::page_table::{
     PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE,
 };
 use crate::sync::SyncUnsafeCell;
-use crate::{console, cpu, gdt, percpu, trace};
+use crate::{console, cpu, gdt, trace};
 
 const MSR_STAR: u32 = 0xc000_0081;
 const MSR_LSTAR: u32 = 0xc000_0082;
@@ -179,12 +179,28 @@ pub extern "C" fn syscall_bad_rip(rip: u64) -> ! {
     cpu::halt()
 }
 
+/// Program this CPU's syscall entry MSRs.
+///
+/// # Safety
+/// The GDT must already be loaded with the kernel/user selectors.
+unsafe fn setup_syscall_msrs() {
+    cpu::wrmsr(
+        MSR_STAR,
+        ((gdt::KERNEL_DS as u64) << 48) | ((gdt::KERNEL_CS as u64) << 32),
+    );
+    cpu::wrmsr(MSR_LSTAR, syscall_entry as usize as u64);
+    cpu::wrmsr(MSR_FMASK, 0x40700);
+    let efer = cpu::rdmsr(0xc000_0080);
+    cpu::wrmsr(0xc000_0080, efer | EFER_SCE);
+}
+
 /// Enter ring 3 on the current task's kernel stack.
 ///
 /// # Safety
 /// The current CR3 must be the task's root, the GDT/TSS must be loaded, and
 /// the per-CPU GS base must hold the kernel per-CPU pointer.
 pub unsafe fn enter_user(rip: u64, rsp: u64) -> ! {
+    setup_syscall_msrs();
     asm!(
         "mov ds, ax",
         "mov es, ax",
@@ -320,26 +336,17 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     );
 
     let user_rsp = USER_STACK_TOP - 16;
-    let pc = percpu::get(0);
+    let child_cpu = if crate::smp::online() > 0 { 1 } else { 0 };
     let preempt_before = crate::task::preemptions();
+    let ap_preempt_before = crate::task::cpu_preemptions(child_cpu);
     let cow_before = crate::mm::cow_faults();
-
-    cpu::wrmsr(
-        MSR_STAR,
-        ((gdt::KERNEL_DS as u64) << 48) | ((gdt::KERNEL_CS as u64) << 32),
-    );
-    cpu::wrmsr(MSR_LSTAR, syscall_entry as usize as u64);
-    cpu::wrmsr(MSR_FMASK, 0x40700);
-    let efer = cpu::rdmsr(0xc000_0080);
-    cpu::wrmsr(0xc000_0080, efer | EFER_SCE);
-
-    percpu::set_gs_base(pc as u64);
-    percpu::set_kernel_gs_base(0);
+    let exited_before = crate::task::exited();
 
     let parent_task = crate::task::spawn_user(USER_CODE_BASE, user_rsp, user_root, as_ptr);
-    let child_task = crate::task::spawn_user(USER_CODE_BASE, user_rsp, (*shadow).root, shadow);
+    let child_task =
+        crate::task::spawn_user_on(child_cpu, USER_CODE_BASE, user_rsp, (*shadow).root, shadow);
     crate::println!(
-        "canq-x86: user PML4={user_root:#x} shadow={:#x} pages={user_pages} code={USER_CODE_BASE:#x} rsp={user_rsp:#x} tasks={parent_task},{child_task}",
+        "canq-x86: user PML4={user_root:#x} shadow={:#x} pages={user_pages} code={USER_CODE_BASE:#x} rsp={user_rsp:#x} tasks={parent_task},{child_task} cpus=0,{child_cpu}",
         (*shadow).root
     );
     crate::println!("canq-x86: entering user mode");
@@ -347,10 +354,31 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     while USER_EXITS.load(Ordering::Acquire) < 2 {
         crate::task::yield_now();
     }
+    let start = cpu::rdtsc();
+    while crate::task::exited().wrapping_sub(exited_before) < 2 {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            break;
+        }
+        crate::task::yield_now();
+    }
+    assert!(
+        crate::task::exited().wrapping_sub(exited_before) >= 2,
+        "user tasks were not reaped"
+    );
+
     let user_preemptions = crate::task::preemptions() - preempt_before;
+    let ap_user_preemptions =
+        crate::task::cpu_preemptions(child_cpu).wrapping_sub(ap_preempt_before);
     let user_cow = crate::mm::cow_faults() - cow_before;
     assert!(user_preemptions > 0, "timer did not preempt the user tasks");
+    if child_cpu != 0 {
+        assert!(
+            ap_user_preemptions > 0,
+            "AP user task was not timer-preempted"
+        );
+    }
     assert_eq!(user_cow, 2, "unexpected user COW fault count");
+    let user_smp = if child_cpu != 0 { "yes" } else { "no" };
 
     let parent_data =
         walk((*as_ptr).root, USER_DATA_BASE, HHDM_BASE).expect("parent data page missing");
@@ -384,7 +412,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     );
 
     crate::println!(
-        "canq-x86: user mode ok (exit syscall), lapic ticks={}, pit ticks={}, cow_faults={user_cow}, user_preemptions={user_preemptions}",
+        "canq-x86: user mode ok (exit syscall), lapic ticks={}, pit ticks={}, cow_faults={user_cow}, user_preemptions={user_preemptions}, ap_user_preemptions={ap_user_preemptions}, user_smp={user_smp}",
         crate::apic::ticks(),
         crate::apic::pit_ticks()
     );
