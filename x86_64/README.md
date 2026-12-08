@@ -35,6 +35,10 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   write-protection, page-fault COW resolution, and full user-half teardown.
   A kernel self-test verifies frame sharing/isolation; the ring-3 test
   exercises the COW fault path from user mode.
+- Cooperative BSP kernel-thread scheduler: per-task VMALLOC guard-page
+  stacks, saved context switching, round-robin yielding, per-task page-table
+  roots (CR3), stack reclamation and owned-root teardown.  The self-test
+  checks two shared-root workers and one private-root worker.
 - Minimal user PML4 (kernel half copied), ring-3 entry, `SYSCALL`/`SYSRET`,
   a write syscall and an exit syscall.
 - Trace P0: per-CPU binary rings, a boot-stage ring, probe descriptors, the
@@ -110,10 +114,9 @@ probes in all-probes mode.
 
 ## Next
 
-- Grow the address-space core into the scheduler: per-task `AddressSpace`,
-  `fork`/`exec`/`exit`, and TLB shootdown for shared COW pages.
+- Scheduler stage 2: timer preemption, per-task `TSS.RSP0`, user-mode tasks,
+  AP task entry/work distribution and TLB shootdown for shared COW pages.
 - Generic IOAPIC IRQ routing and drivers (keyboard, serial, virtio).
-- Scheduler/IPI work distribution and AP task entry.
 - PERCPU-region mappings and a VMALLOC free path.
 - Full user address-space management: `fork`/`exec`, COW, `copy_to_user`/
   `copy_from_user`, signals, and per-process page tables.

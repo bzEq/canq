@@ -8,10 +8,11 @@ access, SMP AP bring-up on the shared kernel PML4 with IPIs, per-CPU `GS`
 state, per-CPU TSS/TR with IST stacks, VMALLOC `ioremap` and guard-page
 kernel stacks, a bitmap physical frame allocator with per-frame COW
 reference counts, a minimal VMA/COW address-space core with fork-copy and
-write-fault resolution, and a minimal user PML4 with ring-3
+write-fault resolution, a cooperative BSP kernel-thread scheduler with
+per-task guard-page stacks and CR3 roots, and a minimal user PML4 with ring-3
 `SYSCALL`/`SYSRET`.  Full user address-space management (`fork`/`exec`/
-signals, ASIDs, TLB shootdowns), a VMALLOC free path, PERCPU-region mappings
-and generic IRQ routing remain future work.
+signals, ASIDs, TLB shootdowns), timer preemption, a VMALLOC free path,
+PERCPU-region mappings and generic IRQ routing remain future work.
 RISC-V QEMU and VisionFive 2 keep the identity-mapped Sv39 layout until the
 architecture split is complete.  This document describes only the x86_64
 layout.

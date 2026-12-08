@@ -471,6 +471,48 @@ pub unsafe fn remap_4k(root: u64, virt: u64, hhdm: u64, phys: u64, flags: u64) -
     true
 }
 
+/// Clear an existing 4 KiB leaf and return its physical address.
+///
+/// # Safety
+/// The page tables must be mapped by `hhdm`.
+pub unsafe fn unmap_4k(root: u64, virt: u64, hhdm: u64) -> Option<u64> {
+    assert!(virt & (PAGE_SIZE - 1) == 0, "unaligned unmap address");
+
+    let read = |table: u64, index: usize| -> u64 {
+        ptr::read_volatile((hhdm + table + index as u64 * 8) as *const u64)
+    };
+    let write = |table: u64, index: usize, value: u64| {
+        ptr::write_volatile((hhdm + table + index as u64 * 8) as *mut u64, value);
+    };
+
+    let pml4e = read(root, pml4_index(virt));
+    if pml4e & PTE_PRESENT == 0 {
+        return None;
+    }
+    let pdpt = pml4e & PTE_ADDR_MASK;
+
+    let pdpte = read(pdpt, pdpt_index(virt));
+    if pdpte & PTE_PRESENT == 0 || pdpte & PTE_HUGE != 0 {
+        return None;
+    }
+    let pd = pdpte & PTE_ADDR_MASK;
+
+    let pde = read(pd, pd_index(virt));
+    if pde & PTE_PRESENT == 0 || pde & PTE_HUGE != 0 {
+        return None;
+    }
+    let pt = pde & PTE_ADDR_MASK;
+
+    let index = pt_index(virt);
+    let old = read(pt, index);
+    if old & PTE_PRESENT == 0 {
+        return None;
+    }
+    write(pt, index, 0);
+    crate::cpu::invlpg(virt);
+    Some(old & PTE_ADDR_MASK)
+}
+
 /// Free all user-half leaves and page-table frames, then the PML4 root.
 ///
 /// # Safety

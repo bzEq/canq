@@ -15,6 +15,7 @@ mod page_table;
 mod percpu;
 mod smp;
 mod sync;
+mod task;
 mod trace;
 mod user;
 mod vmalloc;
@@ -1055,6 +1056,7 @@ pub extern "C" fn kmain() -> ! {
     unsafe {
         mm::self_test();
     }
+    task::self_test();
 
     let lapic_id = unsafe { apic::init_bsp() };
     if lapic_id as u32 != bsp_lapic_id {

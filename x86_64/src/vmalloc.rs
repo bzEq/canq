@@ -85,3 +85,28 @@ pub unsafe fn kernel_stack(source: &mut dyn FrameSource, pages: usize) -> u64 {
 
     guard + (pages as u64 + 1) * PAGE_SIZE
 }
+
+/// Unmap and free a stack returned by [`kernel_stack`].
+///
+/// The guard page was never mapped.  Page-table frames are retained for now;
+/// the VMALLOC bump allocator does not reuse the address range.
+///
+/// # Safety
+/// The stack must have been allocated by [`kernel_stack`] with the same
+/// `pages`, no CPU may be using it, and the kernel root must be active.
+pub unsafe fn kernel_stack_free(top: u64, pages: usize) {
+    const MAX_STACK_PAGES: usize = 16;
+    assert!(
+        pages > 0 && pages <= MAX_STACK_PAGES,
+        "bad kernel stack size"
+    );
+    assert!(top & (PAGE_SIZE - 1) == 0, "unaligned kernel stack top");
+
+    let guard = top - (pages as u64 + 1) * PAGE_SIZE;
+    for i in 0..pages {
+        let virt = guard + (i as u64 + 1) * PAGE_SIZE;
+        let phys = crate::page_table::unmap_4k(crate::page_table::kernel_root(), virt, HHDM_BASE)
+            .unwrap_or_else(|| panic!("kernel stack page is not mapped"));
+        crate::frames::free_frame(phys).expect("free kernel stack frame");
+    }
+}
