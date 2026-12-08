@@ -22,6 +22,7 @@ mod task;
 mod tlb;
 mod trace;
 mod user;
+mod vfs;
 mod vmalloc;
 
 use core::arch::global_asm;

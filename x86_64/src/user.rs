@@ -424,8 +424,8 @@ impl SyscallFrame {
         }
     }
 
-    /// Reset the return frame for a freshly exec'd image.
-    fn reset_for_exec(&mut self, arg: u64) {
+    /// Reset the return frame for an exec'd image at `entry`/`rsp`.
+    fn reset_for_exec_at(&mut self, entry: u64, rsp: u64) {
         self.r15 = 0;
         self.r14 = 0;
         self.r13 = 0;
@@ -436,14 +436,20 @@ impl SyscallFrame {
         self.r8 = 0;
         self.rbx = 0;
         self.rbp = 0;
-        self.rdi = arg;
+        self.rdi = 0;
         self.rsi = 0;
         self.rdx = 0;
         self.rcx = 0;
         self.rax = 0;
-        self.user_rip = USER_CODE_BASE;
+        self.user_rip = entry;
         self.user_rflags = 0x202;
-        self.user_rsp = USER_STACK_TOP - 16;
+        self.user_rsp = rsp;
+    }
+
+    /// Reset the return frame for one of the embedded test images.
+    fn reset_for_exec(&mut self, arg: u64) {
+        self.reset_for_exec_at(USER_CODE_BASE, USER_STACK_TOP - 16);
+        self.rdi = arg;
     }
 }
 
@@ -520,20 +526,43 @@ extern "C" {
 
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
+const SYS_OPEN: u64 = 2;
+const SYS_CLOSE: u64 = 3;
+const SYS_FSTAT: u64 = 5;
+const SYS_LSEEK: u64 = 8;
+const SYS_SCHED_YIELD: u64 = 24;
 const SYS_GETPID: u64 = 39;
 const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
 const SYS_EXIT: u64 = 60;
 const SYS_WAIT4: u64 = 61;
+const SYS_GETTID: u64 = 186;
+const SYS_GETDENTS64: u64 = 217;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_OPENAT: u64 = 257;
+const SYS_NEWFSTATAT: u64 = 262;
 const SYS_CANQ_REMAP: u64 = 4096;
+
+const AT_FDCWD: i64 = -100;
+const O_WRONLY: u64 = 1;
+const O_RDWR: u64 = 2;
+const O_CREAT: u64 = 0x40;
+const O_EXCL: u64 = 0x80;
+const O_TRUNC: u64 = 0x200;
+const O_DIRECTORY: u64 = 0x1_0000;
 
 const ENOENT: i64 = 2;
 const EBADF: i64 = 9;
 const ECHILD: i64 = 10;
 const EAGAIN: i64 = 11;
 const EFAULT: i64 = 14;
+const ENOEXEC: i64 = 8;
+const ENOTDIR: i64 = 20;
+const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
+const EROFS: i64 = 30;
+const ESPIPE: i64 = 29;
+const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
 
 #[no_mangle]
@@ -543,9 +572,20 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
     trace::record(trace::SYSCALL_ENTER, nr, frame.rdi, 0);
 
     let result = match nr {
-        SYS_READ => -ENOSYS,
+        SYS_READ => unsafe { sys_read(frame.rdi, frame.rsi, frame.rdx) },
         SYS_WRITE => unsafe { sys_write(frame.rdi, frame.rsi, frame.rdx) },
-        SYS_GETPID => crate::task::current_pid() as i64,
+        SYS_OPEN => unsafe { sys_openat(AT_FDCWD, frame.rdi, frame.rsi, frame.rdx) },
+        SYS_OPENAT => unsafe { sys_openat(frame.rdi as i64, frame.rsi, frame.rdx, frame.r10) },
+        SYS_CLOSE => sys_close(frame.rdi),
+        SYS_FSTAT => unsafe { sys_fstat(frame.rdi, frame.rsi) },
+        SYS_NEWFSTATAT => unsafe { sys_fstatat(frame.rdi as i64, frame.rsi, frame.rdx, frame.r10) },
+        SYS_LSEEK => unsafe { sys_lseek(frame.rdi, frame.rsi as i64, frame.rdx) },
+        SYS_GETDENTS64 => unsafe { sys_getdents64(frame.rdi, frame.rsi, frame.rdx) },
+        SYS_SCHED_YIELD => {
+            crate::task::yield_now();
+            0
+        }
+        SYS_GETPID | SYS_GETTID => crate::task::current_pid() as i64,
         SYS_FORK => unsafe { sys_fork(frame) },
         SYS_EXECVE => unsafe { sys_execve(frame.rdi, frame) },
         SYS_WAIT4 => unsafe { sys_wait4(frame.rdi as i64, frame.rsi, frame.rdx, frame.r10) },
@@ -581,28 +621,305 @@ fn this_cpu() -> usize {
     }
 }
 
-/// `write(fd, buf, len)`: descriptors 1 and 2 are the serial console.
-unsafe fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
-    if fd != 1 && fd != 2 {
-        return -EBADF;
-    }
+fn write_console(buf: u64, len: u64) -> i64 {
     if len > 1024 * 1024 {
         return -EINVAL;
     }
-
     let mut chunk = [0u8; 256];
     let mut done = 0u64;
-    while done < len {
-        let n = core::cmp::min(chunk.len() as u64, len - done) as usize;
-        if !crate::mm::read_user_bytes(buf.wrapping_add(done), &mut chunk[..n]) {
-            return if done != 0 { done as i64 } else { -EFAULT };
+    unsafe {
+        while done < len {
+            let n = core::cmp::min(chunk.len() as u64, len - done) as usize;
+            if !crate::mm::read_user_bytes(buf.wrapping_add(done), &mut chunk[..n]) {
+                return if done != 0 { done as i64 } else { -EFAULT };
+            }
+            for byte in &chunk[..n] {
+                console::putc(*byte);
+            }
+            done += n as u64;
         }
-        for byte in &chunk[..n] {
-            console::putc(*byte);
-        }
-        done += n as u64;
     }
     done as i64
+}
+
+/// Read a NUL-terminated user path into a fixed buffer.
+unsafe fn read_path(ptr: u64) -> Result<([u8; 64], usize), i64> {
+    if ptr == 0 {
+        return Err(-EFAULT);
+    }
+    let mut buf = [0u8; 64];
+    for len in 0..buf.len() {
+        if !crate::mm::read_user_bytes(ptr + len as u64, &mut buf[len..len + 1]) {
+            return Err(-EFAULT);
+        }
+        if buf[len] == 0 {
+            if len == 0 {
+                return Err(-ENOENT);
+            }
+            return Ok((buf, len));
+        }
+    }
+    Err(-ENAMETOOLONG)
+}
+
+/// Make a path absolute and collapse repeated slashes.
+fn normalize_path(path: &[u8], out: &mut [u8; 64]) -> Result<usize, i64> {
+    if path.is_empty() || path.len() >= out.len() {
+        return Err(-ENAMETOOLONG);
+    }
+    let mut len = 0usize;
+    if path[0] != b'/' {
+        out[0] = b'/';
+        len = 1;
+    }
+    let mut last_slash = len == 1;
+    for &byte in path {
+        if byte == b'/' {
+            if last_slash {
+                continue;
+            }
+            last_slash = true;
+        } else {
+            last_slash = false;
+        }
+        if len == out.len() {
+            return Err(-ENAMETOOLONG);
+        }
+        out[len] = byte;
+        len += 1;
+    }
+    while len > 1 && out[len - 1] == b'/' {
+        len -= 1;
+    }
+    if len == 0 {
+        out[0] = b'/';
+        len = 1;
+    }
+    Ok(len)
+}
+
+unsafe fn resolve_path(ptr: u64, buf: &mut [u8; 64]) -> Result<usize, i64> {
+    let (raw, len) = read_path(ptr)?;
+    normalize_path(&raw[..len], buf)
+}
+
+/// `write(fd, buf, len)`: console descriptors go to the serial port.
+unsafe fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    if pid == 0 {
+        return if fd == 1 || fd == 2 {
+            write_console(buf, len)
+        } else {
+            -EBADF
+        };
+    }
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if desc.console {
+        write_console(buf, len)
+    } else {
+        -EROFS
+    }
+}
+
+/// `read(fd, buf, len)` from the read-only initramfs.
+unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if desc.console {
+        return 0;
+    }
+    let Some(data) = crate::vfs::data(desc.index) else {
+        return -EBADF;
+    };
+    if desc.offset as usize >= data.len() {
+        return 0;
+    }
+    let n = core::cmp::min(len, (data.len() - desc.offset as usize) as u64) as usize;
+    if !crate::mm::write_user_bytes(buf, &data[desc.offset as usize..desc.offset as usize + n]) {
+        return -EFAULT;
+    }
+    crate::proc::fd_set_offset(pid, fd, desc.offset + n as u64);
+    n as i64
+}
+
+/// `open/openat(path, flags, mode)`.
+unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    if pid == 0 {
+        return -EBADF;
+    }
+    let mut path = [0u8; 64];
+    let len = match resolve_path(path_ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    let Some(index) = crate::vfs::lookup(&path[..len]) else {
+        return -ENOENT;
+    };
+    if crate::vfs::is_dir(index) {
+        if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 {
+            return -EISDIR;
+        }
+    } else {
+        if flags & O_DIRECTORY != 0 {
+            return -ENOTDIR;
+        }
+        if flags & (O_WRONLY | O_RDWR | O_CREAT | O_EXCL | O_TRUNC) != 0 {
+            return -EROFS;
+        }
+    }
+    match crate::proc::fd_alloc(pid, index) {
+        Some(fd) => fd as i64,
+        None => -EAGAIN,
+    }
+}
+
+fn sys_close(fd: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    if crate::proc::fd_close(pid, fd) {
+        0
+    } else {
+        -EBADF
+    }
+}
+
+unsafe fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if desc.console {
+        return -ESPIPE;
+    }
+    let Some(data) = crate::vfs::data(desc.index) else {
+        return -EBADF;
+    };
+    let base = match whence {
+        0 => 0i64,
+        1 => desc.offset as i64,
+        2 => data.len() as i64,
+        _ => return -EINVAL,
+    };
+    let next = match base.checked_add(offset) {
+        Some(next) if next >= 0 && next as usize <= data.len() => next as u64,
+        _ => return -EINVAL,
+    };
+    crate::proc::fd_set_offset(pid, fd, next);
+    next as i64
+}
+
+fn put_u32(buf: &mut [u8; 144], offset: usize, value: u32) {
+    buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(buf: &mut [u8; 144], offset: usize, value: u64) {
+    buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn fill_stat(index: u16) -> [u8; 144] {
+    let mut stat = [0u8; 144];
+    let (mode, size) = if crate::vfs::is_dir(index) {
+        (0o040755u32, 0u64)
+    } else {
+        (
+            0o100755u32,
+            crate::vfs::data(index).map_or(0, |data| data.len() as u64),
+        )
+    };
+    put_u64(&mut stat, 0, 0); // st_dev
+    put_u64(&mut stat, 8, index as u64 + 1); // st_ino
+    put_u64(&mut stat, 16, 1); // st_nlink
+    put_u32(&mut stat, 24, mode);
+    put_u32(&mut stat, 28, 0); // st_uid
+    put_u32(&mut stat, 32, 0); // st_gid
+    put_u64(&mut stat, 40, 0); // st_rdev
+    put_u64(&mut stat, 48, size);
+    put_u64(&mut stat, 56, 4096); // st_blksize
+    put_u64(&mut stat, 64, (size + 511) / 512);
+    stat
+}
+
+unsafe fn sys_fstat(fd: u64, stat_ptr: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if desc.console {
+        return -EBADF;
+    }
+    let stat = fill_stat(desc.index);
+    if !crate::mm::write_user_bytes(stat_ptr, &stat) {
+        return -EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_fstatat(_dirfd: i64, path_ptr: u64, stat_ptr: u64, flags: u64) -> i64 {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -EINVAL;
+    }
+    let mut path = [0u8; 64];
+    let len = match resolve_path(path_ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    let Some(index) = crate::vfs::lookup(&path[..len]) else {
+        return -ENOENT;
+    };
+    let stat = fill_stat(index);
+    if !crate::mm::write_user_bytes(stat_ptr, &stat) {
+        return -EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if !crate::vfs::is_dir(desc.index) {
+        return -ENOTDIR;
+    }
+    if count > 4096 {
+        return -EINVAL;
+    }
+
+    let mut out = [0u8; 512];
+    let mut used = 0usize;
+    let mut cursor = desc.offset as usize;
+    loop {
+        let Some(entry) = crate::vfs::child(desc.index, cursor) else {
+            break;
+        };
+        let name_len = entry.name.len();
+        let reclen = (19 + name_len + 1 + 7) & !7;
+        if used + reclen > count as usize || used + reclen > out.len() {
+            break;
+        }
+        out[used..used + 8].copy_from_slice(&entry.ino.to_le_bytes());
+        out[used + 8..used + 16].copy_from_slice(&((cursor + 1) as i64).to_le_bytes());
+        out[used + 16..used + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+        out[used + 18] = entry.kind;
+        out[used + 19..used + 19 + name_len].copy_from_slice(entry.name);
+        out[used + 19 + name_len] = 0;
+        used += reclen;
+        cursor += 1;
+    }
+    if used == 0 {
+        return 0;
+    }
+    if !crate::mm::write_user_bytes(buf, &out[..used]) {
+        return -EFAULT;
+    }
+    crate::proc::fd_set_offset(pid, fd, cursor as u64);
+    used as i64
 }
 
 /// `fork`: copy the current address space and resume in a new process with
@@ -649,8 +966,8 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
             } => {
                 let mut ok = true;
                 if status_ptr != 0 {
-                    let wait_status = ((status as u64) & 0xff) << 8;
-                    ok = crate::mm::write_user_u64(status_ptr, wait_status);
+                    let wait_status = (((status as u64) & 0xff) << 8) as u32;
+                    ok = crate::mm::write_user_bytes(status_ptr, &wait_status.to_ne_bytes());
                 }
                 if ok && rusage != 0 {
                     let zero = [0u8; 144];
@@ -675,27 +992,67 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
 /// `execve(path, argv, envp)`: until a VFS exists, resolve the path against
 /// the embedded image registry.
 unsafe fn sys_execve(path_ptr: u64, frame: &mut SyscallFrame) -> i64 {
-    if path_ptr == 0 {
-        return -EFAULT;
-    }
     let mut path = [0u8; 64];
-    let mut len = 0;
-    while len < path.len() {
-        if !crate::mm::read_user_bytes(path_ptr + len as u64, &mut path[len..len + 1]) {
-            return -EFAULT;
+    let len = match resolve_path(path_ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    let path = &path[..len];
+
+    if let Some(index) = crate::vfs::lookup(path) {
+        if crate::vfs::is_dir(index) {
+            return -EISDIR;
         }
-        if path[len] == 0 {
-            break;
-        }
-        len += 1;
+        let Some(data) = crate::vfs::data(index) else {
+            return -ENOENT;
+        };
+        return sys_exec_elf(data, path, frame);
     }
-    if len == path.len() {
-        return -EINVAL;
-    }
-    let Some(image_id) = image_id_for_path(&path[..len]) else {
+
+    let Some(image_id) = image_id_for_path(path) else {
         return -ENOENT;
     };
     sys_exec_image(image_id, 0, frame)
+}
+
+/// Replace the current image with an ELF64 file from the initramfs.
+unsafe fn sys_exec_elf(elf: &[u8], path: &[u8], frame: &mut SyscallFrame) -> i64 {
+    let pid = crate::task::current_pid();
+    if pid == 0 || !crate::proc::can_exec(pid) {
+        return -EAGAIN;
+    }
+    let aspace = crate::mm::current();
+    if aspace.is_null() || (*aspace).active_elsewhere() {
+        return -EAGAIN;
+    }
+
+    let loaded = match crate::elf::load(
+        &mut crate::frames::PageSource,
+        crate::page_table::kernel_root(),
+        elf,
+        path,
+    ) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            crate::println!("canq-x86: execve {path:?} failed: {error}");
+            return -ENOEXEC;
+        }
+    };
+
+    let new_root = loaded.aspace.root;
+    let entry = loaded.entry;
+    let stack = loaded.stack;
+    let old_root = (*aspace).root;
+    cpu::write_cr3(new_root);
+    let fresh = loaded.aspace;
+    fresh.mark_cpu(this_cpu());
+    *aspace = fresh;
+    crate::task::set_current_root(new_root);
+    crate::proc::note_exec(pid, new_root);
+    crate::page_table::teardown_user(old_root, HHDM_BASE);
+
+    frame.reset_for_exec_at(entry, stack);
+    0
 }
 
 /// Replace the current process image with an embedded user image.  The
@@ -996,6 +1353,11 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         cpu::halt();
     }
 
+    if let Some(archive) = crate::initramfs() {
+        crate::vfs::init(archive);
+        crate::println!("canq-x86: vfs ready: {} files", crate::vfs::count());
+    }
+
     let stats_before = crate::frames::stats();
     let child_cpu = if crate::smp::online() > 0 { 1 } else { 0 };
     let user_rsp = USER_STACK_TOP - 16;
@@ -1264,7 +1626,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let init_elf = crate::initramfs::lookup(archive, b"init")
         .unwrap_or_else(|| panic!("initramfs has no init"));
     let stats_elf_before = crate::frames::stats();
-    let loaded = unsafe { crate::elf::load(source, kernel_root, init_elf) }
+    let loaded = unsafe { crate::elf::load(source, kernel_root, init_elf, b"/init") }
         .unwrap_or_else(|error| panic!("ELF init load failed: {error}"));
     let elf_root = loaded.aspace.root;
     let elf_entry = loaded.entry;
@@ -1283,8 +1645,10 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         init_elf.len()
     );
 
-    wait_user_exits(1, elf_exited_before, "ELF init");
-    assert_eq!(crate::proc::last_exit(), 7, "ELF init exit status");
+    wait_user_exits(2, elf_exited_before, "ELF init");
+    assert_eq!(crate::proc::forks(), 1, "ELF init fork was not counted");
+    assert_eq!(crate::proc::waits(), 1, "ELF init did not reap /hello");
+    assert_eq!(crate::proc::last_exit(), 42, "ELF init exit status");
     assert_eq!(crate::proc::live_count(), 0, "ELF init process leaked");
     assert_eq!((*elf_as).root, 0, "ELF init address space was not reaped");
     assert_eq!(
@@ -1292,7 +1656,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         stats_elf_before,
         "ELF init leaked frames"
     );
-    crate::println!("canq-x86: ELF init ok: pid={elf_pid} entry={elf_entry:#x} status=7");
+    crate::println!("canq-x86: ELF init ok: pid={elf_pid} entry={elf_entry:#x} status=42");
 
     if trace::enabled() {
         trace::dump();

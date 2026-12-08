@@ -1,0 +1,15 @@
+[package]
+name = "canq-user"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[[bin]]
+name = "canq-user"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = false
+codegen-units = 1

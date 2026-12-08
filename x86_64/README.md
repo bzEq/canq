@@ -74,6 +74,11 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   loads its `PT_LOAD` segments with W^X permissions, a four-page stack and a
   Linux-style `argc`/`argv`/`envp`/`auxv` block.  The boot smoke test runs
   the ELF init and verifies its exit status.
+- Read-only initramfs VFS and per-process descriptor tables: `openat`/`open`,
+  `read`, `close`, `lseek`, `fstat`/`newfstatat` and `getdents64` serve files
+  packed in the CPIO module; `execve` loads an ELF by path.  The no_std Rust
+  init reads `/motd`, forks, execs `/hello` from the initramfs and waits for
+  its status, all under the Linux x86_64 ABI.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -86,7 +91,8 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
 
 Requirements:
 
-- Rust target `x86_64-unknown-none`.
+- Rust targets `x86_64-unknown-none` (kernel) and
+  `x86_64-unknown-linux-gnu` (the no_std userland crate).
 - Limine 12.x host tool and boot files (`limine`, `limine-bios.sys`,
   `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`).
 - `xorriso`, GNU `as`/`ld` and Python 3 for the test initramfs.
@@ -150,8 +156,8 @@ probes in all-probes mode.
 
 ## Next
 
-- Replace the embedded test images with ELF images from the initramfs and
-  implement path-based `execve` plus a tmpfs; see
+- Add anonymous `mmap`/`brk`, writable tmpfs, `arch_prctl` and the syscall
+  surface needed by a static musl userland; see
   [`../docs/x86_64-desktop.md`](../docs/x86_64-desktop.md).
 - Grow the x86_64 Linux syscall ABI (user copy, `mmap`/`mprotect`/`munmap`,
   descriptors, `futex`, signals) toward the platform-neutral VFS and desktop

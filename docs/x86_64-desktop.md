@@ -1,11 +1,14 @@
 # XFCE on x86_64: enablement plan
 
-**Status:** milestone M1 is in place.  The x86_64 boot path has a process
-table with `fork`/`wait4`/`execve`/`exit`, a Linux x86_64 syscall ABI, COW
-address spaces, per-CPU scheduling and TLB shootdown, and now loads a static
-ELF64 `/init` from a Limine initramfs with a Linux-style initial stack.  It
-still has no VFS, POSIX descriptor layer or display/input drivers, so it
-cannot run the XFCE image.
+**Status:** milestone M1 is in place and the first VFS layer works.  The
+x86_64 boot path has a process table with `fork`/`wait4`/`execve`/`exit`, a
+Linux x86_64 syscall ABI, COW address spaces, per-CPU scheduling and TLB
+shootdown, and loads a static ELF64 `/init` from a Limine initramfs with a
+Linux-style initial stack.  A read-only initramfs VFS with per-process
+descriptors serves `openat`/`read`/`close`/`lseek`/`fstat`/`getdents64`, and
+`execve` loads ELF files by path.  Writable tmpfs, anonymous `mmap`/`brk`,
+signals, sockets and display/input drivers are still missing, so the XFCE
+image cannot run yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
 [`desktop.md`](desktop.md).  The x86_64 goal is the same desktop with x86_64
@@ -26,11 +29,11 @@ acceptance tests.
 Acceptance: a Linux ABI `init` writes to the serial console and starts a
 shell; `x86_64/check.sh` still passes.
 
-Current state: `build.sh` builds `user/init.S` with GNU `as`/`ld`, packs it as
-`/init` in a newc CPIO module and boots it.  The ELF loader maps `PT_LOAD`
-segments with W^X permissions, builds a four-page stack and an
-`argc`/`argv`/`envp`/`auxv` block, and the smoke test verifies exit status 7.
-The next step is replacing the embedded `execve` images with initramfs files.
+Current state: `build.sh` builds a no_std Rust `/init` plus an assembly
+`/hello`, packs them and `/motd` in a newc CPIO module and boots it.  The init
+reads `/motd`, forks, execs `/hello`, waits for status 7 and exits with status
+42; the smoke test checks all of it.  The next step is writable tmpfs and
+anonymous mappings so a static musl program can start.
 
 ### 2. Linux syscall ABI
 

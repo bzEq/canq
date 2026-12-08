@@ -14,7 +14,41 @@ use crate::page_table::FrameSource;
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
 pub const MAX_PROCS: usize = 16;
+pub const MAX_FDS: usize = 32;
 pub const KERNEL_PID: u64 = 0;
+
+/// One entry of a process descriptor table.  Descriptors 0..2 start as the
+/// console; file descriptors point at read-only VFS nodes.
+#[derive(Clone, Copy)]
+pub struct FileDesc {
+    pub used: bool,
+    pub console: bool,
+    pub index: u16,
+    pub offset: u64,
+}
+
+impl FileDesc {
+    pub const EMPTY: Self = Self {
+        used: false,
+        console: false,
+        index: 0,
+        offset: 0,
+    };
+    pub const CONSOLE: Self = Self {
+        used: true,
+        console: true,
+        index: 0,
+        offset: 0,
+    };
+}
+
+fn console_fds() -> [FileDesc; MAX_FDS] {
+    let mut fds = [FileDesc::EMPTY; MAX_FDS];
+    fds[0] = FileDesc::CONSOLE;
+    fds[1] = FileDesc::CONSOLE;
+    fds[2] = FileDesc::CONSOLE;
+    fds
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -32,6 +66,7 @@ struct Process {
     status: i64,
     root: u64,
     aspace: *mut AddressSpace,
+    fds: [FileDesc; MAX_FDS],
 }
 
 impl Process {
@@ -43,6 +78,7 @@ impl Process {
         status: 0,
         root: 0,
         aspace: ptr::null_mut(),
+        fds: [FileDesc::EMPTY; MAX_FDS],
     };
 }
 
@@ -104,6 +140,7 @@ pub unsafe fn create(parent: u64, root: u64, aspace: *mut AddressSpace) -> Optio
         status: 0,
         root,
         aspace,
+        fds: console_fds(),
     };
     Some(pid)
 }
@@ -136,6 +173,7 @@ pub unsafe fn fork_child(
             status: 0,
             root: 0,
             aspace: ptr::null_mut(),
+            fds: console_fds(),
         };
         (slot, pid)
     };
@@ -151,10 +189,20 @@ pub unsafe fn fork_child(
 
     {
         let _guard = LOCK.lock();
-        let p = &mut *procs().add(slot);
+        let table = procs();
+        let mut parent_fds = console_fds();
+        for parent_slot in 0..MAX_PROCS {
+            let p = &*table.add(parent_slot);
+            if p.state == State::Live && p.pid == parent {
+                parent_fds = p.fds;
+                break;
+            }
+        }
+        let p = &mut *table.add(slot);
         assert_eq!(p.pid, pid, "process slot changed during fork");
         p.root = (*child).root;
         p.aspace = child;
+        p.fds = parent_fds;
     }
 
     FORKS.fetch_add(1, Ordering::Relaxed);
@@ -359,4 +407,73 @@ pub fn live_count() -> usize {
         }
     }
     count
+}
+
+fn find_pid_locked(pid: u64) -> Option<usize> {
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state != State::Free && p.pid == pid {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+/// Look up a descriptor in `pid`'s table.
+pub fn fd_get(pid: u64, fd: u64) -> Option<FileDesc> {
+    let _guard = LOCK.lock();
+    let slot = find_pid_locked(pid)?;
+    let p = unsafe { &*procs().add(slot) };
+    if fd as usize >= MAX_FDS || !p.fds[fd as usize].used {
+        return None;
+    }
+    Some(p.fds[fd as usize])
+}
+
+/// Allocate a descriptor for VFS node `index`.  Returns the new fd number.
+pub fn fd_alloc(pid: u64, index: u16) -> Option<u64> {
+    let _guard = LOCK.lock();
+    let slot = find_pid_locked(pid)?;
+    let p = unsafe { &mut *procs().add(slot) };
+    for fd in 3..MAX_FDS {
+        if !p.fds[fd].used {
+            p.fds[fd] = FileDesc {
+                used: true,
+                console: false,
+                index,
+                offset: 0,
+            };
+            return Some(fd as u64);
+        }
+    }
+    None
+}
+
+/// Close a descriptor.  Returns false when it was not open.
+pub fn fd_close(pid: u64, fd: u64) -> bool {
+    let _guard = LOCK.lock();
+    let Some(slot) = find_pid_locked(pid) else {
+        return false;
+    };
+    let p = unsafe { &mut *procs().add(slot) };
+    if fd as usize >= MAX_FDS || !p.fds[fd as usize].used {
+        return false;
+    }
+    p.fds[fd as usize] = FileDesc::EMPTY;
+    true
+}
+
+/// Store a new file offset after a read, write or seek.
+pub fn fd_set_offset(pid: u64, fd: u64, offset: u64) -> bool {
+    let _guard = LOCK.lock();
+    let Some(slot) = find_pid_locked(pid) else {
+        return false;
+    };
+    let p = unsafe { &mut *procs().add(slot) };
+    if fd as usize >= MAX_FDS || !p.fds[fd as usize].used {
+        return false;
+    }
+    p.fds[fd as usize].offset = offset;
+    true
 }

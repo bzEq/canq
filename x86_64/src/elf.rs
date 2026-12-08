@@ -90,9 +90,15 @@ unsafe fn build_stack(
     phdr: u64,
     phnum: u64,
     phentsize: u64,
+    path: &[u8],
 ) -> Result<u64, &'static str> {
-    let execfn = USER_STACK_TOP - 6;
-    write_va(root, execfn, b"/init\0")?;
+    if path.len() >= 64 {
+        return Err("exec path too long");
+    }
+    let mut name = [0u8; 64];
+    name[..path.len()].copy_from_slice(path);
+    let execfn = USER_STACK_TOP - (path.len() + 1) as u64;
+    write_va(root, execfn, &name[..path.len() + 1])?;
     let platform = execfn - 7;
     write_va(root, platform, b"x86_64\0")?;
     let random = platform - 16;
@@ -146,6 +152,7 @@ pub unsafe fn load(
     source: &mut dyn FrameSource,
     kernel_root: u64,
     elf: &[u8],
+    path: &[u8],
 ) -> Result<LoadedImage, &'static str> {
     if elf.len() < 64 || &elf[0..4] != b"\x7fELF" {
         return Err("not an ELF file");
@@ -275,7 +282,7 @@ pub unsafe fn load(
     }
     drop(pt);
 
-    let stack = build_stack(root, entry, phdr_va, phnum as u64, phentsize as u64)?;
+    let stack = build_stack(root, entry, phdr_va, phnum as u64, phentsize as u64, path)?;
     Ok(LoadedImage {
         entry,
         stack,

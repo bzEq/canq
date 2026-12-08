@@ -92,9 +92,13 @@ grep -q "canq-x86: fork/wait/exec ok: pid=.* forks=1 waits=1 execs=1 statuses=42
     || fail "process fork/wait/exec lifecycle failed"
 grep -q "canq-x86: module 0 .*initramfs.cpio" "$LOG" \
     || fail "initramfs module was not loaded"
-grep -q "canq-x86: ELF /init running from the initramfs" "$LOG" \
+grep -q "canq-user: VFS test starting" "$LOG" \
     || fail "ELF init did not run"
-grep -q "canq-x86: ELF init ok: pid=.* status=7" "$LOG" \
+grep -q "canq-user: motd: Welcome to Canq x86_64." "$LOG" \
+    || fail "VFS /motd read failed"
+grep -q "canq-user: /hello status 7" "$LOG" \
+    || fail "VFS /hello exec/wait failed"
+grep -q "canq-x86: ELF init ok: pid=.* status=42" "$LOG" \
     || fail "ELF init did not exit cleanly"
 grep -q "canq-x86: boot stage trace complete" "$LOG" || fail "boot did not complete"
 if grep -q "PANIC" "$LOG"; then

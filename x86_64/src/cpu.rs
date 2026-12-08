@@ -168,11 +168,27 @@ pub unsafe fn enable_nx_wp() {
     write_cr0(cr0 | (1 << 16)); // CR0.WP
 }
 
+/// Enable the x86_64 baseline floating-point/SSE state on this CPU.
+///
+/// Rust user code uses SSE registers for block copies and zeroing, so CR4
+/// must advertise OSFXSR/OSXMMEXCPT and CR0 must not set EM or TS.
+pub unsafe fn enable_sse() {
+    let cr0 = read_cr0();
+    let cr0 = (cr0 | (1 << 1)) & !((1 << 2) | (1 << 3)); // MP, clear EM/TS
+    write_cr0(cr0);
+
+    let cr4 = read_cr4();
+    write_cr4(cr4 | (1 << 9) | (1 << 10)); // OSFXSR, OSXMMEXCPT
+}
+
 /// Switch to the final kernel PML4 without an identity map.
 ///
 /// Clearing PGE first flushes global TLB entries on Intel, so no bootloader
 /// translation survives the CR3 write.
 pub unsafe fn switch_to_kernel_pml4(root: u64) {
+    enable_nx_wp();
+    enable_sse();
+
     let mut cr4 = read_cr4();
     cr4 &= !(1 << 7); // PGE; 1 -> 0 flushes all TLB entries.
     write_cr4(cr4);

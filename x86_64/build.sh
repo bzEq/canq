@@ -26,10 +26,15 @@ ISO=target/canq-x86.iso
 cargo build --release
 
 mkdir -p target/user
-as --64 -o target/user/init.o user/init.S
+(cd user && cargo build --release)
+cp user/target/x86_64-unknown-linux-gnu/release/canq-user target/user/init
+as --64 -o target/user/hello.o user/init.S
 ld -nostdlib -static -z max-page-size=0x1000 -T user/user.ld \
-    -o target/user/init target/user/init.o
-python3 user/mkcpio.py target/user/initramfs.cpio init target/user/init
+    -o target/user/hello target/user/hello.o
+python3 user/mkcpio.py target/user/initramfs.cpio \
+    init target/user/init \
+    hello target/user/hello \
+    motd user/motd.txt
 
 rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot" "$ISO_ROOT/EFI/BOOT"

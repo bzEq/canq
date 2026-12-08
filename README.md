@@ -425,7 +425,7 @@ GTK3 window path.
   tasks, cross-CPU TLB shootdown, task migration, user remap, BSP/AP ring-3
   COW tasks and same-AS threads, a fixed-size process table with
   `fork`/`wait4`/`execve`/`exit`, a Linux x86_64 syscall ABI, a Limine
-  initramfs with an ELF64 `/init`, trace P0 rings with
+  initramfs with an ELF64 `/init` and a read-only VFS, trace P0 rings with
   `canq.trace`/`canq.trace.all`, and a minimal ring-3 syscall test; its smoke
   tests are
   [`x86_64/check.sh`](x86_64/check.sh) and

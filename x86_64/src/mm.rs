@@ -279,12 +279,6 @@ unsafe fn user_write_page(address_space: *mut AddressSpace, va: u64) -> Option<(
     Some((mapping.phys & PTE_ADDR_MASK, va - page))
 }
 
-/// Write `value` to a user address.  The target must be a writable user
-/// mapping in the current address space; COW pages are resolved first.
-pub unsafe fn write_user_u64(va: u64, value: u64) -> bool {
-    write_user_bytes(va, &value.to_ne_bytes())
-}
-
 /// Write bytes to a user address, validating every page before the write.
 pub unsafe fn write_user_bytes(va: u64, bytes: &[u8]) -> bool {
     let address_space = current();

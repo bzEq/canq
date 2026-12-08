@@ -3,6 +3,8 @@
 /states/
 /verify/target/
 /user/target/
+/x86_64/target/
+/x86_64/user/target/
 /intrusive_heap/target/
 /loom_models/target/
 /scripts/__pycache__/
