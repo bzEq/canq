@@ -456,10 +456,19 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let same_exited_before = crate::task::exited();
 
     let thread_a = crate::task::spawn_user(USER_CODE_BASE, user_rsp, shared.root, as_ptr);
-    let thread_b =
-        crate::task::spawn_user_on(child_cpu, USER_CODE_BASE, user_rsp, shared.root, as_ptr);
+    let thread_b = crate::task::spawn_user(USER_CODE_BASE, user_rsp, shared.root, as_ptr);
+    let migrated = if child_cpu != 0 {
+        crate::task::migrate(thread_b, child_cpu)
+    } else {
+        false
+    };
+    assert!(
+        child_cpu == 0 || migrated,
+        "could not migrate the second same-as thread"
+    );
+    let migration = if migrated { "yes" } else { "no" };
     crate::println!(
-        "canq-x86: same-as PML4={:#x} pages={} tasks={thread_a},{thread_b} cpus=0,{child_cpu}",
+        "canq-x86: same-as PML4={:#x} pages={} tasks={thread_a},{thread_b} cpus=0,{child_cpu} migrated={migration}",
         shared.root,
         shared.pages
     );
@@ -498,7 +507,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         "same-as test leaked frames"
     );
     crate::println!(
-        "canq-x86: same-as threads ok: root={:#x} tasks={thread_a},{thread_b} cpus=0,{child_cpu} cow_faults=0 refs=1 preemptions={same_preemptions}",
+        "canq-x86: same-as threads ok: root={:#x} tasks={thread_a},{thread_b} cpus=0,{child_cpu} migrated={migration} cow_faults=0 refs=1 preemptions={same_preemptions}",
         shared.root
     );
 

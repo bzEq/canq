@@ -72,14 +72,14 @@ pub unsafe fn init_bsp() -> u64 {
 }
 
 /// Initialize an AP LAPIC and start a fallback periodic timer.  The BSP
-/// calibrates its own period; APs only need a stable preemption tick, and
-/// ticks are counted per CPU.
+/// calibrates its own period; APs use a faster fixed tick so short user tasks
+/// are reliably preempted, and ticks are counted per CPU.
 pub unsafe fn init_ap() {
     write(LAPIC_SPIV, 0x1ff);
     write(LAPIC_TPR, 0);
     write(LAPIC_TIMER_DIVIDE, 0x3); // divide by 16, same as the BSP
     write(LAPIC_TIMER_LVT, (1 << 17) | 32); // periodic, vector 32
-    write(LAPIC_TIMER_INITIAL, 1_000_000);
+    write(LAPIC_TIMER_INITIAL, 300_000);
 }
 
 unsafe fn calibrate_timer() -> u32 {

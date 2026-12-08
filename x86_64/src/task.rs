@@ -4,9 +4,11 @@
 //! scheduler lock protects the task table and queues; context switches happen
 //! after releasing it.  APs start as idle tasks, run pinned work woken by a
 //! targeted reschedule IPI, and are timer-preempted using per-CPU LAPIC tick
-//! counts.  Ring-3 tasks can be pinned to any CPU; `tlb` provides cross-CPU
-//! shootdown.  User task migration and wiring the shootdown into user
-//! unmap/COW paths remain future work.
+//! counts.  Ring-3 tasks can be pinned to any CPU, and Ready or Running tasks
+//! can migrate between per-CPU queues; a running handoff defers the queue
+//! insert until the old CPU has saved the task's context.  `tlb` provides
+//! cross-CPU shootdown; wiring it into user unmap/COW paths remains future
+//! work.
 
 use core::arch::{asm, global_asm};
 use core::ptr;
@@ -81,6 +83,7 @@ struct Task {
     owns_root: bool,
     aspace: *mut crate::mm::AddressSpace,
     cpu: usize,
+    migrate_to: Option<usize>,
 }
 
 impl Task {
@@ -95,6 +98,7 @@ impl Task {
         owns_root: false,
         aspace: ptr::null_mut(),
         cpu: 0,
+        migrate_to: None,
     };
 }
 
@@ -116,6 +120,8 @@ static PREEMPT_ENABLED: AtomicBool = AtomicBool::new(false);
 static SCHED_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 static TASKS: SyncUnsafeCell<[Task; MAX_TASKS]> = SyncUnsafeCell::new([Task::EMPTY; MAX_TASKS]);
 static QUEUES: SyncUnsafeCell<RunQueues> = SyncUnsafeCell::new(RunQueues::EMPTY);
+static PENDING_MIGRATION: SyncUnsafeCell<[Option<usize>; percpu::MAX_CPUS]> =
+    SyncUnsafeCell::new([None; percpu::MAX_CPUS]);
 static CURRENT: [AtomicUsize; percpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; percpu::MAX_CPUS];
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
@@ -168,6 +174,54 @@ fn queue_len(cpu: usize) -> usize {
     unsafe { (*QUEUES.get()).len[cpu] }
 }
 
+fn queue_remove(cpu: usize, index: usize) -> bool {
+    let queues = QUEUES.get();
+    unsafe {
+        let len = (*queues).len[cpu];
+        let mut found = None;
+        for slot in 0..len {
+            if (*queues).items[cpu][slot] == index {
+                found = Some(slot);
+                break;
+            }
+        }
+        let Some(slot) = found else {
+            return false;
+        };
+        for i in slot + 1..len {
+            (*queues).items[cpu][i - 1] = (*queues).items[cpu][i];
+        }
+        (*queues).len[cpu] = len - 1;
+        true
+    }
+}
+
+/// Finish a Running-task migration after the old CPU has saved the task's
+/// context.  The caller must hold `SCHED_LOCK`.
+unsafe fn process_pending_migration_locked(cpu: usize) -> Option<usize> {
+    let pending = PENDING_MIGRATION.get();
+    let index = (*pending)[cpu].take()?;
+    let t = &mut *task(index);
+    if t.state != TaskState::Ready {
+        t.migrate_to = None;
+        return None;
+    }
+    let dst = t.migrate_to.take().unwrap_or(cpu);
+    t.cpu = dst;
+    queue_push(dst, index);
+    Some(dst)
+}
+
+fn process_pending_migration_and_wake(cpu: usize) {
+    let target = {
+        let _guard = SCHED_LOCK.lock();
+        unsafe { process_pending_migration_locked(cpu) }
+    };
+    if let Some(target) = target {
+        wake(target);
+    }
+}
+
 /// Set up the boot context as task 0.  Must run on the BSP before the APs are
 /// released.
 pub fn init() {
@@ -189,6 +243,7 @@ pub fn init() {
             owns_root: false,
             aspace: ptr::null_mut(),
             cpu: 0,
+            migrate_to: None,
         };
         CURRENT[0].store(0, Ordering::Release);
         unsafe {
@@ -230,6 +285,7 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             owns_root: false,
             aspace: ptr::null_mut(),
             cpu: cpu_index,
+            migrate_to: None,
         };
         CURRENT[cpu_index].store(cpu_index, Ordering::Release);
         (*QUEUES.get()).len[cpu_index] = 0;
@@ -398,6 +454,7 @@ unsafe fn spawn_raw(
             owns_root,
             aspace,
             cpu,
+            migrate_to: None,
         };
         queue_push(cpu, index);
     }
@@ -420,6 +477,90 @@ fn wake(cpu: usize) {
     }
 }
 
+/// Move a task to another online CPU.  A Ready task moves between run queues
+/// immediately.  A Running task is marked and its CPU is interrupted; after
+/// its context is saved, the next task on that CPU completes the handoff.
+pub fn migrate(task_id: u64, cpu: usize) -> bool {
+    assert!(
+        INITIALIZED.load(Ordering::Acquire),
+        "scheduler not initialized"
+    );
+    assert!(cpu < percpu::MAX_CPUS, "task CPU out of range");
+    if unsafe { (*percpu::get(cpu)).online } == 0 {
+        return false;
+    }
+
+    let mut wake_cpu = None;
+    let moved = {
+        let _guard = SCHED_LOCK.lock();
+        let tasks = TASKS.get().cast::<Task>();
+        let mut found = None;
+        for index in 0..MAX_TASKS {
+            let t = unsafe { &*tasks.add(index) };
+            if t.id == task_id && t.state != TaskState::Unused {
+                found = Some(index);
+                break;
+            }
+        }
+        let Some(index) = found else {
+            return false;
+        };
+
+        let t = unsafe { &mut *tasks.add(index) };
+        let old = t.cpu;
+        if old == cpu {
+            true
+        } else {
+            match t.state {
+                TaskState::Ready => {
+                    if unsafe { (*PENDING_MIGRATION.get())[old] == Some(index) } {
+                        return false;
+                    }
+                    assert!(
+                        queue_remove(old, index),
+                        "ready task missing from its run queue"
+                    );
+                    t.migrate_to = None;
+                    t.cpu = cpu;
+                    queue_push(cpu, index);
+                    wake_cpu = Some(cpu);
+                    true
+                }
+                TaskState::Running => {
+                    if old == this_cpu()
+                        || t.migrate_to.is_some()
+                        || unsafe { (*PENDING_MIGRATION.get())[old] == Some(index) }
+                    {
+                        return false;
+                    }
+                    t.migrate_to = Some(cpu);
+                    wake_cpu = Some(old);
+                    true
+                }
+                _ => false,
+            }
+        }
+    };
+
+    if moved {
+        if let Some(target) = wake_cpu {
+            wake(target);
+        }
+    }
+    moved
+}
+
+/// Does this CPU have queued work or a pending migration for its current
+/// task?  The caller must hold `SCHED_LOCK`.
+fn needs_resched(cpu: usize) -> bool {
+    if queue_len(cpu) != 0 {
+        return true;
+    }
+    let index = CURRENT[cpu].load(Ordering::Relaxed);
+    let tasks = TASKS.get().cast::<Task>();
+    unsafe { (*tasks.add(index)).migrate_to.is_some() }
+}
+
 /// Timer-IRQ hook: switch to another runnable task when one is queued.
 pub fn on_timer() {
     if !INITIALIZED.load(Ordering::Acquire) || !PREEMPT_ENABLED.load(Ordering::Acquire) {
@@ -428,7 +569,7 @@ pub fn on_timer() {
     let cpu = this_cpu();
     if {
         let _guard = SCHED_LOCK.lock();
-        queue_len(cpu) != 0
+        needs_resched(cpu)
     } {
         PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
         PREEMPTIONS_CPU[cpu].fetch_add(1, Ordering::Relaxed);
@@ -441,7 +582,7 @@ pub fn cpu_preemptions(cpu: usize) -> u64 {
     PREEMPTIONS_CPU[cpu].load(Ordering::Relaxed)
 }
 
-/// IPI hook: run a newly queued task, or round-robin to it.
+/// IPI hook: run a newly queued task, or process a pending migration.
 pub fn on_ipi() {
     if !INITIALIZED.load(Ordering::Acquire) {
         return;
@@ -449,7 +590,7 @@ pub fn on_ipi() {
     let cpu = this_cpu();
     if {
         let _guard = SCHED_LOCK.lock();
-        queue_len(cpu) != 0
+        needs_resched(cpu)
     } {
         yield_now();
     }
@@ -465,6 +606,18 @@ fn has_id(id: u64) -> bool {
         }
     }
     false
+}
+
+pub fn task_cpu(id: u64) -> Option<usize> {
+    let _guard = SCHED_LOCK.lock();
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        let t = unsafe { &*tasks.add(index) };
+        if t.id == id && t.state != TaskState::Unused {
+            return Some(t.cpu);
+        }
+    }
+    None
 }
 
 /// Release exited tasks that were pinned to this CPU.
@@ -504,7 +657,20 @@ pub fn yield_now() {
         unsafe {
             if (*tasks.add(prev)).state == TaskState::Running {
                 (*tasks.add(prev)).state = TaskState::Ready;
-                queue_push(cpu, prev);
+                let mut queued = false;
+                if let Some(dst) = (*tasks.add(prev)).migrate_to {
+                    if dst != cpu && queue_len(cpu) != 0 {
+                        // The next task completes the handoff after the
+                        // context switch below saves prev.rsp.
+                        (*PENDING_MIGRATION.get())[cpu] = Some(prev);
+                        queued = true;
+                    } else {
+                        (*tasks.add(prev)).migrate_to = None;
+                    }
+                }
+                if !queued {
+                    queue_push(cpu, prev);
+                }
             }
 
             match queue_pop(cpu) {
@@ -541,9 +707,15 @@ pub fn yield_now() {
         unsafe {
             task_context_switch(ptr::addr_of_mut!((*task(prev)).rsp), next_rsp);
         }
-        let _guard = SCHED_LOCK.lock();
-        unsafe {
-            reap_exited_locked(cpu);
+        let wake_target = {
+            let _guard = SCHED_LOCK.lock();
+            unsafe {
+                reap_exited_locked(cpu);
+                process_pending_migration_locked(cpu)
+            }
+        };
+        if let Some(target) = wake_target {
+            wake(target);
         }
     }
 
@@ -556,6 +728,7 @@ pub fn yield_now() {
 #[no_mangle]
 pub extern "C" fn task_start() -> ! {
     let cpu = this_cpu();
+    process_pending_migration_and_wake(cpu);
     let index = CURRENT[cpu].load(Ordering::Acquire);
     match unsafe { (*task(index)).start } {
         TaskStart::Kernel(entry) => entry(),
@@ -862,4 +1035,151 @@ pub fn ap_self_test(ap_count: usize) {
         "canq-x86: ap task self-test ok: cpus={ap_count} timer=yes preempted=yes switches={}",
         SWITCHES.load(Ordering::Relaxed)
     );
+}
+
+static MIG_RUNS: AtomicU64 = AtomicU64::new(0);
+static MIG_FIRST: AtomicU64 = AtomicU64::new(0);
+static MIG_SECOND: AtomicU64 = AtomicU64::new(0);
+static MIG_DONE: AtomicBool = AtomicBool::new(false);
+
+fn migration_worker() {
+    let cpu = this_cpu() as u64;
+    if MIG_RUNS.fetch_add(1, Ordering::Relaxed) == 0 {
+        MIG_FIRST.store(cpu, Ordering::Release);
+        yield_now();
+    }
+    MIG_SECOND.store(this_cpu() as u64, Ordering::Release);
+    MIG_DONE.store(true, Ordering::Release);
+}
+
+/// Run a worker on the BSP, let it yield, migrate it while Ready, and verify
+/// it resumes on the AP.
+pub fn migration_self_test(ap_count: usize) {
+    if ap_count == 0 {
+        return;
+    }
+    assert!(
+        INITIALIZED.load(Ordering::Acquire),
+        "scheduler not initialized"
+    );
+
+    MIG_RUNS.store(0, Ordering::Relaxed);
+    MIG_FIRST.store(u64::MAX, Ordering::Release);
+    MIG_SECOND.store(u64::MAX, Ordering::Release);
+    MIG_DONE.store(false, Ordering::Release);
+    let before_exited = EXITED.load(Ordering::Acquire);
+
+    let id = unsafe { spawn_on(0, migration_worker) };
+    yield_now();
+    assert!(migrate(id, 1), "could not migrate the ready worker");
+    let start = cpu::rdtsc();
+    while !MIG_DONE.load(Ordering::Acquire) {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            panic!("migrated worker did not finish");
+        }
+        core::hint::spin_loop();
+    }
+
+    let start = cpu::rdtsc();
+    while EXITED.load(Ordering::Acquire).wrapping_sub(before_exited) < 1 {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    let first = MIG_FIRST.load(Ordering::Acquire);
+    let second = MIG_SECOND.load(Ordering::Acquire);
+    assert_eq!(first, 0, "worker did not start on the BSP");
+    assert_eq!(second, 1, "worker did not resume on the AP");
+    assert!(
+        EXITED.load(Ordering::Acquire).wrapping_sub(before_exited) >= 1,
+        "migrated worker stack was not reaped"
+    );
+
+    crate::println!("canq-x86: migration self-test ok: task={id} first=0 second=1");
+}
+
+static RUN_MIG_STARTED: AtomicBool = AtomicBool::new(false);
+static RUN_MIG_GO: AtomicBool = AtomicBool::new(false);
+static RUN_MIG_DONE: AtomicBool = AtomicBool::new(false);
+static RUN_MIG_FIRST: AtomicU64 = AtomicU64::new(0);
+static RUN_MIG_SECOND: AtomicU64 = AtomicU64::new(0);
+
+fn running_migration_worker() {
+    let first = this_cpu();
+    RUN_MIG_FIRST.store(first as u64, Ordering::Release);
+    RUN_MIG_STARTED.store(true, Ordering::Release);
+    cpu::interrupts_enable();
+    while !RUN_MIG_GO.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let second = this_cpu();
+    RUN_MIG_SECOND.store(second as u64, Ordering::Release);
+    RUN_MIG_DONE.store(true, Ordering::Release);
+}
+
+/// Start a worker on an AP, migrate it while it is running, and verify it
+/// resumes on the BSP once its context has been saved.
+pub fn running_migration_self_test(ap_count: usize) {
+    if ap_count == 0 {
+        return;
+    }
+    assert!(
+        INITIALIZED.load(Ordering::Acquire),
+        "scheduler not initialized"
+    );
+
+    RUN_MIG_STARTED.store(false, Ordering::Release);
+    RUN_MIG_GO.store(false, Ordering::Release);
+    RUN_MIG_DONE.store(false, Ordering::Release);
+    RUN_MIG_FIRST.store(u64::MAX, Ordering::Release);
+    RUN_MIG_SECOND.store(u64::MAX, Ordering::Release);
+    let before_exited = EXITED.load(Ordering::Acquire);
+
+    let id = unsafe { spawn_on(1, running_migration_worker) };
+    let start = cpu::rdtsc();
+    while !RUN_MIG_STARTED.load(Ordering::Acquire) {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            panic!("running worker did not start");
+        }
+        core::hint::spin_loop();
+    }
+
+    assert!(migrate(id, 0), "could not request the running migration");
+    let start = cpu::rdtsc();
+    while task_cpu(id) != Some(0) {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            panic!("running worker did not move to the BSP");
+        }
+        core::hint::spin_loop();
+    }
+
+    RUN_MIG_GO.store(true, Ordering::Release);
+    let start = cpu::rdtsc();
+    while !RUN_MIG_DONE.load(Ordering::Acquire) {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            panic!("running worker did not finish after migration");
+        }
+        yield_now();
+    }
+
+    let start = cpu::rdtsc();
+    while EXITED.load(Ordering::Acquire).wrapping_sub(before_exited) < 1 {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            break;
+        }
+        yield_now();
+    }
+
+    let first = RUN_MIG_FIRST.load(Ordering::Acquire);
+    let second = RUN_MIG_SECOND.load(Ordering::Acquire);
+    assert_eq!(first, 1, "running worker did not start on the AP");
+    assert_eq!(second, 0, "running worker did not resume on the BSP");
+    assert!(
+        EXITED.load(Ordering::Acquire).wrapping_sub(before_exited) >= 1,
+        "running migration stack was not reaped"
+    );
+
+    crate::println!("canq-x86: running migration self-test ok: task={id} first=1 second=0");
 }

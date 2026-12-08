@@ -70,6 +70,10 @@ grep -Eq "canq-x86: ap task self-test ok: cpus=[1-9][0-9]* timer=yes preempted=y
     || fail "AP timer preemption not observed"
 grep -q "canq-x86: tlb shootdown self-test ok: .*first=0xaa second=0xbb" "$LOG" \
     || fail "TLB shootdown self-test failed"
+grep -q "canq-x86: migration self-test ok: .*first=0 second=1" "$LOG" \
+    || fail "task migration self-test failed"
+grep -q "canq-x86: running migration self-test ok: .*first=1 second=0" "$LOG" \
+    || fail "running-task migration self-test failed"
 grep -q "canq-x86: entering user mode" "$LOG" || fail "user mode was not entered"
 grep -q "canq-x86: user mode ok" "$LOG" || fail "user mode did not complete"
 grep -Eq "canq-x86: user mode ok .*cow_faults=[1-9][0-9]*" "$LOG" \
@@ -80,7 +84,7 @@ grep -q "canq-x86: user mode ok .*user_smp=yes" "$LOG" \
     || fail "user task did not run on an AP"
 grep -Eq "canq-x86: user mode ok .*ap_user_preemptions=[1-9][0-9]*" "$LOG" \
     || fail "AP user task was not timer-preempted"
-grep -q "canq-x86: same-as threads ok: .*cpus=0,1 cow_faults=0 refs=1" "$LOG" \
+grep -q "canq-x86: same-as threads ok: .*cpus=0,1 migrated=yes cow_faults=0 refs=1" "$LOG" \
     || fail "same-address-space thread test failed"
 grep -q "canq-x86: boot stage trace complete" "$LOG" || fail "boot did not complete"
 if grep -q "PANIC" "$LOG"; then

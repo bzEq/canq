@@ -50,6 +50,11 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
 - Same-address-space threads: two tasks share one PML4 and `AddressSpace`
   across the BSP and an AP, write one writable data page, and exit without
   COW faults; the kernel verifies one mapping/frame reference and no leaks.
+- Task migration: a Ready task moves directly between run queues; a Running
+  task is preempted and the next task on its CPU completes the handoff after
+  its context is saved.  The self-test migrates a yielded worker to an AP and
+  a running worker from an AP back to the BSP; the second same-AS thread is
+  migrated before it starts.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -126,8 +131,8 @@ probes in all-probes mode.
 
 ## Next
 
-- User-task migration across CPUs; wire TLB shootdown into user
-  `unmap`/COW/teardown paths and test a user-visible remap.
+- Wire TLB shootdown into user `unmap`/COW/teardown paths and test a
+  user-visible remap.
 - Production `fork`/`exec`/wait/exit syscalls and per-process teardown on top
   of the task and address-space core.
 - Generic IOAPIC IRQ routing and drivers (keyboard, serial, virtio).

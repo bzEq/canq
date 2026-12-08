@@ -1080,6 +1080,8 @@ pub extern "C" fn kmain() -> ! {
     let ap_count = expected_aps as usize;
     if ap_count > 0 {
         task::ap_self_test(ap_count);
+        task::migration_self_test(ap_count);
+        task::running_migration_self_test(ap_count);
         tlb::self_test(ap_count);
     }
     if ap_count > 0 {
