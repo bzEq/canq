@@ -47,6 +47,12 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   timer-preempted, and exit through the exit syscall.  The kernel verifies
   per-CPU execution, isolated data pages, COW/frame accounting and stack
   reclamation.
+- Same-address-space threads: two tasks share one PML4 and `AddressSpace`
+  across the BSP and an AP, write one writable data page, and exit without
+  COW faults; the kernel verifies one mapping/frame reference and no leaks.
+- Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
+  A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
+  old translation down, and verifies the AP reads the new frame.
 - Trace P0: per-CPU binary rings, a boot-stage ring, probe descriptors, the
   `canq.trace`/`canq.trace.all` switches, the legacy text dump, and x86
   IRQ/PIT/IPI/SMP/syscall probes.
@@ -120,8 +126,8 @@ probes in all-probes mode.
 
 ## Next
 
-- Scheduler stage 5: cross-CPU TLB shootdown and user-task migration across
-  CPUs.
+- User-task migration across CPUs; wire TLB shootdown into user
+  `unmap`/COW/teardown paths and test a user-visible remap.
 - Production `fork`/`exec`/wait/exit syscalls and per-process teardown on top
   of the task and address-space core.
 - Generic IOAPIC IRQ routing and drivers (keyboard, serial, virtio).

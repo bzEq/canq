@@ -227,22 +227,16 @@ pub unsafe fn enter_user(rip: u64, rsp: u64) -> ! {
     }
 }
 
-/// Build two user address spaces, schedule ring-3 tasks on the BSP, and
-/// report the COW/preemption results after both exit.
-///
-/// # Safety
-/// Must run with the kernel PML4 active, the GDT/TSS/IDT ready, and the BSP
-/// per-CPU state initialized.
-pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
-    if !cpu::cpu_has_syscall() {
-        crate::println!("canq-x86: CPU does not support SYSCALL/SYSRET");
-        cpu::halt();
-    }
-    let stats_before = crate::frames::stats();
+struct UserImage {
+    root: u64,
+    pages: u64,
+    data_frame: u64,
+}
 
-    let user_root = crate::frames::alloc_frame().expect("out of frames for user page table");
-    zero_frame(HHDM_BASE, user_root);
-    copy_kernel_half(user_root, kernel_root, HHDM_BASE);
+unsafe fn build_image(source: &mut dyn FrameSource, kernel_root: u64) -> UserImage {
+    let root = crate::frames::alloc_frame().expect("out of frames for user page table");
+    zero_frame(HHDM_BASE, root);
+    copy_kernel_half(root, kernel_root, HHDM_BASE);
 
     let code_frame = crate::frames::alloc_frame().expect("out of frames for user code");
     zero_frame(HHDM_BASE, code_frame);
@@ -260,7 +254,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let data_frame = crate::frames::alloc_frame().expect("out of frames for user data");
     zero_frame(HHDM_BASE, data_frame);
 
-    let mut user_pt = PageTableBuilder::from_root(HHDM_BASE, source, user_root, false);
+    let mut user_pt = PageTableBuilder::from_root(HHDM_BASE, source, root, false);
     user_pt.map_4k(USER_CODE_BASE, code_frame, PTE_PRESENT | PTE_USER);
     user_pt.map_4k(
         USER_DATA_BASE,
@@ -277,23 +271,23 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         stack_hi,
         PTE_PRESENT | PTE_USER | PTE_WRITE | PTE_NX,
     );
-    let user_pages = user_pt.pages_4k();
+    let pages = user_pt.pages_4k();
     drop(user_pt);
 
-    let code = walk(user_root, USER_CODE_BASE, HHDM_BASE)
-        .unwrap_or_else(|| panic!("user code is not mapped"));
+    let code =
+        walk(root, USER_CODE_BASE, HHDM_BASE).unwrap_or_else(|| panic!("user code is not mapped"));
     assert!(code.flags & PTE_USER != 0);
     assert!(code.flags & PTE_WRITE == 0);
     assert!(code.flags & PTE_NX == 0);
 
-    let data = walk(user_root, USER_DATA_BASE, HHDM_BASE)
-        .unwrap_or_else(|| panic!("user data is not mapped"));
+    let data =
+        walk(root, USER_DATA_BASE, HHDM_BASE).unwrap_or_else(|| panic!("user data is not mapped"));
     assert!(data.flags & PTE_USER != 0);
     assert!(data.flags & PTE_WRITE != 0);
     assert!(data.flags & PTE_NX != 0);
 
     let stack = walk(
-        user_root,
+        root,
         USER_STACK_TOP - crate::page_table::PAGE_SIZE,
         HHDM_BASE,
     )
@@ -302,32 +296,77 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     assert!(stack.flags & PTE_WRITE != 0);
     assert!(stack.flags & PTE_NX != 0);
 
-    let kernel_in_user = walk(user_root, KERNEL_BASE, HHDM_BASE)
+    let kernel_in_user = walk(root, KERNEL_BASE, HHDM_BASE)
         .unwrap_or_else(|| panic!("kernel text missing from user PML4"));
     let kernel_in_kernel = walk(kernel_root, KERNEL_BASE, HHDM_BASE)
         .unwrap_or_else(|| panic!("kernel text missing from kernel PML4"));
     assert_eq!(kernel_in_user.phys, kernel_in_kernel.phys);
     assert_eq!(kernel_in_user.flags & PTE_USER, 0);
 
-    let as_ptr = USER_AS.get();
-    *as_ptr = AddressSpace::EMPTY;
-    (*as_ptr).root = user_root;
-    (*as_ptr).add_vma(
+    UserImage {
+        root,
+        pages,
+        data_frame,
+    }
+}
+
+unsafe fn install_aspace(aspace: *mut AddressSpace, root: u64) {
+    *aspace = AddressSpace::EMPTY;
+    (*aspace).root = root;
+    (*aspace).add_vma(
         USER_CODE_BASE,
         USER_CODE_BASE + crate::page_table::PAGE_SIZE,
         PROT_READ | PROT_EXEC,
     );
-    (*as_ptr).add_vma(
+    (*aspace).add_vma(
         USER_DATA_BASE,
         USER_DATA_BASE + crate::page_table::PAGE_SIZE,
         PROT_READ | PROT_WRITE,
     );
-    (*as_ptr).add_vma(
+    (*aspace).add_vma(
         USER_STACK_TOP - 2 * crate::page_table::PAGE_SIZE,
         USER_STACK_TOP,
         PROT_READ | PROT_WRITE,
     );
+}
 
+unsafe fn wait_user_exits(count: u64, exited_before: u64, what: &str) {
+    while USER_EXITS.load(Ordering::Acquire) < count {
+        crate::task::yield_now();
+    }
+    let start = cpu::rdtsc();
+    while crate::task::exited().wrapping_sub(exited_before) < count {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            break;
+        }
+        crate::task::yield_now();
+    }
+    assert!(
+        crate::task::exited().wrapping_sub(exited_before) >= count,
+        "{what}: user tasks were not reaped"
+    );
+}
+
+/// Run a fork-copy COW pair and then a pair of threads sharing one address
+/// space, on the BSP and an AP when available.
+///
+/// # Safety
+/// Must run with the kernel PML4 active, the GDT/TSS/IDT ready, and the BSP
+/// per-CPU state initialized.
+pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
+    if !cpu::cpu_has_syscall() {
+        crate::println!("canq-x86: CPU does not support SYSCALL/SYSRET");
+        cpu::halt();
+    }
+
+    let stats_before = crate::frames::stats();
+    let child_cpu = if crate::smp::online() > 0 { 1 } else { 0 };
+    let user_rsp = USER_STACK_TOP - 16;
+    let as_ptr = USER_AS.get();
+
+    // Phase 1: fork-copy, separate user page-table roots.
+    let image = build_image(source, kernel_root);
+    install_aspace(as_ptr, image.root);
     let shadow = SHADOW_AS.get();
     *shadow = AddressSpace::EMPTY;
     assert!(
@@ -335,36 +374,24 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         "user fork_copy failed"
     );
 
-    let user_rsp = USER_STACK_TOP - 16;
-    let child_cpu = if crate::smp::online() > 0 { 1 } else { 0 };
+    USER_EXITS.store(0, Ordering::Release);
     let preempt_before = crate::task::preemptions();
     let ap_preempt_before = crate::task::cpu_preemptions(child_cpu);
     let cow_before = crate::mm::cow_faults();
     let exited_before = crate::task::exited();
 
-    let parent_task = crate::task::spawn_user(USER_CODE_BASE, user_rsp, user_root, as_ptr);
+    let parent_task = crate::task::spawn_user(USER_CODE_BASE, user_rsp, image.root, as_ptr);
     let child_task =
         crate::task::spawn_user_on(child_cpu, USER_CODE_BASE, user_rsp, (*shadow).root, shadow);
     crate::println!(
-        "canq-x86: user PML4={user_root:#x} shadow={:#x} pages={user_pages} code={USER_CODE_BASE:#x} rsp={user_rsp:#x} tasks={parent_task},{child_task} cpus=0,{child_cpu}",
-        (*shadow).root
+        "canq-x86: user PML4={:#x} shadow={:#x} pages={} code={USER_CODE_BASE:#x} rsp={user_rsp:#x} tasks={parent_task},{child_task} cpus=0,{child_cpu}",
+        image.root,
+        (*shadow).root,
+        image.pages
     );
     crate::println!("canq-x86: entering user mode");
 
-    while USER_EXITS.load(Ordering::Acquire) < 2 {
-        crate::task::yield_now();
-    }
-    let start = cpu::rdtsc();
-    while crate::task::exited().wrapping_sub(exited_before) < 2 {
-        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
-            break;
-        }
-        crate::task::yield_now();
-    }
-    assert!(
-        crate::task::exited().wrapping_sub(exited_before) >= 2,
-        "user tasks were not reaped"
-    );
+    wait_user_exits(2, exited_before, "fork user tasks");
 
     let user_preemptions = crate::task::preemptions() - preempt_before;
     let ap_user_preemptions =
@@ -390,7 +417,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     assert!(parent_data.flags & PTE_WRITE != 0 && parent_data.flags & PTE_COW == 0);
     assert!(child_data.flags & PTE_WRITE != 0 && child_data.flags & PTE_COW == 0);
     assert_eq!(
-        crate::frames::refs(data_frame),
+        crate::frames::refs(image.data_frame),
         0,
         "original data frame still held"
     );
@@ -408,7 +435,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     assert_eq!(
         crate::frames::stats(),
         stats_before,
-        "user task test leaked frames"
+        "fork user test leaked frames"
     );
 
     crate::println!(
@@ -416,6 +443,65 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         crate::apic::ticks(),
         crate::apic::pit_ticks()
     );
+
+    // Phase 2: two threads share one root and one AddressSpace.
+    let stats_same_before = crate::frames::stats();
+    let shared = build_image(source, kernel_root);
+    install_aspace(as_ptr, shared.root);
+
+    USER_EXITS.store(0, Ordering::Release);
+    let same_preempt_before = crate::task::preemptions();
+    let same_ap_before = crate::task::cpu_preemptions(child_cpu);
+    let same_cow_before = crate::mm::cow_faults();
+    let same_exited_before = crate::task::exited();
+
+    let thread_a = crate::task::spawn_user(USER_CODE_BASE, user_rsp, shared.root, as_ptr);
+    let thread_b =
+        crate::task::spawn_user_on(child_cpu, USER_CODE_BASE, user_rsp, shared.root, as_ptr);
+    crate::println!(
+        "canq-x86: same-as PML4={:#x} pages={} tasks={thread_a},{thread_b} cpus=0,{child_cpu}",
+        shared.root,
+        shared.pages
+    );
+
+    wait_user_exits(2, same_exited_before, "same-as tasks");
+
+    let same_preemptions = crate::task::preemptions() - same_preempt_before;
+    let same_ap_preemptions = crate::task::cpu_preemptions(child_cpu).wrapping_sub(same_ap_before);
+    let same_cow = crate::mm::cow_faults() - same_cow_before;
+    assert!(same_preemptions > 0, "same-as threads were not preempted");
+    if child_cpu != 0 {
+        assert!(
+            same_ap_preemptions > 0,
+            "same-as AP thread was not timer-preempted"
+        );
+    }
+    assert_eq!(same_cow, 0, "same-as threads faulted unnecessarily");
+
+    let data = walk((*as_ptr).root, USER_DATA_BASE, HHDM_BASE).expect("same-as data page missing");
+    assert_eq!(data.phys & PTE_ADDR_MASK, shared.data_frame);
+    assert!(data.flags & PTE_WRITE != 0 && data.flags & PTE_COW == 0);
+    assert_eq!(
+        crate::frames::refs(shared.data_frame),
+        1,
+        "same-as data frame was unexpectedly shared"
+    );
+    assert_eq!(
+        ptr::read_volatile((HHDM_BASE + shared.data_frame) as *const u8),
+        0x42
+    );
+
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_same_before,
+        "same-as test leaked frames"
+    );
+    crate::println!(
+        "canq-x86: same-as threads ok: root={:#x} tasks={thread_a},{thread_b} cpus=0,{child_cpu} cow_faults=0 refs=1 preemptions={same_preemptions}",
+        shared.root
+    );
+
     if trace::enabled() {
         trace::dump();
     }
