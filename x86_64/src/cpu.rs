@@ -1,0 +1,190 @@
+//! CPU helpers shared by the boot path, SMP bring-up and user entry.
+
+use core::arch::asm;
+
+#[inline]
+pub unsafe fn outb(port: u16, value: u8) {
+    asm!(
+        "out dx, al",
+        in("dx") port,
+        in("al") value,
+        options(nomem, nostack, preserves_flags)
+    );
+}
+
+#[inline]
+pub unsafe fn inb(port: u16) -> u8 {
+    let value: u8;
+    asm!(
+        "in al, dx",
+        out("al") value,
+        in("dx") port,
+        options(nomem, nostack, preserves_flags)
+    );
+    value
+}
+
+pub fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+pub fn halt() -> ! {
+    loop {
+        unsafe {
+            asm!("cli", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    asm!(
+        "rdmsr",
+        in("ecx") msr,
+        out("eax") lo,
+        out("edx") hi,
+        options(nomem, nostack)
+    );
+    ((hi as u64) << 32) | lo as u64
+}
+
+pub unsafe fn wrmsr(msr: u32, value: u64) {
+    asm!(
+        "wrmsr",
+        in("ecx") msr,
+        in("eax") value as u32,
+        in("edx") (value >> 32) as u32,
+        options(nomem, nostack)
+    );
+}
+
+pub unsafe fn read_cr0() -> u64 {
+    let value: u64;
+    asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags));
+    value
+}
+
+pub unsafe fn write_cr0(value: u64) {
+    asm!("mov cr0, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+}
+
+pub unsafe fn read_cr2() -> u64 {
+    let value: u64;
+    asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags));
+    value
+}
+
+/// Invalidate the TLB entry for one virtual address on the current CPU.
+pub fn invlpg(va: u64) {
+    unsafe {
+        asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+    }
+}
+
+pub unsafe fn read_cr3() -> u64 {
+    let value: u64;
+    asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags));
+    value
+}
+
+pub unsafe fn write_cr3(value: u64) {
+    asm!("mov cr3, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+}
+
+pub unsafe fn read_cr4() -> u64 {
+    let value: u64;
+    asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
+    value
+}
+
+pub unsafe fn write_cr4(value: u64) {
+    asm!("mov cr4, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+}
+
+pub fn interrupts_enable() {
+    unsafe {
+        asm!("sti", options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn interrupts_disable() {
+    unsafe {
+        asm!("cli", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Save RFLAGS, then disable interrupts.  Returns the previous RFLAGS.
+pub unsafe fn interrupt_save_disable() -> u64 {
+    let flags: u64;
+    asm!("pushfq", "pop {}", "cli", out(reg) flags);
+    flags
+}
+
+/// Restore RFLAGS saved by `interrupt_save_disable`.
+pub unsafe fn interrupt_restore(flags: u64) {
+    asm!("push {}", "popfq", in(reg) flags);
+}
+
+/// Mask all legacy 8259 PIC IRQs; the IOAPIC is the interrupt controller.
+pub unsafe fn mask_pic() {
+    outb(0x21, 0xff);
+    outb(0xa1, 0xff);
+}
+
+pub fn cpu_has_nx() -> bool {
+    unsafe { core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 20) != 0 }
+}
+
+pub fn cpu_has_1g_pages() -> bool {
+    unsafe { core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 26) != 0 }
+}
+
+pub fn cpu_has_syscall() -> bool {
+    unsafe { core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 11) != 0 }
+}
+
+pub fn cpu_has_smep() -> bool {
+    unsafe { core::arch::x86_64::__cpuid(7).ebx & (1 << 7) != 0 }
+}
+
+pub fn cpu_has_smap() -> bool {
+    unsafe { core::arch::x86_64::__cpuid(7).ebx & (1 << 20) != 0 }
+}
+
+pub unsafe fn enable_nx_wp() {
+    const EFER_MSR: u32 = 0xc000_0080;
+    const EFER_NXE: u64 = 1 << 11;
+
+    let efer = rdmsr(EFER_MSR);
+    wrmsr(EFER_MSR, efer | EFER_NXE);
+
+    let cr0 = read_cr0();
+    write_cr0(cr0 | (1 << 16)); // CR0.WP
+}
+
+/// Switch to the final kernel PML4 without an identity map.
+///
+/// Clearing PGE first flushes global TLB entries on Intel, so no bootloader
+/// translation survives the CR3 write.
+pub unsafe fn switch_to_kernel_pml4(root: u64) {
+    let mut cr4 = read_cr4();
+    cr4 &= !(1 << 7); // PGE; 1 -> 0 flushes all TLB entries.
+    write_cr4(cr4);
+
+    write_cr3(root);
+
+    cr4 |= 1 << 7; // PGE
+    if cpu_has_smep() {
+        cr4 |= 1 << 20;
+    }
+    if cpu_has_smap() {
+        cr4 |= 1 << 21;
+    }
+    write_cr4(cr4);
+}

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+LOG=target/x86-smoke-serial.log
+QEMU_LOG=target/x86-smoke-qemu.log
+TIMEOUT=${CANQ_BOOT_TIMEOUT:-25}
+
+fail() {
+    echo "x86_64 boot smoke: FAIL: $*" >&2
+    echo "--- serial log ---" >&2
+    tail -60 "$LOG" >&2 2>/dev/null || true
+    exit 1
+}
+
+mkdir -p target
+./build.sh > target/x86-smoke-build.log 2>&1
+
+QEMU=(
+    -machine q35 -m 2G -smp 4
+    -cdrom target/canq-x86.iso -boot d
+    -serial "file:$LOG" -display none
+    -no-reboot -no-shutdown
+)
+
+if [ -z "${CANQ_NO_KVM:-}" ] && [ -r /dev/kvm ]; then
+    QEMU+=(-enable-kvm -cpu host)
+fi
+
+if [ "${CANQ_UEFI:-0}" = 1 ]; then
+    OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
+    OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
+    [ -r "$OVMF_CODE" ] || fail "OVMF code not found: $OVMF_CODE"
+    [ -r "$OVMF_VARS" ] || fail "OVMF vars not found: $OVMF_VARS"
+    cp -f "$OVMF_VARS" target/OVMF_VARS_4M.fd
+    QEMU+=(
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
+        -drive "if=pflash,format=raw,file=target/OVMF_VARS_4M.fd"
+    )
+    MODE=uefi
+else
+    MODE=bios
+fi
+
+rm -f "$LOG" "$QEMU_LOG"
+set +e
+timeout "$TIMEOUT" qemu-system-x86_64 "${QEMU[@]}" > "$QEMU_LOG" 2>&1
+rc=$?
+set -e
+
+[ -s "$LOG" ] || fail "empty serial log (qemu rc=$rc)"
+grep -q "canq-x86: entered via Limine" "$LOG" || fail "no Limine entry"
+grep -q "canq-x86: CR3 switched to" "$LOG" || fail "no CR3 switch"
+grep -q "canq-x86: no identity map" "$LOG" || fail "no identity-map check"
+grep -q "canq-x86: protections: CR0.WP=yes EFER.NXE=yes CR4.PGE=yes" "$LOG" \
+    || fail "protection bits not enabled"
+grep -q "canq-x86: SMP online 3/3 APs" "$LOG" || fail "APs did not all come online"
+grep -Eq "canq-x86: LAPIC timer observed [1-9][0-9]* ticks" "$LOG" \
+    || fail "LAPIC timer did not fire"
+grep -q "canq-x86: IPI acknowledged by 3/3 APs" "$LOG" || fail "APs did not acknowledge IPI"
+grep -q "canq-x86: IOAPIC id=" "$LOG" || fail "IOAPIC not initialized"
+grep -Eq "canq-x86: PIT IRQ0 observed [1-9][0-9]* ticks" "$LOG" \
+    || fail "PIT IRQ0 did not fire"
+grep -q "canq-x86: vmalloc kernel stack" "$LOG" || fail "VMALLOC kernel stack not allocated"
+grep -q "canq-x86: mm COW self-test ok" "$LOG" || fail "COW self-test failed"
+grep -q "canq-x86: entering user mode" "$LOG" || fail "user mode was not entered"
+grep -q "canq-x86: user mode ok" "$LOG" || fail "user mode did not complete"
+grep -Eq "canq-x86: user mode ok .*cow_faults=[1-9][0-9]*" "$LOG" \
+    || fail "user COW faults not observed"
+grep -q "canq-x86: boot stage trace complete" "$LOG" || fail "boot did not complete"
+if grep -q "PANIC" "$LOG"; then
+    fail "panic in serial log"
+fi
+if grep -q "warning:" "$LOG"; then
+    fail "warning in serial log"
+fi
+
+echo "x86_64 boot smoke: ok ($MODE)"

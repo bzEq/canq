@@ -414,6 +414,19 @@ GTK3 window path.
   other hart has the mm active; otherwise they are left for process exit.
   Not yet: huge pages and reclaiming kernel page-table frames.  ASIDs are
   recycled (see below).
+- The x86_64 layout is deliberately different: a compact higher-half
+  kernel, an HHDM direct map for RAM, a vmalloc/ioremap region and no
+  identity mapping.  It is described in
+  [`docs/vm-layout.md`](docs/vm-layout.md).  The boot-path skeleton in
+  [`x86_64/`](x86_64/) now implements the kernel PML4/HHDM, LAPIC/PIT/IOAPIC
+  interrupt paths, SMP AP bring-up with IPIs, VMALLOC `ioremap` and
+  guard-page kernel stacks, a physical frame allocator with COW refcounts,
+  a minimal VMA/COW address-space core, trace P0 rings with
+  `canq.trace`/`canq.trace.all`, and a minimal ring-3 syscall test; its smoke
+  tests are
+  [`x86_64/check.sh`](x86_64/check.sh) and
+  [`x86_64/trace-check.sh`](x86_64/trace-check.sh).  RISC-V keeps the
+  identity-mapped Sv39 layout until the architecture split is complete.
 
 ## User mode and address spaces
 

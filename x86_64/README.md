@@ -1,0 +1,121 @@
+# Canq x86_64 bring-up
+
+This directory is the long-mode-only x86_64 boot path.  It is a skeleton, not
+yet the full Canq kernel: it boots through Limine, builds the final kernel
+address space, switches to it without an identity map, brings up the LAPIC and
+PIT timers, the IOAPIC and application processors with IPIs, and runs a
+minimal ring-3 syscall test on a guard-page kernel stack.
+
+Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
+
+- 4-level paging with `LA57` off and 48-bit canonical addresses.
+- Kernel PML4: HHDM (RAM only), kernel image, 32 pre-created VMALLOC PDPTs,
+  empty user half, unmapped PERCPU.
+- HHDM at `0xffff_8000_0000_0000`; kernel at `0xffff_ffff_8000_0000`.
+- Kernel image permissions: text RX, rodata R NX, data/bss RW NX.
+- HHDM alias permissions: text/rodata R NX, data RW NX.
+- No identity map in the final address space.
+- `CR0.WP`, `EFER.NXE`, `CR4.PGE`, and `CR4.SMEP`/`SMAP` when supported.
+- IDT with exception stubs, a common interrupt entry path, and `#DF` on IST1.
+- GDT with kernel/user segments; 64-bit TSS with a syscall/interrupt stack.
+- PIT-calibrated LAPIC periodic timer (100 Hz target) and EOI handling.
+- Per-CPU state addressed through `GS`; BSP and APs switch to the shared
+  kernel PML4.
+- Per-CPU TSS/TR and double-fault IST stacks.
+- SMP AP bring-up through the Limine MP handoff; APs idle with interrupts
+  enabled and acknowledge a fixed IPI vector.
+- IOAPIC MMIO through `ioremap`; PIT IRQ0 is routed to a separate vector and
+  remains active during user mode.
+- VMALLOC bump allocator with `ioremap` and guard-page kernel stacks; the BSP
+  syscall/user-interrupt path runs on a VMALLOC stack with an unmapped guard.
+- Bitmap physical frame allocator with Limine memory-map initialization, a
+  64 GiB managed-RAM cap, low-1MiB/kernel/bootloader reservations, and
+  per-frame COW reference counts.  Page-table frames come from this allocator.
+- Minimal VMA address-space core: kernel-half copy, fork-copy with COW
+  write-protection, page-fault COW resolution, and full user-half teardown.
+  A kernel self-test verifies frame sharing/isolation; the ring-3 test
+  exercises the COW fault path from user mode.
+- Minimal user PML4 (kernel half copied), ring-3 entry, `SYSCALL`/`SYSRET`,
+  a write syscall and an exit syscall.
+- Trace P0: per-CPU binary rings, a boot-stage ring, probe descriptors, the
+  `canq.trace`/`canq.trace.all` switches, the legacy text dump, and x86
+  IRQ/PIT/IPI/SMP/syscall probes.
+- Boot-stage TSC markers on COM1.
+
+## Build
+
+Requirements:
+
+- Rust target `x86_64-unknown-none`.
+- Limine 12.x host tool and boot files (`limine`, `limine-bios.sys`,
+  `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`).
+- `xorriso`.
+
+The default `LIMINE_DIR` is the local Limine binary directory.  Override it
+when the files live elsewhere:
+
+```sh
+LIMINE_DIR=/path/to/limine-binary ./build.sh
+```
+
+The output is `target/canq-x86.iso`, a BIOS/UEFI hybrid image.
+
+For tracing tests, `CANQ_CMDLINE` appends a Limine `cmdline` to the boot
+entry:
+
+```sh
+CANQ_CMDLINE="canq.trace.all" ./build.sh
+```
+
+## Run
+
+```sh
+./run.sh                 # KVM when /dev/kvm is available
+CANQ_NO_KVM=1 ./run.sh   # TCG fallback
+```
+
+Serial output uses `-serial stdio`; the VM stays running after the self-test
+until it is stopped.
+
+UEFI boot (OVMF):
+
+```sh
+cp /usr/share/OVMF/OVMF_VARS_4M.fd target/OVMF_VARS_4M.fd
+qemu-system-x86_64 -machine q35 -m 2G -smp 4 -enable-kvm -cpu host \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,file=target/OVMF_VARS_4M.fd \
+    -cdrom target/canq-x86.iso -boot d -display none \
+    -serial stdio -no-reboot -no-shutdown
+```
+
+## Smoke test
+
+```sh
+./check.sh
+CANQ_NO_KVM=1 ./check.sh   # TCG
+CANQ_UEFI=1 ./check.sh     # OVMF
+./trace-check.sh           # canq.trace and canq.trace.all
+```
+
+The smoke script builds the ISO, boots it under QEMU, and checks the serial log
+for the Limine entry, CR3 switch, no-identity-map check, protection bits, all
+three APs online, LAPIC and PIT IRQ0 interrupts, IPI acknowledgement, IOAPIC
+setup, the VMALLOC guard-page kernel stack, ring-3 entry, the exit syscall, and
+the final boot-stage marker.
+
+`trace-check.sh` boots twice with `canq.trace` and `canq.trace.all`.  It
+validates the P0 text dump, zero drops, boot-stage records, the absence of new
+probes in compatibility mode, and the presence of IRQ/PIT/IPI/SMP/syscall
+probes in all-probes mode.
+
+## Next
+
+- Grow the address-space core into the scheduler: per-task `AddressSpace`,
+  `fork`/`exec`/`exit`, and TLB shootdown for shared COW pages.
+- Generic IOAPIC IRQ routing and drivers (keyboard, serial, virtio).
+- Scheduler/IPI work distribution and AP task entry.
+- PERCPU-region mappings and a VMALLOC free path.
+- Full user address-space management: `fork`/`exec`, COW, `copy_to_user`/
+  `copy_from_user`, signals, and per-process page tables.
+- Move the platform-neutral kernel onto this boot path and extend trace
+  probes as core subsystems arrive.
