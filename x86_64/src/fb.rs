@@ -12,9 +12,12 @@ static mut FB_RED_SHIFT: u8 = 0;
 static mut FB_GREEN_SHIFT: u8 = 0;
 static mut FB_BLUE_SHIFT: u8 = 0;
 
-#[allow(dead_code)]
-pub fn address() -> u64 {
-    unsafe { FB_VA }
+pub fn phys() -> u64 {
+    boot_info().fb_phys
+}
+
+pub fn byte_len() -> u64 {
+    boot_info().fb_pitch.saturating_mul(boot_info().fb_height)
 }
 
 pub fn width() -> u64 {

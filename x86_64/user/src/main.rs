@@ -13,6 +13,7 @@ use core::panic::PanicInfo;
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_CLOSE: u64 = 3;
+const SYS_IOCTL: u64 = 16;
 const SYS_MMAP: u64 = 9;
 const SYS_MPROTECT: u64 = 10;
 const SYS_MUNMAP: u64 = 11;
@@ -150,6 +151,14 @@ fn openat(path: &[u8]) -> i64 {
     syscall4(SYS_OPENAT, AT_FDCWD, path.as_ptr() as u64, 0, 0)
 }
 
+fn openat_flags(path: &[u8], flags: u64) -> i64 {
+    syscall4(SYS_OPENAT, AT_FDCWD, path.as_ptr() as u64, flags, 0)
+}
+
+fn ioctl(fd: u64, request: u64, arg: *mut u8) -> i64 {
+    syscall3(SYS_IOCTL, fd, request, arg as u64)
+}
+
 fn read(fd: u64, bytes: &mut [u8]) -> i64 {
     syscall3(SYS_READ, fd, bytes.as_mut_ptr() as u64, bytes.len() as u64)
 }
@@ -235,6 +244,34 @@ pub extern "C" fn user_main() -> i32 {
         return fail(113, b"canq-user: file mmap contents mismatch\n");
     }
     write(1, b"canq-user: file mmap ok\n");
+
+    let fb_fd = openat_flags(b"/dev/fb0\0", 2);
+    if fb_fd >= 0 {
+        let mut variable = [0u8; 160];
+        let mut fixed = [0u8; 80];
+        if ioctl(fb_fd as u64, 0x4600, variable.as_mut_ptr()) == 0
+            && ioctl(fb_fd as u64, 0x4602, fixed.as_mut_ptr()) == 0
+        {
+            let width = u32::from_ne_bytes(variable[0..4].try_into().unwrap());
+            let height = u32::from_ne_bytes(variable[4..8].try_into().unwrap());
+            let line = u32::from_ne_bytes(fixed[48..52].try_into().unwrap());
+            let length = (line as u64) * (height as u64);
+            let mapping = mmap_fd(fb_fd as u64, length, PROT_READ | PROT_WRITE, 1);
+            if mapping > 0 && width > 8 && height > 8 {
+                let offset = ((height / 2) * line + (width / 2) * 4) as u64;
+                let ptr = (mapping as u64 + offset) as *mut u32;
+                unsafe {
+                    core::ptr::write_volatile(ptr, 0x00ff_00ff);
+                    if core::ptr::read_volatile(ptr) != 0x00ff_00ff {
+                        return fail(117, b"canq-user: fbdev readback mismatch\n");
+                    }
+                }
+                munmap(mapping as u64, length);
+                write(1, b"canq-user: fbdev ok\n");
+            }
+        }
+        close(fb_fd as u64);
+    }
 
     let mapping = mmap(3 * 4096, PROT_READ | PROT_WRITE);
     if mapping < 0 {

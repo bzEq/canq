@@ -638,7 +638,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_SET_TID_ADDRESS => crate::task::current_pid() as i64,
         SYS_SET_ROBUST_LIST => 0,
         SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK => 0,
-        SYS_IOCTL => -ENOTTY,
+        SYS_IOCTL => unsafe { sys_ioctl(frame.rdi, frame.rsi, frame.rdx) },
         SYS_MADVISE => 0,
         SYS_DUP => match crate::proc::fd_dup(crate::task::current_pid(), frame.rdi) {
             Some(fd) => fd as i64,
@@ -801,6 +801,8 @@ unsafe fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
     };
     if desc.console {
         write_console(buf, len)
+    } else if crate::vfs::is_fb(desc.index) {
+        -EINVAL
     } else {
         -EROFS
     }
@@ -814,6 +816,9 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     };
     if desc.console {
         return 0;
+    }
+    if crate::vfs::is_fb(desc.index) {
+        return -EINVAL;
     }
     let Some(data) = crate::vfs::data(desc.index) else {
         return -EBADF;
@@ -846,6 +851,10 @@ unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 
     if crate::vfs::is_dir(index) {
         if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 {
             return -EISDIR;
+        }
+    } else if crate::vfs::is_fb(index) {
+        if flags & O_DIRECTORY != 0 {
+            return -ENOTDIR;
         }
     } else {
         if flags & O_DIRECTORY != 0 {
@@ -907,6 +916,8 @@ fn fill_stat(index: u16) -> [u8; 144] {
     let mut stat = [0u8; 144];
     let (mode, size) = if crate::vfs::is_dir(index) {
         (0o040755u32, 0u64)
+    } else if crate::vfs::is_fb(index) {
+        (0o020666u32, 0u64)
     } else {
         (
             0o100755u32,
@@ -960,6 +971,62 @@ unsafe fn sys_fstatat(_dirfd: i64, path_ptr: u64, stat_ptr: u64, flags: u64) -> 
         return -EFAULT;
     }
     0
+}
+
+unsafe fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
+    const FBIOGET_VSCREENINFO: u64 = 0x4600;
+    const FBIOPUT_VSCREENINFO: u64 = 0x4601;
+    const FBIOGET_FSCREENINFO: u64 = 0x4602;
+
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if !crate::vfs::is_fb(desc.index) {
+        return -ENOTTY;
+    }
+    if arg == 0 {
+        return -EFAULT;
+    }
+
+    match request {
+        FBIOGET_VSCREENINFO => {
+            let mut info = [0u8; 160];
+            let (width, height) = (crate::fb::width() as u32, crate::fb::height() as u32);
+            let (rsh, gsh, bsh) = crate::fb::rgb_shifts();
+            let fields = [
+                width, height, width, height, 0, 0, 32, 0, rsh as u32, 8, 0, gsh as u32, 8, 0,
+                bsh as u32, 8, 0, 0, 0, 0, 0,
+            ];
+            for (index, value) in fields.iter().enumerate() {
+                info[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            // height/width in millimetres at offsets 80 and 84.
+            info[80..84].copy_from_slice(&(height).to_le_bytes());
+            info[84..88].copy_from_slice(&(width).to_le_bytes());
+            if crate::mm::write_user_bytes(arg, &info) {
+                0
+            } else {
+                -EFAULT
+            }
+        }
+        FBIOGET_FSCREENINFO => {
+            let mut info = [0u8; 80];
+            info[0..6].copy_from_slice(b"canqfb");
+            info[16..24].copy_from_slice(&crate::fb::phys().to_le_bytes());
+            info[24..28].copy_from_slice(&(crate::fb::byte_len() as u32).to_le_bytes());
+            info[28..32].copy_from_slice(&0u32.to_le_bytes()); // packed pixels
+            info[36..40].copy_from_slice(&2u32.to_le_bytes()); // truecolor
+            info[48..52].copy_from_slice(&(crate::fb::pitch() as u32).to_le_bytes());
+            if crate::mm::write_user_bytes(arg, &info) {
+                0
+            } else {
+                -EFAULT
+            }
+        }
+        FBIOPUT_VSCREENINFO => 0,
+        _ => -ENOTTY,
+    }
 }
 
 unsafe fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
@@ -1129,6 +1196,9 @@ unsafe fn sys_readv(fd: u64, iov_ptr: u64, count: u64) -> i64 {
     if desc.console {
         return 0;
     }
+    if crate::vfs::is_fb(desc.index) {
+        return -EINVAL;
+    }
     let Some(data) = crate::vfs::data(desc.index) else {
         return -EBADF;
     };
@@ -1202,6 +1272,12 @@ unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: 
     };
     if desc.console {
         return -ENODEV;
+    }
+    if crate::vfs::is_fb(desc.index) {
+        return match (*aspace).mmap_phys(len, prot as u32, crate::fb::phys()) {
+            Some(va) => va as i64,
+            None => -ENOMEM,
+        };
     }
     let Some(data) = crate::vfs::data(desc.index) else {
         return -ENODEV;

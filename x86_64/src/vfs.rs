@@ -10,6 +10,7 @@ use crate::sync::SyncUnsafeCell;
 
 pub const MAX_FILES: usize = 32;
 pub const ROOT_INDEX: u16 = 0;
+pub const FB_INDEX: u16 = 0xff00;
 
 #[derive(Clone, Copy)]
 struct File {
@@ -73,6 +74,9 @@ pub fn lookup(path: &[u8]) -> Option<u16> {
     if path == b"/" {
         return Some(ROOT_INDEX);
     }
+    if path == b"/dev/fb0" {
+        return Some(FB_INDEX);
+    }
     let table = files();
     for index in 0..COUNT.load(Ordering::Acquire) {
         if table[index].path() == path {
@@ -87,11 +91,15 @@ pub fn is_dir(index: u16) -> bool {
 }
 
 pub fn is_file(index: u16) -> bool {
-    index > ROOT_INDEX && index as usize <= COUNT.load(Ordering::Acquire)
+    index == FB_INDEX || (index > ROOT_INDEX && index as usize <= COUNT.load(Ordering::Acquire))
+}
+
+pub fn is_fb(index: u16) -> bool {
+    index == FB_INDEX
 }
 
 pub fn data(index: u16) -> Option<&'static [u8]> {
-    if !is_file(index) {
+    if !is_file(index) || index == FB_INDEX {
         return None;
     }
     Some(files()[index as usize - 1].data)

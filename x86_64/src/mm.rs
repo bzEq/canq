@@ -13,8 +13,8 @@ use crate::addr::{HHDM_BASE, USER_BRK_LIMIT, USER_MMAP_BASE, USER_MMAP_LIMIT, US
 use crate::frames;
 use crate::page_table::{
     align_up, copy_kernel_half, protect_4k, remap_4k, teardown_user, unmap_4k, walk, zero_frame,
-    FrameSource, PageTableBuilder, PAGE_SIZE, PTE_ADDR_MASK, PTE_COW, PTE_NX, PTE_PRESENT,
-    PTE_USER, PTE_WRITE,
+    FrameSource, PageTableBuilder, PAGE_SIZE, PTE_ADDR_MASK, PTE_COW, PTE_NX, PTE_PCD, PTE_PRESENT,
+    PTE_PWT, PTE_USER, PTE_WRITE,
 };
 
 pub const MAX_VMAS: usize = 32;
@@ -215,6 +215,29 @@ impl AddressSpace {
         self.add_vma(addr, addr + size, prot);
         self.map_file_pages(addr, size, prot, data, offset);
         true
+    }
+
+    /// Map physical memory (a device or framebuffer) into the mmap window.
+    pub unsafe fn mmap_phys(&mut self, size: u64, prot: u32, phys: u64) -> Option<u64> {
+        if phys % PAGE_SIZE != 0 {
+            return None;
+        }
+        let size = align_up(size, PAGE_SIZE);
+        let va = self.reserve_mmap(size, prot)?;
+        let mut source = frames::PageSource;
+        let mut pt = PageTableBuilder::from_root(HHDM_BASE, &mut source, self.root, false);
+        let mut page = va;
+        let mut offset = 0u64;
+        while offset < size {
+            let mut flags = PTE_PRESENT | PTE_USER | PTE_NX | PTE_PCD | PTE_PWT;
+            if prot & PROT_WRITE != 0 {
+                flags |= PTE_WRITE;
+            }
+            pt.map_4k(page, phys + offset, flags);
+            page += PAGE_SIZE;
+            offset += PAGE_SIZE;
+        }
+        Some(va)
     }
 
     /// Reserve a fixed anonymous range, replacing any existing VMAs.

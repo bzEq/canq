@@ -18,7 +18,9 @@ A `jq --version` probe then loads `libjq` and `libonig` as shared libraries
 through file-backed `MAP_FIXED` mappings.  Anonymous faults return zeroed
 pages and each task has its own FXSAVE area, matching Linux allocator and
 floating-point expectations.  The Limine framebuffer is mapped and painted
-with colour bars; `x86_64/display-check.py` verifies the QMP screenshot.  Writable tmpfs, signals, sockets and display/input
+with colour bars; `x86_64/display-check.py` verifies the QMP screenshot.
+`/dev/fb0` provides the fbdev ioctls and a shared physical mapping, which is
+the display interface Xorg's fbdev driver expects.  Writable tmpfs, signals, sockets and display/input
 drivers are still missing, so the XFCE image cannot run yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see

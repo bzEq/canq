@@ -98,6 +98,8 @@ grep -q "canq-user: motd: Welcome to Canq x86_64." "$LOG" \
     || fail "VFS /motd read failed"
 grep -q "canq-user: file mmap ok" "$LOG" \
     || fail "file-backed mmap failed"
+grep -q "canq-user: fbdev ok" "$LOG" \
+    || fail "fbdev ioctl/mmap test failed"
 grep -q "canq-user: /hello status 7" "$LOG" \
     || fail "VFS /hello exec/wait failed"
 grep -q "canq-user: mmap/brk ok" "$LOG" \
