@@ -82,8 +82,10 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
 - Anonymous memory: `mmap` reserves a VMA in the 4 GiB window and pages are
   allocated lazily by the page-fault path; `mprotect` rewrites leaf rights,
   `munmap` frees present pages and trims VMAs, and `brk` grows a 32 MiB heap
-  window.  The userland test maps, writes, protects, unmaps and uses the
-  program break.
+  window.  File-backed private mappings copy file contents into user frames,
+  which is enough for read-only library/text mappings.  The userland test
+  maps anonymous and file-backed memory, writes, protects, unmaps and uses
+  the program break.
 - Real userland entry: an unhandled user exception now terminates only the
   offending task; `execve` builds a Linux `argc`/`argv`/`envp`/`auxv` stack
   from the caller's vectors.  With `x86_64/user/fetch-alpine.sh` the smoke

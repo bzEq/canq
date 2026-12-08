@@ -584,6 +584,7 @@ const EBADF: i64 = 9;
 const ECHILD: i64 = 10;
 const EAGAIN: i64 = 11;
 const ENOMEM: i64 = 12;
+const ENODEV: i64 = 19;
 const EFAULT: i64 = 14;
 const ENOEXEC: i64 = 8;
 const E2BIG: i64 = 7;
@@ -1061,15 +1062,15 @@ unsafe fn sys_getrandom(ptr: u64, len: u64, _flags: u64) -> i64 {
     len as i64
 }
 
-unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, offset: u64) -> i64 {
+unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
+    const MAP_SHARED: u64 = 1;
     const MAP_PRIVATE: u64 = 2;
+    const MAP_FIXED: u64 = 0x10;
     const MAP_ANONYMOUS: u64 = 0x20;
-    if addr != 0 || offset != 0 {
+    if addr != 0 || flags & MAP_FIXED != 0 {
         return -EINVAL;
     }
-    if flags & (MAP_PRIVATE | MAP_ANONYMOUS) != MAP_PRIVATE | MAP_ANONYMOUS
-        || flags & !(MAP_PRIVATE | MAP_ANONYMOUS) != 0
-    {
+    if flags & (MAP_SHARED | MAP_PRIVATE) == 0 {
         return -EINVAL;
     }
     if prot & !((PROT_READ | PROT_WRITE | PROT_EXEC) as u64) != 0 {
@@ -1079,7 +1080,28 @@ unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, offset:
     if aspace.is_null() {
         return -ENOMEM;
     }
-    match (*aspace).mmap_anon(len, prot as u32) {
+
+    if flags & MAP_ANONYMOUS != 0 {
+        return match (*aspace).mmap_anon(len, prot as u32) {
+            Some(va) => va as i64,
+            None => -ENOMEM,
+        };
+    }
+
+    if offset % PAGE_SIZE != 0 {
+        return -EINVAL;
+    }
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if desc.console {
+        return -ENODEV;
+    }
+    let Some(data) = crate::vfs::data(desc.index) else {
+        return -ENODEV;
+    };
+    match (*aspace).mmap_file(len, prot as u32, data, offset) {
         Some(va) => va as i64,
         None => -ENOMEM,
     }

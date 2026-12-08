@@ -111,6 +111,10 @@ fn mmap(len: u64, prot: u64) -> i64 {
     )
 }
 
+fn mmap_fd(fd: u64, len: u64, prot: u64, flags: u64) -> i64 {
+    syscall6(SYS_MMAP, 0, len, prot, flags, fd, 0)
+}
+
 fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     syscall3(SYS_MPROTECT, addr, len, prot)
 }
@@ -213,6 +217,24 @@ pub extern "C" fn user_main() -> i32 {
     }
     write(1, b"canq-user: motd: ");
     write(1, &buffer[..n as usize]);
+
+    let file_fd = openat(b"/motd\0");
+    if file_fd < 0 {
+        return fail(111, b"canq-user: reopen /motd failed\n");
+    }
+    let file_map = mmap_fd(file_fd as u64, 4096, PROT_READ, 2);
+    close(file_fd as u64);
+    if file_map < 0 {
+        write(1, b"canq-user: file mmap ret=");
+        write_u64(file_map as u64);
+        write(1, b"\n");
+        return fail(112, b"canq-user: file mmap failed\n");
+    }
+    let file_bytes = unsafe { core::slice::from_raw_parts(file_map as *const u8, 7) };
+    if file_bytes != b"Welcome" || munmap(file_map as u64, 4096) != 0 {
+        return fail(113, b"canq-user: file mmap contents mismatch\n");
+    }
+    write(1, b"canq-user: file mmap ok\n");
 
     let mapping = mmap(3 * 4096, PROT_READ | PROT_WRITE);
     if mapping < 0 {

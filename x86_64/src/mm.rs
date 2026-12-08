@@ -105,8 +105,7 @@ impl AddressSpace {
         self.brk = crate::addr::USER_BRK_BASE;
     }
 
-    /// Reserve an anonymous mapping in the mmap window.
-    pub fn mmap_anon(&mut self, size: u64, prot: u32) -> Option<u64> {
+    fn reserve_mmap(&mut self, size: u64, prot: u32) -> Option<u64> {
         let size = align_up(size, PAGE_SIZE);
         if size == 0 || size > USER_MMAP_LIMIT - USER_MMAP_BASE {
             return None;
@@ -135,6 +134,51 @@ impl AddressSpace {
         }
         self.add_vma(candidate, candidate + size, prot);
         Some(candidate)
+    }
+
+    /// Reserve an anonymous mapping in the mmap window.
+    pub fn mmap_anon(&mut self, size: u64, prot: u32) -> Option<u64> {
+        self.reserve_mmap(size, prot)
+    }
+
+    /// Reserve a private file mapping and populate it by copying `data`.
+    pub unsafe fn mmap_file(
+        &mut self,
+        size: u64,
+        prot: u32,
+        data: &[u8],
+        offset: u64,
+    ) -> Option<u64> {
+        let size = align_up(size, PAGE_SIZE);
+        let va = self.reserve_mmap(size, prot)?;
+        let mut source = frames::PageSource;
+        let mut pt = PageTableBuilder::from_root(HHDM_BASE, &mut source, self.root, false);
+        let mut page = va;
+        let end = va + size;
+        let mut file_offset = offset as usize;
+
+        while page < end {
+            let frame = pt.alloc_zeroed_frame();
+            let n = core::cmp::min(PAGE_SIZE as usize, data.len().saturating_sub(file_offset));
+            if n != 0 {
+                ptr::copy_nonoverlapping(
+                    data.as_ptr().add(file_offset),
+                    (HHDM_BASE + frame) as *mut u8,
+                    n,
+                );
+            }
+            let mut flags = PTE_PRESENT | PTE_USER;
+            if prot & PROT_WRITE != 0 {
+                flags |= PTE_WRITE;
+            }
+            if prot & PROT_EXEC == 0 {
+                flags |= PTE_NX;
+            }
+            pt.map_4k(page, frame, flags);
+            page += PAGE_SIZE;
+            file_offset = file_offset.saturating_add(PAGE_SIZE as usize);
+        }
+        Some(va)
     }
 
     /// Remove an mmap/brk range, freeing present leaf frames.

@@ -7,7 +7,8 @@ shootdown, and loads a static ELF64 `/init` from a Limine initramfs with a
 Linux-style initial stack.  A read-only initramfs VFS with per-process
 descriptors serves `openat`/`read`/`close`/`lseek`/`fstat`/`getdents64`, and
 `execve` loads ELF files by path.  Anonymous `mmap`, lazy page allocation,
-`mprotect`/`munmap` and `brk` work.  `execve` passes real `argv`/`envp` and
+`mprotect`/`munmap`, file-backed private mappings and `brk` work.  `execve`
+passes real `argv`/`envp` and
 an unhandled user fault only kills the task.  Alpine's static musl BusyBox
 runs through the VFS, prints `echo` output and executes `sh -c 'echo
 shell-ok'`, which validates the initial Linux process ABI and the shell
