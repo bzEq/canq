@@ -13,6 +13,7 @@ const LAPIC_EOI: u32 = 0xb0;
 const LAPIC_TPR: u32 = 0x80;
 const LAPIC_SPIV: u32 = 0xf0;
 const LAPIC_ICR_LOW: u32 = 0x300;
+const LAPIC_ICR_HIGH: u32 = 0x310;
 const LAPIC_TIMER_LVT: u32 = 0x320;
 const LAPIC_TIMER_INITIAL: u32 = 0x380;
 const LAPIC_TIMER_CURRENT: u32 = 0x390;
@@ -162,6 +163,19 @@ pub unsafe fn send_ipi_all_but_self(vector: u8) {
     // Destination shorthand 0b11 (all excluding self), level assert, fixed
     // delivery mode, physical destination.
     let icr = (0x3 << 18) | (1 << 14) | vector as u32;
+    write(LAPIC_ICR_LOW, icr);
+
+    let mut guard = 0u32;
+    while read(LAPIC_ICR_LOW) & (1 << 12) != 0 && guard < 1_000_000 {
+        guard += 1;
+        core::hint::spin_loop();
+    }
+}
+
+/// Send a fixed-delivery IPI to one LAPIC id.
+pub unsafe fn send_ipi_to(lapic_id: u8, vector: u8) {
+    write(LAPIC_ICR_HIGH, (lapic_id as u32) << 24);
+    let icr = (1 << 14) | vector as u32;
     write(LAPIC_ICR_LOW, icr);
 
     let mut guard = 0u32;

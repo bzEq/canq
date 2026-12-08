@@ -168,15 +168,24 @@ impl AddressSpace {
     }
 }
 
-static CURRENT_AS: AtomicU64 = AtomicU64::new(0);
 static COW_FAULTS: AtomicU64 = AtomicU64::new(0);
 
+/// Store the current address space in this CPU's per-CPU block.
 pub fn set_current(address_space: *mut AddressSpace) {
-    CURRENT_AS.store(address_space as u64, Ordering::Release);
+    let pc = unsafe { crate::percpu::current() };
+    if !pc.is_null() {
+        unsafe {
+            (*pc).current_as = address_space as u64;
+        }
+    }
 }
 
 pub fn current() -> *mut AddressSpace {
-    CURRENT_AS.load(Ordering::Acquire) as *mut AddressSpace
+    let pc = unsafe { crate::percpu::current() };
+    if pc.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { (*pc).current_as as *mut AddressSpace }
 }
 
 pub fn cow_faults() -> u64 {

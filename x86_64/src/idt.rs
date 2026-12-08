@@ -293,6 +293,7 @@ pub extern "C" fn interrupt_dispatch(vector: u64, error: u64, rip: u64) {
             unsafe {
                 crate::apic::eoi();
             }
+            crate::task::on_ipi();
         }
         0xff => {}
         _ => {

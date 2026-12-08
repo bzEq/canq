@@ -1,6 +1,7 @@
-//! SMP application-processor bring-up through Limine's MP handoff.
+//! SMP application-processor bring-up through Limine's MP handoff, ending in
+//! each AP's scheduler idle loop.
 
-use core::arch::{asm, global_asm};
+use core::arch::global_asm;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -120,15 +121,13 @@ pub extern "C" fn ap_main(info: *mut MpInfo, stack_top: u64) -> ! {
         percpu::set_kernel_gs_base(0);
         apic::init_ap();
 
+        crate::task::init_ap(index, stack_top);
+
         (*pc).online = 1;
         trace::record(trace::SMP_ONLINE, index as u64, lapic_id as u64, 0);
     }
     AP_ONLINE.fetch_add(1, Ordering::SeqCst);
     cpu::interrupts_enable();
 
-    loop {
-        unsafe {
-            asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
-    }
+    crate::task::idle();
 }

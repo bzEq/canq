@@ -998,6 +998,7 @@ pub extern "C" fn kmain() -> ! {
     stage("descriptors", start);
     trace::boot(trace::BOOT_IRQ, lapic_phys, bsp_lapic_id as u64);
 
+    task::init();
     let ap_online = unsafe { smp::start_aps(mp_cpus, cpu_count, bsp_lapic_id) };
     let expected_aps = cpu_count.saturating_sub(1);
     crate::println!("canq-x86: SMP online {ap_online}/{expected_aps} APs");
@@ -1076,6 +1077,9 @@ pub extern "C" fn kmain() -> ! {
     task::preempt_self_test();
 
     let ap_count = expected_aps as usize;
+    if ap_count > 0 {
+        task::ap_self_test(ap_count);
+    }
     if ap_count > 0 {
         let mut before = [0u64; percpu::MAX_CPUS];
         for i in 1..=ap_count {

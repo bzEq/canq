@@ -1,18 +1,21 @@
-//! BSP task scheduler: kernel threads and ring-3 tasks.
+//! BSP/AP task scheduler: kernel threads and ring-3 tasks.
 //!
-//! Per-task kernel stacks, context switching, CR3/TSS.RSP0/syscall-stack
-//! switching, cooperative yielding and LAPIC-timer preemption.  AP task entry
-//! and cross-CPU TLB shootdown arrive with the next scheduler stage.
+//! Tasks are pinned to a CPU and live in per-CPU run queues.  A global
+//! scheduler lock protects the task table and queues; context switches happen
+//! after releasing it.  APs start as idle tasks and are woken by a targeted
+//! reschedule IPI.  User tasks currently stay on the BSP; AP timer preemption
+//! waits for per-CPU tick accounting.
 
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use crate::sync::SyncUnsafeCell;
-use crate::{cpu, frames, gdt, percpu, vmalloc};
+use crate::sync::{IrqSpinLock, SyncUnsafeCell};
+use crate::{apic, cpu, frames, gdt, mm, percpu, vmalloc};
 
-const MAX_TASKS: usize = 8;
+const MAX_TASKS: usize = 32;
 const STACK_PAGES: usize = 4;
+const RESCHEDULE_VECTOR: u8 = 0xfe;
 
 global_asm!(
     r#"
@@ -50,19 +53,19 @@ extern "C" {
     fn task_trampoline();
 }
 
+#[derive(Clone, Copy)]
+enum TaskStart {
+    None,
+    Kernel(fn()),
+    User { rip: u64, rsp: u64 },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TaskState {
     Unused,
     Ready,
     Running,
     Exited,
-}
-
-#[derive(Clone, Copy)]
-enum TaskStart {
-    None,
-    Kernel(fn()),
-    User { rip: u64, rsp: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +79,7 @@ struct Task {
     root: u64,
     owns_root: bool,
     aspace: *mut crate::mm::AddressSpace,
+    cpu: usize,
 }
 
 impl Task {
@@ -89,38 +93,145 @@ impl Task {
         root: 0,
         owns_root: false,
         aspace: ptr::null_mut(),
+        cpu: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct RunQueues {
+    items: [[usize; MAX_TASKS]; percpu::MAX_CPUS],
+    len: [usize; percpu::MAX_CPUS],
+}
+
+impl RunQueues {
+    const EMPTY: Self = Self {
+        items: [[0; MAX_TASKS]; percpu::MAX_CPUS],
+        len: [0; percpu::MAX_CPUS],
     };
 }
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static PREEMPT_ENABLED: AtomicBool = AtomicBool::new(false);
+static SCHED_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 static TASKS: SyncUnsafeCell<[Task; MAX_TASKS]> = SyncUnsafeCell::new([Task::EMPTY; MAX_TASKS]);
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static QUEUES: SyncUnsafeCell<RunQueues> = SyncUnsafeCell::new(RunQueues::EMPTY);
+static CURRENT: [AtomicUsize; percpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; percpu::MAX_CPUS];
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static EXITED: AtomicU64 = AtomicU64::new(0);
 static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// Set up the boot context as task 0.  Must run on the BSP with the kernel
-/// root active and interrupts disabled.
+fn task(index: usize) -> *mut Task {
+    assert!(index < MAX_TASKS, "task index out of range");
+    unsafe { TASKS.get().cast::<Task>().add(index) }
+}
+
+fn this_cpu() -> usize {
+    let pc = unsafe { percpu::current() };
+    if pc.is_null() {
+        0
+    } else {
+        unsafe { (*pc).cpu_index as usize }
+    }
+}
+
+fn queue_push(cpu: usize, index: usize) {
+    let queues = QUEUES.get();
+    unsafe {
+        let len = (*queues).len[cpu];
+        assert!(len < MAX_TASKS, "run queue full");
+        (*queues).items[cpu][len] = index;
+        (*queues).len[cpu] = len + 1;
+    }
+}
+
+fn queue_pop(cpu: usize) -> Option<usize> {
+    let queues = QUEUES.get();
+    unsafe {
+        let len = (*queues).len[cpu];
+        if len == 0 {
+            return None;
+        }
+        let index = (*queues).items[cpu][0];
+        for slot in 1..len {
+            (*queues).items[cpu][slot - 1] = (*queues).items[cpu][slot];
+        }
+        (*queues).len[cpu] = len - 1;
+        Some(index)
+    }
+}
+
+fn queue_len(cpu: usize) -> usize {
+    unsafe { (*QUEUES.get()).len[cpu] }
+}
+
+/// Set up the boot context as task 0.  Must run on the BSP before the APs are
+/// released.
 pub fn init() {
     if INITIALIZED.swap(true, Ordering::AcqRel) {
         return;
     }
 
-    unsafe {
-        let tasks = TASKS.get().cast::<Task>();
-        (*tasks).id = 0;
-        (*tasks).state = TaskState::Running;
-        (*tasks).rsp = 0;
-        (*tasks).stack_top = percpu::bsp_kernel_stack_top();
-        (*tasks).stack_pages = 0;
-        (*tasks).root = crate::page_table::kernel_root();
+    {
+        let _guard = SCHED_LOCK.lock();
+        let t = unsafe { &mut *task(0) };
+        *t = Task {
+            id: 0,
+            state: TaskState::Running,
+            rsp: 0,
+            stack_top: percpu::bsp_kernel_stack_top(),
+            stack_pages: 0,
+            start: TaskStart::None,
+            root: crate::page_table::kernel_root(),
+            owns_root: false,
+            aspace: ptr::null_mut(),
+            cpu: 0,
+        };
+        CURRENT[0].store(0, Ordering::Release);
+        unsafe {
+            (*QUEUES.get()).len[0] = 0;
+        }
     }
-    CURRENT.store(0, Ordering::Release);
-    unsafe {
-        activate_stack(0);
+}
+
+/// Register an AP's boot context as its idle task.  The AP stack is owned by
+/// `smp`, so it is never freed by the scheduler.
+///
+/// # Safety
+/// Must run on the AP after GS/TSS setup and after [`init`].
+pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
+    assert!(
+        INITIALIZED.load(Ordering::Acquire),
+        "scheduler not initialized"
+    );
+    assert!(
+        cpu_index > 0 && cpu_index < percpu::MAX_CPUS,
+        "bad AP index"
+    );
+
+    {
+        let _guard = SCHED_LOCK.lock();
+        assert_eq!(
+            (*task(cpu_index)).state,
+            TaskState::Unused,
+            "AP task slot busy"
+        );
+        *task(cpu_index) = Task {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            state: TaskState::Running,
+            rsp: 0,
+            stack_top,
+            stack_pages: 0,
+            start: TaskStart::None,
+            root: crate::page_table::kernel_root(),
+            owns_root: false,
+            aspace: ptr::null_mut(),
+            cpu: cpu_index,
+        };
+        CURRENT[cpu_index].store(cpu_index, Ordering::Release);
+        (*QUEUES.get()).len[cpu_index] = 0;
     }
+    activate_stack(cpu_index);
 }
 
 /// Update the boot task's kernel stack after the VMALLOC guard-page stack has
@@ -131,9 +242,12 @@ pub fn set_boot_stack(top: u64) {
         INITIALIZED.load(Ordering::Acquire),
         "scheduler not initialized"
     );
-    let t = unsafe { &mut *task(0) };
-    t.stack_top = top;
-    t.stack_pages = 0;
+    {
+        let _guard = SCHED_LOCK.lock();
+        let t = unsafe { &mut *task(0) };
+        t.stack_top = top;
+        t.stack_pages = 0;
+    }
     unsafe {
         activate_stack(0);
     }
@@ -150,23 +264,32 @@ unsafe fn activate_stack(index: usize) {
         return;
     }
     let cpu_index = (*pc).cpu_index as usize;
+    assert_eq!(t.cpu, cpu_index, "task activated on the wrong CPU");
     (*pc).kernel_rsp = t.stack_top;
     gdt::set_tss_rsp0(cpu_index, t.stack_top);
 }
 
-fn task(index: usize) -> *mut Task {
-    assert!(index < MAX_TASKS, "task index out of range");
-    unsafe { TASKS.get().cast::<Task>().add(index) }
-}
-
-/// Create a runnable kernel thread and return its task id.
+/// Create a runnable kernel thread on the current CPU.
 ///
 /// # Safety
-/// The scheduler must be initialized and the kernel root active; the new
-/// thread may start on the next [`yield_now`] and must not return a reference
-/// to stack data.
+/// The scheduler must be initialized; the new thread may start on the next
+/// yield and must not return a reference to stack data.
 pub unsafe fn spawn(entry: fn()) -> u64 {
-    spawn_in(entry, crate::page_table::kernel_root())
+    spawn_on(this_cpu(), entry)
+}
+
+/// Create a runnable kernel thread pinned to `cpu`.
+///
+/// # Safety
+/// Same requirements as [`spawn`]; `cpu` must be an online CPU index.
+pub unsafe fn spawn_on(cpu: usize, entry: fn()) -> u64 {
+    spawn_raw(
+        TaskStart::Kernel(entry),
+        crate::page_table::kernel_root(),
+        false,
+        ptr::null_mut(),
+        cpu,
+    )
 }
 
 /// Create a kernel thread that runs on `root`, which must contain the shared
@@ -182,11 +305,12 @@ pub unsafe fn spawn_in(entry: fn(), root: u64) -> u64 {
         root,
         root != crate::page_table::kernel_root(),
         ptr::null_mut(),
+        this_cpu(),
     )
 }
 
-/// Create a ring-3 task.  The address-space object and its root stay owned by
-/// the caller; the scheduler only switches to them.
+/// Create a ring-3 task on the current CPU.  The address-space object and its
+/// root stay owned by the caller; the scheduler only switches to them.
 ///
 /// # Safety
 /// `root` must contain the shared kernel half and the user mappings for
@@ -199,7 +323,13 @@ pub unsafe fn spawn_user(
     aspace: *mut crate::mm::AddressSpace,
 ) -> u64 {
     assert!(!aspace.is_null(), "user task without an address space");
-    spawn_raw(TaskStart::User { rip, rsp }, root, false, aspace)
+    spawn_raw(
+        TaskStart::User { rip, rsp },
+        root,
+        false,
+        aspace,
+        this_cpu(),
+    )
 }
 
 unsafe fn spawn_raw(
@@ -207,112 +337,124 @@ unsafe fn spawn_raw(
     root: u64,
     owns_root: bool,
     aspace: *mut crate::mm::AddressSpace,
+    cpu: usize,
 ) -> u64 {
     assert!(
         INITIALIZED.load(Ordering::Acquire),
         "scheduler not initialized"
     );
-
-    let mut slot = None;
-    for index in 1..MAX_TASKS {
-        if (*task(index)).state == TaskState::Unused {
-            slot = Some(index);
-            break;
-        }
+    assert!(cpu < percpu::MAX_CPUS, "task CPU out of range");
+    if let TaskStart::User { .. } = start {
+        assert_eq!(cpu, 0, "user tasks are BSP-only for now");
     }
-    let index = slot.expect("task table full");
 
     let mut source = frames::PageSource;
     let top = vmalloc::kernel_stack(&mut source, STACK_PAGES);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
-    // Build the initial frame consumed by task_context_switch: six
-    // callee-saved registers and the return address of the trampoline.
-    let mut sp = top - 8;
-    ptr::write(sp as *mut u64, task_trampoline as usize as u64);
-    for _ in 0..6 {
-        sp -= 8;
-        ptr::write(sp as *mut u64, 0);
+    {
+        let _guard = SCHED_LOCK.lock();
+        let tasks = TASKS.get().cast::<Task>();
+        let mut slot = None;
+        for index in 1..MAX_TASKS {
+            if (*tasks.add(index)).state == TaskState::Unused {
+                slot = Some(index);
+                break;
+            }
+        }
+        let Some(index) = slot else {
+            drop(_guard);
+            vmalloc::kernel_stack_free(top, STACK_PAGES);
+            panic!("task table full");
+        };
+
+        let mut sp = top - 8;
+        ptr::write(sp as *mut u64, task_trampoline as usize as u64);
+        for _ in 0..6 {
+            sp -= 8;
+            ptr::write(sp as *mut u64, 0);
+        }
+
+        *tasks.add(index) = Task {
+            id,
+            state: TaskState::Ready,
+            rsp: sp,
+            stack_top: top,
+            stack_pages: STACK_PAGES,
+            start,
+            root,
+            owns_root,
+            aspace,
+            cpu,
+        };
+        queue_push(cpu, index);
     }
 
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let t = &mut *task(index);
-    *t = Task {
-        id,
-        state: TaskState::Ready,
-        rsp: sp,
-        stack_top: top,
-        stack_pages: STACK_PAGES,
-        start,
-        root,
-        owns_root,
-        aspace,
-    };
+    wake(cpu);
     id
 }
 
-fn pick_next(prev: usize) -> Option<usize> {
-    let tasks = TASKS.get().cast::<Task>();
-    for step in 1..MAX_TASKS {
-        let index = (prev + step) % MAX_TASKS;
-        if unsafe { (*tasks.add(index)).state } == TaskState::Ready {
-            return Some(index);
-        }
+fn wake(cpu: usize) {
+    if cpu == this_cpu() {
+        return;
     }
-
-    match unsafe { (*tasks.add(prev)).state } {
-        TaskState::Running | TaskState::Ready => Some(prev),
-        _ => None,
+    let pc = percpu::get(cpu);
+    if unsafe { (*pc).online } == 0 {
+        return;
+    }
+    let lapic_id = unsafe { (*pc).lapic_id };
+    unsafe {
+        apic::send_ipi_to(lapic_id as u8, RESCHEDULE_VECTOR);
     }
 }
 
-fn has_other_ready(prev: usize) -> bool {
+/// Timer-IRQ hook: switch to another runnable task when one is queued.
+pub fn on_timer() {
+    if !INITIALIZED.load(Ordering::Acquire) || !PREEMPT_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let cpu = this_cpu();
+    if {
+        let _guard = SCHED_LOCK.lock();
+        queue_len(cpu) != 0
+    } {
+        PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+        yield_now();
+    }
+}
+
+/// IPI hook: run a newly queued task, or round-robin to it.
+pub fn on_ipi() {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let cpu = this_cpu();
+    if {
+        let _guard = SCHED_LOCK.lock();
+        queue_len(cpu) != 0
+    } {
+        yield_now();
+    }
+}
+
+fn has_id(id: u64) -> bool {
+    let _guard = SCHED_LOCK.lock();
     let tasks = TASKS.get().cast::<Task>();
-    for step in 1..MAX_TASKS {
-        let index = (prev + step) % MAX_TASKS;
-        if unsafe { (*tasks.add(index)).state } == TaskState::Ready {
+    for index in 0..MAX_TASKS {
+        let t = unsafe { &*tasks.add(index) };
+        if t.id == id && t.state != TaskState::Unused {
             return true;
         }
     }
     false
 }
 
-/// Enable timer-driven preemption on the BSP.
-pub fn enable_preemption() {
-    PREEMPT_ENABLED.store(true, Ordering::Release);
-}
-
-pub fn preemptions() -> u64 {
-    PREEMPTIONS.load(Ordering::Relaxed)
-}
-
-/// Timer-IRQ hook: switch to another runnable task when one exists.  Called
-/// with interrupts already disabled by the interrupt gate.
-pub fn on_timer() {
-    if !INITIALIZED.load(Ordering::Acquire) || !PREEMPT_ENABLED.load(Ordering::Acquire) {
-        return;
-    }
-    let pc = unsafe { percpu::current() };
-    if pc.is_null() || unsafe { (*pc).cpu_index } != 0 {
-        return;
-    }
-
-    let prev = CURRENT.load(Ordering::Relaxed);
-    if !has_other_ready(prev) {
-        return;
-    }
-    PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
-    yield_now();
-}
-
-/// Release stacks of tasks that exited after their last context switch.
-unsafe fn reap_exited(current: usize) {
+/// Release exited tasks that were pinned to this CPU.
+unsafe fn reap_exited_locked(cpu: usize) {
     let tasks = TASKS.get().cast::<Task>();
     for index in 0..MAX_TASKS {
-        if index == current {
-            continue;
-        }
         let t = &mut *tasks.add(index);
-        if t.state == TaskState::Exited {
+        if t.state == TaskState::Exited && t.cpu == cpu {
             assert!(t.stack_top != 0, "exited task without a stack");
             vmalloc::kernel_stack_free(t.stack_top, t.stack_pages);
             if t.owns_root {
@@ -324,7 +466,7 @@ unsafe fn reap_exited(current: usize) {
     }
 }
 
-/// Switch to the next runnable task (cooperative yield or timer preemption).
+/// Switch to the next runnable task (cooperative yield or timer/IPI preemption).
 pub fn yield_now() {
     assert!(
         INITIALIZED.load(Ordering::Acquire),
@@ -332,38 +474,58 @@ pub fn yield_now() {
     );
 
     let flags = unsafe { cpu::interrupt_save_disable() };
-    let prev = CURRENT.load(Ordering::Relaxed);
-    let tasks = TASKS.get().cast::<Task>();
+    let cpu = this_cpu();
+    let prev;
+    let mut next_info = None;
 
-    unsafe {
-        if (*tasks.add(prev)).state == TaskState::Running {
-            (*tasks.add(prev)).state = TaskState::Ready;
-        }
+    {
+        let _guard = SCHED_LOCK.lock();
+        let tasks = TASKS.get().cast::<Task>();
+        prev = CURRENT[cpu].load(Ordering::Relaxed);
 
-        match pick_next(prev) {
-            Some(next) if next != prev => {
-                (*tasks.add(next)).state = TaskState::Running;
-                CURRENT.store(next, Ordering::Release);
-                SWITCHES.fetch_add(1, Ordering::Relaxed);
-                let prev_root = (*tasks.add(prev)).root;
-                let next_root = (*tasks.add(next)).root;
-                activate_stack(next);
-                crate::mm::set_current((*tasks.add(next)).aspace);
-                if next_root != prev_root {
-                    cpu::write_cr3(next_root);
+        unsafe {
+            if (*tasks.add(prev)).state == TaskState::Running {
+                (*tasks.add(prev)).state = TaskState::Ready;
+                queue_push(cpu, prev);
+            }
+
+            match queue_pop(cpu) {
+                Some(next) if next != prev => {
+                    (*tasks.add(next)).state = TaskState::Running;
+                    CURRENT[cpu].store(next, Ordering::Release);
+                    next_info = Some((
+                        next,
+                        (*tasks.add(next)).rsp,
+                        (*tasks.add(next)).root,
+                        (*tasks.add(next)).aspace,
+                        (*tasks.add(prev)).root,
+                    ));
                 }
-                task_context_switch(
-                    ptr::addr_of_mut!((*tasks.add(prev)).rsp),
-                    (*tasks.add(next)).rsp,
-                );
-                reap_exited(CURRENT.load(Ordering::Acquire));
+                Some(_) => {
+                    (*tasks.add(prev)).state = TaskState::Running;
+                }
+                None => {}
             }
-            Some(_) => {
-                (*tasks.add(prev)).state = TaskState::Running;
+        }
+    }
+
+    if let Some((next, next_rsp, next_root, next_aspace, prev_root)) = next_info {
+        unsafe {
+            activate_stack(next);
+        }
+        mm::set_current(next_aspace);
+        if next_root != prev_root {
+            unsafe {
+                cpu::write_cr3(next_root);
             }
-            None => {
-                // An exited task with nothing else runnable: halt in task_start.
-            }
+        }
+        SWITCHES.fetch_add(1, Ordering::Relaxed);
+        unsafe {
+            task_context_switch(ptr::addr_of_mut!((*task(prev)).rsp), next_rsp);
+        }
+        let _guard = SCHED_LOCK.lock();
+        unsafe {
+            reap_exited_locked(cpu);
         }
     }
 
@@ -375,7 +537,8 @@ pub fn yield_now() {
 /// Entry point for a new task after the initial context switch.
 #[no_mangle]
 pub extern "C" fn task_start() -> ! {
-    let index = CURRENT.load(Ordering::Acquire);
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
     match unsafe { (*task(index)).start } {
         TaskStart::Kernel(entry) => entry(),
         TaskStart::User { rip, rsp } => unsafe { crate::user::enter_user(rip, rsp) },
@@ -387,14 +550,37 @@ pub extern "C" fn task_start() -> ! {
 /// Mark the current task as exited and switch away.  Used by the exit syscall
 /// and by kernel threads whose entry function returns.
 pub fn exit_current() -> ! {
-    let index = CURRENT.load(Ordering::Acquire);
-    unsafe {
-        (*task(index)).state = TaskState::Exited;
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    {
+        let _guard = SCHED_LOCK.lock();
+        unsafe {
+            (*task(index)).state = TaskState::Exited;
+        }
     }
     yield_now();
 
     crate::println!("canq-x86: task {index} exited with no runnable task");
     cpu::halt()
+}
+
+/// AP idle loop: yield queued work, then wait for the next interrupt.
+pub fn idle() -> ! {
+    loop {
+        yield_now();
+        unsafe {
+            asm!("sti", "hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+/// Enable timer-driven preemption on this CPU.
+pub fn enable_preemption() {
+    PREEMPT_ENABLED.store(true, Ordering::Release);
+}
+
+pub fn preemptions() -> u64 {
+    PREEMPTIONS.load(Ordering::Relaxed)
 }
 
 static COUNTER_A: AtomicU64 = AtomicU64::new(0);
@@ -425,10 +611,11 @@ fn worker_cr3() {
     yield_now();
 }
 
-/// Spawn two cooperative threads, round-robin them, and verify that both
-/// stacks are reclaimed after exit.
+/// Spawn cooperative workers, round-robin them, and verify stack/root
+/// reclamation.  Runs on the BSP before the AP task test.
 pub fn self_test() {
     init();
+    let before_exited = EXITED.load(Ordering::Acquire);
     let id_a = unsafe { spawn(worker_a) };
     let id_b = unsafe { spawn(worker_b) };
 
@@ -444,7 +631,7 @@ pub fn self_test() {
     PRIVATE_ROOT.store(private_root, Ordering::Release);
     let id_c = unsafe { spawn_in(worker_cr3, private_root) };
 
-    while EXITED.load(Ordering::Acquire) < 3 {
+    while EXITED.load(Ordering::Acquire).wrapping_sub(before_exited) < 3 {
         yield_now();
     }
 
@@ -460,21 +647,9 @@ pub fn self_test() {
         0,
         "private root was not reclaimed"
     );
-    assert_eq!(
-        unsafe { (*task(1)).state },
-        TaskState::Unused,
-        "worker A stack not reclaimed"
-    );
-    assert_eq!(
-        unsafe { (*task(2)).state },
-        TaskState::Unused,
-        "worker B stack not reclaimed"
-    );
-    assert_eq!(
-        unsafe { (*task(3)).state },
-        TaskState::Unused,
-        "worker C stack not reclaimed"
-    );
+    assert!(!has_id(id_a), "worker A stack not reclaimed");
+    assert!(!has_id(id_b), "worker B stack not reclaimed");
+    assert!(!has_id(id_c), "worker C stack not reclaimed");
 
     crate::println!(
         "canq-x86: task self-test ok: ids={id_a},{id_b},{id_c} a=3 b=3 c=1 switches={} cr3=private stacks reclaimed",
@@ -539,15 +714,99 @@ pub fn preempt_self_test() {
         SPIN_COUNT.load(Ordering::Relaxed) != 0,
         "spinner did not run"
     );
-    assert_eq!(
-        unsafe { (*task(1)).state },
-        TaskState::Unused,
-        "spinner stack not reclaimed"
-    );
+    assert!(!has_id(id), "spinner stack not reclaimed");
 
     crate::println!(
         "canq-x86: preempt self-test ok: id={id} preemptions={observed} total={} spins={}",
         preemptions(),
         SPIN_COUNT.load(Ordering::Relaxed)
+    );
+}
+
+static AP_RAN: [AtomicBool; percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; percpu::MAX_CPUS];
+static AP_LAPIC: [AtomicU64; percpu::MAX_CPUS] = [const { AtomicU64::new(0) }; percpu::MAX_CPUS];
+static AP_DONE: AtomicU64 = AtomicU64::new(0);
+
+fn ap_worker() {
+    let pc = unsafe { percpu::current() };
+    if pc.is_null() {
+        return;
+    }
+    let cpu = unsafe { (*pc).cpu_index as usize };
+    if cpu == 0 || cpu >= percpu::MAX_CPUS {
+        return;
+    }
+    AP_LAPIC[cpu].store(unsafe { (*pc).lapic_id }, Ordering::Release);
+    AP_RAN[cpu].store(true, Ordering::Release);
+    AP_DONE.fetch_add(1, Ordering::Release);
+}
+
+/// Spawn one pinned kernel thread per AP and verify each one runs on the
+/// expected CPU and is reaped by that CPU's idle task.
+pub fn ap_self_test(ap_count: usize) {
+    if ap_count == 0 {
+        return;
+    }
+    assert!(
+        INITIALIZED.load(Ordering::Acquire),
+        "scheduler not initialized"
+    );
+    assert!(
+        ap_count < percpu::MAX_CPUS,
+        "too many APs for the task test"
+    );
+
+    let before_exited = EXITED.load(Ordering::Acquire);
+    AP_DONE.store(0, Ordering::Release);
+    for cpu in 1..=ap_count {
+        AP_RAN[cpu].store(false, Ordering::Release);
+        AP_LAPIC[cpu].store(0, Ordering::Release);
+        unsafe {
+            spawn_on(cpu, ap_worker);
+        }
+    }
+
+    let start = cpu::rdtsc();
+    while AP_DONE.load(Ordering::Acquire) < ap_count as u64 {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    let start = cpu::rdtsc();
+    while EXITED.load(Ordering::Acquire).saturating_sub(before_exited) < ap_count as u64 {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    assert_eq!(
+        AP_DONE.load(Ordering::Acquire),
+        ap_count as u64,
+        "not all AP tasks ran"
+    );
+    for cpu in 1..=ap_count {
+        assert!(
+            AP_RAN[cpu].load(Ordering::Acquire),
+            "AP {cpu} did not run its task"
+        );
+        let expected = unsafe { (*percpu::get(cpu)).lapic_id };
+        assert_eq!(
+            AP_LAPIC[cpu].load(Ordering::Acquire),
+            expected,
+            "AP {cpu} ran on the wrong LAPIC"
+        );
+    }
+    assert!(
+        EXITED.load(Ordering::Acquire).saturating_sub(before_exited) >= ap_count as u64,
+        "AP task stacks were not reaped"
+    );
+
+    crate::println!(
+        "canq-x86: ap task self-test ok: cpus={ap_count} switches={}",
+        SWITCHES.load(Ordering::Relaxed)
     );
 }

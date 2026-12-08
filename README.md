@@ -421,9 +421,10 @@ GTK3 window path.
   [`x86_64/`](x86_64/) now implements the kernel PML4/HHDM, LAPIC/PIT/IOAPIC
   interrupt paths, SMP AP bring-up with IPIs, VMALLOC `ioremap` and
   guard-page kernel stacks, a physical frame allocator with COW refcounts,
-  a minimal VMA/COW address-space core, a preemptive BSP task scheduler with
-  ring-3 COW tasks, trace P0 rings with `canq.trace`/`canq.trace.all`, and a
-  minimal ring-3 syscall test; its smoke tests are
+  a minimal VMA/COW address-space core, a per-CPU task scheduler with AP idle
+  tasks and ring-3 COW tasks, trace P0 rings with
+  `canq.trace`/`canq.trace.all`, and a minimal ring-3 syscall test; its smoke
+  tests are
   [`x86_64/check.sh`](x86_64/check.sh) and
   [`x86_64/trace-check.sh`](x86_64/trace-check.sh).  RISC-V keeps the
   identity-mapped Sv39 layout until the architecture split is complete.

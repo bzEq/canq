@@ -28,6 +28,7 @@ pub struct PerCpu {
     pub apic_base: u64,  // 32
     pub online: u64,     // 40
     pub ipi_count: u64,  // 48
+    pub current_as: u64, // 56
 }
 
 impl PerCpu {
@@ -39,6 +40,7 @@ impl PerCpu {
         apic_base: 0,
         online: 0,
         ipi_count: 0,
+        current_as: 0,
     };
 }
 
