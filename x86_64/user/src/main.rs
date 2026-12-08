@@ -123,6 +123,21 @@ fn brk(addr: u64) -> i64 {
     syscall3(SYS_BRK, addr, 0, 0)
 }
 
+fn write_u64(mut value: u64) -> i64 {
+    let mut buffer = [0u8; 20];
+    let mut index = buffer.len();
+    if value == 0 {
+        index -= 1;
+        buffer[index] = b'0';
+    }
+    while value != 0 {
+        index -= 1;
+        buffer[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    write(1, &buffer[index..])
+}
+
 fn write(fd: u64, bytes: &[u8]) -> i64 {
     syscall3(SYS_WRITE, fd, bytes.as_ptr() as u64, bytes.len() as u64)
 }
@@ -143,8 +158,13 @@ fn fork() -> i64 {
     syscall3(SYS_FORK, 0, 0, 0)
 }
 
-fn execve(path: &[u8]) -> i64 {
-    syscall3(SYS_EXECVE, path.as_ptr() as u64, 0, 0)
+fn execve(path: &[u8], argv: *const u64, envp: *const u64) -> i64 {
+    syscall3(
+        SYS_EXECVE,
+        path.as_ptr() as u64,
+        argv as u64,
+        envp as u64,
+    )
 }
 
 fn wait4(pid: i64, status: &mut i32) -> i64 {
@@ -223,9 +243,25 @@ pub extern "C" fn user_main() -> i32 {
     }
     write(1, b"canq-user: mmap/brk ok\n");
 
+    let fault_pid = fork();
+    if fault_pid == 0 {
+        unsafe {
+            core::ptr::write_volatile(0xdead_0000 as *mut u8, 1);
+        }
+        exit(0);
+    }
+    let mut fault_status = 0i32;
+    if fault_pid < 0
+        || wait4(fault_pid, &mut fault_status) != fault_pid
+        || fault_status != 142 << 8
+    {
+        return fail(110, b"canq-user: user fault status mismatch\n");
+    }
+    write(1, b"canq-user: user fault killed the child\n");
+
     let pid = fork();
     if pid == 0 {
-        execve(b"/hello\0");
+        execve(b"/hello\0", core::ptr::null(), core::ptr::null());
         exit(111);
     }
     if pid < 0 {
@@ -238,5 +274,35 @@ pub extern "C" fn user_main() -> i32 {
         return fail(104, b"canq-user: /hello status mismatch\n");
     }
     write(1, b"canq-user: /hello status 7\n");
+
+    let busybox_fd = openat(b"/bin/busybox\0");
+    if busybox_fd >= 0 {
+        close(busybox_fd as u64);
+        let bus_applet = b"echo\0";
+        let bus_message = b"canq-busybox-ok\0";
+        let bus_argv = [
+            b"/bin/busybox\0".as_ptr() as u64,
+            bus_applet.as_ptr() as u64,
+            bus_message.as_ptr() as u64,
+            0u64,
+        ];
+        let bus_env = [b"PATH=/\0".as_ptr() as u64, 0u64];
+        let busybox_pid = fork();
+        if busybox_pid == 0 {
+            execve(b"/bin/busybox\0", bus_argv.as_ptr(), bus_env.as_ptr());
+            exit(120);
+        }
+        let mut busybox_status = 0i32;
+        let reaped = wait4(busybox_pid, &mut busybox_status);
+        write(1, b"canq-user: busybox pid=");
+        write_u64(reaped as u64);
+        write(1, b" status=");
+        write_u64(busybox_status as u32 as u64);
+        write(1, b"\n");
+        if busybox_status != 0 {
+            return fail(113, b"canq-user: busybox failed\n");
+        }
+        write(1, b"canq-user: busybox ok\n");
+    }
     42
 }

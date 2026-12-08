@@ -31,10 +31,15 @@ cp user/target/x86_64-unknown-linux-gnu/release/canq-user target/user/init
 as --64 -o target/user/hello.o user/init.S
 ld -nostdlib -static -z max-page-size=0x1000 -T user/user.ld \
     -o target/user/hello target/user/hello.o
+extra=()
+if [ -f target/user/busybox ]; then
+    extra=(bin/busybox target/user/busybox)
+fi
 python3 user/mkcpio.py target/user/initramfs.cpio \
     init target/user/init \
     hello target/user/hello \
-    motd user/motd.txt
+    motd user/motd.txt \
+    "${extra[@]}"
 
 rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot" "$ISO_ROOT/EFI/BOOT"

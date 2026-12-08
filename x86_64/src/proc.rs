@@ -396,6 +396,19 @@ pub fn last_exit() -> i64 {
     LAST_EXIT.load(Ordering::Relaxed) as i64
 }
 
+/// Parent pid of `pid`, or 0.
+pub fn parent_of(pid: u64) -> u64 {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state != State::Free && p.pid == pid {
+            return p.parent;
+        }
+    }
+    0
+}
+
 /// Number of live or zombie process entries (test helper).
 pub fn live_count() -> usize {
     let _guard = LOCK.lock();
@@ -461,6 +474,44 @@ pub fn fd_close(pid: u64, fd: u64) -> bool {
         return false;
     }
     p.fds[fd as usize] = FileDesc::EMPTY;
+    true
+}
+
+/// Duplicate `oldfd` into the lowest free descriptor.
+pub fn fd_dup(pid: u64, oldfd: u64) -> Option<u64> {
+    let _guard = LOCK.lock();
+    let slot = find_pid_locked(pid)?;
+    let p = unsafe { &mut *procs().add(slot) };
+    if oldfd as usize >= MAX_FDS || !p.fds[oldfd as usize].used {
+        return None;
+    }
+    let desc = p.fds[oldfd as usize];
+    for fd in 0..MAX_FDS {
+        if !p.fds[fd].used {
+            p.fds[fd] = desc;
+            return Some(fd as u64);
+        }
+    }
+    None
+}
+
+/// Duplicate `oldfd` onto `newfd`, closing it first when necessary.
+pub fn fd_dup2(pid: u64, oldfd: u64, newfd: u64) -> bool {
+    if oldfd == newfd {
+        return fd_get(pid, oldfd).is_some();
+    }
+    if newfd as usize >= MAX_FDS {
+        return false;
+    }
+    let _guard = LOCK.lock();
+    let Some(slot) = find_pid_locked(pid) else {
+        return false;
+    };
+    let p = unsafe { &mut *procs().add(slot) };
+    if oldfd as usize >= MAX_FDS || !p.fds[oldfd as usize].used {
+        return false;
+    }
+    p.fds[newfd as usize] = p.fds[oldfd as usize];
     true
 }
 

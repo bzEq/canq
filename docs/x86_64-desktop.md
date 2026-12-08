@@ -7,8 +7,11 @@ shootdown, and loads a static ELF64 `/init` from a Limine initramfs with a
 Linux-style initial stack.  A read-only initramfs VFS with per-process
 descriptors serves `openat`/`read`/`close`/`lseek`/`fstat`/`getdents64`, and
 `execve` loads ELF files by path.  Anonymous `mmap`, lazy page allocation,
-`mprotect`/`munmap` and `brk` work.  Writable tmpfs, signals, sockets and
-display/input drivers are still missing, so the XFCE image cannot run yet.
+`mprotect`/`munmap` and `brk` work.  `execve` passes real `argv`/`envp` and
+an unhandled user fault only kills the task.  Alpine's static musl BusyBox
+runs through the VFS and prints `echo` output, which validates the initial
+Linux process ABI.  Writable tmpfs, signals, sockets and display/input
+drivers are still missing, so the XFCE image cannot run yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
 [`desktop.md`](desktop.md).  The x86_64 goal is the same desktop with x86_64
@@ -33,8 +36,9 @@ Current state: `build.sh` builds a no_std Rust `/init` plus an assembly
 `/hello`, packs them and `/motd` in a newc CPIO module and boots it.  The init
 reads `/motd`, forks, execs `/hello`, waits for status 7 and exits with status
 42; the smoke test checks all of it.  Anonymous mappings and `brk` are in
-place.  The next step is writable tmpfs plus `arch_prctl`, `futex` and signal
-support so a static musl program can start.
+place, and the optional `user/fetch-busybox.sh` probe runs a static musl
+BusyBox `echo`.  The next step is writable tmpfs plus `clone`/`futex` and
+signal support so BusyBox `sh` and then Xorg can start.
 
 ### 2. Linux syscall ABI
 

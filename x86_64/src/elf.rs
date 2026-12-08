@@ -84,6 +84,79 @@ const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
 
+pub const MAX_STRING_ARGS: usize = 16;
+pub const MAX_STRING_LEN: usize = 128;
+
+/// Fixed-size argument/environment table read from the old user stack.
+#[derive(Clone, Copy)]
+pub struct StringTable {
+    data: [[u8; MAX_STRING_LEN]; MAX_STRING_ARGS],
+    len: [u8; MAX_STRING_ARGS],
+    count: usize,
+}
+
+impl StringTable {
+    pub const EMPTY: Self = Self {
+        data: [[0; MAX_STRING_LEN]; MAX_STRING_ARGS],
+        len: [0; MAX_STRING_ARGS],
+        count: 0,
+    };
+
+    fn get(&self, index: usize) -> &[u8] {
+        &self.data[index][..self.len[index] as usize]
+    }
+
+    /// Read a NULL-terminated vector of string pointers from user memory.
+    ///
+    /// # Safety
+    /// The pointers are validated through the current address space; invalid
+    /// memory yields an error instead of being dereferenced.
+    pub unsafe fn read(ptrs: u64) -> Result<Self, &'static str> {
+        let mut table = Self::EMPTY;
+        if ptrs == 0 {
+            return Ok(table);
+        }
+        loop {
+            if table.count == MAX_STRING_ARGS {
+                return Err("too many arguments");
+            }
+            let mut raw = [0u8; 8];
+            if !crate::mm::read_user_bytes(ptrs + (table.count * 8) as u64, &mut raw) {
+                return Err("bad argument vector");
+            }
+            let ptr = u64::from_ne_bytes(raw);
+            if ptr == 0 {
+                return Ok(table);
+            }
+
+            let mut len = 0usize;
+            while len < MAX_STRING_LEN {
+                let mut byte = [0u8; 1];
+                if !crate::mm::read_user_bytes(ptr + len as u64, &mut byte) {
+                    return Err("bad argument string");
+                }
+                if byte[0] == 0 {
+                    table.len[table.count] = len as u8;
+                    table.count += 1;
+                    break;
+                }
+                table.data[table.count][len] = byte[0];
+                len += 1;
+            }
+            if len == MAX_STRING_LEN {
+                return Err("argument too long");
+            }
+        }
+    }
+}
+
+unsafe fn push_string(root: u64, sp: &mut u64, bytes: &[u8]) -> Result<u64, &'static str> {
+    *sp -= (bytes.len() + 1) as u64;
+    write_va(root, *sp, bytes)?;
+    write_va(root, *sp + bytes.len() as u64, &[0])?;
+    Ok(*sp)
+}
+
 unsafe fn build_stack(
     root: u64,
     entry: u64,
@@ -91,20 +164,32 @@ unsafe fn build_stack(
     phnum: u64,
     phentsize: u64,
     path: &[u8],
+    argv: &StringTable,
+    envp: &StringTable,
 ) -> Result<u64, &'static str> {
-    if path.len() >= 64 {
-        return Err("exec path too long");
-    }
-    let mut name = [0u8; 64];
-    name[..path.len()].copy_from_slice(path);
-    let execfn = USER_STACK_TOP - (path.len() + 1) as u64;
-    write_va(root, execfn, &name[..path.len() + 1])?;
-    let platform = execfn - 7;
-    write_va(root, platform, b"x86_64\0")?;
-    let random = platform - 16;
-    write_va(root, random, &[0u8; 16])?;
+    let mut sp = USER_STACK_TOP;
 
-    let mut sp = random;
+    let mut arg_vas = [0u64; MAX_STRING_ARGS];
+    let arg_count = if argv.count == 0 { 1 } else { argv.count };
+    if argv.count == 0 {
+        arg_vas[0] = push_string(root, &mut sp, path)?;
+    } else {
+        for index in 0..argv.count {
+            arg_vas[index] = push_string(root, &mut sp, argv.get(index))?;
+        }
+    }
+
+    let mut env_vas = [0u64; MAX_STRING_ARGS];
+    for index in 0..envp.count {
+        env_vas[index] = push_string(root, &mut sp, envp.get(index))?;
+    }
+
+    let platform = push_string(root, &mut sp, b"x86_64")?;
+    sp -= 16;
+    let random = sp;
+    write_va(root, random, &[0u8; 16])?;
+    let execfn = push_string(root, &mut sp, path)?;
+
     let auxv = [
         (AT_HWCAP, 0),
         (AT_ENTRY, entry),
@@ -126,9 +211,8 @@ unsafe fn build_stack(
         (AT_NULL, 0),
     ];
 
-    // Keep the final stack pointer 16-byte aligned.  All entries are 8 bytes,
-    // and the auxv array has an even length.
-    let qwords = auxv.len() * 2 + 4;
+    // Keep the final stack pointer 16-byte aligned.  All entries are 8 bytes.
+    let qwords = auxv.len() * 2 + 1 + envp.count + 1 + arg_count + 1;
     let unpadded = sp - (qwords * 8) as u64;
     sp -= (16 - (unpadded % 16)) % 16;
 
@@ -137,9 +221,14 @@ unsafe fn build_stack(
         push_u64(root, &mut sp, kind)?;
     }
     push_u64(root, &mut sp, 0)?; // envp terminator
+    for index in (0..envp.count).rev() {
+        push_u64(root, &mut sp, env_vas[index])?;
+    }
     push_u64(root, &mut sp, 0)?; // argv terminator
-    push_u64(root, &mut sp, execfn)?; // argv[0]
-    push_u64(root, &mut sp, 1)?; // argc
+    for index in (0..arg_count).rev() {
+        push_u64(root, &mut sp, arg_vas[index])?;
+    }
+    push_u64(root, &mut sp, arg_count as u64)?; // argc
     Ok(sp)
 }
 
@@ -153,6 +242,8 @@ pub unsafe fn load(
     kernel_root: u64,
     elf: &[u8],
     path: &[u8],
+    argv: &StringTable,
+    envp: &StringTable,
 ) -> Result<LoadedImage, &'static str> {
     if elf.len() < 64 || &elf[0..4] != b"\x7fELF" {
         return Err("not an ELF file");
@@ -283,7 +374,16 @@ pub unsafe fn load(
     }
     drop(pt);
 
-    let stack = build_stack(root, entry, phdr_va, phnum as u64, phentsize as u64, path)?;
+    let stack = build_stack(
+        root,
+        entry,
+        phdr_va,
+        phnum as u64,
+        phentsize as u64,
+        path,
+        argv,
+        envp,
+    )?;
     Ok(LoadedImage {
         entry,
         stack,

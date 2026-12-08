@@ -100,6 +100,12 @@ grep -q "canq-user: /hello status 7" "$LOG" \
     || fail "VFS /hello exec/wait failed"
 grep -q "canq-user: mmap/brk ok" "$LOG" \
     || fail "anonymous mmap/brk test failed"
+grep -q "canq-user: user fault killed the child" "$LOG" \
+    || fail "user fault did not terminate the child"
+if grep -q "canq-x86: vfs /bin/busybox" "$LOG"; then
+    grep -q "canq-busybox-ok" "$LOG" || fail "static BusyBox echo failed"
+    grep -q "canq-user: busybox ok" "$LOG" || fail "static BusyBox probe failed"
+fi
 grep -q "canq-x86: ELF init ok: pid=.* status=42" "$LOG" \
     || fail "ELF init did not exit cleanly"
 grep -q "canq-x86: boot stage trace complete" "$LOG" || fail "boot did not complete"

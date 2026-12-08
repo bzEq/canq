@@ -84,6 +84,11 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   `munmap` frees present pages and trims VMAs, and `brk` grows a 32 MiB heap
   window.  The userland test maps, writes, protects, unmaps and uses the
   program break.
+- Real userland entry: an unhandled user exception now terminates only the
+  offending task; `execve` builds a Linux `argc`/`argv`/`envp`/`auxv` stack
+  from the caller's vectors.  With `x86_64/user/fetch-busybox.sh` the smoke
+  image includes Alpine's static BusyBox, which runs `echo
+  canq-busybox-ok` with inherited descriptors and exits cleanly.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -101,6 +106,8 @@ Requirements:
 - Limine 12.x host tool and boot files (`limine`, `limine-bios.sys`,
   `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`).
 - `xorriso`, GNU `as`/`ld` and Python 3 for the test initramfs.
+- Optional: `x86_64/user/fetch-busybox.sh` adds a static musl BusyBox to the
+  initramfs and enables the BusyBox probe in the smoke test.
 
 The default `LIMINE_DIR` is the local Limine binary directory.  Override it
 when the files live elsewhere:

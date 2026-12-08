@@ -499,21 +499,24 @@ syscall_entry:
     pop rdi
     pop rsi
     pop rdx
-    pop rcx
+
+    // The saved return RIP sits just above the saved return value.  Check it
+    // with RAX as scratch before loading the real return value; R11 must stay
+    // untouched because SYSRET takes RFLAGS from it.
+    pop rax
+    mov rax, [rsp + 8]
+    shr rax, 47
+    jnz 2f
     pop rax
     pop rcx
     pop r11
-
-    mov rdx, 0x7fffffffffff
-    cmp rcx, rdx
-    ja 2f
 
     pop rsp
     swapgs
     sysretq
 
 2:
-    mov rdi, rcx
+    mov rdi, [rsp + 8]
     call syscall_bad_rip
     hlt
     jmp 2b
@@ -534,6 +537,26 @@ const SYS_MMAP: u64 = 9;
 const SYS_MPROTECT: u64 = 10;
 const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
+const SYS_RT_SIGACTION: u64 = 13;
+const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_IOCTL: u64 = 16;
+const SYS_ACCESS: u64 = 21;
+const SYS_MADVISE: u64 = 28;
+const SYS_DUP: u64 = 32;
+const SYS_DUP2: u64 = 33;
+const SYS_UNAME: u64 = 63;
+const SYS_FCNTL: u64 = 72;
+const SYS_GETCWD: u64 = 79;
+const SYS_GETUID: u64 = 102;
+const SYS_GETGID: u64 = 104;
+const SYS_GETEUID: u64 = 107;
+const SYS_GETEGID: u64 = 108;
+const SYS_GETPPID: u64 = 110;
+const SYS_ARCH_PRCTL: u64 = 158;
+const SYS_SET_TID_ADDRESS: u64 = 218;
+const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_SET_ROBUST_LIST: u64 = 273;
+const SYS_GETRANDOM: u64 = 318;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_GETPID: u64 = 39;
 const SYS_FORK: u64 = 57;
@@ -544,6 +567,7 @@ const SYS_GETTID: u64 = 186;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
+const SYS_DUP3: u64 = 292;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_CANQ_REMAP: u64 = 4096;
 
@@ -562,11 +586,13 @@ const EAGAIN: i64 = 11;
 const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const ENOEXEC: i64 = 8;
+const E2BIG: i64 = 7;
 const ENOTDIR: i64 = 20;
 const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
 const EROFS: i64 = 30;
 const ESPIPE: i64 = 29;
+const ENOTTY: i64 = 25;
 const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
 
@@ -599,8 +625,42 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             0
         }
         SYS_GETPID | SYS_GETTID => crate::task::current_pid() as i64,
+        SYS_GETPPID => crate::proc::parent_of(crate::task::current_pid()) as i64,
+        SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
+        SYS_ARCH_PRCTL => unsafe { sys_arch_prctl(frame.rdi, frame.rsi) },
+        SYS_SET_TID_ADDRESS => crate::task::current_pid() as i64,
+        SYS_SET_ROBUST_LIST => 0,
+        SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK => 0,
+        SYS_IOCTL => -ENOTTY,
+        SYS_MADVISE => 0,
+        SYS_DUP => match crate::proc::fd_dup(crate::task::current_pid(), frame.rdi) {
+            Some(fd) => fd as i64,
+            None => -EBADF,
+        },
+        SYS_DUP2 => {
+            if crate::proc::fd_dup2(crate::task::current_pid(), frame.rdi, frame.rsi) {
+                frame.rsi as i64
+            } else {
+                -EBADF
+            }
+        }
+        SYS_DUP3 => {
+            if frame.rdx & !0x8_0000 != 0 {
+                -EINVAL
+            } else if crate::proc::fd_dup2(crate::task::current_pid(), frame.rdi, frame.rsi) {
+                frame.rsi as i64
+            } else {
+                -EBADF
+            }
+        }
+        SYS_UNAME => unsafe { sys_uname(frame.rdi) },
+        SYS_FCNTL => sys_fcntl(frame.rdi, frame.rsi, frame.rdx),
+        SYS_GETCWD => unsafe { sys_getcwd(frame.rdi, frame.rsi) },
+        SYS_ACCESS => unsafe { sys_access(frame.rdi) },
+        SYS_CLOCK_GETTIME => unsafe { sys_clock_gettime(frame.rdi, frame.rsi) },
+        SYS_GETRANDOM => unsafe { sys_getrandom(frame.rdi, frame.rsi, frame.rdx) },
         SYS_FORK => unsafe { sys_fork(frame) },
-        SYS_EXECVE => unsafe { sys_execve(frame.rdi, frame) },
+        SYS_EXECVE => unsafe { sys_execve(frame.rdi, frame.rsi, frame.rdx, frame) },
         SYS_WAIT4 => unsafe { sys_wait4(frame.rdi as i64, frame.rsi, frame.rdx, frame.r10) },
         SYS_EXIT | SYS_EXIT_GROUP => {
             let status = frame.rdi as i64;
@@ -616,7 +676,10 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             }
         }
         _ => {
-            crate::println!("canq-x86: unimplemented syscall {nr}");
+            crate::println!(
+                "canq-x86: unimplemented syscall {nr} rip={:#x}",
+                frame.user_rip
+            );
             -ENOSYS
         }
     };
@@ -892,6 +955,112 @@ unsafe fn sys_fstatat(_dirfd: i64, path_ptr: u64, stat_ptr: u64, flags: u64) -> 
     0
 }
 
+unsafe fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
+    const ARCH_SET_FS: u64 = 0x1002;
+    const ARCH_GET_FS: u64 = 0x1003;
+    const FS_BASE: u32 = 0xc000_0100;
+    match code {
+        ARCH_SET_FS => {
+            cpu::wrmsr(FS_BASE, addr);
+            0
+        }
+        ARCH_GET_FS => {
+            let value = cpu::rdmsr(FS_BASE);
+            if crate::mm::write_user_bytes(addr, &value.to_ne_bytes()) {
+                0
+            } else {
+                -EFAULT
+            }
+        }
+        _ => -EINVAL,
+    }
+}
+
+unsafe fn sys_uname(ptr: u64) -> i64 {
+    if ptr == 0 {
+        return -EFAULT;
+    }
+    let mut uts = [0u8; 65 * 6];
+    let fields: [&[u8]; 6] = [b"Linux", b"canq", b"6.0.0-canq", b"#1", b"x86_64", b""];
+    for (index, field) in fields.iter().enumerate() {
+        let copy = core::cmp::min(field.len(), 64);
+        uts[index * 65..index * 65 + copy].copy_from_slice(&field[..copy]);
+    }
+    if !crate::mm::write_user_bytes(ptr, &uts) {
+        return -EFAULT;
+    }
+    0
+}
+
+fn sys_fcntl(fd: u64, cmd: u64, _arg: u64) -> i64 {
+    if crate::proc::fd_get(crate::task::current_pid(), fd).is_none() {
+        return -EBADF;
+    }
+    match cmd {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => 0, // F_GETFD/SETFD/GETFL/SETFL/...
+        8 | 9 | 10 => 0,
+        _ => -EINVAL,
+    }
+}
+
+unsafe fn sys_getcwd(ptr: u64, size: u64) -> i64 {
+    if ptr == 0 || size < 2 {
+        return -EINVAL;
+    }
+    if !crate::mm::write_user_bytes(ptr, b"/\0") {
+        return -EFAULT;
+    }
+    1
+}
+
+unsafe fn sys_access(path_ptr: u64) -> i64 {
+    let mut path = [0u8; 64];
+    let len = match resolve_path(path_ptr, &mut path) {
+        Ok(len) => len,
+        Err(error) => return error,
+    };
+    if crate::vfs::lookup(&path[..len]).is_some() {
+        0
+    } else {
+        -ENOENT
+    }
+}
+
+unsafe fn sys_clock_gettime(_clock: u64, ts_ptr: u64) -> i64 {
+    let ticks = crate::apic::pit_ticks();
+    let sec = (ticks / 100) as i64;
+    let nsec = ((ticks % 100) * 10_000_000) as i64;
+    let mut ts = [0u8; 16];
+    ts[0..8].copy_from_slice(&sec.to_ne_bytes());
+    ts[8..16].copy_from_slice(&nsec.to_ne_bytes());
+    if !crate::mm::write_user_bytes(ts_ptr, &ts) {
+        return -EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_getrandom(ptr: u64, len: u64, _flags: u64) -> i64 {
+    static STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let mut chunk = [0u8; 256];
+    let mut done = 0u64;
+    while done < len {
+        let n = core::cmp::min(chunk.len() as u64, len - done) as usize;
+        for byte in chunk.iter_mut().take(n) {
+            let mut state = STATE.load(Ordering::Relaxed);
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            STATE.store(state, Ordering::Relaxed);
+            *byte = state as u8;
+        }
+        if !crate::mm::write_user_bytes(ptr + done, &chunk[..n]) {
+            return -EFAULT;
+        }
+        done += n as u64;
+    }
+    len as i64
+}
+
 unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, offset: u64) -> i64 {
     const MAP_PRIVATE: u64 = 2;
     const MAP_ANONYMOUS: u64 = 0x20;
@@ -1066,13 +1235,22 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
 
 /// `execve(path, argv, envp)`: until a VFS exists, resolve the path against
 /// the embedded image registry.
-unsafe fn sys_execve(path_ptr: u64, frame: &mut SyscallFrame) -> i64 {
+unsafe fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, frame: &mut SyscallFrame) -> i64 {
     let mut path = [0u8; 64];
     let len = match resolve_path(path_ptr, &mut path) {
         Ok(len) => len,
         Err(error) => return error,
     };
     let path = &path[..len];
+
+    let argv = match crate::elf::StringTable::read(argv_ptr) {
+        Ok(table) => table,
+        Err(_) => return -EFAULT,
+    };
+    let envp = match crate::elf::StringTable::read(envp_ptr) {
+        Ok(table) => table,
+        Err(_) => return -E2BIG,
+    };
 
     if let Some(index) = crate::vfs::lookup(path) {
         if crate::vfs::is_dir(index) {
@@ -1081,7 +1259,7 @@ unsafe fn sys_execve(path_ptr: u64, frame: &mut SyscallFrame) -> i64 {
         let Some(data) = crate::vfs::data(index) else {
             return -ENOENT;
         };
-        return sys_exec_elf(data, path, frame);
+        return sys_exec_elf(data, path, &argv, &envp, frame);
     }
 
     let Some(image_id) = image_id_for_path(path) else {
@@ -1091,7 +1269,13 @@ unsafe fn sys_execve(path_ptr: u64, frame: &mut SyscallFrame) -> i64 {
 }
 
 /// Replace the current image with an ELF64 file from the initramfs.
-unsafe fn sys_exec_elf(elf: &[u8], path: &[u8], frame: &mut SyscallFrame) -> i64 {
+unsafe fn sys_exec_elf(
+    elf: &[u8],
+    path: &[u8],
+    argv: &crate::elf::StringTable,
+    envp: &crate::elf::StringTable,
+    frame: &mut SyscallFrame,
+) -> i64 {
     let pid = crate::task::current_pid();
     if pid == 0 || !crate::proc::can_exec(pid) {
         return -EAGAIN;
@@ -1106,6 +1290,8 @@ unsafe fn sys_exec_elf(elf: &[u8], path: &[u8], frame: &mut SyscallFrame) -> i64
         crate::page_table::kernel_root(),
         elf,
         path,
+        argv,
+        envp,
     ) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -1262,6 +1448,15 @@ pub unsafe fn enter_user(rip: u64, rsp: u64, arg: u64) -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+/// Handle an unhandled user-mode exception by terminating the task.
+pub fn user_fault(vector: u64, error: u64, va: u64, rip: u64) -> ! {
+    crate::println!(
+        "canq-x86: user fault vector={vector} error={error:#x} va={va:#x} rip={rip:#x}"
+    );
+    USER_EXITS.fetch_add(1, Ordering::Release);
+    crate::task::exit_current(128 + vector as i64)
 }
 
 /// Resume a forked user context on a fresh kernel stack.
@@ -1702,8 +1897,17 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let init_elf = crate::initramfs::lookup(archive, b"init")
         .unwrap_or_else(|| panic!("initramfs has no init"));
     let stats_elf_before = crate::frames::stats();
-    let loaded = unsafe { crate::elf::load(source, kernel_root, init_elf, b"/init") }
-        .unwrap_or_else(|error| panic!("ELF init load failed: {error}"));
+    let loaded = unsafe {
+        crate::elf::load(
+            source,
+            kernel_root,
+            init_elf,
+            b"/init",
+            &crate::elf::StringTable::EMPTY,
+            &crate::elf::StringTable::EMPTY,
+        )
+    }
+    .unwrap_or_else(|error| panic!("ELF init load failed: {error}"));
     let elf_root = loaded.aspace.root;
     let elf_entry = loaded.entry;
     let elf_stack = loaded.stack;
@@ -1721,9 +1925,21 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         init_elf.len()
     );
 
-    wait_user_exits(2, elf_exited_before, "ELF init");
-    assert_eq!(crate::proc::forks(), 1, "ELF init fork was not counted");
-    assert_eq!(crate::proc::waits(), 1, "ELF init did not reap /hello");
+    let has_busybox = crate::vfs::lookup(b"/bin/busybox").is_some();
+    let expected_exits = if has_busybox { 4 } else { 3 };
+    let expected_forks = if has_busybox { 3 } else { 2 };
+    let expected_waits = if has_busybox { 3 } else { 2 };
+    wait_user_exits(expected_exits, elf_exited_before, "ELF init");
+    assert_eq!(
+        crate::proc::forks(),
+        expected_forks,
+        "ELF init forks were not counted"
+    );
+    assert_eq!(
+        crate::proc::waits(),
+        expected_waits,
+        "ELF init did not reap all children"
+    );
     assert_eq!(crate::proc::last_exit(), 42, "ELF init exit status");
     assert_eq!(crate::proc::live_count(), 0, "ELF init process leaked");
     assert_eq!((*elf_as).root, 0, "ELF init address space was not reaped");
