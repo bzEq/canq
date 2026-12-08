@@ -268,6 +268,7 @@ pub extern "C" fn interrupt_dispatch(vector: u64, error: u64, rip: u64) {
         32 => {
             trace::record(trace::IRQ_TIMER, vector, crate::apic::ticks(), 0);
             crate::apic::timer_tick();
+            crate::task::on_timer();
         }
         33 => {
             trace::record(trace::IRQ_PIT, vector, crate::apic::pit_ticks(), 0);

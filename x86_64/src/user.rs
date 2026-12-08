@@ -3,12 +3,13 @@
 
 use core::arch::{asm, global_asm};
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::addr::{HHDM_BASE, KERNEL_BASE, USER_CODE_BASE, USER_DATA_BASE, USER_STACK_TOP};
-use crate::mm::{self, AddressSpace, PROT_EXEC, PROT_READ, PROT_WRITE};
+use crate::mm::{AddressSpace, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::page_table::{
-    copy_kernel_half, walk, zero_frame, FrameSource, PageTableBuilder, PTE_NX, PTE_PRESENT,
-    PTE_USER, PTE_WRITE,
+    copy_kernel_half, walk, zero_frame, FrameSource, PageTableBuilder, PTE_ADDR_MASK, PTE_COW,
+    PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE,
 };
 use crate::sync::SyncUnsafeCell;
 use crate::{console, cpu, gdt, percpu, trace};
@@ -20,6 +21,7 @@ const EFER_SCE: u64 = 1;
 
 static USER_AS: SyncUnsafeCell<AddressSpace> = SyncUnsafeCell::new(AddressSpace::EMPTY);
 static SHADOW_AS: SyncUnsafeCell<AddressSpace> = SyncUnsafeCell::new(AddressSpace::EMPTY);
+static USER_EXITS: AtomicU64 = AtomicU64::new(0);
 
 // The syscall ABI is intentionally tiny:
 //   rax = 1: write the byte in rdi
@@ -160,17 +162,8 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         2 => {
             trace::record(trace::SYSCALL_EXIT, 2, 0, 0);
             crate::println!();
-            crate::println!(
-                "canq-x86: user mode ok (exit syscall), lapic ticks={}, pit ticks={}, cow_faults={}",
-                crate::apic::ticks(),
-                crate::apic::pit_ticks(),
-                crate::mm::cow_faults()
-            );
-            if trace::enabled() {
-                trace::dump();
-            }
-            crate::println!("canq-x86: boot stage trace complete");
-            cpu::halt();
+            USER_EXITS.fetch_add(1, Ordering::Release);
+            crate::task::exit_current();
         }
         nr => {
             trace::record(trace::SYSCALL_EXIT, nr, u64::MAX, 0);
@@ -186,7 +179,40 @@ pub extern "C" fn syscall_bad_rip(rip: u64) -> ! {
     cpu::halt()
 }
 
-/// Build a user address space and enter ring 3 on the BSP.
+/// Enter ring 3 on the current task's kernel stack.
+///
+/// # Safety
+/// The current CR3 must be the task's root, the GDT/TSS must be loaded, and
+/// the per-CPU GS base must hold the kernel per-CPU pointer.
+pub unsafe fn enter_user(rip: u64, rsp: u64) -> ! {
+    asm!(
+        "mov ds, ax",
+        "mov es, ax",
+        in("ax") gdt::USER_DS_RPL3,
+        options(nomem, nostack, preserves_flags)
+    );
+    asm!(
+        "push {ss}",
+        "push {rsp}",
+        "push {rflags}",
+        "push {cs}",
+        "push {rip}",
+        "swapgs",
+        "iretq",
+        ss = in(reg) gdt::USER_DS_RPL3 as u64,
+        rsp = in(reg) rsp,
+        rflags = in(reg) 0x202u64,
+        cs = in(reg) gdt::USER_CS_RPL3 as u64,
+        rip = in(reg) rip,
+    );
+
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Build two user address spaces, schedule ring-3 tasks on the BSP, and
+/// report the COW/preemption results after both exit.
 ///
 /// # Safety
 /// Must run with the kernel PML4 active, the GDT/TSS/IDT ready, and the BSP
@@ -196,6 +222,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         crate::println!("canq-x86: CPU does not support SYSCALL/SYSRET");
         cpu::halt();
     }
+    let stats_before = crate::frames::stats();
 
     let user_root = crate::frames::alloc_frame().expect("out of frames for user page table");
     zero_frame(HHDM_BASE, user_root);
@@ -291,11 +318,11 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         (*as_ptr).fork_copy(source, &mut *shadow),
         "user fork_copy failed"
     );
-    mm::set_current(as_ptr);
 
     let user_rsp = USER_STACK_TOP - 16;
     let pc = percpu::get(0);
-    (*pc).user_rsp = user_rsp;
+    let preempt_before = crate::task::preemptions();
+    let cow_before = crate::mm::cow_faults();
 
     cpu::wrmsr(
         MSR_STAR,
@@ -309,35 +336,61 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     percpu::set_gs_base(pc as u64);
     percpu::set_kernel_gs_base(0);
 
+    let parent_task = crate::task::spawn_user(USER_CODE_BASE, user_rsp, user_root, as_ptr);
+    let child_task = crate::task::spawn_user(USER_CODE_BASE, user_rsp, (*shadow).root, shadow);
     crate::println!(
-        "canq-x86: user PML4={user_root:#x} pages={user_pages} code={USER_CODE_BASE:#x} rsp={user_rsp:#x}"
+        "canq-x86: user PML4={user_root:#x} shadow={:#x} pages={user_pages} code={USER_CODE_BASE:#x} rsp={user_rsp:#x} tasks={parent_task},{child_task}",
+        (*shadow).root
     );
     crate::println!("canq-x86: entering user mode");
 
-    // Interrupts are off during setup; iretq restores IF from the user frame.
-    cpu::write_cr3(user_root);
-    asm!(
-        "mov ds, ax",
-        "mov es, ax",
-        in("ax") gdt::USER_DS_RPL3,
-        options(nomem, nostack, preserves_flags)
+    while USER_EXITS.load(Ordering::Acquire) < 2 {
+        crate::task::yield_now();
+    }
+    let user_preemptions = crate::task::preemptions() - preempt_before;
+    let user_cow = crate::mm::cow_faults() - cow_before;
+    assert!(user_preemptions > 0, "timer did not preempt the user tasks");
+    assert_eq!(user_cow, 2, "unexpected user COW fault count");
+
+    let parent_data =
+        walk((*as_ptr).root, USER_DATA_BASE, HHDM_BASE).expect("parent data page missing");
+    let child_data =
+        walk((*shadow).root, USER_DATA_BASE, HHDM_BASE).expect("child data page missing");
+    let parent_pa = parent_data.phys & PTE_ADDR_MASK;
+    let child_pa = child_data.phys & PTE_ADDR_MASK;
+    assert_ne!(parent_pa, child_pa, "COW pages were not isolated");
+    assert!(parent_data.flags & PTE_WRITE != 0 && parent_data.flags & PTE_COW == 0);
+    assert!(child_data.flags & PTE_WRITE != 0 && child_data.flags & PTE_COW == 0);
+    assert_eq!(
+        crate::frames::refs(data_frame),
+        0,
+        "original data frame still held"
     );
-    asm!(
-        "push {ss}",
-        "push {rsp}",
-        "push {rflags}",
-        "push {cs}",
-        "push {rip}",
-        "swapgs",
-        "iretq",
-        ss = in(reg) gdt::USER_DS_RPL3 as u64,
-        rsp = in(reg) user_rsp,
-        rflags = in(reg) 0x202u64,
-        cs = in(reg) gdt::USER_CS_RPL3 as u64,
-        rip = in(reg) USER_CODE_BASE,
+    assert_eq!(
+        ptr::read_volatile((HHDM_BASE + parent_pa) as *const u8),
+        0x42
+    );
+    assert_eq!(
+        ptr::read_volatile((HHDM_BASE + child_pa) as *const u8),
+        0x42
     );
 
-    loop {
-        core::hint::spin_loop();
+    (*as_ptr).destroy();
+    (*shadow).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "user task test leaked frames"
+    );
+
+    crate::println!(
+        "canq-x86: user mode ok (exit syscall), lapic ticks={}, pit ticks={}, cow_faults={user_cow}, user_preemptions={user_preemptions}",
+        crate::apic::ticks(),
+        crate::apic::pit_ticks()
+    );
+    if trace::enabled() {
+        trace::dump();
     }
+    crate::println!("canq-x86: boot stage trace complete");
+    cpu::halt()
 }

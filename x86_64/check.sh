@@ -64,10 +64,13 @@ grep -Eq "canq-x86: PIT IRQ0 observed [1-9][0-9]* ticks" "$LOG" \
 grep -q "canq-x86: vmalloc kernel stack" "$LOG" || fail "VMALLOC kernel stack not allocated"
 grep -q "canq-x86: mm COW self-test ok" "$LOG" || fail "COW self-test failed"
 grep -q "canq-x86: task self-test ok" "$LOG" || fail "task scheduler self-test failed"
+grep -q "canq-x86: preempt self-test ok" "$LOG" || fail "timer preemption self-test failed"
 grep -q "canq-x86: entering user mode" "$LOG" || fail "user mode was not entered"
 grep -q "canq-x86: user mode ok" "$LOG" || fail "user mode did not complete"
 grep -Eq "canq-x86: user mode ok .*cow_faults=[1-9][0-9]*" "$LOG" \
     || fail "user COW faults not observed"
+grep -Eq "canq-x86: user mode ok .*user_preemptions=[1-9][0-9]*" "$LOG" \
+    || fail "user task was not timer-preempted"
 grep -q "canq-x86: boot stage trace complete" "$LOG" || fail "boot did not complete"
 if grep -q "PANIC" "$LOG"; then
     fail "panic in serial log"

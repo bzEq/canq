@@ -1,15 +1,15 @@
-//! Cooperative kernel-thread scheduler (BSP bring-up).
+//! BSP task scheduler: kernel threads and ring-3 tasks.
 //!
-//! This first step establishes per-task kernel stacks, context switching and
-//! round-robin yielding on the BSP.  Timer preemption, user tasks and AP
-//! scheduling arrive with the next scheduler stage.
+//! Per-task kernel stacks, context switching, CR3/TSS.RSP0/syscall-stack
+//! switching, cooperative yielding and LAPIC-timer preemption.  AP task entry
+//! and cross-CPU TLB shootdown arrive with the next scheduler stage.
 
 use core::arch::global_asm;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::SyncUnsafeCell;
-use crate::{cpu, frames, vmalloc};
+use crate::{cpu, frames, gdt, percpu, vmalloc};
 
 const MAX_TASKS: usize = 8;
 const STACK_PAGES: usize = 4;
@@ -59,15 +59,23 @@ enum TaskState {
 }
 
 #[derive(Clone, Copy)]
+enum TaskStart {
+    None,
+    Kernel(fn()),
+    User { rip: u64, rsp: u64 },
+}
+
+#[derive(Clone, Copy)]
 struct Task {
     id: u64,
     state: TaskState,
     rsp: u64,
     stack_top: u64,
     stack_pages: usize,
-    entry: Option<fn()>,
+    start: TaskStart,
     root: u64,
     owns_root: bool,
+    aspace: *mut crate::mm::AddressSpace,
 }
 
 impl Task {
@@ -77,18 +85,21 @@ impl Task {
         rsp: 0,
         stack_top: 0,
         stack_pages: 0,
-        entry: None,
+        start: TaskStart::None,
         root: 0,
         owns_root: false,
+        aspace: ptr::null_mut(),
     };
 }
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static PREEMPT_ENABLED: AtomicBool = AtomicBool::new(false);
 static TASKS: SyncUnsafeCell<[Task; MAX_TASKS]> = SyncUnsafeCell::new([Task::EMPTY; MAX_TASKS]);
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static EXITED: AtomicU64 = AtomicU64::new(0);
+static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Set up the boot context as task 0.  Must run on the BSP with the kernel
 /// root active and interrupts disabled.
@@ -102,11 +113,45 @@ pub fn init() {
         (*tasks).id = 0;
         (*tasks).state = TaskState::Running;
         (*tasks).rsp = 0;
-        (*tasks).stack_top = 0;
+        (*tasks).stack_top = percpu::bsp_kernel_stack_top();
         (*tasks).stack_pages = 0;
         (*tasks).root = crate::page_table::kernel_root();
     }
     CURRENT.store(0, Ordering::Release);
+    unsafe {
+        activate_stack(0);
+    }
+}
+
+/// Update the boot task's kernel stack after the VMALLOC guard-page stack has
+/// been mapped.  `stack_pages` stays zero because the boot stack is owned by
+/// `main`, not by the scheduler.
+pub fn set_boot_stack(top: u64) {
+    assert!(
+        INITIALIZED.load(Ordering::Acquire),
+        "scheduler not initialized"
+    );
+    let t = unsafe { &mut *task(0) };
+    t.stack_top = top;
+    t.stack_pages = 0;
+    unsafe {
+        activate_stack(0);
+    }
+}
+
+/// Point this CPU's syscall and privilege-transition stack at `index`.
+unsafe fn activate_stack(index: usize) {
+    let t = &*task(index);
+    if t.stack_top == 0 {
+        return;
+    }
+    let pc = percpu::current();
+    if pc.is_null() {
+        return;
+    }
+    let cpu_index = (*pc).cpu_index as usize;
+    (*pc).kernel_rsp = t.stack_top;
+    gdt::set_tss_rsp0(cpu_index, t.stack_top);
 }
 
 fn task(index: usize) -> *mut Task {
@@ -132,6 +177,37 @@ pub unsafe fn spawn(entry: fn()) -> u64 {
 /// Same requirements as [`spawn`], plus: `root` must be a valid page-table
 /// root with the kernel half copied and no CPU using it yet.
 pub unsafe fn spawn_in(entry: fn(), root: u64) -> u64 {
+    spawn_raw(
+        TaskStart::Kernel(entry),
+        root,
+        root != crate::page_table::kernel_root(),
+        ptr::null_mut(),
+    )
+}
+
+/// Create a ring-3 task.  The address-space object and its root stay owned by
+/// the caller; the scheduler only switches to them.
+///
+/// # Safety
+/// `root` must contain the shared kernel half and the user mappings for
+/// `rip`/`rsp`; `aspace` must remain valid until the task is destroyed by the
+/// caller.  Syscall MSRs and the per-CPU GS base must already be configured.
+pub unsafe fn spawn_user(
+    rip: u64,
+    rsp: u64,
+    root: u64,
+    aspace: *mut crate::mm::AddressSpace,
+) -> u64 {
+    assert!(!aspace.is_null(), "user task without an address space");
+    spawn_raw(TaskStart::User { rip, rsp }, root, false, aspace)
+}
+
+unsafe fn spawn_raw(
+    start: TaskStart,
+    root: u64,
+    owns_root: bool,
+    aspace: *mut crate::mm::AddressSpace,
+) -> u64 {
     assert!(
         INITIALIZED.load(Ordering::Acquire),
         "scheduler not initialized"
@@ -166,9 +242,10 @@ pub unsafe fn spawn_in(entry: fn(), root: u64) -> u64 {
         rsp: sp,
         stack_top: top,
         stack_pages: STACK_PAGES,
-        entry: Some(entry),
+        start,
         root,
-        owns_root: root != crate::page_table::kernel_root(),
+        owns_root,
+        aspace,
     };
     id
 }
@@ -186,6 +263,45 @@ fn pick_next(prev: usize) -> Option<usize> {
         TaskState::Running | TaskState::Ready => Some(prev),
         _ => None,
     }
+}
+
+fn has_other_ready(prev: usize) -> bool {
+    let tasks = TASKS.get().cast::<Task>();
+    for step in 1..MAX_TASKS {
+        let index = (prev + step) % MAX_TASKS;
+        if unsafe { (*tasks.add(index)).state } == TaskState::Ready {
+            return true;
+        }
+    }
+    false
+}
+
+/// Enable timer-driven preemption on the BSP.
+pub fn enable_preemption() {
+    PREEMPT_ENABLED.store(true, Ordering::Release);
+}
+
+pub fn preemptions() -> u64 {
+    PREEMPTIONS.load(Ordering::Relaxed)
+}
+
+/// Timer-IRQ hook: switch to another runnable task when one exists.  Called
+/// with interrupts already disabled by the interrupt gate.
+pub fn on_timer() {
+    if !INITIALIZED.load(Ordering::Acquire) || !PREEMPT_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let pc = unsafe { percpu::current() };
+    if pc.is_null() || unsafe { (*pc).cpu_index } != 0 {
+        return;
+    }
+
+    let prev = CURRENT.load(Ordering::Relaxed);
+    if !has_other_ready(prev) {
+        return;
+    }
+    PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+    yield_now();
 }
 
 /// Release stacks of tasks that exited after their last context switch.
@@ -208,7 +324,7 @@ unsafe fn reap_exited(current: usize) {
     }
 }
 
-/// Cooperatively switch to the next runnable task.
+/// Switch to the next runnable task (cooperative yield or timer preemption).
 pub fn yield_now() {
     assert!(
         INITIALIZED.load(Ordering::Acquire),
@@ -231,6 +347,8 @@ pub fn yield_now() {
                 SWITCHES.fetch_add(1, Ordering::Relaxed);
                 let prev_root = (*tasks.add(prev)).root;
                 let next_root = (*tasks.add(next)).root;
+                activate_stack(next);
+                crate::mm::set_current((*tasks.add(next)).aspace);
                 if next_root != prev_root {
                     cpu::write_cr3(next_root);
                 }
@@ -258,12 +376,18 @@ pub fn yield_now() {
 #[no_mangle]
 pub extern "C" fn task_start() -> ! {
     let index = CURRENT.load(Ordering::Acquire);
-    let entry = unsafe { (*task(index)).entry.take() };
-
-    if let Some(entry) = entry {
-        entry();
+    match unsafe { (*task(index)).start } {
+        TaskStart::Kernel(entry) => entry(),
+        TaskStart::User { rip, rsp } => unsafe { crate::user::enter_user(rip, rsp) },
+        TaskStart::None => {}
     }
+    exit_current()
+}
 
+/// Mark the current task as exited and switch away.  Used by the exit syscall
+/// and by kernel threads whose entry function returns.
+pub fn exit_current() -> ! {
+    let index = CURRENT.load(Ordering::Acquire);
     unsafe {
         (*task(index)).state = TaskState::Exited;
     }
@@ -355,5 +479,75 @@ pub fn self_test() {
     crate::println!(
         "canq-x86: task self-test ok: ids={id_a},{id_b},{id_c} a=3 b=3 c=1 switches={} cr3=private stacks reclaimed",
         SWITCHES.load(Ordering::Relaxed)
+    );
+}
+
+static STOP_SPINNER: AtomicBool = AtomicBool::new(false);
+static SPIN_TIMEOUT: AtomicBool = AtomicBool::new(false);
+static SPIN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn spinner() {
+    cpu::interrupts_enable();
+    let start = cpu::rdtsc();
+    while !STOP_SPINNER.load(Ordering::Acquire) {
+        SPIN_COUNT.fetch_add(1, Ordering::Relaxed);
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            SPIN_TIMEOUT.store(true, Ordering::Release);
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Verify that the BSP timer interrupt preempts a CPU-bound kernel thread.
+/// The timer is already running when this is called.
+pub fn preempt_self_test() {
+    init();
+    enable_preemption();
+
+    let before_exited = EXITED.load(Ordering::Acquire);
+    let before_preempt = PREEMPTIONS.load(Ordering::Acquire);
+    STOP_SPINNER.store(false, Ordering::Release);
+    SPIN_TIMEOUT.store(false, Ordering::Release);
+    SPIN_COUNT.store(0, Ordering::Relaxed);
+
+    let id = unsafe { spawn(spinner) };
+    let start = cpu::rdtsc();
+    while PREEMPTIONS
+        .load(Ordering::Acquire)
+        .wrapping_sub(before_preempt)
+        < 2
+        && !SPIN_TIMEOUT.load(Ordering::Acquire)
+    {
+        if cpu::rdtsc().wrapping_sub(start) > 15_000_000_000 {
+            break;
+        }
+        yield_now();
+    }
+
+    let observed = PREEMPTIONS
+        .load(Ordering::Acquire)
+        .wrapping_sub(before_preempt);
+    STOP_SPINNER.store(true, Ordering::Release);
+    while EXITED.load(Ordering::Acquire) == before_exited {
+        yield_now();
+    }
+
+    assert!(!SPIN_TIMEOUT.load(Ordering::Acquire), "spinner timed out");
+    assert!(observed >= 2, "timer did not preempt the kernel thread");
+    assert!(
+        SPIN_COUNT.load(Ordering::Relaxed) != 0,
+        "spinner did not run"
+    );
+    assert_eq!(
+        unsafe { (*task(1)).state },
+        TaskState::Unused,
+        "spinner stack not reclaimed"
+    );
+
+    crate::println!(
+        "canq-x86: preempt self-test ok: id={id} preemptions={observed} total={} spins={}",
+        preemptions(),
+        SPIN_COUNT.load(Ordering::Relaxed)
     );
 }

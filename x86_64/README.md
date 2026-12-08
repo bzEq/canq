@@ -26,8 +26,8 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   enabled and acknowledge a fixed IPI vector.
 - IOAPIC MMIO through `ioremap`; PIT IRQ0 is routed to a separate vector and
   remains active during user mode.
-- VMALLOC bump allocator with `ioremap` and guard-page kernel stacks; the BSP
-  syscall/user-interrupt path runs on a VMALLOC stack with an unmapped guard.
+- VMALLOC bump allocator with `ioremap` and guard-page kernel stacks; each
+  task gets its own guard-page stack for syscalls and user interrupts.
 - Bitmap physical frame allocator with Limine memory-map initialization, a
   64 GiB managed-RAM cap, low-1MiB/kernel/bootloader reservations, and
   per-frame COW reference counts.  Page-table frames come from this allocator.
@@ -35,12 +35,13 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   write-protection, page-fault COW resolution, and full user-half teardown.
   A kernel self-test verifies frame sharing/isolation; the ring-3 test
   exercises the COW fault path from user mode.
-- Cooperative BSP kernel-thread scheduler: per-task VMALLOC guard-page
-  stacks, saved context switching, round-robin yielding, per-task page-table
-  roots (CR3), stack reclamation and owned-root teardown.  The self-test
-  checks two shared-root workers and one private-root worker.
-- Minimal user PML4 (kernel half copied), ring-3 entry, `SYSCALL`/`SYSRET`,
-  a write syscall and an exit syscall.
+- BSP task scheduler: per-task VMALLOC guard-page stacks, saved context
+  switching, cooperative yielding and LAPIC-timer preemption; per-task CR3,
+  `TSS.RSP0` and syscall stack.  Self-tests cover shared/private-root kernel
+  threads and timer preemption.
+- Ring-3 tasks on the scheduler: two tasks from forked address spaces run the
+  same code, trigger COW, are timer-preempted, and exit through the exit
+  syscall; the kernel verifies isolated data pages and frame reclamation.
 - Trace P0: per-CPU binary rings, a boot-stage ring, probe descriptors, the
   `canq.trace`/`canq.trace.all` switches, the legacy text dump, and x86
   IRQ/PIT/IPI/SMP/syscall probes.
@@ -114,8 +115,10 @@ probes in all-probes mode.
 
 ## Next
 
-- Scheduler stage 2: timer preemption, per-task `TSS.RSP0`, user-mode tasks,
-  AP task entry/work distribution and TLB shootdown for shared COW pages.
+- Scheduler stage 3: AP run queues/task entry, IPI reschedule and cross-CPU
+  TLB shootdown.
+- Production `fork`/`exec`/wait/exit syscalls and per-process teardown on top
+  of the task and address-space core.
 - Generic IOAPIC IRQ routing and drivers (keyboard, serial, virtio).
 - PERCPU-region mappings and a VMALLOC free path.
 - Full user address-space management: `fork`/`exec`, COW, `copy_to_user`/

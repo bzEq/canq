@@ -1073,6 +1073,8 @@ pub extern "C" fn kmain() -> ! {
     }
     stage("timer", start);
 
+    task::preempt_self_test();
+
     let ap_count = expected_aps as usize;
     if ap_count > 0 {
         let mut before = [0u64; percpu::MAX_CPUS];
@@ -1157,11 +1159,7 @@ pub extern "C" fn kmain() -> ! {
     if virt_to_phys(kernel_stack_top - PAGE_SIZE).is_some() {
         panic!("virt_to_phys accepted a VMALLOC kernel stack address");
     }
-    let bsp_pc = percpu::get(0);
-    unsafe {
-        (*bsp_pc).kernel_rsp = kernel_stack_top;
-        gdt::set_tss_rsp0(0, kernel_stack_top);
-    }
+    task::set_boot_stack(kernel_stack_top);
     crate::println!(
         "canq-x86: vmalloc kernel stack top={kernel_stack_top:#x} guard={kernel_stack_guard:#x} ({KERNEL_STACK_PAGES} pages)"
     );
