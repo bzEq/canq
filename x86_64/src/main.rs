@@ -16,6 +16,7 @@ mod percpu;
 mod smp;
 mod sync;
 mod task;
+mod tlb;
 mod trace;
 mod user;
 mod vmalloc;
@@ -1079,6 +1080,7 @@ pub extern "C" fn kmain() -> ! {
     let ap_count = expected_aps as usize;
     if ap_count > 0 {
         task::ap_self_test(ap_count);
+        tlb::self_test(ap_count);
     }
     if ap_count > 0 {
         let mut before = [0u64; percpu::MAX_CPUS];

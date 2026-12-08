@@ -28,6 +28,12 @@ fn alloc_pages(pages: usize) -> u64 {
     start
 }
 
+/// Reserve `pages` contiguous, currently unmapped, page-aligned VMALLOC
+/// virtual addresses.  The bump allocator never reuses them.
+pub fn alloc_va(pages: usize) -> u64 {
+    alloc_pages(pages)
+}
+
 /// Map device pages with UC attributes and return the VMALLOC address.
 ///
 /// # Safety

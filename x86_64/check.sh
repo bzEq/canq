@@ -68,6 +68,8 @@ grep -q "canq-x86: preempt self-test ok" "$LOG" || fail "timer preemption self-t
 grep -q "canq-x86: ap task self-test ok" "$LOG" || fail "AP task self-test failed"
 grep -Eq "canq-x86: ap task self-test ok: cpus=[1-9][0-9]* timer=yes preempted=yes" "$LOG" \
     || fail "AP timer preemption not observed"
+grep -q "canq-x86: tlb shootdown self-test ok: .*first=0xaa second=0xbb" "$LOG" \
+    || fail "TLB shootdown self-test failed"
 grep -q "canq-x86: entering user mode" "$LOG" || fail "user mode was not entered"
 grep -q "canq-x86: user mode ok" "$LOG" || fail "user mode did not complete"
 grep -Eq "canq-x86: user mode ok .*cow_faults=[1-9][0-9]*" "$LOG" \

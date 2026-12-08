@@ -15,6 +15,9 @@ const LAPIC_TPR: u32 = 0x80;
 const LAPIC_SPIV: u32 = 0xf0;
 const LAPIC_ICR_LOW: u32 = 0x300;
 const LAPIC_ICR_HIGH: u32 = 0x310;
+
+/// Vector shared by reschedule wakeups and TLB shootdown IPIs.
+pub const RESCHEDULE_VECTOR: u8 = 0xfe;
 const LAPIC_TIMER_LVT: u32 = 0x320;
 const LAPIC_TIMER_INITIAL: u32 = 0x380;
 const LAPIC_TIMER_CURRENT: u32 = 0x390;

@@ -4,8 +4,9 @@
 //! scheduler lock protects the task table and queues; context switches happen
 //! after releasing it.  APs start as idle tasks, run pinned work woken by a
 //! targeted reschedule IPI, and are timer-preempted using per-CPU LAPIC tick
-//! counts.  Ring-3 tasks can be pinned to any CPU; cross-CPU TLB shootdown and
-//! user task migration remain future work.
+//! counts.  Ring-3 tasks can be pinned to any CPU; `tlb` provides cross-CPU
+//! shootdown.  User task migration and wiring the shootdown into user
+//! unmap/COW paths remain future work.
 
 use core::arch::{asm, global_asm};
 use core::ptr;
@@ -16,7 +17,6 @@ use crate::{apic, cpu, frames, gdt, mm, percpu, vmalloc};
 
 const MAX_TASKS: usize = 32;
 const STACK_PAGES: usize = 4;
-const RESCHEDULE_VECTOR: u8 = 0xfe;
 
 global_asm!(
     r#"
@@ -416,7 +416,7 @@ fn wake(cpu: usize) {
     }
     let lapic_id = unsafe { (*pc).lapic_id };
     unsafe {
-        apic::send_ipi_to(lapic_id as u8, RESCHEDULE_VECTOR);
+        apic::send_ipi_to(lapic_id as u8, apic::RESCHEDULE_VECTOR);
     }
 }
 
