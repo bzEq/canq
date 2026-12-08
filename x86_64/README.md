@@ -118,6 +118,10 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   blocks and wakes tasks; `gettid` reports per-thread ids, and `exit_group`
   marks sibling threads.  The userland probe starts a thread, signals the
   parent through a futex and joins implicitly through exit.
+- Signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`, `tkill`
+  and `tgkill`.  Handlers get a Linux x86_64 `rt_sigframe` with a saved
+  `ucontext`, and ignored/terminating defaults follow Linux.  The userland
+  probe installs a SIGUSR1 handler and verifies delivery and return.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -199,8 +203,8 @@ probes in all-probes mode.
 
 ## Next
 
-- Add signals, AF_UNIX sockets and the remaining POSIX surface, then bring
-  up Xorg on `/dev/fb0`; see
+- Add AF_UNIX sockets, poll/epoll and the remaining POSIX surface, then
+  bring up Xorg on `/dev/fb0`; see
   [`../docs/x86_64-desktop.md`](../docs/x86_64-desktop.md).
 - Grow the x86_64 Linux syscall ABI (user copy, `mmap`/`mprotect`/`munmap`,
   descriptors, `futex`, signals) toward the platform-neutral VFS and desktop

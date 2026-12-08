@@ -568,6 +568,7 @@ const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_RT_SIGRETURN: u64 = 15;
 const SYS_IOCTL: u64 = 16;
 const SYS_ACCESS: u64 = 21;
 const SYS_MADVISE: u64 = 28;
@@ -592,11 +593,14 @@ const SYS_GETRANDOM: u64 = 318;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_GETPID: u64 = 39;
 const SYS_CLONE: u64 = 56;
+const SYS_KILL: u64 = 62;
 const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
 const SYS_EXIT: u64 = 60;
 const SYS_WAIT4: u64 = 61;
 const SYS_GETTID: u64 = 186;
+const SYS_TKILL: u64 = 200;
+const SYS_TGKILL: u64 = 234;
 const SYS_FUTEX: u64 = 202;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_EXIT_GROUP: u64 = 231;
@@ -630,6 +634,8 @@ const O_TRUNC: u64 = 0x200;
 const O_DIRECTORY: u64 = 0x1_0000;
 
 const ENOENT: i64 = 2;
+const EPERM: i64 = 1;
+const ESRCH: i64 = 3;
 const EACCES: i64 = 13;
 const EEXIST: i64 = 17;
 const EBADF: i64 = 9;
@@ -690,7 +696,14 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             crate::task::current_tid() as i64
         }
         SYS_SET_ROBUST_LIST => 0,
-        SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK => 0,
+        SYS_RT_SIGACTION => unsafe { sys_rt_sigaction(frame.rdi, frame.rsi, frame.rdx, frame.r10) },
+        SYS_RT_SIGPROCMASK => unsafe {
+            sys_rt_sigprocmask(frame.rdi, frame.rsi, frame.rdx, frame.r10)
+        },
+        SYS_RT_SIGRETURN => unsafe { sys_rt_sigreturn(frame) },
+        SYS_KILL => unsafe { sys_kill(frame.rdi as i64, frame.rsi) },
+        SYS_TKILL => unsafe { sys_tkill(frame.rdi, frame.rsi) },
+        SYS_TGKILL => unsafe { sys_tgkill(frame.rdi, frame.rsi, frame.rdx) },
         SYS_IOCTL => unsafe { sys_ioctl(frame.rdi, frame.rsi, frame.rdx) },
         SYS_MADVISE => 0,
         SYS_FUTEX => unsafe {
@@ -763,6 +776,9 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
     };
 
     frame.rax = result as u64;
+    unsafe {
+        deliver_pending(frame);
+    }
     trace::record(trace::SYSCALL_EXIT, nr, frame.rax, 0);
 }
 
@@ -1538,6 +1554,241 @@ unsafe fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
 
 /// `fork`: copy the current address space and resume in a new process with
 /// `rax = 0` in the child.
+const SIG_DFL: u64 = 0;
+const SIG_IGN: u64 = 1;
+
+const UC_MCONTEXT: u64 = 40;
+const UC_SIGMASK: u64 = 296;
+const SC_RSP: u64 = 120;
+const SC_RIP: u64 = 128;
+const SC_EFLAGS: u64 = 136;
+const SC_RAX: u64 = 104;
+
+unsafe fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> i64 {
+    if sig == 0 || sig > 64 || sigsetsize != 8 {
+        return -EINVAL;
+    }
+    let pid = crate::task::current_pid();
+    if pid == 0 {
+        return -EINVAL;
+    }
+    let old = if oldact != 0 {
+        Some(crate::proc::sigaction(pid, sig))
+    } else {
+        None
+    };
+    if act != 0 {
+        let mut bytes = [0u8; 32];
+        if !crate::mm::read_user_bytes(act, &mut bytes) {
+            return -EFAULT;
+        }
+        let action = crate::proc::SigAction {
+            handler: u64::from_ne_bytes(bytes[0..8].try_into().unwrap()),
+            flags: u64::from_ne_bytes(bytes[8..16].try_into().unwrap()),
+            restorer: u64::from_ne_bytes(bytes[16..24].try_into().unwrap()),
+            mask: u64::from_ne_bytes(bytes[24..32].try_into().unwrap()),
+        };
+        if crate::proc::set_sigaction(pid, sig, action).is_none() {
+            return -EINVAL;
+        }
+    }
+    if let Some(old) = old {
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&old.handler.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&old.flags.to_ne_bytes());
+        bytes[16..24].copy_from_slice(&old.restorer.to_ne_bytes());
+        bytes[24..32].copy_from_slice(&old.mask.to_ne_bytes());
+        if !crate::mm::write_user_bytes(oldact, &bytes) {
+            return -EFAULT;
+        }
+    }
+    0
+}
+
+unsafe fn sys_rt_sigprocmask(how: u64, set: u64, oldset: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 || how > 2 {
+        return -EINVAL;
+    }
+    let current = crate::task::current_blocked();
+    if oldset != 0 && !crate::mm::write_user_bytes(oldset, &current.to_ne_bytes()) {
+        return -EFAULT;
+    }
+    if set != 0 {
+        let mut bytes = [0u8; 8];
+        if !crate::mm::read_user_bytes(set, &mut bytes) {
+            return -EFAULT;
+        }
+        let value = u64::from_ne_bytes(bytes);
+        let next = match how {
+            0 => current | value,
+            1 => current & !value,
+            _ => value,
+        };
+        crate::task::set_current_blocked(next);
+    }
+    0
+}
+
+unsafe fn sys_rt_sigreturn(frame: &mut SyscallFrame) -> i64 {
+    let base = frame.user_rsp;
+    let mut context = [0u8; 256];
+    if !crate::mm::read_user_bytes(base + UC_MCONTEXT, &mut context) {
+        return -EFAULT;
+    }
+    let get = |offset: u64| -> u64 {
+        u64::from_ne_bytes(
+            context[offset as usize..offset as usize + 8]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    frame.r8 = get(0);
+    frame.r9 = get(8);
+    frame.r10 = get(16);
+    frame.r11 = get(24);
+    frame.r12 = get(32);
+    frame.r13 = get(40);
+    frame.r14 = get(48);
+    frame.r15 = get(56);
+    frame.rdi = get(64);
+    frame.rsi = get(72);
+    frame.rbp = get(80);
+    frame.rbx = get(88);
+    frame.rdx = get(96);
+    let saved_rax = get(SC_RAX);
+    frame.rax = saved_rax;
+    frame.rcx = get(112);
+    frame.user_rsp = get(SC_RSP);
+    frame.user_rip = get(SC_RIP);
+    frame.user_rflags = get(SC_EFLAGS);
+
+    let mut mask = [0u8; 8];
+    if crate::mm::read_user_bytes(base + UC_SIGMASK, &mut mask) {
+        crate::task::set_current_blocked(u64::from_ne_bytes(mask));
+    }
+    saved_rax as i64
+}
+
+unsafe fn sys_kill(pid: i64, sig: u64) -> i64 {
+    if sig > 64 {
+        return -EINVAL;
+    }
+    let target = if pid > 0 {
+        pid as u64
+    } else if pid == 0 || pid == -1 {
+        crate::task::current_pid()
+    } else {
+        return -ESRCH;
+    };
+    if target == 0 {
+        return -EPERM;
+    }
+    if sig == 0 {
+        return if crate::proc::exists(target) {
+            0
+        } else {
+            -ESRCH
+        };
+    }
+    if crate::proc::signal(target, sig) {
+        0
+    } else {
+        -ESRCH
+    }
+}
+
+unsafe fn sys_tkill(tid: u64, sig: u64) -> i64 {
+    let _ = tid;
+    sys_kill(crate::task::current_pid() as i64, sig)
+}
+
+unsafe fn sys_tgkill(tgid: u64, _tid: u64, sig: u64) -> i64 {
+    sys_kill(tgid as i64, sig)
+}
+
+fn default_ignored(sig: u64) -> bool {
+    matches!(sig, 17 | 18 | 23 | 28 | 19 | 20)
+}
+
+fn write_frame_u64(base: u64, offset: u64, value: u64) -> bool {
+    unsafe { crate::mm::write_user_bytes(base + offset, &value.to_ne_bytes()) }
+}
+
+unsafe fn deliver_pending(frame: &mut SyscallFrame) {
+    let pid = crate::task::current_pid();
+    if pid == 0 {
+        return;
+    }
+    for _ in 0..8 {
+        let blocked = crate::task::current_blocked();
+        let Some(sig) = crate::proc::take_pending(pid, blocked) else {
+            return;
+        };
+        let action = crate::proc::sigaction(pid, sig);
+        if action.handler == SIG_IGN {
+            continue;
+        }
+        if action.handler == SIG_DFL {
+            if default_ignored(sig) {
+                continue;
+            }
+            crate::task::exit_current(128 + sig as i64);
+        }
+
+        let stack = frame.user_rsp;
+        let frame_base = (stack.wrapping_sub(560) & !15).wrapping_sub(8);
+        let context = frame_base + 8;
+        let info = context + 424;
+
+        let mut ucontext = [0u8; 424];
+        let m = UC_MCONTEXT as usize;
+        let mut put = |offset: u64, value: u64| {
+            ucontext[m + offset as usize..m + offset as usize + 8]
+                .copy_from_slice(&value.to_ne_bytes());
+        };
+        put(0, frame.r8);
+        put(8, frame.r9);
+        put(16, frame.r10);
+        put(24, frame.r11);
+        put(32, frame.r12);
+        put(40, frame.r13);
+        put(48, frame.r14);
+        put(56, frame.r15);
+        put(64, frame.rdi);
+        put(72, frame.rsi);
+        put(80, frame.rbp);
+        put(88, frame.rbx);
+        put(96, frame.rdx);
+        put(104, frame.rax);
+        put(112, frame.rcx);
+        put(120, frame.user_rsp);
+        put(128, frame.user_rip);
+        put(136, frame.user_rflags);
+        ucontext[UC_SIGMASK as usize..UC_SIGMASK as usize + 8]
+            .copy_from_slice(&(blocked | action.mask | (1u64 << (sig - 1))).to_ne_bytes());
+
+        let mut siginfo = [0u8; 128];
+        siginfo[0..4].copy_from_slice(&(sig as i32).to_ne_bytes());
+        siginfo[8..12].copy_from_slice(&0i32.to_ne_bytes());
+
+        if !write_frame_u64(frame_base, 0, action.restorer)
+            || !crate::mm::write_user_bytes(context, &ucontext)
+            || !crate::mm::write_user_bytes(info, &siginfo)
+        {
+            crate::task::exit_current(128 + sig as i64);
+        }
+
+        frame.user_rip = action.handler;
+        frame.user_rsp = frame_base;
+        frame.rdi = sig;
+        frame.rsi = info;
+        frame.rdx = context;
+        frame.rax = 0;
+        crate::task::set_current_blocked(blocked | action.mask | (1u64 << (sig - 1)));
+        return;
+    }
+}
+
 static NEXT_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x10000);
 
 #[derive(Clone, Copy)]

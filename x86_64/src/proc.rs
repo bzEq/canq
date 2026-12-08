@@ -19,6 +19,24 @@ pub const KERNEL_PID: u64 = 0;
 
 /// One entry of a process descriptor table.  Descriptors 0..2 start as the
 /// console; file descriptors point at read-only VFS nodes.
+/// Kernel copy of `struct sigaction` for x86_64 Linux.
+#[derive(Clone, Copy)]
+pub struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+impl SigAction {
+    pub const DEFAULT: Self = Self {
+        handler: 0,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+}
+
 #[derive(Clone, Copy)]
 pub struct FileDesc {
     pub used: bool,
@@ -67,6 +85,8 @@ struct Process {
     root: u64,
     aspace: *mut AddressSpace,
     fds: [FileDesc; MAX_FDS],
+    sigactions: [SigAction; 65],
+    pending: u64,
 }
 
 impl Process {
@@ -79,6 +99,8 @@ impl Process {
         root: 0,
         aspace: ptr::null_mut(),
         fds: [FileDesc::EMPTY; MAX_FDS],
+        sigactions: [SigAction::DEFAULT; 65],
+        pending: 0,
     };
 }
 
@@ -141,6 +163,8 @@ pub unsafe fn create(parent: u64, root: u64, aspace: *mut AddressSpace) -> Optio
         root,
         aspace,
         fds: console_fds(),
+        sigactions: [SigAction::DEFAULT; 65],
+        pending: 0,
     };
     Some(pid)
 }
@@ -192,6 +216,8 @@ pub unsafe fn fork_child(
             root: 0,
             aspace: ptr::null_mut(),
             fds: console_fds(),
+            sigactions: [SigAction::DEFAULT; 65],
+            pending: 0,
         };
         (slot, pid)
     };
@@ -209,10 +235,12 @@ pub unsafe fn fork_child(
         let _guard = LOCK.lock();
         let table = procs();
         let mut parent_fds = console_fds();
+        let mut parent_actions = [SigAction::DEFAULT; 65];
         for parent_slot in 0..MAX_PROCS {
             let p = &*table.add(parent_slot);
             if p.state == State::Live && p.pid == parent {
                 parent_fds = p.fds;
+                parent_actions = p.sigactions;
                 break;
             }
         }
@@ -221,6 +249,7 @@ pub unsafe fn fork_child(
         p.root = (*child).root;
         p.aspace = child;
         p.fds = parent_fds;
+        p.sigactions = parent_actions;
     }
 
     FORKS.fetch_add(1, Ordering::Relaxed);
@@ -412,6 +441,92 @@ pub fn reaped() -> u64 {
 
 pub fn last_exit() -> i64 {
     LAST_EXIT.load(Ordering::Relaxed) as i64
+}
+
+/// Whether `pid` names a live process.
+pub fn exists(pid: u64) -> bool {
+    if pid == KERNEL_PID {
+        return true;
+    }
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read a process's signal disposition.
+pub fn sigaction(pid: u64, sig: u64) -> SigAction {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            if sig >= 1 && sig <= 64 {
+                return p.sigactions[sig as usize];
+            }
+            break;
+        }
+    }
+    SigAction::DEFAULT
+}
+
+/// Install a signal disposition and return the previous one.
+pub fn set_sigaction(pid: u64, sig: u64, action: SigAction) -> Option<SigAction> {
+    if sig < 1 || sig > 64 || sig == 9 || sig == 19 {
+        return None;
+    }
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &mut *table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            let old = p.sigactions[sig as usize];
+            p.sigactions[sig as usize] = action;
+            return Some(old);
+        }
+    }
+    None
+}
+
+/// Queue `sig` for `pid`.
+pub fn signal(pid: u64, sig: u64) -> bool {
+    if sig < 1 || sig > 64 {
+        return false;
+    }
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &mut *table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            p.pending |= 1u64 << (sig - 1);
+            return true;
+        }
+    }
+    false
+}
+
+/// Take the lowest pending, unblocked signal for `pid`.
+pub fn take_pending(pid: u64, blocked: u64) -> Option<u64> {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &mut *table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            let ready = p.pending & !blocked;
+            if ready == 0 {
+                return None;
+            }
+            let sig = ready.trailing_zeros() as u64 + 1;
+            p.pending &= !(1u64 << (sig - 1));
+            return Some(sig);
+        }
+    }
+    None
 }
 
 /// Parent pid of `pid`, or 0.

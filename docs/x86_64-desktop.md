@@ -24,8 +24,10 @@ the display interface Xorg's fbdev driver expects.  A writable overlay
 provides `/tmp`, `/run`, `/var` and `/dev` files with `mkdir`/`rmdir`/
 `unlink`, and `/dev/null`/`/dev/zero` behave as expected.  Threads created
 with `clone` share the address space and file table, and futex wait/wake
-backs musl's pthread primitives.  Signals, sockets and input drivers are
-still missing, so the XFCE image cannot run yet.
+backs musl's pthread primitives.  Signal handlers receive a Linux x86_64
+`rt_sigframe` and `rt_sigreturn` restores the interrupted context.  AF_UNIX
+sockets and input drivers are still missing, so the XFCE image cannot run
+yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
 [`desktop.md`](desktop.md).  The x86_64 goal is the same desktop with x86_64
@@ -53,8 +55,8 @@ reads `/motd`, forks, execs `/hello`, waits for status 7 and exits with status
 place, and the optional `user/fetch-alpine.sh` probe runs static and dynamic
 musl BusyBox.  The dynamic loader and file-backed mappings work, a writable
 overlay covers the directories Xorg expects, `/dev/fb0` is available, and
-clone/futex threads work.  The next steps are signals, AF_UNIX sockets and
-the evdev driver that Xorg needs.
+clone/futex threads and signals work.  The next steps are AF_UNIX sockets,
+poll/epoll and the evdev driver that Xorg needs.
 
 ### 2. Linux syscall ABI
 

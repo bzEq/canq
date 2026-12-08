@@ -15,6 +15,8 @@ const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_CLOSE: u64 = 3;
 const SYS_IOCTL: u64 = 16;
+const SYS_RT_SIGACTION: u64 = 13;
+const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_MMAP: u64 = 9;
 const SYS_MPROTECT: u64 = 10;
 const SYS_MUNMAP: u64 = 11;
@@ -22,10 +24,12 @@ const SYS_BRK: u64 = 12;
 const SYS_CLONE: u64 = 56;
 const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
+const SYS_KILL: u64 = 62;
 const SYS_WAIT4: u64 = 61;
 const SYS_EXIT: u64 = 60;
 const SYS_FUTEX: u64 = 202;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_GETPID: u64 = 39;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
@@ -37,6 +41,7 @@ const PROT_WRITE: u64 = 2;
 const MAP_PRIVATE_ANON: u64 = 0x22;
 
 static THREAD_WORD: AtomicU32 = AtomicU32::new(0);
+static SIGNAL_SEEN: AtomicU32 = AtomicU32::new(0);
 
 global_asm!(
     r#"
@@ -53,6 +58,25 @@ _start:
     jmp 1b
 "#
 );
+
+global_asm!(
+    r#"
+    .section .text
+    .global signal_restorer
+signal_restorer:
+    mov rax, 15
+    syscall
+    ud2
+"#
+);
+
+extern "C" fn signal_handler(_sig: u64) {
+    SIGNAL_SEEN.store(1, Ordering::SeqCst);
+}
+
+extern "C" {
+    fn signal_restorer();
+}
 
 fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 {
     let mut result = nr;
@@ -385,6 +409,37 @@ pub extern "C" fn user_main() -> i32 {
     }
     munmap(thread_stack as u64, 64 * 1024);
     write(1, b"canq-user: clone and futex ok\n");
+
+    let mut action = [0u8; 32];
+    action[0..8].copy_from_slice(&(signal_handler as usize as u64).to_ne_bytes());
+    action[16..24].copy_from_slice(&(signal_restorer as usize as u64).to_ne_bytes());
+    if syscall4(
+        SYS_RT_SIGACTION,
+        10,
+        action.as_ptr() as u64,
+        0,
+        8,
+    ) != 0
+    {
+        return fail(131, b"canq-user: sigaction failed\n");
+    }
+    let mut empty_mask = [0u8; 8];
+    if syscall4(
+        SYS_RT_SIGPROCMASK,
+        1,
+        empty_mask.as_mut_ptr() as u64,
+        0,
+        8,
+    ) != 0
+    {
+        return fail(132, b"canq-user: sigprocmask failed\n");
+    }
+    SIGNAL_SEEN.store(0, Ordering::SeqCst);
+    let pid = syscall3(SYS_GETPID, 0, 0, 0);
+    if syscall3(SYS_KILL, pid as u64, 10, 0) != 0 || SIGNAL_SEEN.load(Ordering::SeqCst) != 1 {
+        return fail(133, b"canq-user: signal delivery failed\n");
+    }
+    write(1, b"canq-user: signals ok\n");
 
     let mapping = mmap(3 * 4096, PROT_READ | PROT_WRITE);
     if mapping < 0 {

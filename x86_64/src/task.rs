@@ -94,6 +94,8 @@ struct Task {
     fs_base: u64,
     /// `CLONE_CHILD_CLEARTID` address, cleared when the thread exits.
     clear_child_tid: u64,
+    /// Blocked signal mask (bits 0..63 correspond to signals 1..64).
+    blocked: u64,
 }
 
 impl Task {
@@ -114,6 +116,7 @@ impl Task {
         exit_status: 0,
         fs_base: 0,
         clear_child_tid: 0,
+        blocked: 0,
     };
 }
 
@@ -329,6 +332,7 @@ pub fn init() {
             exit_status: 0,
             fs_base: 0,
             clear_child_tid: 0,
+            blocked: 0,
         };
         CURRENT[0].store(0, Ordering::Release);
         unsafe {
@@ -377,6 +381,7 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             exit_status: 0,
             fs_base: 0,
             clear_child_tid: 0,
+            blocked: 0,
         };
         CURRENT[cpu_index].store(cpu_index, Ordering::Release);
         (*QUEUES.get()).len[cpu_index] = 0;
@@ -665,6 +670,7 @@ unsafe fn spawn_raw(
             exit_status: 0,
             fs_base,
             clear_child_tid,
+            blocked: unsafe { (*tasks.add(CURRENT[cpu].load(Ordering::Acquire))).blocked },
         };
         init_fpu_state(index);
         if matches!(start, TaskStart::ForkedUser(_)) && pid != 0 {
@@ -1008,6 +1014,21 @@ pub fn set_current_clear_child_tid(addr: u64) {
     let index = CURRENT[cpu].load(Ordering::Acquire);
     unsafe {
         (*task(index)).clear_child_tid = addr;
+    }
+}
+
+/// Blocked signal mask of the running task.
+pub fn current_blocked() -> u64 {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe { (*task(index)).blocked }
+}
+
+pub fn set_current_blocked(mask: u64) {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe {
+        (*task(index)).blocked = mask & !((1u64 << 8) | (1u64 << 18));
     }
 }
 
