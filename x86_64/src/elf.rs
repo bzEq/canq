@@ -3,7 +3,7 @@
 use core::convert::TryInto;
 use core::ptr;
 
-use crate::addr::{HHDM_BASE, USER_STACK_TOP, USER_TOP};
+use crate::addr::{HHDM_BASE, USER_INTERP_BASE, USER_PIE_BASE, USER_STACK_TOP, USER_TOP};
 use crate::mm::{AddressSpace, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::page_table::{
     align_down, align_up, copy_kernel_half, walk, FrameSource, PageTableBuilder, PAGE_SIZE,
@@ -16,6 +16,8 @@ const PF_W: u32 = 2;
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+const PT_INTERP: u32 = 3;
 const EM_X86_64: u16 = 62;
 
 pub struct LoadedImage {
@@ -159,7 +161,8 @@ unsafe fn push_string(root: u64, sp: &mut u64, bytes: &[u8]) -> Result<u64, &'st
 
 unsafe fn build_stack(
     root: u64,
-    entry: u64,
+    at_entry: u64,
+    at_base: u64,
     phdr: u64,
     phnum: u64,
     phentsize: u64,
@@ -192,12 +195,12 @@ unsafe fn build_stack(
 
     let auxv = [
         (AT_HWCAP, 0),
-        (AT_ENTRY, entry),
+        (AT_ENTRY, at_entry),
         (AT_PHDR, phdr),
         (AT_PHENT, phentsize),
         (AT_PHNUM, phnum),
         (AT_PAGESZ, PAGE_SIZE),
-        (AT_BASE, 0),
+        (AT_BASE, at_base),
         (AT_FLAGS, 0),
         (AT_UID, 0),
         (AT_EUID, 0),
@@ -232,30 +235,41 @@ unsafe fn build_stack(
     Ok(sp)
 }
 
-/// Load an ELF64 `ET_EXEC` image into a new user address space.
-///
-/// # Safety
-/// `kernel_root` must be the active kernel PML4; `source` must return frames
-/// covered by the HHDM.
-pub unsafe fn load(
-    source: &mut dyn FrameSource,
-    kernel_root: u64,
+struct ObjectInfo {
+    entry: u64,
+    phdr: u64,
+    phentsize: u64,
+    phnum: u64,
+}
+
+/// Map every PT_LOAD segment of one ELF object and return its entry point and
+/// program-header address.
+unsafe fn map_object(
+    root: u64,
+    aspace: &mut AddressSpace,
+    pt: &mut PageTableBuilder,
     elf: &[u8],
-    path: &[u8],
-    argv: &StringTable,
-    envp: &StringTable,
-) -> Result<LoadedImage, &'static str> {
+    base: u64,
+) -> Result<ObjectInfo, &'static str> {
     if elf.len() < 64 || &elf[0..4] != b"\x7fELF" {
         return Err("not an ELF file");
     }
     if elf[4] != ELFCLASS64 || elf[5] != ELFDATA2LSB || elf[6] != 1 {
         return Err("unsupported ELF class/encoding");
     }
-    if rd16(elf, 16)? != ET_EXEC || rd16(elf, 18)? != EM_X86_64 || rd32(elf, 20)? != 1 {
-        return Err("unsupported ELF type or machine");
+    let e_type = rd16(elf, 16)?;
+    if e_type != ET_EXEC && e_type != ET_DYN {
+        return Err("unsupported ELF type");
+    }
+    if rd16(elf, 18)? != EM_X86_64 || rd32(elf, 20)? != 1 {
+        return Err("unsupported ELF machine or version");
+    }
+    let base = if e_type == ET_EXEC { 0 } else { base };
+    if e_type == ET_DYN && base == 0 {
+        return Err("ET_DYN without a load base");
     }
 
-    let entry = rd64(elf, 24)?;
+    let e_entry = rd64(elf, 24)?;
     let phoff = rd64(elf, 32)? as usize;
     let phentsize = rd16(elf, 54)? as usize;
     let phnum = rd16(elf, 56)? as usize;
@@ -272,31 +286,24 @@ pub unsafe fn load(
     if ph_end > elf.len() {
         return Err("program headers outside the file");
     }
-    if entry >= USER_TOP {
-        return Err("entry point outside the user half");
-    }
+    let entry = base
+        .checked_add(e_entry)
+        .filter(|entry| *entry < USER_TOP)
+        .ok_or("entry point outside the user half")?;
 
-    let root = source.alloc_frame();
-    crate::page_table::zero_frame(HHDM_BASE, root);
-    copy_kernel_half(root, kernel_root, HHDM_BASE);
-
-    let mut aspace = AddressSpace::EMPTY;
-    aspace.root = root;
-    let mut pt = PageTableBuilder::from_root(HHDM_BASE, source, root, false);
     let mut phdr_va = 0u64;
-
     for index in 0..phnum {
         let offset = phoff + index * phentsize;
         let p_type = rd32(elf, offset)?;
+        if p_type != PT_LOAD {
+            continue;
+        }
         let p_flags = rd32(elf, offset + 4)?;
         let p_offset = rd64(elf, offset + 8)? as usize;
         let p_vaddr = rd64(elf, offset + 16)?;
         let p_filesz = rd64(elf, offset + 32)? as usize;
         let p_memsz = rd64(elf, offset + 40)? as usize;
 
-        if p_type != PT_LOAD {
-            continue;
-        }
         if p_memsz < p_filesz {
             return Err("segment memory size below file size");
         }
@@ -310,8 +317,11 @@ pub unsafe fn load(
             continue;
         }
 
-        let start = align_down(p_vaddr, PAGE_SIZE);
-        let end = align_up(p_vaddr.wrapping_add(p_memsz as u64), PAGE_SIZE);
+        let vaddr = base
+            .checked_add(p_vaddr)
+            .ok_or("segment address overflow")?;
+        let start = align_down(vaddr, PAGE_SIZE);
+        let end = align_up(vaddr.wrapping_add(p_memsz as u64), PAGE_SIZE);
         if end <= start || end > USER_TOP + 1 {
             return Err("segment outside the user half");
         }
@@ -333,7 +343,7 @@ pub unsafe fn load(
         aspace.add_vma(start, end, prot);
 
         if p_offset <= phoff && phoff < p_offset + p_filesz {
-            phdr_va = p_vaddr + (phoff - p_offset) as u64;
+            phdr_va = vaddr + (phoff - p_offset) as u64;
         }
 
         let mut page = start;
@@ -346,11 +356,11 @@ pub unsafe fn load(
             };
             pt.map_4k(page, pa, flags);
 
-            let copy_start = core::cmp::max(page, p_vaddr);
-            let copy_end = core::cmp::min(page + PAGE_SIZE, p_vaddr.wrapping_add(p_filesz as u64));
+            let copy_start = core::cmp::max(page, vaddr);
+            let copy_end = core::cmp::min(page + PAGE_SIZE, vaddr.wrapping_add(p_filesz as u64));
             if copy_start < copy_end {
                 let dst_off = copy_start - page;
-                let src_off = p_offset + (copy_start - p_vaddr) as usize;
+                let src_off = p_offset + (copy_start - vaddr) as usize;
                 let n = (copy_end - copy_start) as usize;
                 ptr::copy_nonoverlapping(
                     elf.as_ptr().add(src_off),
@@ -361,6 +371,82 @@ pub unsafe fn load(
             page += PAGE_SIZE;
         }
     }
+
+    Ok(ObjectInfo {
+        entry,
+        phdr: phdr_va,
+        phentsize: phentsize as u64,
+        phnum: phnum as u64,
+    })
+}
+
+fn interp_path<'a>(elf: &'a [u8]) -> Result<Option<&'a [u8]>, &'static str> {
+    let phoff = rd64(elf, 32)? as usize;
+    let phentsize = rd16(elf, 54)? as usize;
+    let phnum = rd16(elf, 56)? as usize;
+    for index in 0..phnum {
+        let offset = phoff + index * phentsize;
+        if rd32(elf, offset)? != PT_INTERP {
+            continue;
+        }
+        let p_offset = rd64(elf, offset + 8)? as usize;
+        let p_filesz = rd64(elf, offset + 32)? as usize;
+        let data = elf
+            .get(p_offset..p_offset.checked_add(p_filesz).ok_or("interp overflow")?)
+            .ok_or("interpreter path outside the file")?;
+        let len = data
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(data.len());
+        if len == 0 {
+            return Err("empty interpreter path");
+        }
+        return Ok(Some(&data[..len]));
+    }
+    Ok(None)
+}
+
+/// Load an ELF64 executable and, when present, its PT_INTERP into a new user
+/// address space.
+///
+/// # Safety
+/// `kernel_root` must be the active kernel PML4; `source` must return frames
+/// covered by the HHDM.
+pub unsafe fn load(
+    source: &mut dyn FrameSource,
+    kernel_root: u64,
+    elf: &[u8],
+    path: &[u8],
+    argv: &StringTable,
+    envp: &StringTable,
+) -> Result<LoadedImage, &'static str> {
+    let e_type = rd16(elf, 16)?;
+    let main_base = if e_type == ET_DYN { USER_PIE_BASE } else { 0 };
+
+    let root = source.alloc_frame();
+    crate::page_table::zero_frame(HHDM_BASE, root);
+    copy_kernel_half(root, kernel_root, HHDM_BASE);
+
+    let mut aspace = AddressSpace::EMPTY;
+    aspace.root = root;
+    let mut pt = PageTableBuilder::from_root(HHDM_BASE, source, root, false);
+
+    let main = map_object(root, &mut aspace, &mut pt, elf, main_base)?;
+    let (entry, at_base) = match interp_path(elf)? {
+        Some(interp) => {
+            let index = crate::vfs::lookup(interp).ok_or("interpreter not found")?;
+            let data = crate::vfs::data(index).ok_or("interpreter not a file")?;
+            let interp_type = rd16(data, 16)?;
+            let interp_base = if interp_type == ET_DYN {
+                USER_INTERP_BASE
+            } else {
+                0
+            };
+            let info = map_object(root, &mut aspace, &mut pt, data, interp_base)?;
+            (info.entry, interp_base)
+        }
+        None => (main.entry, 0),
+    };
 
     const STACK_PAGES: u64 = 4;
     let stack_lo = USER_STACK_TOP - STACK_PAGES * PAGE_SIZE;
@@ -376,10 +462,11 @@ pub unsafe fn load(
 
     let stack = build_stack(
         root,
-        entry,
-        phdr_va,
-        phnum as u64,
-        phentsize as u64,
+        main.entry,
+        at_base,
+        main.phdr,
+        main.phnum,
+        main.phentsize,
         path,
         argv,
         envp,

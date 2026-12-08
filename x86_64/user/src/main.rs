@@ -327,5 +327,33 @@ pub extern "C" fn user_main() -> i32 {
             return fail(114, b"canq-user: sh failed\n");
         }
     }
+
+    let dyn_fd = openat(b"/bin/busybox.dyn\0");
+    if dyn_fd >= 0 {
+        close(dyn_fd as u64);
+        let dyn_args = [
+            b"busybox\0".as_ptr() as u64,
+            b"echo\0".as_ptr() as u64,
+            b"dyn-busybox-ok\0".as_ptr() as u64,
+            0u64,
+        ];
+        let dyn_env = [b"PATH=/\0".as_ptr() as u64, 0u64];
+        let dyn_pid = fork();
+        if dyn_pid == 0 {
+            execve(b"/bin/busybox.dyn\0", dyn_args.as_ptr(), dyn_env.as_ptr());
+            exit(122);
+        }
+        let mut dyn_status = 0i32;
+        let dyn_reaped = wait4(dyn_pid, &mut dyn_status);
+        write(1, b"canq-user: dyn pid=");
+        write_u64(dyn_reaped as u64);
+        write(1, b" status=");
+        write_u64(dyn_status as u32 as u64);
+        write(1, b"\n");
+        if dyn_status != 0 {
+            return fail(115, b"canq-user: dynamic busybox failed\n");
+        }
+        write(1, b"canq-user: dynamic busybox ok\n");
+    }
     42
 }

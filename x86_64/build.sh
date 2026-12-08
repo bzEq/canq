@@ -33,7 +33,11 @@ ld -nostdlib -static -z max-page-size=0x1000 -T user/user.ld \
     -o target/user/hello target/user/hello.o
 extra=()
 if [ -f target/user/busybox ]; then
-    extra=(bin/busybox target/user/busybox)
+    extra+=(bin/busybox target/user/busybox)
+fi
+if [ -f target/user/busybox.dyn ] && [ -f target/user/ld-musl ]; then
+    extra+=(bin/busybox.dyn target/user/busybox.dyn)
+    extra+=(lib/ld-musl-x86_64.so.1 target/user/ld-musl)
 fi
 python3 user/mkcpio.py target/user/initramfs.cpio \
     init target/user/init \

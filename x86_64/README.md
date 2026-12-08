@@ -86,11 +86,16 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   program break.
 - Real userland entry: an unhandled user exception now terminates only the
   offending task; `execve` builds a Linux `argc`/`argv`/`envp`/`auxv` stack
-  from the caller's vectors.  With `x86_64/user/fetch-busybox.sh` the smoke
+  from the caller's vectors.  With `x86_64/user/fetch-alpine.sh` the smoke
   image includes Alpine's static BusyBox, which runs `echo
   canq-busybox-ok` with inherited descriptors and exits cleanly.  The same
   probe runs `busybox sh -c 'echo shell-ok'`, exercising the shell applet and
   its builtins.
+- Dynamic ELF: `ET_DYN`/PIE executables load at a fixed user base, PT_INTERP
+  is resolved through the VFS, and the interpreter gets `AT_PHDR`, `AT_ENTRY`
+  and `AT_BASE`.  The optional Alpine fetch also supplies musl's
+  `ld-musl-x86_64.so.1`; dynamic BusyBox prints `dyn-busybox-ok` through the
+  real dynamic loader.
 - Cross-CPU TLB shootdown: a sequence/VA IPI with per-CPU acknowledgements.
   A self-test remaps a shared VMALLOC page, populates an AP's TLB, shoots the
   old translation down, and verifies the AP reads the new frame.
@@ -108,8 +113,9 @@ Requirements:
 - Limine 12.x host tool and boot files (`limine`, `limine-bios.sys`,
   `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`).
 - `xorriso`, GNU `as`/`ld` and Python 3 for the test initramfs.
-- Optional: `x86_64/user/fetch-busybox.sh` adds a static musl BusyBox to the
-  initramfs and enables the BusyBox probe in the smoke test.
+- Optional: `x86_64/user/fetch-alpine.sh` adds static and dynamic musl
+  BusyBox plus the musl dynamic loader to the initramfs and enables the
+  userland probes in the smoke test.
 
 The default `LIMINE_DIR` is the local Limine binary directory.  Override it
 when the files live elsewhere:

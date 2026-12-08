@@ -108,6 +108,10 @@ if grep -q "canq-x86: vfs /bin/busybox" "$LOG"; then
     grep -q "shell-ok" "$LOG" || fail "BusyBox sh -c output missing"
     grep -q "canq-user: sh pid=.* status=0" "$LOG" || fail "BusyBox sh failed"
 fi
+if grep -q "canq-x86: vfs /bin/busybox.dyn" "$LOG"; then
+    grep -q "dyn-busybox-ok" "$LOG" || fail "dynamic BusyBox output missing"
+    grep -q "canq-user: dynamic busybox ok" "$LOG" || fail "dynamic BusyBox failed"
+fi
 grep -q "canq-x86: ELF init ok: pid=.* status=42" "$LOG" \
     || fail "ELF init did not exit cleanly"
 grep -q "canq-x86: boot stage trace complete" "$LOG" || fail "boot did not complete"

@@ -22,6 +22,8 @@ pub const USER_DATA_BASE: u64 = 0x0000_0000_0060_0000;
 pub const USER_REPORT_BASE: u64 = 0x0000_0000_0060_1000;
 pub const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_0000;
 /// Anonymous mappings grow up from 4 GiB; the heap window starts at 8 GiB.
+pub const USER_PIE_BASE: u64 = 0x0000_0000_1000_0000;
+pub const USER_INTERP_BASE: u64 = 0x0000_0000_4000_0000;
 pub const USER_MMAP_BASE: u64 = 0x0000_0001_0000_0000;
 pub const USER_MMAP_LIMIT: u64 = 0x0000_0003_0000_0000;
 pub const USER_BRK_BASE: u64 = 0x0000_0002_0000_0000;

@@ -1926,9 +1926,11 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     );
 
     let has_busybox = crate::vfs::lookup(b"/bin/busybox").is_some();
-    let expected_exits = if has_busybox { 5 } else { 3 };
-    let expected_forks = if has_busybox { 4 } else { 2 };
-    let expected_waits = if has_busybox { 4 } else { 2 };
+    let has_dyn_busybox = crate::vfs::lookup(b"/bin/busybox.dyn").is_some()
+        && crate::vfs::lookup(b"/lib/ld-musl-x86_64.so.1").is_some();
+    let expected_exits = 3 + has_busybox as u64 * 2 + has_dyn_busybox as u64;
+    let expected_forks = 2 + has_busybox as u64 * 2 + has_dyn_busybox as u64;
+    let expected_waits = 2 + has_busybox as u64 * 2 + has_dyn_busybox as u64;
     wait_user_exits(expected_exits, elf_exited_before, "ELF init");
     assert_eq!(
         crate::proc::forks(),

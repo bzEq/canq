@@ -11,7 +11,8 @@ descriptors serves `openat`/`read`/`close`/`lseek`/`fstat`/`getdents64`, and
 an unhandled user fault only kills the task.  Alpine's static musl BusyBox
 runs through the VFS, prints `echo` output and executes `sh -c 'echo
 shell-ok'`, which validates the initial Linux process ABI and the shell
-startup path.  Writable tmpfs, signals, sockets and display/input
+startup path.  A second probe loads Alpine's dynamic PIE BusyBox with musl's
+`ld-musl-x86_64.so.1` as PT_INTERP, so the real dynamic loader path works.  Writable tmpfs, signals, sockets and display/input
 drivers are still missing, so the XFCE image cannot run yet.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
@@ -37,9 +38,10 @@ Current state: `build.sh` builds a no_std Rust `/init` plus an assembly
 `/hello`, packs them and `/motd` in a newc CPIO module and boots it.  The init
 reads `/motd`, forks, execs `/hello`, waits for status 7 and exits with status
 42; the smoke test checks all of it.  Anonymous mappings and `brk` are in
-place, and the optional `user/fetch-busybox.sh` probe runs a static musl
-BusyBox `echo`.  The next step is writable tmpfs plus `clone`/`futex` and
-signal support so BusyBox `sh` and then Xorg can start.
+place, and the optional `user/fetch-alpine.sh` probe runs static and dynamic
+musl BusyBox.  The dynamic loader works, so the next steps are writable
+tmpfs, file-backed `mmap`, `clone`/`futex`, signals, and the fbdev/evdev
+drivers that Xorg needs.
 
 ### 2. Linux syscall ABI
 
