@@ -207,6 +207,16 @@ def prune_desktop_services(root):
             if name not in GVFS_KEEP_MOUNTS:
                 os.remove(os.path.join(gvfs_mounts, name))
 
+    # The Thunar file-manager services are activated by the session bus while
+    # Thunar is already running.  The activation babysitter waits forever on
+    # its exec-status pipe on this kernel and wedges the bus, so later GTK
+    # clients hang connecting to it.  Thunar itself is started directly by
+    # the session, making these services unnecessary for the demo.
+    if os.path.isdir(gvfs_services):
+        for name in os.listdir(gvfs_services):
+            if name.startswith("org.xfce.Thunar") or name == "org.xfce.FileManager.service":
+                os.remove(os.path.join(gvfs_services, name))
+
     monitors = os.path.join(root, "usr/share/gvfs/remote-volume-monitors")
     if os.path.isdir(monitors):
         shutil.rmtree(monitors)

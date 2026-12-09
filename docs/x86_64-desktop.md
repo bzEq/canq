@@ -31,7 +31,9 @@ Xorg 21.1 runs with the fbdev driver on `/dev/fb0`.  `xorg-check.py` starts
 Xorg, sets a red root with `xsetroot` and verifies an `xev` window in a QMP
 screenshot.  A GTK3 demo and the full XFCE stack also run: the panel,
 xfwm4, xfdesktop, a decorated GTK window, a Thunar file manager and
-xfce4-terminal with a working PTY are all visible on the framebuffer.  PS/2 evdev input (`/dev/event0/1`)
+xfce4-terminal with a working PTY are all visible on the framebuffer.  Xorg
+uses the full 1280x800 Limine mode, and the demo tiles Thunar and the GTK
+window on the left with the terminal filling the right column.  PS/2 evdev input (`/dev/event0/1`)
 drives the Xorg evdev driver, and `/dev/ptmx` plus `/dev/pts/N` back
 xfce4-terminal and shell jobs.  `xfce-check.py` verifies the panel, window and terminal colours in a
 QMP screenshot.
@@ -134,6 +136,8 @@ should be moved behind an x86_64 arch layer rather than reimplemented.
   that build omits.
 - `xfce4-terminal` runs through VTE: the demo session types into a real shell
   over a PTY.  Thunar opens a file manager window over `/tmp/home/Desktop`.
+  `xplace` sets each window's geometry after it is reparented, so the demo
+  has a fixed tiled layout instead of cascading placements.
   Drag/drop and clipboard fd passing still need `SCM_RIGHTS` support.
 
 Acceptance: `scripts/xfce-smoke.py` under QEMU q35 photographs the XFCE
@@ -194,6 +198,16 @@ screenshot; that covers PS/2 input, Xorg evdev, VTE, the PTY and the shell.
   its ICE authentication are not used.
 - Input is the q35 PS/2 controller.  PCI enumeration and virtio-input would
   match the RISC-V device model more closely.
+- D-Bus activation of a service whose process is already running can wedge
+  the session bus: the activation babysitter waits forever on its
+  exec-status pipe and the bus then stops accepting connections.  The image
+  drops the three Thunar file-manager service files, which are the only
+  activation path the demo hits, so late GTK clients (and their xfconf
+  lookups) keep working.  Fixing the underlying pipe wait is still to do.
+- A rare user fault (vector 13 while reading the stack-protector canary from
+  `%fs:0x28`) can kill the first xfce4-terminal instance.  The session retries
+  the terminal up to three times; the underlying FS/segment state or code-page
+  corruption still needs a root cause.
 
 ## Order of work
 
