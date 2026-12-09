@@ -20,6 +20,8 @@ tlc:
 	$(TLC) -config specs/AddressSpaceCopy.cfg specs/AddressSpaceCopy.tla
 	$(TLC) -config specs/Fork.cfg specs/Fork.tla
 	$(TLC) -config specs/WorkStealing.cfg specs/WorkStealing.tla
+	$(TLC) -config specs/GlobalQueue.cfg specs/GlobalQueue.tla
+	$(TLC) -config specs/GlobalQueuePinned.cfg specs/GlobalQueue.tla
 	scripts/tlc-witnesses.sh
 
 # Kept separately callable when only the reachability witnesses are needed.

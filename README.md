@@ -953,6 +953,17 @@ queued task is off-CPU; the implementation enforces this with `Task.on_cpu`
 and skips any task whose context is still live.  TLC reports 61 distinct
 states for 2 CPUs and 3 tasks (2 of them stealable) with no error.
 
+`specs/GlobalQueue.tla` models the Stage 1 x86_64 scheduler: one global FIFO
+ready queue, a per-CPU current task, pinned tasks, and the
+spawn/yield/block/wake/finish transitions.  The queue is FIFO among tasks
+eligible for the scheduling CPU.  It checks `UniquePlacement` and `NoLost`
+(a task is in exactly one place), `NoDuplicateInQueue`, and
+`PinnedStaysHome`.  `GlobalQueue.cfg` disables blocking and checks `AllDone`
+under fairness (116 distinct states); `GlobalQueuePinned.cfg` pins task 1 to
+CPU 0, enables blocking, and checks `ReadyRuns` (179 distinct states).
+Running-task migration and the idle-CPU wakeup race are outside this model;
+Stage 1 only changes affinity, and a running task moves after its next yield.
+
 `make kani` runs the bounded proofs in `verify/` against the exact kernel
 source: 5 frame-allocator harnesses (reserved frames never allocated,
 unique/aligned allocation, reserved/double-free rejection, invariants under
