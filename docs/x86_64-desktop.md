@@ -172,6 +172,10 @@ CANQ_XFCE=1 ./build.sh && python3 input-check.py
 ./check.sh
 ```
 
+For an interactive demo, `./xfce-demo.sh` boots the same ISO with a VNC
+display on `127.0.0.1:1` (override with `CANQ_DEMO_DISPLAY=gtk` or
+`CANQ_DEMO_VNC`).
+
 `CANQ_XFCE_DELAY` is measured from the `xfce-smoke: ready` marker, after the
 panel, WM, desktop, GTK window and xfce4-terminal have been launched.
 `input-check.py` waits for xfce4-terminal to map, types `echo input-check`
