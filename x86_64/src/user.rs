@@ -1065,6 +1065,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
     unsafe {
         deliver_pending(frame);
     }
+    crate::task::clear_current_syscall();
     trace::record(trace::SYSCALL_EXIT, nr, frame.rax, 0);
 }
 

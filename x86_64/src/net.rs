@@ -7,7 +7,7 @@
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
 pub const MAX_SOCKETS: usize = 128;
-pub const MAX_EPOLL: usize = 16;
+pub const MAX_EPOLL: usize = 64;
 pub const MAX_EPOLL_ENTRIES: usize = 64;
 pub const BUF_SIZE: usize = 32 * 1024;
 pub const NONE: u16 = 0xffff;
@@ -448,6 +448,17 @@ pub fn close(index: u16) {
 /// Print the socket table with states and bound paths.
 pub fn dump() {
     let _guard = LOCK.lock();
+    for slot in 0..MAX_EPOLL {
+        let epoll = &epolls()[slot];
+        if !epoll.used {
+            continue;
+        }
+        let entries = epoll.entries.iter().filter(|entry| entry.used).count();
+        crate::println!(
+            "canq-ps: epoll id={slot} pid={} entries={entries}",
+            epoll.pid
+        );
+    }
     let table = sockets();
     for slot in 0..MAX_SOCKETS {
         let s = &table[slot];

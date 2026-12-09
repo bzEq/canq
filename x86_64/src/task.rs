@@ -1015,6 +1015,16 @@ pub fn set_current_syscall(nr: u64) {
     }
 }
 
+/// Mark the syscall as returned so a task dump only shows syscalls that are
+/// currently in progress.
+pub fn clear_current_syscall() {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe {
+        (*task(index)).last_syscall = 0;
+    }
+}
+
 /// Print a compact task table to the serial console.
 pub fn dump() {
     let _guard = SCHED_LOCK.lock();
