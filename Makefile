@@ -1,4 +1,4 @@
-.PHONY: build run check tlc tlc-race tlc-irq-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check tlc tlc-race tlc-irq-race tlc-cow-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -27,6 +27,7 @@ tlc:
 	$(TLC) -config specs/GlobalQueue.cfg specs/GlobalQueue.tla
 	$(TLC) -config specs/GlobalQueuePinned.cfg specs/GlobalQueue.tla
 	$(TLC) -config specs/GlobalQueueIrq.cfg specs/GlobalQueueIrq.tla
+	$(TLC) -config specs/CowConcurrent.cfg specs/CowConcurrent.tla
 	scripts/tlc-witnesses.sh
 
 # Deliberately disable the on_cpu check and require TLC to find the
@@ -55,6 +56,17 @@ tlc-irq-race:
 	fi
 	@grep -q "Invariant GsMatchesMode is violated" target/tlc-irq-gs.log
 	@echo "GlobalQueueIrq: stale-CPU and GS/swapgs violations reproduced"
+
+# Without serializing a COW fault, both CPUs drop the shared old frame while
+# the parent still maps it.
+tlc-cow-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/CowConcurrentBug.cfg specs/CowConcurrent.tla > target/tlc-cow-bug.log 2>&1; then \
+		echo "CowConcurrentBug: expected MappedLive violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant MappedLive is violated" target/tlc-cow-bug.log
+	@echo "CowConcurrent: concurrent COW refcount race reproduced"
 
 # Kept separately callable when only the reachability witnesses are needed.
 tlc-witness:

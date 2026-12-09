@@ -987,6 +987,16 @@ TLC to report `NoStaleUse`; `GlobalQueueIrqGs.cfg` enables `BuggyGs` and
 requires `GsMatchesMode`.  `make tlc-irq-race` runs both intentionally failing
 configurations.
 
+`specs/CowConcurrent.tla` isolates the COW race the scheduler exposed once
+process tasks could run concurrently: a parent and child map the same frame,
+two CPUs fault the child PTE, and without serialization both drop the shared
+frame while the parent still maps it.  The serialized configuration checks
+`MappedLive`, `NoBadAccess` and `NoDoubleFree` (3 distinct states).
+`CowConcurrentBug.cfg` leaves the fault steps unserialized; `make tlc-cow-race`
+requires TLC to report a `MappedLive` violation.  This is the protocol the mm
+fix must implement (a per-page/address-space lock or equivalent atomic
+read-copy-remap-drop).
+
 `make kani` runs the bounded proofs in `verify/` against the exact kernel
 source: 5 frame-allocator harnesses (reserved frames never allocated,
 unique/aligned allocation, reserved/double-free rejection, invariants under
