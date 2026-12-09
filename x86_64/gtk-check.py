@@ -106,20 +106,21 @@ def main():
             offset = (y * width + x) * 3
             return tuple(data[offset : offset + 3])
 
-        red = white = 0
+        red = light = 0
         for y in range(0, height, 4):
             for x in range(0, width, 4):
                 value = pixel(x, y)
                 if value == (255, 0, 0):
                     red += 1
-                elif value == (255, 255, 255):
-                    white += 1
+                elif min(value) >= 235:
+                    # GTK's default theme background is not pure white.
+                    light += 1
         # The GTK demo is positioned at the top-left corner when no window
         # manager is running, so sample the opposite corner of the root.
         if pixel(1023, 767) != (255, 0, 0):
             raise RuntimeError(f"root window is not red: {pixel(1023, 767)}")
-        if red < 3000 or white < 100:
-            raise RuntimeError(f"GTK window missing: red={red} white={white}")
+        if red < 3000 or light < 100:
+            raise RuntimeError(f"GTK window missing: red={red} light={light}")
         print(f"x86_64 GTK check: ok ({width}x{height}, red root, window visible)")
 
         text = open(SERIAL, errors="replace").read()
