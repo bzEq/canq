@@ -30,10 +30,10 @@ sockets, pipes, poll/select/epoll and nonblocking descriptors work, and
 Xorg 21.1 runs with the fbdev driver on `/dev/fb0`.  `xorg-check.py` starts
 Xorg, sets a red root with `xsetroot` and verifies an `xev` window in a QMP
 screenshot.  A GTK3 demo and the full XFCE stack also run: the panel,
-xfwm4, xfdesktop, a decorated GTK window and an xterm with a working PTY are
-all visible on the framebuffer.  PS/2 evdev input (`/dev/event0/1`) drives
-the Xorg evdev driver, and `/dev/ptmx` plus `/dev/pts/N` back xterm and shell
-jobs.  `xfce-check.py` verifies the panel, window and terminal colours in a
+xfwm4, xfdesktop, a decorated GTK window and xfce4-terminal with a working
+PTY are all visible on the framebuffer.  PS/2 evdev input (`/dev/event0/1`)
+drives the Xorg evdev driver, and `/dev/ptmx` plus `/dev/pts/N` back
+xfce4-terminal and shell jobs.  `xfce-check.py` verifies the panel, window and terminal colours in a
 QMP screenshot.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
@@ -63,8 +63,8 @@ place, and the optional `user/fetch-alpine.sh` probe runs static and dynamic
 musl BusyBox.  The dynamic loader and file-backed mappings work, a writable
 overlay covers the directories Xorg expects, `/dev/fb0` is available, and
 clone/futex threads, signals, sockets and poll/epoll work.  Xorg's fbdev
-driver runs and clients can draw windows.  The next steps are evdev input,
-PTYs for xterm, and the D-Bus/GTK/XFCE stack.
+driver runs and clients can draw windows.  Evdev input, PTYs and the
+D-Bus/GTK/XFCE stack followed; the remaining desktop work is listed below.
 
 ### 2. Linux syscall ABI
 
@@ -132,8 +132,8 @@ should be moved behind an x86_64 arch layer rather than reimplemented.
   yet.  The image overlays Alpine 3.21 gdk-pixbuf (native PNG/JPEG loaders)
   and preloads `helpers/gdkpixbuf-compat.c` for the two cairo/X11 helpers
   that build omits.
-- `xfce4-terminal` and Thunar windows still need a visible end-to-end pass;
-  xterm covers the PTY path until then.
+- `xfce4-terminal` runs through VTE: the demo session types into a real shell
+  over a PTY.  A visible Thunar window and drag/drop still need a pass.
 
 Acceptance: `scripts/xfce-smoke.py` under QEMU q35 photographs the XFCE
 desktop, and the interactive test types into xfce4-terminal.
@@ -146,7 +146,7 @@ desktop, and the interactive test types into xfce4-terminal.
 | M2 | descriptors, VFS, shell | `shell-smoke` equivalent | done |
 | M3 | ramfb + evdev + Xorg | `CANQ_XORG=1 ./build.sh` + `xorg-check.py` | done |
 | M4 | D-Bus + GLib + GTK | `CANQ_GTK=1 ./build.sh` + `gtk-check.py` | done |
-| M5 | XFCE panel, WM, desktop, xterm | `CANQ_XFCE=1 ./build.sh` + `xfce-check.py` | done |
+| M5 | XFCE panel, WM, desktop, xfce4-terminal | `CANQ_XFCE=1 ./build.sh` + `xfce-check.py` | done |
 
 ## Building the desktop images
 
@@ -167,11 +167,15 @@ Then build and run the checks:
 CANQ_XORG=1 ./build.sh && python3 xorg-check.py
 CANQ_GTK=1 ./build.sh && python3 gtk-check.py
 CANQ_XFCE=1 ./build.sh && CANQ_XFCE_DELAY=25 python3 xfce-check.py
+CANQ_XFCE=1 ./build.sh && python3 input-check.py
 ./check.sh
 ```
 
 `CANQ_XFCE_DELAY` is measured from the `xfce-smoke: ready` marker, after the
-panel, WM, desktop, GTK window and xterm have been launched.
+panel, WM, desktop, GTK window and xfce4-terminal have been launched.
+`input-check.py` waits for xfce4-terminal to map, types `echo input-check`
+through QMP, and requires the terminal contents to change in a second QMP
+screenshot; that covers PS/2 input, Xorg evdev, VTE, the PTY and the shell.
 
 ## Order of work
 

@@ -904,7 +904,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             sys_inotify_add_watch(frame.rdi, frame.rsi, frame.rdx as u32)
         },
         SYS_INOTIFY_RM_WATCH => sys_inotify_rm_watch(frame.rdi, frame.rsi as i32),
-        SYS_CLOSE_RANGE => sys_close_range(frame.rdi, frame.rsi),
+        SYS_CLOSE_RANGE => sys_close_range(frame.rdi, frame.rsi, frame.rdx),
         SYS_STATX => unsafe {
             sys_statx(frame.rdi as i64, frame.rsi, frame.rdx, frame.r10, frame.r8)
         },
@@ -2568,13 +2568,19 @@ unsafe fn sys_statx(_dirfd: i64, path_ptr: u64, _flags: u64, _mask: u64, buf: u6
     0
 }
 
-unsafe fn sys_getrlimit(_resource: u64, ptr: u64) -> i64 {
+unsafe fn sys_getrlimit(resource: u64, ptr: u64) -> i64 {
     if ptr == 0 {
         return -EFAULT;
     }
+    let value = match resource {
+        7 => 1024u64,         // RLIMIT_NOFILE: fdwalk must stay bounded
+        3 => 8 * 1024 * 1024, // RLIMIT_STACK
+        9 => 1 << 30,         // RLIMIT_AS
+        _ => 8 * 1024 * 1024,
+    };
     let mut raw = [0u8; 16];
-    raw[0..8].copy_from_slice(&(8 * 1024 * 1024u64).to_ne_bytes());
-    raw[8..16].copy_from_slice(&(8 * 1024 * 1024u64).to_ne_bytes());
+    raw[0..8].copy_from_slice(&value.to_ne_bytes());
+    raw[8..16].copy_from_slice(&value.to_ne_bytes());
     if !crate::mm::write_user_bytes(ptr, &raw) {
         return -EFAULT;
     }
@@ -2675,6 +2681,10 @@ unsafe fn sys_writev(fd: u64, iov_ptr: u64, count: u64) -> i64 {
             write_console(base, len)
         } else if desc.kind == crate::proc::KIND_SOCKET {
             socket_write(desc.index, base, len, desc.flags)
+        } else if let Some(number) = crate::vfs::pty_master(desc.index) {
+            write_pty(number, true, base, len)
+        } else if let Some(number) = crate::vfs::pty_slave(desc.index) {
+            write_pty(number, false, base, len)
         } else if desc.kind == crate::proc::KIND_VFS && crate::vfs::is_writable(desc.index) {
             sys_write(fd, base, len)
         } else {
@@ -3271,14 +3281,27 @@ fn sys_inotify_rm_watch(fd: u64, wd: i32) -> i64 {
     crate::event::inotify_rm_watch(desc.index, wd)
 }
 
-fn sys_close_range(first: u64, last: u64) -> i64 {
-    if first > last || first > 0xffff_ffff || last > 0xffff_ffff {
+fn sys_close_range(first: u64, last: u64, flags: u64) -> i64 {
+    const CLOSE_RANGE_CLOEXEC: u64 = 1 << 2;
+    if flags & !CLOSE_RANGE_CLOEXEC != 0
+        || first > last
+        || first > 0xffff_ffff
+        || last > 0xffff_ffff
+    {
         return -EINVAL;
     }
     let pid = crate::task::current_pid();
     let last = core::cmp::min(last, crate::proc::MAX_FDS as u64 - 1);
-    for fd in first..=last {
-        crate::proc::fd_close(pid, fd);
+    if flags & CLOSE_RANGE_CLOEXEC != 0 {
+        for fd in first..=last {
+            if let Some(desc) = crate::proc::fd_get(pid, fd) {
+                crate::proc::fd_set_flags(pid, fd, desc.flags | O_CLOEXEC);
+            }
+        }
+    } else {
+        for fd in first..=last {
+            crate::proc::fd_release(pid, fd);
+        }
     }
     0
 }

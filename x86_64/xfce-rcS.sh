@@ -109,14 +109,15 @@ while [ $i -lt 40 ]; do
 done
 /bin/gtk-window > /tmp/gtkw.out 2>&1 &
 echo "xfce-smoke: gtk-window-pid=$!"
-SHELL=/bin/sh /usr/bin/xterm -geometry 76x20+360+180 -e /bin/sh -i \
-    > /tmp/xterm.out 2>&1 &
-echo "xfce-smoke: xterm-pid=$!"
+SHELL=/bin/sh /usr/bin/xfce4-terminal --disable-server --title='Canq Demo' \
+    --geometry=76x20+360+180 --color-bg='#ffffff' --color-text='#000000' \
+    > /tmp/terminal.out 2>&1 &
+echo "xfce-smoke: terminal-pid=$!"
 sleep 2
 echo "xfce-smoke: xviewable:"
 /bin/xviewable
 echo "xfce-smoke: session-output:"
-cat /tmp/panel.out /tmp/xfwm4.out /tmp/desktop.out /tmp/gtkw.out /tmp/xterm.out 2>/dev/null
+cat /tmp/panel.out /tmp/xfwm4.out /tmp/desktop.out /tmp/gtkw.out /tmp/terminal.out 2>/dev/null
 echo "xfce-smoke: xorg-input"
 grep -aE "Using input driver|Configuring as" /tmp/Xorg.0.log
 echo "xfce-smoke: ready"
