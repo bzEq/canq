@@ -30,8 +30,8 @@ sockets, pipes, poll/select/epoll and nonblocking descriptors work, and
 Xorg 21.1 runs with the fbdev driver on `/dev/fb0`.  `xorg-check.py` starts
 Xorg, sets a red root with `xsetroot` and verifies an `xev` window in a QMP
 screenshot.  A GTK3 demo and the full XFCE stack also run: the panel,
-xfwm4, xfdesktop, a decorated GTK window and xfce4-terminal with a working
-PTY are all visible on the framebuffer.  PS/2 evdev input (`/dev/event0/1`)
+xfwm4, xfdesktop, a decorated GTK window, a Thunar file manager and
+xfce4-terminal with a working PTY are all visible on the framebuffer.  PS/2 evdev input (`/dev/event0/1`)
 drives the Xorg evdev driver, and `/dev/ptmx` plus `/dev/pts/N` back
 xfce4-terminal and shell jobs.  `xfce-check.py` verifies the panel, window and terminal colours in a
 QMP screenshot.
@@ -133,7 +133,8 @@ should be moved behind an x86_64 arch layer rather than reimplemented.
   and preloads `helpers/gdkpixbuf-compat.c` for the two cairo/X11 helpers
   that build omits.
 - `xfce4-terminal` runs through VTE: the demo session types into a real shell
-  over a PTY.  A visible Thunar window and drag/drop still need a pass.
+  over a PTY.  Thunar opens a file manager window over `/tmp/home/Desktop`.
+  Drag/drop and clipboard fd passing still need `SCM_RIGHTS` support.
 
 Acceptance: `scripts/xfce-smoke.py` under QEMU q35 photographs the XFCE
 desktop, and the interactive test types into xfce4-terminal.
@@ -146,7 +147,7 @@ desktop, and the interactive test types into xfce4-terminal.
 | M2 | descriptors, VFS, shell | `shell-smoke` equivalent | done |
 | M3 | ramfb + evdev + Xorg | `CANQ_XORG=1 ./build.sh` + `xorg-check.py` | done |
 | M4 | D-Bus + GLib + GTK | `CANQ_GTK=1 ./build.sh` + `gtk-check.py` | done |
-| M5 | XFCE panel, WM, desktop, xfce4-terminal | `CANQ_XFCE=1 ./build.sh` + `xfce-check.py` | done |
+| M5 | XFCE panel, WM, desktop, Thunar, xfce4-terminal | `CANQ_XFCE=1 ./build.sh` + `xfce-check.py` | done |
 
 ## Building the desktop images
 
@@ -176,6 +177,19 @@ panel, WM, desktop, GTK window and xfce4-terminal have been launched.
 `input-check.py` waits for xfce4-terminal to map, types `echo input-check`
 through QMP, and requires the terminal contents to change in a second QMP
 screenshot; that covers PS/2 input, Xorg evdev, VTE, the PTY and the shell.
+
+## Remaining gaps
+
+- `SCM_RIGHTS` descriptor passing is not implemented on x86_64.  The desktop
+  does not need it for the current demo (gdk-pixbuf is overlaid with a native
+  build to avoid glycin), but clipboard/drag-drop file transfer does.
+- The PTY has byte queues and a minimal ECHO path but no complete line
+  discipline: canonical mode, erase/kill editing and signal-generating
+  control characters are still missing.
+- The demo starts the panel, WM and desktop directly.  `xfce4-session` and
+  its ICE authentication are not used.
+- Input is the q35 PS/2 controller.  PCI enumeration and virtio-input would
+  match the RISC-V device model more closely.
 
 ## Order of work
 

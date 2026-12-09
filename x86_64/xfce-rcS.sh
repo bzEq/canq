@@ -107,17 +107,34 @@ while [ $i -lt 40 ]; do
     i=$((i + 1))
     sleep 2
 done
+/usr/bin/thunar /tmp/home/Desktop > /tmp/thunar.out 2>&1 &
+echo "xfce-smoke: thunar-pid=$!"
 /bin/gtk-window > /tmp/gtkw.out 2>&1 &
 echo "xfce-smoke: gtk-window-pid=$!"
 SHELL=/bin/sh /usr/bin/xfce4-terminal --disable-server --title='Canq Demo' \
     --geometry=76x20+360+180 --color-bg='#ffffff' --color-text='#000000' \
     > /tmp/terminal.out 2>&1 &
 echo "xfce-smoke: terminal-pid=$!"
+i=0
+while [ $i -lt 40 ]; do
+    if /bin/xfocus 'Canq Demo' > /tmp/xfocus.out 2>&1 &&
+        grep -q xfocus-ok /tmp/xfocus.out; then
+        echo "xfce-smoke: terminal-focused"
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+# Thunar maps late and can take focus after the first attempt; settle the
+# stacking and focus the demo terminal again before the smoke client types.
+sleep 8
+/bin/xfocus 'Canq Demo' > /tmp/xfocus.out 2>&1
 sleep 2
 echo "xfce-smoke: xviewable:"
 /bin/xviewable
 echo "xfce-smoke: session-output:"
-cat /tmp/panel.out /tmp/xfwm4.out /tmp/desktop.out /tmp/gtkw.out /tmp/terminal.out 2>/dev/null
+cat /tmp/panel.out /tmp/xfwm4.out /tmp/desktop.out /tmp/gtkw.out \
+    /tmp/terminal.out /tmp/thunar.out 2>/dev/null
 echo "xfce-smoke: xorg-input"
 grep -aE "Using input driver|Configuring as" /tmp/Xorg.0.log
 echo "xfce-smoke: ready"

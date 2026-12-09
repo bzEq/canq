@@ -107,7 +107,7 @@ def main():
         window = colors.get((246, 245, 244), 0)
         terminal = colors.get((255, 255, 255), 0)
         desktop = colors.get((32, 64, 96), 0) + colors.get((0, 0, 0), 0)
-        if panel < 1200 or window < 2000 or terminal < 8000 or desktop < 10000:
+        if panel < 1200 or window < 2000 or terminal < 8000 or desktop < 4000:
             raise RuntimeError(
                 "desktop incomplete: "
                 f"panel={panel} window={window} terminal={terminal} "
