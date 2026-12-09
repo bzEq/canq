@@ -430,7 +430,7 @@ unsafe fn take_locked(slot: usize) -> Option<*mut AddressSpace> {
         }
         if child.state == State::Zombie {
             if !child.aspace.is_null() {
-                (*child.aspace).destroy();
+                crate::mm::defer_destroy(child.aspace);
             }
             *child = Process::EMPTY;
         } else {

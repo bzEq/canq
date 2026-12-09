@@ -4699,7 +4699,7 @@ pub extern "C" fn syscall_bad_rip(rip: u64) -> ! {
 ///
 /// # Safety
 /// The GDT must already be loaded with the kernel/user selectors.
-unsafe fn setup_syscall_msrs() {
+pub(crate) unsafe fn setup_syscall_msrs() {
     // SYSRET derives CS from STAR[63:48] + 16 and SS from STAR[63:48] + 8.
     // Using USER_CS_RPL3 - 16 as the base yields CS=0x23 and SS=0x1b, so the
     // selectors in an interrupt frame taken after SYSRET are valid for IRET.
@@ -4966,6 +4966,18 @@ unsafe fn wait_user_exits(count: u64, exited_before: u64, what: &str) {
         crate::task::exited().wrapping_sub(exited_before) >= count,
         "{what}: user tasks were not reaped"
     );
+    // A parentless process is released from the scheduler's reap path; wait
+    // for that deferred address-space teardown before checking its frames.
+    let start = cpu::rdtsc();
+    while crate::mm::deferred_busy() {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            panic!("{what}: deferred address-space teardown did not finish");
+        }
+        unsafe {
+            crate::mm::run_deferred();
+        }
+        crate::task::yield_now();
+    }
 }
 
 /// Run a fork-copy COW pair and then a pair of threads sharing one address

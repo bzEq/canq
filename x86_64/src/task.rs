@@ -721,10 +721,10 @@ pub unsafe fn spawn_user_on(
 
 /// Create a ring-3 task that belongs to a process on `cpu`.
 ///
-/// Process tasks remain on their home CPU for now: the address-space/COW
-/// paths still assume a process task does not migrate while it mutates page
-/// tables.  The global queue still schedules kernel tasks and explicitly
-/// unpinned tasks.
+/// Process tasks stay on their home CPU for now.  The address-space lock in
+/// `mm` makes page-table and VMA updates safe, and the boot smoke passes with
+/// unpinned tasks, but desktop-scale unpinned threads still expose a separate
+/// TLB/poll issue.  Keep process tasks pinned until that path is fixed.
 ///
 /// # Safety
 /// Same requirements as [`spawn_user_on`]; `pid` must name a live process
@@ -757,8 +757,8 @@ pub unsafe fn spawn_user_process_on(
 
 /// Create a ring-3 task that resumes a forked user context on `cpu`.
 ///
-/// Like [`spawn_user_process_on`], forked tasks stay on their home CPU until
-/// the address-space/COW paths are safe for cross-CPU process migration.
+/// Like [`spawn_user_process_on`], the forked task stays on its home CPU
+/// until desktop-scale unpinned threads are safe.
 ///
 /// # Safety
 /// Same requirements as [`spawn_user_on`]; the context must describe a valid
@@ -789,8 +789,9 @@ pub unsafe fn spawn_forked_user_on(
 
 /// Create a ring-3 thread that shares `pid`'s address space and file table.
 ///
-/// Threads stay on their home CPU for the same address-space/COW reason as
-/// process tasks.
+/// Threads stay on their home CPU for the same reason as process tasks; the
+/// address-space lock already serializes page-table changes for the unpinned
+/// kernel and boot-test paths.
 ///
 /// # Safety
 /// Same requirements as [`spawn_user_on`]; the context must describe a valid
@@ -1174,9 +1175,12 @@ unsafe fn reap_exited_locked(cpu: usize) {
             }
             if t.pid != 0 {
                 // The task has already switched away, so a process with no
-                // remaining tasks can release its address space here.
+                // remaining tasks can release its address space here.  The
+                // teardown itself is deferred until after `SCHED_LOCK` is
+                // dropped: it takes the address-space lock, which may wait
+                // with interrupts enabled.
                 if let Some(aspace) = crate::proc::task_reaped(t.pid, t.exit_status) {
-                    (*aspace).destroy();
+                    crate::mm::defer_destroy(aspace);
                 }
             }
             if t.wait_epoch != 0 {
@@ -1323,6 +1327,9 @@ pub fn yield_now() {
                 finish_switch(resumed_cpu);
             }
         }
+        unsafe {
+            crate::mm::run_deferred();
+        }
     }
 
     unsafe {
@@ -1339,6 +1346,9 @@ pub extern "C" fn task_start() -> ! {
         unsafe {
             finish_switch(cpu);
         }
+    }
+    unsafe {
+        crate::mm::run_deferred();
     }
     let index = current_index();
     match unsafe { normal(index).start } {

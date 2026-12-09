@@ -71,7 +71,7 @@ def main():
         args += ["-enable-kvm", "-cpu", "host"]
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.time() + 240
+        deadline = time.time() + float(os.environ.get("CANQ_XFCE_BOOT_TIMEOUT", "240"))
         while time.time() < deadline:
             if os.path.exists(SERIAL):
                 text = open(SERIAL, errors="replace").read()

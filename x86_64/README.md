@@ -37,16 +37,28 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   write-protection, page-fault COW resolution, and full user-half teardown.
   A kernel self-test verifies frame sharing/isolation; the ring-3 test
   exercises the COW fault path from user mode.
-- Per-CPU task scheduler: per-CPU run queues, AP idle tasks, targeted IPI
-  wakeups, per-task VMALLOC guard-page stacks, saved context switching,
-  cooperative yielding and per-CPU LAPIC-timer preemption; per-task CR3,
-  `TSS.RSP0` and syscall stack.  Self-tests cover shared/private-root kernel
-  threads, BSP/AP timer preemption and one pinned kernel task per AP.
+- Global task scheduler: one FIFO ready queue, per-CPU current/idle
+  contexts, AP idle tasks, targeted IPI wakeups, per-task VMALLOC guard-page
+  stacks, saved context switching, cooperative yielding and per-CPU
+  LAPIC-timer preemption; per-task CR3, `TSS.RSP0` and syscall stack.
+  `Task.on_cpu` keeps a task out of another CPU's hands until its outgoing
+  context has actually switched stacks.  Self-tests cover
+  shared/private-root kernel threads, BSP/AP timer preemption and one pinned
+  kernel task per AP.
+- Address-space serialization: a reentrant `mm` lock covers user copies,
+  fork-copy, COW faults, map/unmap/protect and address-space teardown.
+  Teardown is deferred out of the scheduler/process locks so waiting for the
+  lock can acknowledge TLB shootdowns.  The concurrent COW fault protocol is
+  modelled in `specs/CowConcurrent.tla`.  APs initialize the SYSCALL MSRs at
+  boot so a task migrated between syscall entry and exit can still return
+  through `sysret`.
 - Ring-3 tasks on the scheduler: a parent task on the BSP and its fork-copy
   child on an AP run the same code, trigger COW concurrently, are
   timer-preempted, and exit through the exit syscall.  The kernel verifies
   per-CPU execution, isolated data pages, COW/frame accounting and stack
-  reclamation.
+  reclamation.  Process and thread tasks remain pinned to their home CPU for
+  the desktop workload: unpinned boot tests pass, but desktop-scale
+  unpinned threads still need the remaining TLB/poll work.
 - Same-address-space threads: two tasks share one PML4 and `AddressSpace`
   across the BSP and an AP, write one writable data page, and exit without
   COW faults; the kernel verifies one mapping/frame reference and no leaks.

@@ -5,9 +5,10 @@
 //! VFS, signals, ASIDs and TLB shootdowns arrive with the core kernel port.
 
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::percpu;
+use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
 use crate::addr::{HHDM_BASE, USER_BRK_LIMIT, USER_MMAP_BASE, USER_MMAP_LIMIT, USER_TOP};
 use crate::frames;
@@ -18,6 +19,141 @@ use crate::page_table::{
 };
 
 pub const MAX_VMAS: usize = 2048;
+
+/// Serializes page-table and VMA mutation across every address space.
+///
+/// A single lock is enough for this kernel and is easy to audit: a COW fault,
+/// fork copy, unmap, map and user copy never observe each other's partially
+/// updated page tables.  It is a reentrant lock because public operations
+/// call each other (for example `mmap_file_at` calls `unmap_range`).
+///
+/// Interrupts stay disabled while the lock is held, but a waiter enables
+/// them.  A waiter can therefore acknowledge a cross-CPU TLB shootdown that
+/// the holder is waiting for; without that, `tlb::invalidate` and this lock
+/// would deadlock against each other.
+struct MmLock {
+    owner: AtomicUsize,
+    depth: AtomicUsize,
+}
+
+const MM_LOCK_FREE: usize = usize::MAX;
+
+impl MmLock {
+    const fn new() -> Self {
+        Self {
+            owner: AtomicUsize::new(MM_LOCK_FREE),
+            depth: AtomicUsize::new(0),
+        }
+    }
+
+    fn lock(&'static self) -> MmLockGuard {
+        let flags = unsafe { crate::cpu::interrupt_save_disable() };
+        let cpu = current_cpu();
+        if self.owner.load(Ordering::Acquire) == cpu {
+            self.depth.fetch_add(1, Ordering::Relaxed);
+            return MmLockGuard {
+                lock: self,
+                nested: true,
+                flags,
+            };
+        }
+
+        // The holder may be waiting for this CPU to acknowledge a TLB
+        // shootdown.  Let interrupts through while spinning.
+        crate::cpu::interrupts_enable();
+        while self
+            .owner
+            .compare_exchange_weak(MM_LOCK_FREE, cpu, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        crate::cpu::interrupts_disable();
+        self.depth.store(1, Ordering::Relaxed);
+        MmLockGuard {
+            lock: self,
+            nested: false,
+            flags,
+        }
+    }
+}
+
+struct MmLockGuard {
+    lock: &'static MmLock,
+    nested: bool,
+    flags: u64,
+}
+
+impl Drop for MmLockGuard {
+    fn drop(&mut self) {
+        if self.nested {
+            self.lock.depth.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        self.lock.depth.store(0, Ordering::Relaxed);
+        self.lock.owner.store(MM_LOCK_FREE, Ordering::Release);
+        unsafe {
+            crate::cpu::interrupt_restore(self.flags);
+        }
+    }
+}
+
+static MM_LOCK: MmLock = MmLock::new();
+
+const MAX_DEFERRED: usize = 128;
+
+/// Address spaces that became unreachable while a scheduler or process-table
+/// lock was held.  Destroying them there would take `MM_LOCK` with interrupts
+/// disabled, which can deadlock with a TLB shootdown, so the release is
+/// deferred until the caller is back in a sleepable context.
+static DEFERRED: SyncUnsafeCell<[usize; MAX_DEFERRED]> =
+    SyncUnsafeCell::new([0; MAX_DEFERRED]);
+static DEFERRED_LEN: AtomicUsize = AtomicUsize::new(0);
+static DEFERRED_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static DEFER_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+
+/// Queue an address space for destruction.  Must be called outside
+/// `AddressSpace::destroy`; the actual release happens in [`run_deferred`].
+///
+/// # Safety
+/// The address space must no longer be reachable by any task.
+pub unsafe fn defer_destroy(aspace: *mut AddressSpace) {
+    if aspace.is_null() {
+        return;
+    }
+    let _guard = DEFER_LOCK.lock();
+    let len = DEFERRED_LEN.load(Ordering::Relaxed);
+    assert!(len < MAX_DEFERRED, "too many deferred address spaces");
+    (*DEFERRED.get())[len] = aspace as usize;
+    DEFERRED_LEN.store(len + 1, Ordering::Release);
+}
+
+/// Is a deferred address space queued or currently being torn down?
+pub fn deferred_busy() -> bool {
+    DEFERRED_LEN.load(Ordering::Acquire) != 0
+        || DEFERRED_ACTIVE.load(Ordering::Acquire) != 0
+}
+
+/// Destroy queued address spaces.  Call without holding the scheduler,
+/// process-table or address-space lock, from a context where interrupts may
+/// be enabled while waiting for `MM_LOCK`.
+pub unsafe fn run_deferred() {
+    loop {
+        let aspace = {
+            let _guard = DEFER_LOCK.lock();
+            let len = DEFERRED_LEN.load(Ordering::Acquire);
+            if len == 0 {
+                return;
+            }
+            let aspace = (*DEFERRED.get())[len - 1];
+            DEFERRED_LEN.store(len - 1, Ordering::Release);
+            aspace
+        };
+        DEFERRED_ACTIVE.fetch_add(1, Ordering::AcqRel);
+        (*(aspace as *mut AddressSpace)).destroy();
+        DEFERRED_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
@@ -78,6 +214,7 @@ impl AddressSpace {
 
     /// Insert a VMA in address order.
     pub fn add_vma(&mut self, start: u64, end: u64, prot: u32) {
+        let _mm = MM_LOCK.lock();
         assert!(start < end, "empty VMA");
         assert!(end <= USER_TOP + 1, "VMA outside the user half");
         assert!(self.vma_count < MAX_VMAS, "too many VMAs");
@@ -105,6 +242,7 @@ impl AddressSpace {
 
     /// Install the standard 32 MiB heap window and reset the program break.
     pub fn map_brk_window(&mut self) {
+        let _mm = MM_LOCK.lock();
         self.add_vma(
             crate::addr::USER_BRK_BASE,
             USER_BRK_LIMIT,
@@ -146,6 +284,7 @@ impl AddressSpace {
 
     /// Reserve an anonymous mapping in the mmap window.
     pub fn mmap_anon(&mut self, size: u64, prot: u32) -> Option<u64> {
+        let _mm = MM_LOCK.lock();
         self.reserve_mmap(size, prot)
     }
 
@@ -188,6 +327,7 @@ impl AddressSpace {
         data: &[u8],
         offset: u64,
     ) -> Option<u64> {
+        let _mm = MM_LOCK.lock();
         let size = align_up(size, PAGE_SIZE);
         let va = self.reserve_mmap(size, prot)?;
         self.map_file_pages(va, size, prot, data, offset);
@@ -203,6 +343,7 @@ impl AddressSpace {
         data: &[u8],
         offset: u64,
     ) -> bool {
+        let _mm = MM_LOCK.lock();
         let size = align_up(size, PAGE_SIZE);
         if addr < USER_MMAP_BASE
             || addr
@@ -219,6 +360,7 @@ impl AddressSpace {
 
     /// Map physical memory (a device or framebuffer) into the mmap window.
     pub unsafe fn mmap_phys(&mut self, size: u64, prot: u32, phys: u64) -> Option<u64> {
+        let _mm = MM_LOCK.lock();
         if phys % PAGE_SIZE != 0 {
             return None;
         }
@@ -242,6 +384,7 @@ impl AddressSpace {
 
     /// Reserve a fixed anonymous range, replacing any existing VMAs.
     pub fn mmap_anon_at(&mut self, addr: u64, size: u64, prot: u32) -> bool {
+        let _mm = MM_LOCK.lock();
         let size = align_up(size, PAGE_SIZE);
         if addr < USER_MMAP_BASE
             || addr
@@ -257,6 +400,7 @@ impl AddressSpace {
 
     /// Remove an mmap/brk range, freeing present leaf frames.
     pub fn unmap_range(&mut self, start: u64, end: u64) -> bool {
+        let _mm = MM_LOCK.lock();
         if start >= end || start % PAGE_SIZE != 0 || end % PAGE_SIZE != 0 {
             return false;
         }
@@ -276,15 +420,14 @@ impl AddressSpace {
             if let Some(mapping) = unsafe { walk(self.root, page, HHDM_BASE) } {
                 if mapping.level == 1 {
                     let pa = mapping.phys & PTE_ADDR_MASK;
-                    unsafe {
-                        if unmap_4k(self.root, page, HHDM_BASE).is_some() {
-                            let _ = frames::free_frame(pa);
-                        }
-                    }
+                    let unmapped = unsafe { unmap_4k(self.root, page, HHDM_BASE) };
                     if self.active_elsewhere() {
                         crate::tlb::invalidate(page);
                     } else {
                         crate::cpu::invlpg(page);
+                    }
+                    if unmapped.is_some() {
+                        let _ = frames::free_frame(pa);
                     }
                 }
             }
@@ -326,6 +469,7 @@ impl AddressSpace {
 
     /// Change the protection of a range that lies inside one VMA.
     pub fn protect_range(&mut self, start: u64, end: u64, prot: u32) -> bool {
+        let _mm = MM_LOCK.lock();
         if start >= end || start % PAGE_SIZE != 0 || end % PAGE_SIZE != 0 {
             return false;
         }
@@ -390,6 +534,7 @@ impl AddressSpace {
 
     /// Resolve a not-present user fault by allocating a zeroed anonymous page.
     pub unsafe fn anon_fault(&mut self, va: u64) -> bool {
+        let _mm = MM_LOCK.lock();
         let page = va & !(PAGE_SIZE - 1);
         let Some(vma) = self.find(page) else {
             return false;
@@ -397,6 +542,12 @@ impl AddressSpace {
         let prot = vma.prot;
         if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
             return false;
+        }
+        // Another CPU may have installed the page after we started the fault.
+        // The PTE now describes the mapping; do not allocate a second frame
+        // and overwrite it.
+        if unsafe { walk(self.root, page, HHDM_BASE) }.is_some() {
+            return true;
         }
         let Some(frame) = frames::alloc_frame() else {
             return false;
@@ -423,6 +574,7 @@ impl AddressSpace {
 
     /// Map a user page into this address space.  The caller owns the VMA.
     pub unsafe fn map_page(&mut self, source: &mut dyn FrameSource, va: u64, pa: u64, flags: u64) {
+        let _mm = MM_LOCK.lock();
         let mut pt = PageTableBuilder::from_root(HHDM_BASE, source, self.root, false);
         pt.map_4k(va, pa, flags);
     }
@@ -430,13 +582,17 @@ impl AddressSpace {
     /// Copy the user half into `child`, write-protecting writable pages and
     /// setting the software COW bit in both address spaces.
     ///
-    /// The parent root must not be active on a CPU while its PTEs are
-    /// updated; the current callers build the address space before entry.
+    /// The address-space lock serializes the PTE walk and update.  Another
+    /// CPU may have the parent root active; its page faults wait for the
+    /// lock while the copy runs.  A stale writable TLB entry on that CPU can
+    /// still store to the shared frame until it faults; this only affects
+    /// fork-visible user data, not the frame reference counts.
     pub unsafe fn fork_copy(
         &mut self,
         source: &mut dyn FrameSource,
         child: &mut AddressSpace,
     ) -> bool {
+        let _mm = MM_LOCK.lock();
         assert!(child.root == 0, "fork_copy into a live address space");
 
         let child_root = source.alloc_frame();
@@ -494,13 +650,20 @@ impl AddressSpace {
     /// Resolve a write fault on a COW page by copying it and making the
     /// current address space's leaf writable again.
     pub unsafe fn cow_fault(&mut self, va: u64) -> bool {
+        let _mm = MM_LOCK.lock();
         let page = va & !(PAGE_SIZE - 1);
         let mapping = match walk(self.root, page, HHDM_BASE) {
             Some(mapping) => mapping,
             None => return false,
         };
-        if mapping.level != 1 || mapping.flags & PTE_COW == 0 {
+        if mapping.level != 1 || mapping.flags & PTE_PRESENT == 0 {
             return false;
+        }
+        if mapping.flags & PTE_COW == 0 {
+            // Another CPU resolved the same fault while we were waiting for
+            // the address-space lock.  If the page is now private and
+            // writable the write can simply retry.
+            return mapping.flags & PTE_WRITE != 0;
         }
 
         let old_pa = mapping.phys & PTE_ADDR_MASK;
@@ -521,18 +684,22 @@ impl AddressSpace {
             return false;
         }
 
-        let _ = frames::free_frame(old_pa);
+        // The old frame may still be in another CPU's TLB.  Shoot the stale
+        // writable translation down before dropping the last reference, so no
+        // CPU can write the frame after it has been reused.
         if self.active_elsewhere() {
             crate::tlb::invalidate(page);
         } else {
             crate::cpu::invlpg(page);
         }
+        let _ = frames::free_frame(old_pa);
         COW_FAULTS.fetch_add(1, Ordering::Relaxed);
         true
     }
 
     /// Free all user leaves, page-table frames and the root.
     pub unsafe fn destroy(&mut self) {
+        let _mm = MM_LOCK.lock();
         assert_eq!(
             self.active.load(Ordering::Acquire),
             0,
@@ -638,6 +805,8 @@ pub unsafe fn write_user_bytes(va: u64, bytes: &[u8]) -> bool {
     if address_space.is_null() {
         return false;
     }
+    // Keep the VMA/PTE and leaf frame alive for the whole copy.
+    let _mm = MM_LOCK.lock();
 
     let mut offset_in = 0usize;
     let mut cur = va;
@@ -686,6 +855,8 @@ pub unsafe fn read_user_bytes(va: u64, bytes: &mut [u8]) -> bool {
     if address_space.is_null() {
         return false;
     }
+    // Keep the VMA/PTE and leaf frame alive for the whole copy.
+    let _mm = MM_LOCK.lock();
 
     let mut offset_out = 0usize;
     let mut cur = va;

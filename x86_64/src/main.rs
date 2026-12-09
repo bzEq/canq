@@ -1253,6 +1253,7 @@ pub extern "C" fn kmain() -> ! {
         idt::init();
         gdt::load();
         gdt::load_tr(0);
+        crate::user::setup_syscall_msrs();
         idt::load();
     }
     crate::println!("canq-x86: GDT/TSS/IDT loaded");

@@ -116,6 +116,7 @@ pub extern "C" fn ap_main(info: *mut MpInfo, stack_top: u64) -> ! {
         gdt::load();
         gdt::set_tss_rsp0(index, stack_top);
         gdt::load_tr(index);
+        crate::user::setup_syscall_msrs();
         idt::load();
         percpu::set_gs_base(pc as u64);
         percpu::set_kernel_gs_base(0);
