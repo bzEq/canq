@@ -1,6 +1,8 @@
 //! Per-CPU state.  The first implementation keeps it in `.bss`; the layout is
 //! fixed so the syscall entry stub can address fields through GS.
 
+use core::arch::asm;
+
 use crate::cpu::{rdmsr, wrmsr};
 use crate::sync::SyncUnsafeCell;
 
@@ -30,6 +32,9 @@ pub struct PerCpu {
     pub ipi_count: u64,   // 48
     pub current_as: u64,  // 56
     pub timer_ticks: u64, // 64
+    /// Task index for the local fast path; see [`current_task`].  Kept after
+    /// the syscall ABI fields so `gs:0`/`gs:8` do not move.
+    pub current_task: u64, // 72
 }
 
 impl PerCpu {
@@ -43,12 +48,14 @@ impl PerCpu {
         ipi_count: 0,
         current_as: 0,
         timer_ticks: 0,
+        current_task: 0,
     };
 }
 
 const _: () = {
     assert!(core::mem::offset_of!(PerCpu, user_rsp) == 0);
     assert!(core::mem::offset_of!(PerCpu, kernel_rsp) == 8);
+    assert!(core::mem::offset_of!(PerCpu, current_task) == 72);
 };
 
 static PERCPU: SyncUnsafeCell<[PerCpu; MAX_CPUS]> = SyncUnsafeCell::new([PerCpu::EMPTY; MAX_CPUS]);
@@ -89,4 +96,18 @@ pub unsafe fn set_kernel_gs_base(value: u64) {
 /// Current CPU's per-CPU block from the kernel GS base.
 pub unsafe fn current() -> *mut PerCpu {
     rdmsr(0xc000_0101) as *mut PerCpu
+}
+
+/// Current task index, read with one GS-relative load.  Registers are
+/// per-CPU, so this value follows the CPU the task is running on without a
+/// separate `this_cpu()` + array lookup.
+#[inline]
+pub unsafe fn current_task() -> usize {
+    let index: usize;
+    asm!(
+        "mov {}, gs:[{}]",
+        out(reg) index,
+        const core::mem::offset_of!(PerCpu, current_task),
+    );
+    index
 }

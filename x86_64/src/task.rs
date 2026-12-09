@@ -1,14 +1,16 @@
 //! BSP/AP task scheduler: kernel threads and ring-3 tasks.
 //!
-//! Tasks are pinned to a CPU and live in per-CPU run queues.  A global
-//! scheduler lock protects the task table and queues; context switches happen
-//! after releasing it.  APs start as idle tasks, run pinned work woken by a
-//! targeted reschedule IPI, and are timer-preempted using per-CPU LAPIC tick
-//! counts.  Ring-3 tasks can be pinned to any CPU, and Ready or Running tasks
-//! can migrate between per-CPU queues; a running handoff defers the queue
-//! insert until the old CPU has saved the task's context.  `tlb` provides
-//! cross-CPU shootdown and the user remap syscall uses it; wiring it into the
-//! remaining user unmap/COW paths is future work.
+//! One global FIFO ready queue is protected by `SCHED_LOCK`; each CPU has a
+//! current task slot and a per-CPU idle context.  `Task` is an enum: idle
+//! contexts are not runnable tasks, so they can never be enqueued or stolen.
+//! A normal task keeps a hard affinity hint, and an unpinned task may run on
+//! any CPU.  During a handoff a task can be in the queue while still
+//! `on_cpu`; `queue_pop_for` skips it until `finish_switch` clears the flag.
+//! `PerCpu.current_task` is the local fast path, while `CURRENT[]` remains the
+//! remote-visible copy.  APs start their boot context as an idle context and
+//! are woken by a targeted reschedule IPI.  `tlb` provides cross-CPU shootdown
+//! and the user remap syscall uses it; wiring it into the remaining user
+//! unmap/COW paths is future work.
 
 use core::arch::{asm, global_asm};
 use core::ptr;
@@ -74,7 +76,7 @@ enum TaskState {
 }
 
 #[derive(Clone, Copy)]
-struct Task {
+struct Thread {
     id: u64,
     state: TaskState,
     rsp: u64,
@@ -84,8 +86,14 @@ struct Task {
     root: u64,
     owns_root: bool,
     aspace: *mut crate::mm::AddressSpace,
+    /// CPU this task is currently running on, or last ran on while queued.
     cpu: usize,
-    migrate_to: Option<usize>,
+    /// Hard affinity for normal tasks; unused for idle contexts.
+    affinity: Option<usize>,
+    /// True while this context is current on its CPU.  A task that is still
+    /// on-CPU may sit in the ready queue briefly after a block/wake race, but
+    /// no other CPU may select it until `yield_now` finishes the switch.
+    on_cpu: bool,
     /// Owning process, or 0 for kernel tasks and raw user test tasks.
     pid: u64,
     /// Thread id reported by `gettid`; equals `pid` for the main thread.
@@ -105,7 +113,13 @@ struct Task {
     last_syscall: u64,
 }
 
-impl Task {
+#[derive(Clone, Copy)]
+enum Task {
+    Idle(Thread),
+    Normal(Thread),
+}
+
+impl Thread {
     const EMPTY: Self = Self {
         id: 0,
         state: TaskState::Unused,
@@ -117,7 +131,8 @@ impl Task {
         owns_root: false,
         aspace: ptr::null_mut(),
         cpu: 0,
-        migrate_to: None,
+        affinity: None,
+        on_cpu: false,
         pid: 0,
         tid: 0,
         exit_status: 0,
@@ -130,16 +145,54 @@ impl Task {
     };
 }
 
-#[derive(Clone, Copy)]
-struct RunQueues {
-    items: [[usize; MAX_TASKS]; percpu::MAX_CPUS],
-    len: [usize; percpu::MAX_CPUS],
+impl Task {
+    const EMPTY: Self = Self::Normal(Thread::EMPTY);
+
+    /// Context saved for both idle and normal tasks.
+    fn context(&self) -> &Thread {
+        match self {
+            Self::Idle(thread) | Self::Normal(thread) => thread,
+        }
+    }
+
+    fn context_mut(&mut self) -> &mut Thread {
+        match self {
+            Self::Idle(thread) | Self::Normal(thread) => thread,
+        }
+    }
 }
 
-impl RunQueues {
+/// A task index proven to refer to a normal Ready task.  Queue operations take
+/// this type so an idle context can never be enqueued by construction.
+#[derive(Clone, Copy)]
+struct RunnableTask(usize);
+
+impl RunnableTask {
+    /// Parse a task-table index into a runnable task, rejecting idle contexts
+    /// and tasks that are not Ready.
+    fn new(index: usize) -> Option<Self> {
+        assert!(index < MAX_TASKS, "task index out of range");
+        let t = unsafe { &*task(index) };
+        matches!(t, Task::Normal(thread) if thread.state == TaskState::Ready).then_some(Self(index))
+    }
+
+    fn index(self) -> usize {
+        self.0
+    }
+
+    const EMPTY: Self = Self(0);
+}
+
+#[derive(Clone, Copy)]
+struct RunQueue {
+    items: [RunnableTask; MAX_TASKS],
+    len: usize,
+}
+
+impl RunQueue {
     const EMPTY: Self = Self {
-        items: [[0; MAX_TASKS]; percpu::MAX_CPUS],
-        len: [0; percpu::MAX_CPUS],
+        items: [RunnableTask::EMPTY; MAX_TASKS],
+        len: 0,
     };
 }
 
@@ -178,8 +231,7 @@ pub extern "C" fn task_fpu_save() {
     if !INITIALIZED.load(Ordering::Acquire) {
         return;
     }
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
+    let index = current_index();
     if index >= MAX_TASKS {
         return;
     }
@@ -194,8 +246,7 @@ pub extern "C" fn task_fpu_restore() {
     if !INITIALIZED.load(Ordering::Acquire) {
         return;
     }
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
+    let index = current_index();
     if index >= MAX_TASKS {
         return;
     }
@@ -206,18 +257,25 @@ pub extern "C" fn task_fpu_restore() {
 
 /// Save the running task's SSE/x87 state so a forked child can inherit it.
 pub fn save_current_fpu() {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
+    let index = current_index();
     unsafe {
         asm!("fxsave64 [{}]", in(reg) fpu_state(index), options(nostack));
     }
 }
-static QUEUES: SyncUnsafeCell<RunQueues> = SyncUnsafeCell::new(RunQueues::EMPTY);
-static PENDING_MIGRATION: SyncUnsafeCell<[Option<usize>; percpu::MAX_CPUS]> =
-    SyncUnsafeCell::new([None; percpu::MAX_CPUS]);
+static READY: SyncUnsafeCell<RunQueue> = SyncUnsafeCell::new(RunQueue::EMPTY);
+/// CPUs currently halted in the idle loop, as a bitmask.
+static IDLE_CPUS: AtomicU64 = AtomicU64::new(0);
+/// Per-CPU idle context index.  Not part of the runnable task set.
+static IDLE_TASKS: [AtomicUsize; percpu::MAX_CPUS] =
+    [const { AtomicUsize::new(usize::MAX) }; percpu::MAX_CPUS];
 static CURRENT: [AtomicUsize; percpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; percpu::MAX_CPUS];
+/// Task that the current CPU is switching away from.  The incoming context
+/// clears its `on_cpu` flag after the stack switch completes.
+static PREV_TASK: [AtomicUsize; percpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; percpu::MAX_CPUS];
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
+static SWITCHES_CPU: [AtomicU64; percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; percpu::MAX_CPUS];
 static EXITED: AtomicU64 = AtomicU64::new(0);
 static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 static PREEMPTIONS_CPU: [AtomicU64; percpu::MAX_CPUS] =
@@ -237,6 +295,21 @@ fn task(index: usize) -> *mut Task {
     unsafe { TASKS.get().cast::<Task>().add(index) }
 }
 
+/// Normal-task payload for an index that must not be an idle context.
+unsafe fn normal(index: usize) -> &'static Thread {
+    match &*task(index) {
+        Task::Normal(thread) => thread,
+        Task::Idle(_) => panic!("idle context used as a normal task"),
+    }
+}
+
+unsafe fn normal_mut(index: usize) -> &'static mut Thread {
+    match &mut *task(index) {
+        Task::Normal(thread) => thread,
+        Task::Idle(_) => panic!("idle context used as a normal task"),
+    }
+}
+
 fn this_cpu() -> usize {
     let pc = unsafe { percpu::current() };
     if pc.is_null() {
@@ -246,43 +319,42 @@ fn this_cpu() -> usize {
     }
 }
 
-fn queue_push(cpu: usize, index: usize) {
-    let queues = QUEUES.get();
+/// Current task index.  This is one GS-relative load from the per-CPU block,
+/// so it cannot observe a CPU change between two separate reads.
+fn current_index() -> usize {
+    unsafe { percpu::current_task() }
+}
+
+/// Keep the local fast-path copy and the remote-visible array in sync.
+fn set_current(cpu: usize, index: usize) {
+    CURRENT[cpu].store(index, Ordering::Release);
     unsafe {
-        let len = (*queues).len[cpu];
-        assert!(len < MAX_TASKS, "run queue full");
-        (*queues).items[cpu][len] = index;
-        (*queues).len[cpu] = len + 1;
+        (*percpu::get(cpu)).current_task = index as u64;
     }
 }
 
-fn queue_pop(cpu: usize) -> Option<usize> {
-    let queues = QUEUES.get();
+/// Append a ready task to the single global FIFO queue.
+fn queue_push(index: RunnableTask) {
+    let queue = READY.get();
     unsafe {
-        let len = (*queues).len[cpu];
-        if len == 0 {
-            return None;
-        }
-        let index = (*queues).items[cpu][0];
-        for slot in 1..len {
-            (*queues).items[cpu][slot - 1] = (*queues).items[cpu][slot];
-        }
-        (*queues).len[cpu] = len - 1;
-        Some(index)
+        let len = (*queue).len;
+        assert!(len < MAX_TASKS, "ready queue full");
+        (*queue).items[len] = index;
+        (*queue).len = len + 1;
     }
+    wake_idle_cpus();
 }
 
-fn queue_len(cpu: usize) -> usize {
-    unsafe { (*QUEUES.get()).len[cpu] }
-}
-
-fn queue_remove(cpu: usize, index: usize) -> bool {
-    let queues = QUEUES.get();
+/// Remove a queue entry for a normal task.  The task may already have left
+/// the Ready state (running handoff or another thread marking it Exited), so
+/// this takes the raw index rather than a `RunnableTask`.
+fn queue_remove(index: usize) -> bool {
+    let queue = READY.get();
     unsafe {
-        let len = (*queues).len[cpu];
+        let len = (*queue).len;
         let mut found = None;
         for slot in 0..len {
-            if (*queues).items[cpu][slot] == index {
+            if (*queue).items[slot].index() == index {
                 found = Some(slot);
                 break;
             }
@@ -291,36 +363,131 @@ fn queue_remove(cpu: usize, index: usize) -> bool {
             return false;
         };
         for i in slot + 1..len {
-            (*queues).items[cpu][i - 1] = (*queues).items[cpu][i];
+            (*queue).items[i - 1] = (*queue).items[i];
         }
-        (*queues).len[cpu] = len - 1;
+        (*queue).len = len - 1;
         true
     }
 }
 
-/// Finish a Running-task migration after the old CPU has saved the task's
-/// context.  The caller must hold `SCHED_LOCK`.
-unsafe fn process_pending_migration_locked(cpu: usize) -> Option<usize> {
-    let pending = PENDING_MIGRATION.get();
-    let index = (*pending)[cpu].take()?;
-    let t = &mut *task(index);
-    if t.state != TaskState::Ready {
-        t.migrate_to = None;
-        return None;
+/// Can this CPU run any queued task?  A task pinned to another CPU does not
+/// make this CPU runnable.
+fn queue_has_work_for(cpu: usize) -> bool {
+    let queue = READY.get();
+    unsafe {
+        let len = (*queue).len;
+        let tasks = TASKS.get().cast::<Task>();
+        for slot in 0..len {
+            let item = (*queue).items[slot];
+            let Task::Normal(thread) = &*tasks.add(item.index()) else {
+                continue;
+            };
+            if thread.state == TaskState::Ready
+                && !thread.on_cpu
+                && (thread.affinity.is_none() || thread.affinity == Some(cpu))
+            {
+                return true;
+            }
+        }
     }
-    let dst = t.migrate_to.take().unwrap_or(cpu);
-    t.cpu = dst;
-    queue_push(dst, index);
-    Some(dst)
+    false
 }
 
-fn process_pending_migration_and_wake(cpu: usize) {
-    let target = {
-        let _guard = SCHED_LOCK.lock();
-        unsafe { process_pending_migration_locked(cpu) }
-    };
-    if let Some(target) = target {
-        wake(target);
+/// Pop the next task this CPU may run.  Prefer hard affinity, then the CPU
+/// the task last ran on, then any unpinned task.  The caller must hold
+/// `SCHED_LOCK`.
+fn queue_pop_for(cpu: usize) -> Option<RunnableTask> {
+    let queue = READY.get();
+    unsafe {
+        let len = (*queue).len;
+        if len == 0 {
+            return None;
+        }
+        let tasks = TASKS.get().cast::<Task>();
+        let mut slot = None;
+
+        for candidate in 0..len {
+            let item = (*queue).items[candidate];
+            let Task::Normal(thread) = &*tasks.add(item.index()) else {
+                continue;
+            };
+            if thread.state == TaskState::Ready
+                && !thread.on_cpu
+                && thread.affinity == Some(cpu)
+            {
+                slot = Some(candidate);
+                break;
+            }
+        }
+        if slot.is_none() {
+            for candidate in 0..len {
+                let item = (*queue).items[candidate];
+                let Task::Normal(thread) = &*tasks.add(item.index()) else {
+                    continue;
+                };
+                if thread.state == TaskState::Ready
+                    && !thread.on_cpu
+                    && thread.affinity.is_none()
+                    && thread.cpu == cpu
+                {
+                    slot = Some(candidate);
+                    break;
+                }
+            }
+        }
+        if slot.is_none() {
+            for candidate in 0..len {
+                let item = (*queue).items[candidate];
+                let Task::Normal(thread) = &*tasks.add(item.index()) else {
+                    continue;
+                };
+                if thread.state == TaskState::Ready
+                    && !thread.on_cpu
+                    && thread.affinity.is_none()
+                {
+                    slot = Some(candidate);
+                    break;
+                }
+            }
+        }
+
+        let slot = slot?;
+        let item = (*queue).items[slot];
+        for i in slot + 1..len {
+            (*queue).items[i - 1] = (*queue).items[i];
+        }
+        (*queue).len = len - 1;
+        Some(item)
+    }
+}
+
+/// Send a reschedule IPI to one CPU, if it is online and not the caller.
+fn kick(cpu: usize) {
+    if cpu == this_cpu() {
+        return;
+    }
+    let pc = percpu::get(cpu);
+    if pc.is_null() || unsafe { (*pc).online } == 0 {
+        return;
+    }
+    unsafe {
+        apic::send_ipi_to((*pc).lapic_id as u8, apic::RESCHEDULE_VECTOR);
+    }
+}
+
+/// Wake CPUs parked in the idle loop.  Called after a global enqueue; the
+/// idle loop re-checks the queue after setting its bit, so a task cannot be
+/// stranded between the enqueue and the halt.
+fn wake_idle_cpus() {
+    let idle = IDLE_CPUS.load(Ordering::Acquire);
+    if idle == 0 {
+        return;
+    }
+    let current = this_cpu();
+    for cpu in 0..percpu::MAX_CPUS {
+        if cpu != current && idle & (1u64 << cpu) != 0 {
+            kick(cpu);
+        }
     }
 }
 
@@ -334,7 +501,7 @@ pub fn init() {
     {
         let _guard = SCHED_LOCK.lock();
         let t = unsafe { &mut *task(0) };
-        *t = Task {
+        *t = Task::Normal(Thread {
             id: 0,
             state: TaskState::Running,
             rsp: 0,
@@ -345,7 +512,8 @@ pub fn init() {
             owns_root: false,
             aspace: ptr::null_mut(),
             cpu: 0,
-            migrate_to: None,
+            affinity: Some(0),
+            on_cpu: true,
             pid: 0,
             tid: 0,
             exit_status: 0,
@@ -355,10 +523,10 @@ pub fn init() {
             wait_epoch: 0,
             wake_at: 0,
             last_syscall: 0,
-        };
-        CURRENT[0].store(0, Ordering::Release);
+        });
+        IDLE_TASKS[0].store(0, Ordering::Release);
+        set_current(0, 0);
         unsafe {
-            (*QUEUES.get()).len[0] = 0;
             init_fpu_state(0);
         }
     }
@@ -381,12 +549,11 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
 
     {
         let _guard = SCHED_LOCK.lock();
-        assert_eq!(
-            (*task(cpu_index)).state,
-            TaskState::Unused,
-            "AP task slot busy"
-        );
-        *task(cpu_index) = Task {
+        match &*task(cpu_index) {
+            Task::Normal(thread) if thread.state == TaskState::Unused => {}
+            _ => panic!("AP task slot busy"),
+        }
+        *task(cpu_index) = Task::Idle(Thread {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             state: TaskState::Running,
             rsp: 0,
@@ -397,7 +564,8 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             owns_root: false,
             aspace: ptr::null_mut(),
             cpu: cpu_index,
-            migrate_to: None,
+            affinity: Some(cpu_index),
+            on_cpu: true,
             pid: 0,
             tid: 0,
             exit_status: 0,
@@ -407,9 +575,9 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             wait_epoch: 0,
             wake_at: 0,
             last_syscall: 0,
-        };
-        CURRENT[cpu_index].store(cpu_index, Ordering::Release);
-        (*QUEUES.get()).len[cpu_index] = 0;
+        });
+        IDLE_TASKS[cpu_index].store(cpu_index, Ordering::Release);
+        set_current(cpu_index, cpu_index);
         init_fpu_state(cpu_index);
     }
     activate_stack(cpu_index);
@@ -426,8 +594,11 @@ pub fn set_boot_stack(top: u64) {
     {
         let _guard = SCHED_LOCK.lock();
         let t = unsafe { &mut *task(0) };
-        t.stack_top = top;
-        t.stack_pages = 0;
+        let Task::Normal(thread) = t else {
+            panic!("boot task is an idle context");
+        };
+        thread.stack_top = top;
+        thread.stack_pages = 0;
     }
     unsafe {
         activate_stack(0);
@@ -436,7 +607,7 @@ pub fn set_boot_stack(top: u64) {
 
 /// Point this CPU's syscall and privilege-transition stack at `index`.
 unsafe fn activate_stack(index: usize) {
-    let t = &*task(index);
+    let t = (*task(index)).context();
     if t.stack_top == 0 {
         return;
     }
@@ -474,6 +645,7 @@ pub unsafe fn spawn_on(cpu: usize, entry: fn()) -> u64 {
         0,
         0,
         0,
+        true,
     )
 }
 
@@ -495,6 +667,7 @@ pub unsafe fn spawn_in(entry: fn(), root: u64) -> u64 {
         0,
         0,
         0,
+        false,
     )
 }
 
@@ -542,10 +715,16 @@ pub unsafe fn spawn_user_on(
         0,
         0,
         0,
+        true,
     )
 }
 
 /// Create a ring-3 task that belongs to a process on `cpu`.
+///
+/// Process tasks remain on their home CPU for now: the address-space/COW
+/// paths still assume a process task does not migrate while it mutates page
+/// tables.  The global queue still schedules kernel tasks and explicitly
+/// unpinned tasks.
 ///
 /// # Safety
 /// Same requirements as [`spawn_user_on`]; `pid` must name a live process
@@ -572,10 +751,14 @@ pub unsafe fn spawn_user_process_on(
         pid,
         0,
         0,
+        true,
     )
 }
 
 /// Create a ring-3 task that resumes a forked user context on `cpu`.
+///
+/// Like [`spawn_user_process_on`], forked tasks stay on their home CPU until
+/// the address-space/COW paths are safe for cross-CPU process migration.
 ///
 /// # Safety
 /// Same requirements as [`spawn_user_on`]; the context must describe a valid
@@ -600,10 +783,14 @@ pub unsafe fn spawn_forked_user_on(
         pid,
         current_fs_base(),
         0,
+        true,
     )
 }
 
 /// Create a ring-3 thread that shares `pid`'s address space and file table.
+///
+/// Threads stay on their home CPU for the same address-space/COW reason as
+/// process tasks.
 ///
 /// # Safety
 /// Same requirements as [`spawn_user_on`]; the context must describe a valid
@@ -631,6 +818,7 @@ pub unsafe fn spawn_thread_user_on(
         tid,
         fs_base,
         clear_child_tid,
+        true,
     )
 }
 
@@ -644,6 +832,7 @@ unsafe fn spawn_raw(
     tid: u64,
     fs_base: u64,
     clear_child_tid: u64,
+    pin: bool,
 ) -> u64 {
     assert!(
         INITIALIZED.load(Ordering::Acquire),
@@ -660,9 +849,11 @@ unsafe fn spawn_raw(
         let tasks = TASKS.get().cast::<Task>();
         let mut slot = None;
         for index in 1..MAX_TASKS {
-            if (*tasks.add(index)).state == TaskState::Unused {
-                slot = Some(index);
-                break;
+            if let Task::Normal(thread) = &*tasks.add(index) {
+                if thread.state == TaskState::Unused {
+                    slot = Some(index);
+                    break;
+                }
             }
         }
         let Some(index) = slot else {
@@ -678,7 +869,12 @@ unsafe fn spawn_raw(
             ptr::write(sp as *mut u64, 0);
         }
 
-        *tasks.add(index) = Task {
+        let parent = current_index();
+        let parent_blocked = match unsafe { &*tasks.add(parent) } {
+            Task::Normal(thread) => thread.blocked,
+            Task::Idle(_) => panic!("spawned from an idle context"),
+        };
+        *tasks.add(index) = Task::Normal(Thread {
             id,
             state: TaskState::Ready,
             rsp: sp,
@@ -689,17 +885,18 @@ unsafe fn spawn_raw(
             owns_root,
             aspace,
             cpu,
-            migrate_to: None,
+            affinity: if pin { Some(cpu) } else { None },
+            on_cpu: false,
             pid,
             tid,
             exit_status: 0,
             fs_base,
             clear_child_tid,
-            blocked: unsafe { (*tasks.add(CURRENT[cpu].load(Ordering::Acquire))).blocked },
+            blocked: parent_blocked,
             wait_epoch: 0,
             wake_at: 0,
             last_syscall: 0,
-        };
+        });
         init_fpu_state(index);
         if matches!(start, TaskStart::ForkedUser(_)) && pid != 0 {
             let parent = CURRENT[cpu].load(Ordering::Acquire);
@@ -709,30 +906,15 @@ unsafe fn spawn_raw(
                 core::mem::size_of::<FpuState>(),
             );
         }
-        queue_push(cpu, index);
+        let runnable = RunnableTask::new(index).expect("spawned task is not runnable");
+        queue_push(runnable);
     }
 
-    wake(cpu);
     id
 }
 
-fn wake(cpu: usize) {
-    if cpu == this_cpu() {
-        return;
-    }
-    let pc = percpu::get(cpu);
-    if unsafe { (*pc).online } == 0 {
-        return;
-    }
-    let lapic_id = unsafe { (*pc).lapic_id };
-    unsafe {
-        apic::send_ipi_to(lapic_id as u8, apic::RESCHEDULE_VECTOR);
-    }
-}
-
-/// Move a task to another online CPU.  A Ready task moves between run queues
-/// immediately.  A Running task is marked and its CPU is interrupted; after
-/// its context is saved, the next task on that CPU completes the handoff.
+/// Change a task's hard affinity.  A Ready task is already in the global
+/// queue; a Running task leaves its current CPU at the next reschedule.
 pub fn migrate(task_id: u64, cpu: usize) -> bool {
     assert!(
         INITIALIZED.load(Ordering::Acquire),
@@ -743,75 +925,51 @@ pub fn migrate(task_id: u64, cpu: usize) -> bool {
         return false;
     }
 
-    let mut wake_cpu = None;
-    let moved = {
+    let old_cpu = {
         let _guard = SCHED_LOCK.lock();
         let tasks = TASKS.get().cast::<Task>();
         let mut found = None;
         for index in 0..MAX_TASKS {
-            let t = unsafe { &*tasks.add(index) };
-            if t.id == task_id && t.state != TaskState::Unused {
-                found = Some(index);
-                break;
+            if let Task::Normal(thread) = unsafe { &*tasks.add(index) } {
+                if thread.id == task_id && thread.state != TaskState::Unused {
+                    found = Some(index);
+                    break;
+                }
             }
         }
         let Some(index) = found else {
             return false;
         };
-
         let t = unsafe { &mut *tasks.add(index) };
-        let old = t.cpu;
-        if old == cpu {
-            true
-        } else {
-            match t.state {
-                TaskState::Ready => {
-                    if unsafe { (*PENDING_MIGRATION.get())[old] == Some(index) } {
-                        return false;
-                    }
-                    assert!(
-                        queue_remove(old, index),
-                        "ready task missing from its run queue"
-                    );
-                    t.migrate_to = None;
-                    t.cpu = cpu;
-                    queue_push(cpu, index);
-                    wake_cpu = Some(cpu);
-                    true
-                }
-                TaskState::Running => {
-                    if old == this_cpu()
-                        || t.migrate_to.is_some()
-                        || unsafe { (*PENDING_MIGRATION.get())[old] == Some(index) }
-                    {
-                        return false;
-                    }
-                    t.migrate_to = Some(cpu);
-                    wake_cpu = Some(old);
-                    true
-                }
-                _ => false,
-            }
-        }
+        let Task::Normal(thread) = t else {
+            return false;
+        };
+        let old = thread.cpu;
+        thread.affinity = Some(cpu);
+        old
     };
 
-    if moved {
-        if let Some(target) = wake_cpu {
-            wake(target);
-        }
-    }
-    moved
+    // Preempt the task if it is still running elsewhere, and wake the target
+    // so a Ready task is picked up promptly.
+    kick(old_cpu);
+    kick(cpu);
+    true
 }
 
-/// Does this CPU have queued work or a pending migration for its current
-/// task?  The caller must hold `SCHED_LOCK`.
+/// Does this CPU have queued work, or a current task that must leave?
+/// The caller must hold `SCHED_LOCK`.
 fn needs_resched(cpu: usize) -> bool {
-    if queue_len(cpu) != 0 {
+    if queue_has_work_for(cpu) {
         return true;
     }
     let index = CURRENT[cpu].load(Ordering::Relaxed);
-    let tasks = TASKS.get().cast::<Task>();
-    unsafe { (*tasks.add(index)).migrate_to.is_some() }
+    match unsafe { &*task(index) } {
+        Task::Normal(thread) => {
+            thread.state != TaskState::Running
+                || matches!(thread.affinity, Some(home) if home != cpu)
+        }
+        Task::Idle(_) => false,
+    }
 }
 
 /// Wake blocked poll waiters on `cpu` whose generation changed or whose
@@ -825,18 +983,24 @@ unsafe fn wake_waiters_locked(cpu: usize) {
     let now = crate::apic::pit_ticks();
     let tasks = TASKS.get().cast::<Task>();
     for index in 0..MAX_TASKS {
-        let t = &mut *tasks.add(index);
-        if t.state != TaskState::Blocked || t.cpu != cpu || t.wait_epoch == 0 {
+        let Task::Normal(thread) = &mut *tasks.add(index) else {
+            continue;
+        };
+        if thread.state != TaskState::Blocked
+            || thread.cpu != cpu
+            || thread.wait_epoch == 0
+        {
             continue;
         }
-        if t.wait_epoch == epoch && (t.wake_at == 0 || now < t.wake_at) {
+        if thread.wait_epoch == epoch && (thread.wake_at == 0 || now < thread.wake_at) {
             continue;
         }
-        t.state = TaskState::Ready;
-        t.wait_epoch = 0;
-        t.wake_at = 0;
+        thread.state = TaskState::Ready;
+        thread.wait_epoch = 0;
+        thread.wake_at = 0;
         WAITERS_CPU[cpu].fetch_sub(1, Ordering::Relaxed);
-        queue_push(cpu, index);
+        let runnable = RunnableTask::new(index).expect("woken task is not runnable");
+        queue_push(runnable);
     }
 }
 
@@ -875,24 +1039,21 @@ pub fn block_current_wait(epoch: u64, wake_at: u64) -> bool {
         INITIALIZED.load(Ordering::Acquire),
         "scheduler not initialized"
     );
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
-    let blocked = {
+    let (cpu, index) = {
         let _guard = SCHED_LOCK.lock();
-        let t = unsafe { &mut *task(index) };
+        let cpu = this_cpu();
+        let index = CURRENT[cpu].load(Ordering::Acquire);
+        let t = unsafe { normal_mut(index) };
         if t.state == TaskState::Running && WAIT_EPOCH.load(Ordering::Acquire) == epoch {
             t.state = TaskState::Blocked;
             t.wait_epoch = epoch;
             t.wake_at = wake_at;
             WAITERS_CPU[cpu].fetch_add(1, Ordering::Relaxed);
-            true
+            (cpu, index)
         } else {
-            false
+            return false;
         }
     };
-    if !blocked {
-        return false;
-    }
     yield_now();
 
     // A waker normally clears these fields.  Clear a leftover registration
@@ -900,7 +1061,7 @@ pub fn block_current_wait(epoch: u64, wake_at: u64) -> bool {
     let mut leftover = false;
     {
         let _guard = SCHED_LOCK.lock();
-        let t = unsafe { &mut *task(index) };
+        let t = unsafe { normal_mut(index) };
         if t.wait_epoch != 0 {
             t.wait_epoch = 0;
             t.wake_at = 0;
@@ -916,13 +1077,18 @@ pub fn poll_wakeups() {
     if !INITIALIZED.load(Ordering::Acquire) {
         return;
     }
+    let flags = unsafe { cpu::interrupt_save_disable() };
     let cpu = this_cpu();
-    if WAITERS_CPU[cpu].load(Ordering::Relaxed) == 0
-        || SEEN_EPOCH[cpu].load(Ordering::Relaxed) == WAIT_EPOCH.load(Ordering::Acquire)
-    {
+    let skip = WAITERS_CPU[cpu].load(Ordering::Relaxed) == 0
+        || SEEN_EPOCH[cpu].load(Ordering::Relaxed) == WAIT_EPOCH.load(Ordering::Acquire);
+    unsafe {
+        cpu::interrupt_restore(flags);
+    }
+    if skip {
         return;
     }
     let _guard = SCHED_LOCK.lock();
+    let cpu = this_cpu();
     unsafe {
         wake_waiters_locked(cpu);
     }
@@ -973,7 +1139,7 @@ fn has_id(id: u64) -> bool {
     let _guard = SCHED_LOCK.lock();
     let tasks = TASKS.get().cast::<Task>();
     for index in 0..MAX_TASKS {
-        let t = unsafe { &*tasks.add(index) };
+        let t = unsafe { &*tasks.add(index) }.context();
         if t.id == id && t.state != TaskState::Unused {
             return true;
         }
@@ -985,7 +1151,7 @@ pub fn task_cpu(id: u64) -> Option<usize> {
     let _guard = SCHED_LOCK.lock();
     let tasks = TASKS.get().cast::<Task>();
     for index in 0..MAX_TASKS {
-        let t = unsafe { &*tasks.add(index) };
+        let t = unsafe { &*tasks.add(index) }.context();
         if t.id == id && t.state != TaskState::Unused {
             return Some(t.cpu);
         }
@@ -993,11 +1159,13 @@ pub fn task_cpu(id: u64) -> Option<usize> {
     None
 }
 
-/// Release exited tasks that were pinned to this CPU.
+/// Release exited tasks whose last CPU is this one.
 unsafe fn reap_exited_locked(cpu: usize) {
     let tasks = TASKS.get().cast::<Task>();
     for index in 0..MAX_TASKS {
-        let t = &mut *tasks.add(index);
+        let Task::Normal(t) = &mut *tasks.add(index) else {
+            continue;
+        };
         if t.state == TaskState::Exited && t.cpu == cpu {
             assert!(t.stack_top != 0, "exited task without a stack");
             vmalloc::kernel_stack_free(t.stack_top, t.stack_pages);
@@ -1014,10 +1182,30 @@ unsafe fn reap_exited_locked(cpu: usize) {
             if t.wait_epoch != 0 {
                 WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
             }
-            *t = Task::EMPTY;
+            *tasks.add(index) = Task::EMPTY;
             EXITED.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Complete a context switch: the outgoing task may now be picked up by
+/// another CPU.  This must run on the CPU that performed the switch, with
+/// `SCHED_LOCK` held.
+unsafe fn finish_switch(cpu: usize) {
+    let outgoing = PREV_TASK[cpu].load(Ordering::Acquire);
+    if let Task::Normal(thread) = &mut *task(outgoing) {
+        thread.on_cpu = false;
+    }
+    wake_idle_cpus();
+    reap_exited_locked(cpu);
+}
+
+/// Per-CPU idle context slot.  The BSP boot context is task 0; each AP uses
+/// its own boot slot.
+fn idle_task(cpu: usize) -> usize {
+    let index = IDLE_TASKS[cpu].load(Ordering::Acquire);
+    assert!(index < MAX_TASKS, "CPU has no idle context");
+    index
 }
 
 /// Switch to the next runnable task (cooperative yield or timer/IPI preemption).
@@ -1029,6 +1217,7 @@ pub fn yield_now() {
 
     let flags = unsafe { cpu::interrupt_save_disable() };
     let cpu = this_cpu();
+    IDLE_CPUS.fetch_and(!(1u64 << cpu), Ordering::Relaxed);
     let prev;
     let mut next_info = None;
 
@@ -1041,59 +1230,61 @@ pub fn yield_now() {
         }
 
         unsafe {
-            if (*tasks.add(prev)).state == TaskState::Running {
-                (*tasks.add(prev)).state = TaskState::Ready;
-                let mut queued = false;
-                if let Some(dst) = (*tasks.add(prev)).migrate_to {
-                    if dst != cpu && queue_len(cpu) != 0 {
-                        // The next task completes the handoff after the
-                        // context switch below saves prev.rsp.
-                        (*PENDING_MIGRATION.get())[cpu] = Some(prev);
-                        queued = true;
-                    } else {
-                        (*tasks.add(prev)).migrate_to = None;
-                    }
-                }
-                if !queued {
-                    queue_push(cpu, prev);
+            let prev_ctx = *(*tasks.add(prev)).context();
+            // The per-CPU idle context is never queued.  A normal running
+            // task goes back to the global FIFO.
+            if let Task::Normal(thread) = &mut *tasks.add(prev) {
+                if thread.state == TaskState::Running {
+                    thread.state = TaskState::Ready;
+                    thread.cpu = cpu;
+                    let runnable =
+                        RunnableTask::new(prev).expect("running task is not runnable");
+                    queue_push(runnable);
                 }
             }
 
-            match queue_pop(cpu) {
-                Some(next) if next != prev => {
-                    (*tasks.add(next)).state = TaskState::Running;
-                    CURRENT[cpu].store(next, Ordering::Release);
+            if let Some(next) = queue_pop_for(cpu) {
+                let next = next.index();
+                if next != prev {
+                    let Task::Normal(next_thread) = &mut *tasks.add(next) else {
+                        panic!("idle context queued");
+                    };
+                    next_thread.state = TaskState::Running;
+                    next_thread.cpu = cpu;
+                    next_thread.on_cpu = true;
+                    set_current(cpu, next);
                     next_info = Some((
                         next,
-                        (*tasks.add(next)).rsp,
-                        (*tasks.add(next)).root,
-                        (*tasks.add(next)).aspace,
-                        (*tasks.add(prev)).root,
-                        (*tasks.add(prev)).aspace,
+                        next_thread.rsp,
+                        next_thread.root,
+                        next_thread.aspace,
+                        prev_ctx.root,
+                        prev_ctx.aspace,
                     ));
+                } else if let Task::Normal(thread) = &mut *tasks.add(prev) {
+                    thread.state = TaskState::Running;
                 }
-                Some(_) => {
-                    (*tasks.add(prev)).state = TaskState::Running;
-                }
-                None => {
-                    // A blocked task may be the only user context on this
-                    // CPU.  Fall back to the per-CPU idle context instead of
-                    // returning into the blocked task.
-                    let idle = if cpu == 0 { 0 } else { cpu };
-                    if prev != idle
-                        && (*tasks.add(prev)).state != TaskState::Running
-                        && (*tasks.add(idle)).state == TaskState::Running
-                    {
-                        CURRENT[cpu].store(idle, Ordering::Release);
-                        next_info = Some((
-                            idle,
-                            (*tasks.add(idle)).rsp,
-                            (*tasks.add(idle)).root,
-                            (*tasks.add(idle)).aspace,
-                            (*tasks.add(prev)).root,
-                            (*tasks.add(prev)).aspace,
-                        ));
-                    }
+            } else {
+                let idle = idle_task(cpu);
+                let idle_running = matches!(&*tasks.add(idle), Task::Idle(thread) if thread.state == TaskState::Running);
+                let prev_running = matches!(&*tasks.add(prev), Task::Normal(thread) if thread.state == TaskState::Running);
+                if prev != idle && !prev_running && idle_running {
+                    // A blocked or exited task may be the only user context
+                    // on this CPU.  Fall back to the per-CPU idle context
+                    // instead of returning into the blocked task.
+                    let Task::Idle(idle_thread) = &*tasks.add(idle) else {
+                        panic!("idle slot is not an idle context");
+                    };
+                    let prev_ctx = *(*tasks.add(prev)).context();
+                    set_current(cpu, idle);
+                    next_info = Some((
+                        idle,
+                        idle_thread.rsp,
+                        idle_thread.root,
+                        idle_thread.aspace,
+                        prev_ctx.root,
+                        prev_ctx.aspace,
+                    ));
                 }
             }
         }
@@ -1103,6 +1294,7 @@ pub fn yield_now() {
         unsafe {
             activate_stack(next);
         }
+        PREV_TASK[cpu].store(prev, Ordering::Release);
         mm::switch_to(prev_aspace, next_aspace);
         if next_root != prev_root {
             unsafe {
@@ -1110,22 +1302,26 @@ pub fn yield_now() {
             }
         }
         SWITCHES.fetch_add(1, Ordering::Relaxed);
+        SWITCHES_CPU[cpu].fetch_add(1, Ordering::Relaxed);
         unsafe {
-            (*task(prev)).fs_base = cpu::read_fs_base();
-            cpu::write_fs_base((*task(next)).fs_base);
+            (*task(prev)).context_mut().fs_base = cpu::read_fs_base();
+            cpu::write_fs_base((*task(next)).context().fs_base);
             asm!("fxsave64 [{}]", in(reg) fpu_state(prev), options(nostack));
             asm!("fxrstor64 [{}]", in(reg) fpu_state(next), options(nostack));
-            task_context_switch(ptr::addr_of_mut!((*task(prev)).rsp), next_rsp);
+            task_context_switch(
+                ptr::addr_of_mut!((*task(prev)).context_mut().rsp),
+                next_rsp,
+            );
         }
-        let wake_target = {
+        // The task may have been resumed on another CPU.  The outgoing task
+        // and the stack to reap belong to the CPU that performed this switch,
+        // not to the CPU this task was on before it was preempted.
+        let resumed_cpu = this_cpu();
+        {
             let _guard = SCHED_LOCK.lock();
             unsafe {
-                reap_exited_locked(cpu);
-                process_pending_migration_locked(cpu)
+                finish_switch(resumed_cpu);
             }
-        };
-        if let Some(target) = wake_target {
-            wake(target);
         }
     }
 
@@ -1138,9 +1334,14 @@ pub fn yield_now() {
 #[no_mangle]
 pub extern "C" fn task_start() -> ! {
     let cpu = this_cpu();
-    process_pending_migration_and_wake(cpu);
-    let index = CURRENT[cpu].load(Ordering::Acquire);
-    match unsafe { (*task(index)).start } {
+    {
+        let _guard = SCHED_LOCK.lock();
+        unsafe {
+            finish_switch(cpu);
+        }
+    }
+    let index = current_index();
+    match unsafe { normal(index).start } {
         TaskStart::Kernel(entry) => entry(),
         TaskStart::User { rip, rsp, arg } => unsafe { crate::user::enter_user(rip, rsp, arg) },
         TaskStart::ForkedUser(context) => unsafe { crate::user::enter_forked(context) },
@@ -1151,9 +1352,8 @@ pub extern "C" fn task_start() -> ! {
 
 /// Mark the current task as exited with `status` and switch away.
 pub fn exit_current(status: i64) -> ! {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
-    let clear = unsafe { (*task(index)).clear_child_tid };
+    let index = current_index();
+    let clear = unsafe { normal(index).clear_child_tid };
     if clear != 0 {
         unsafe {
             crate::user::clear_child_tid(clear);
@@ -1161,8 +1361,9 @@ pub fn exit_current(status: i64) -> ! {
     }
     {
         let _guard = SCHED_LOCK.lock();
+        queue_remove(index);
         unsafe {
-            let t = &mut *task(index);
+            let t = normal_mut(index);
             t.exit_status = status;
             t.state = TaskState::Exited;
         }
@@ -1175,20 +1376,18 @@ pub fn exit_current(status: i64) -> ! {
 
 /// FS base of the running task.
 pub fn set_current_syscall(nr: u64) {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
+    let index = current_index();
     unsafe {
-        (*task(index)).last_syscall = nr;
+        normal_mut(index).last_syscall = nr;
     }
 }
 
 /// Mark the syscall as returned so a task dump only shows syscalls that are
 /// currently in progress.
 pub fn clear_current_syscall() {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
+    let index = current_index();
     unsafe {
-        (*task(index)).last_syscall = 0;
+        normal_mut(index).last_syscall = 0;
     }
 }
 
@@ -1197,12 +1396,15 @@ pub fn dump() {
     let _guard = SCHED_LOCK.lock();
     let tasks = TASKS.get().cast::<Task>();
     for index in 0..MAX_TASKS {
-        let t = unsafe { &*tasks.add(index) };
+        let (kind, t) = match unsafe { &*tasks.add(index) } {
+            Task::Normal(thread) => ("normal", thread),
+            Task::Idle(thread) => ("idle", thread),
+        };
         if t.state == TaskState::Unused {
             continue;
         }
         crate::println!(
-            "canq-ps: task={index} id={} pid={} tid={} state={:?} cpu={} syscall={} rsp={:#x}",
+            "canq-ps: task={index} kind={kind} id={} pid={} tid={} state={:?} cpu={} syscall={} rsp={:#x}",
             t.id,
             t.pid,
             t.tid,
@@ -1215,74 +1417,65 @@ pub fn dump() {
 }
 
 pub fn current_fs_base() -> u64 {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
-    unsafe { (*task(index)).fs_base }
+    let index = current_index();
+    unsafe { normal(index).fs_base }
 }
 
 /// Update the running task's FS base after arch_prctl.
 /// Set the `CLONE_CHILD_CLEARTID` address of the running task.
 pub fn set_current_clear_child_tid(addr: u64) {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
+    let index = current_index();
     unsafe {
-        (*task(index)).clear_child_tid = addr;
+        normal_mut(index).clear_child_tid = addr;
     }
 }
 
 /// Blocked signal mask of the running task.
 pub fn current_blocked() -> u64 {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
-    unsafe { (*task(index)).blocked }
+    let index = current_index();
+    unsafe { normal(index).blocked }
 }
 
 pub fn set_current_blocked(mask: u64) {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
+    let index = current_index();
     unsafe {
-        (*task(index)).blocked = mask & !((1u64 << 8) | (1u64 << 18));
+        normal_mut(index).blocked = mask & !((1u64 << 8) | (1u64 << 18));
     }
 }
 
 pub fn set_current_fs_base(base: u64) {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
+    let index = current_index();
     unsafe {
-        (*task(index)).fs_base = base;
+        normal_mut(index).fs_base = base;
     }
 }
 
 /// Owning process of the running task, or 0 for kernel/raw user tasks.
 pub fn current_pid() -> u64 {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
-    unsafe { (*task(index)).pid }
+    let index = current_index();
+    unsafe { normal(index).pid }
 }
 
 /// Scheduler id of the running task.
 pub fn current_task_id() -> u64 {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
-    unsafe { (*task(index)).id }
+    let index = current_index();
+    unsafe { normal(index).id }
 }
 
 /// Thread id of the running task.
 pub fn current_tid() -> u64 {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
-    unsafe { (*task(index)).tid }
+    let index = current_index();
+    unsafe { normal(index).tid }
 }
 
 /// Mark the running task blocked and switch away.  A waker must call
 /// [`wake_task`] to queue it again.
 pub fn block_current() {
-    let cpu = this_cpu();
-    let index = CURRENT[cpu].load(Ordering::Acquire);
+    let index = current_index();
     {
         let _guard = SCHED_LOCK.lock();
         unsafe {
-            let t = &mut *task(index);
+            let t = normal_mut(index);
             if t.state == TaskState::Running {
                 t.state = TaskState::Blocked;
             }
@@ -1293,12 +1486,14 @@ pub fn block_current() {
 
 /// Wake a blocked task by id, queueing it on its pinned CPU.
 pub fn wake_task(id: u64) -> bool {
-    let mut target = None;
+    let mut found = false;
     {
         let _guard = SCHED_LOCK.lock();
         let tasks = TASKS.get().cast::<Task>();
         for index in 0..MAX_TASKS {
-            let t = unsafe { &mut *tasks.add(index) };
+            let Task::Normal(t) = (unsafe { &mut *tasks.add(index) }) else {
+                continue;
+            };
             if t.id == id && t.state == TaskState::Blocked {
                 t.state = TaskState::Ready;
                 if t.wait_epoch != 0 {
@@ -1306,42 +1501,40 @@ pub fn wake_task(id: u64) -> bool {
                     t.wake_at = 0;
                     WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
                 }
-                queue_push(t.cpu, index);
-                target = Some(t.cpu);
+                let runnable = RunnableTask::new(index).expect("woken task is not runnable");
+                queue_push(runnable);
+                found = true;
                 break;
             }
         }
     }
-    if let Some(cpu) = target {
-        wake(cpu);
-        true
-    } else {
-        false
-    }
+    found
 }
 
 /// Mark every other task of the running process as exited.
 pub fn exit_other_threads(status: i64) {
-    let cpu = this_cpu();
     let pid = current_pid();
     if pid == 0 {
         return;
     }
-    let current = CURRENT[cpu].load(Ordering::Acquire);
     let mut wake_cpus = [false; percpu::MAX_CPUS];
     {
         let _guard = SCHED_LOCK.lock();
+        let cpu = this_cpu();
+        let current = CURRENT[cpu].load(Ordering::Acquire);
         let tasks = TASKS.get().cast::<Task>();
         for index in 0..MAX_TASKS {
             if index == current {
                 continue;
             }
-            let t = unsafe { &mut *tasks.add(index) };
+            let Task::Normal(t) = (unsafe { &mut *tasks.add(index) }) else {
+                continue;
+            };
             if t.pid != pid || t.state == TaskState::Unused {
                 continue;
             }
-            if t.state == TaskState::Ready {
-                queue_remove(t.cpu, index);
+            if t.state == TaskState::Ready || t.state == TaskState::Running {
+                queue_remove(index);
             }
             if t.state == TaskState::Running {
                 wake_cpus[t.cpu] = true;
@@ -1355,32 +1548,61 @@ pub fn exit_other_threads(status: i64) {
             t.state = TaskState::Exited;
         }
     }
+    let cpu = this_cpu();
     for (index, needed) in wake_cpus.iter().enumerate() {
         if *needed && index != cpu {
-            wake(index);
+            kick(index);
         }
     }
 }
 
 /// Update the page-table root recorded for the running task.
 pub fn set_current_root(root: u64) {
-    let cpu = this_cpu();
     {
         let _guard = SCHED_LOCK.lock();
+        let cpu = this_cpu();
         let index = CURRENT[cpu].load(Ordering::Acquire);
         unsafe {
-            (*task(index)).root = root;
+            normal_mut(index).root = root;
         }
     }
 }
 
-/// AP idle loop: yield queued work, then wait for the next interrupt.
+/// Per-CPU idle loop: yield queued work, then wait for the next interrupt.
+///
+/// The boot context that enters this loop becomes the CPU's idle context.
+/// It is pinned to this CPU and is never put on the global queue; `yield_now`
+/// and `queue_push` enforce that.
 pub fn idle() -> ! {
+    let cpu = this_cpu();
+    {
+        let _guard = SCHED_LOCK.lock();
+        let index = CURRENT[cpu].load(Ordering::Acquire);
+        let t = unsafe { &mut *task(index) };
+        let mut thread = *t.context();
+        thread.state = TaskState::Running;
+        thread.affinity = None;
+        thread.on_cpu = true;
+        *t = Task::Idle(thread);
+    }
+
     loop {
         yield_now();
+        let cpu = this_cpu();
+        let bit = 1u64 << cpu;
+        IDLE_CPUS.fetch_or(bit, Ordering::AcqRel);
+        let work = {
+            let _guard = SCHED_LOCK.lock();
+            queue_has_work_for(cpu)
+        };
+        if work {
+            IDLE_CPUS.fetch_and(!bit, Ordering::AcqRel);
+            continue;
+        }
         unsafe {
             asm!("sti", "hlt", options(nomem, nostack, preserves_flags));
         }
+        IDLE_CPUS.fetch_and(!bit, Ordering::AcqRel);
     }
 }
 
@@ -1391,6 +1613,11 @@ pub fn enable_preemption() {
 
 pub fn preemptions() -> u64 {
     PREEMPTIONS.load(Ordering::Relaxed)
+}
+
+/// Context switches performed on one CPU.
+pub fn cpu_switches(cpu: usize) -> u64 {
+    SWITCHES_CPU[cpu].load(Ordering::Relaxed)
 }
 
 /// Number of tasks fully switched away and reaped.
@@ -1546,6 +1773,17 @@ static AP_TIMER_OK: [AtomicBool; percpu::MAX_CPUS] =
 static AP_PREEMPTED: [AtomicBool; percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; percpu::MAX_CPUS];
 static AP_DONE: AtomicU64 = AtomicU64::new(0);
+static AP_TARGET: AtomicU64 = AtomicU64::new(0);
+
+/// A peer pinned to the same AP as `ap_worker`.  A lone CPU-bound task is not
+/// preempted when nothing else is runnable, so the peer keeps a second entry
+/// in the run queue and makes the timer-switch test meaningful.
+fn ap_peer() {
+    cpu::interrupts_enable();
+    while AP_DONE.load(Ordering::Acquire) < AP_TARGET.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+}
 
 fn ap_worker() {
     let pc = unsafe { percpu::current() };
@@ -1594,12 +1832,14 @@ pub fn ap_self_test(ap_count: usize) {
 
     let before_exited = EXITED.load(Ordering::Acquire);
     AP_DONE.store(0, Ordering::Release);
+    AP_TARGET.store(ap_count as u64, Ordering::Release);
     for cpu in 1..=ap_count {
         AP_RAN[cpu].store(false, Ordering::Release);
         AP_LAPIC[cpu].store(0, Ordering::Release);
         AP_TIMER_OK[cpu].store(false, Ordering::Release);
         AP_PREEMPTED[cpu].store(false, Ordering::Release);
         unsafe {
+            spawn_on(cpu, ap_peer);
             spawn_on(cpu, ap_worker);
         }
     }
@@ -1613,7 +1853,11 @@ pub fn ap_self_test(ap_count: usize) {
     }
 
     let start = cpu::rdtsc();
-    while EXITED.load(Ordering::Acquire).saturating_sub(before_exited) < ap_count as u64 {
+    while EXITED
+        .load(Ordering::Acquire)
+        .saturating_sub(before_exited)
+        < (ap_count * 2) as u64
+    {
         if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
             break;
         }
@@ -1646,7 +1890,10 @@ pub fn ap_self_test(ap_count: usize) {
         );
     }
     assert!(
-        EXITED.load(Ordering::Acquire).saturating_sub(before_exited) >= ap_count as u64,
+        EXITED
+            .load(Ordering::Acquire)
+            .saturating_sub(before_exited)
+            >= (ap_count * 2) as u64,
         "AP task stacks were not reaped"
     );
 
@@ -1771,7 +2018,10 @@ pub fn running_migration_self_test(ap_count: usize) {
         if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
             panic!("running worker did not move to the BSP");
         }
-        core::hint::spin_loop();
+        // The AP saves the worker's context when it takes the affinity
+        // mismatch.  Yield here so this CPU can pick the task up even when
+        // the boot path left interrupts disabled.
+        yield_now();
     }
 
     RUN_MIG_GO.store(true, Ordering::Release);

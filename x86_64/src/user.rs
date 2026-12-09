@@ -1215,9 +1215,7 @@ fn write_console(buf: u64, len: u64) -> i64 {
             if !crate::mm::read_user_bytes(buf.wrapping_add(done), &mut chunk[..n]) {
                 return if done != 0 { done as i64 } else { -EFAULT };
             }
-            for byte in &chunk[..n] {
-                console::putc(*byte);
-            }
+            console::write_bytes(&chunk[..n]);
             done += n as u64;
         }
     }
@@ -1339,9 +1337,7 @@ unsafe fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> 
         ) as usize;
         chunk[..n].copy_from_slice(&data[pos as usize..pos as usize + n]);
         let written = if out_desc.console {
-            for byte in &chunk[..n] {
-                crate::console::putc(*byte);
-            }
+            crate::console::write_bytes(&chunk[..n]);
             n as i64
         } else if out_desc.kind == crate::proc::KIND_SOCKET {
             loop {
@@ -5011,7 +5007,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
 
     USER_EXITS.store(0, Ordering::Release);
     let preempt_before = crate::task::preemptions();
-    let ap_preempt_before = crate::task::cpu_preemptions(child_cpu);
+    let ap_switches_before = crate::task::cpu_switches(child_cpu);
     let cow_before = crate::mm::cow_faults();
     let exited_before = crate::task::exited();
 
@@ -5035,14 +5031,16 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     wait_user_exits(2, exited_before, "fork user tasks");
 
     let user_preemptions = crate::task::preemptions() - preempt_before;
-    let ap_user_preemptions =
-        crate::task::cpu_preemptions(child_cpu).wrapping_sub(ap_preempt_before);
+    let ap_user_switches =
+        crate::task::cpu_switches(child_cpu).wrapping_sub(ap_switches_before);
     let user_cow = crate::mm::cow_faults() - cow_before;
     assert!(user_preemptions > 0, "timer did not preempt the user tasks");
     if child_cpu != 0 {
+        // A lone CPU-bound task is not preempted; the timer only has to run
+        // it.  The switch proves the child actually executed on the AP.
         assert!(
-            ap_user_preemptions > 0,
-            "AP user task was not timer-preempted"
+            ap_user_switches > 0,
+            "AP user task did not run on the AP"
         );
     }
     assert_eq!(
@@ -5083,7 +5081,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     );
 
     crate::println!(
-        "canq-x86: user mode ok (exit syscall), lapic ticks={}, pit ticks={}, cow_faults={user_cow}, user_preemptions={user_preemptions}, ap_user_preemptions={ap_user_preemptions}, user_smp={user_smp}",
+        "canq-x86: user mode ok (exit syscall), lapic ticks={}, pit ticks={}, cow_faults={user_cow}, user_preemptions={user_preemptions}, ap_user_switches={ap_user_switches}, user_smp={user_smp}",
         crate::apic::ticks(),
         crate::apic::pit_ticks()
     );
@@ -5095,7 +5093,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
 
     USER_EXITS.store(0, Ordering::Release);
     let same_preempt_before = crate::task::preemptions();
-    let same_ap_before = crate::task::cpu_preemptions(child_cpu);
+    let same_ap_switches_before = crate::task::cpu_switches(child_cpu);
     let same_cow_before = crate::mm::cow_faults();
     let same_exited_before = crate::task::exited();
 
@@ -5120,13 +5118,14 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     wait_user_exits(2, same_exited_before, "same-as tasks");
 
     let same_preemptions = crate::task::preemptions() - same_preempt_before;
-    let same_ap_preemptions = crate::task::cpu_preemptions(child_cpu).wrapping_sub(same_ap_before);
+    let same_ap_switches =
+        crate::task::cpu_switches(child_cpu).wrapping_sub(same_ap_switches_before);
     let same_cow = crate::mm::cow_faults() - same_cow_before;
     assert!(same_preemptions > 0, "same-as threads were not preempted");
     if child_cpu != 0 {
         assert!(
-            same_ap_preemptions > 0,
-            "same-as AP thread was not timer-preempted"
+            same_ap_switches > 0,
+            "same-as AP thread did not run on the AP"
         );
     }
     assert_eq!(same_cow, 0, "same-as threads faulted unnecessarily");
@@ -5151,7 +5150,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         "same-as test leaked frames"
     );
     crate::println!(
-        "canq-x86: same-as threads ok: root={:#x} tasks={thread_a},{thread_b} cpus=0,{child_cpu} migrated={migration} cow_faults=0 refs=1 preemptions={same_preemptions}",
+        "canq-x86: same-as threads ok: root={:#x} tasks={thread_a},{thread_b} cpus=0,{child_cpu} migrated={migration} cow_faults=0 refs=1 preemptions={same_preemptions} ap_switches={same_ap_switches}",
         shared.root
     );
 
