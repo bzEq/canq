@@ -119,6 +119,7 @@ def build_helpers():
     for source, binary in (
         ("xkey-test.c", "xkey-test"),
         ("xfocus.c", "xfocus"),
+        ("xplace.c", "xplace"),
         ("xlist.c", "xlist"),
         ("xviewable.c", "xviewable"),
         ("xrootprop.c", "xrootprop"),
@@ -549,9 +550,9 @@ EndSection
 
 Section "Monitor"
     Identifier "monitor"
-    HorizSync 31.5-48.5
-    VertRefresh 50-70
-    Modeline "1024x768" 65.00 1024 1048 1184 1344 768 771 777 806 -hsync -vsync
+    HorizSync 31.5-100.0
+    VertRefresh 50.0-90.0
+    Modeline "1280x800" 83.50 1280 1352 1480 1680 800 803 809 831 -hsync +vsync
 EndSection
 
 Section "Screen"
@@ -561,7 +562,7 @@ Section "Screen"
     DefaultDepth 24
     SubSection "Display"
         Depth 24
-        Modes "1024x768"
+        Modes "1280x800"
     EndSubSection
 EndSection
 

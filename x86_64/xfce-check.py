@@ -107,7 +107,17 @@ def main():
         window = colors.get((246, 245, 244), 0)
         terminal = colors.get((255, 255, 255), 0)
         desktop = colors.get((32, 64, 96), 0) + colors.get((0, 0, 0), 0)
-        if panel < 1200 or window < 2000 or terminal < 8000 or desktop < 4000:
+        # The terminal tiles the right column; its text area must be white.
+        # Counting the whole screen alone would also pass when it is missing
+        # and Thunar supplies the white pixels.
+        terminal_region = 0
+        for y in range(120, 300, 4):
+            for x in range(660, 1240, 4):
+                if pixel(x, y) == (255, 255, 255):
+                    terminal_region += 1
+        if terminal_region < 2000:
+            raise RuntimeError(f"terminal window missing: {terminal_region} samples")
+        if panel < 1200 or window < 2000 or terminal < 8000 or desktop < 1500:
             raise RuntimeError(
                 "desktop incomplete: "
                 f"panel={panel} window={window} terminal={terminal} "

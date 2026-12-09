@@ -127,8 +127,9 @@ def main():
         width, height, before = read_ppm(BEFORE)
         _, _, after = read_ppm(AFTER)
         changed = 0
-        for y in range(220, min(600, height), 2):
-            for x in range(260, min(1000, width), 2):
+        # The demo terminal tiles the right column; sample its text area.
+        for y in range(80, min(400, height), 2):
+            for x in range(640, min(1260, width), 2):
                 offset = (y * width + x) * 3
                 if before[offset : offset + 3] != after[offset : offset + 3]:
                     changed += 1

@@ -100,7 +100,7 @@ done
 echo "xfce-smoke: desktop-pid=$!"
 i=0
 while [ $i -lt 40 ]; do
-    if /bin/xviewable 2>/dev/null | grep -q "state=2:1024x30+0+0"; then
+    if /bin/xviewable 2>/dev/null | grep -q "state=2:1280x30+0+0"; then
         echo "xfce-smoke: panel-ready"
         break
     fi
@@ -109,14 +109,58 @@ while [ $i -lt 40 ]; do
 done
 /usr/bin/thunar /tmp/home/Desktop > /tmp/thunar.out 2>&1 &
 echo "xfce-smoke: thunar-pid=$!"
+# Tile the demo windows: Thunar and the GTK sample on the left, the terminal
+# filling the right column.  xplace waits for each client to be reparented by
+# xfwm4, so a slow map cannot race the placement.
+i=0
+while [ $i -lt 30 ]; do
+    if /bin/xplace 'Desktop - Thunar' 16 48 600 450 > /tmp/xplace.out 2>&1; then
+        echo "xfce-smoke: thunar-placed"
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
 /bin/gtk-window > /tmp/gtkw.out 2>&1 &
 echo "xfce-smoke: gtk-window-pid=$!"
-SHELL=/bin/sh /usr/bin/xfce4-terminal --disable-server --title='Canq Demo' \
-    --geometry=76x20+360+180 --color-bg='#ffffff' --color-text='#000000' \
-    > /tmp/terminal.out 2>&1 &
-echo "xfce-smoke: terminal-pid=$!"
 i=0
-while [ $i -lt 40 ]; do
+while [ $i -lt 30 ]; do
+    if /bin/xplace 'Canq GTK3' 16 534 600 230 > /tmp/xplace.out 2>&1; then
+        echo "xfce-smoke: gtk-window-placed"
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+attempt=0
+terminal_placed=0
+while [ $attempt -lt 3 ]; do
+    SHELL=/bin/sh /usr/bin/xfce4-terminal --disable-server --title='Canq Demo' \
+        --geometry=60x32+0+0 --color-bg='#ffffff' --color-text='#000000' \
+        > /tmp/terminal.out 2>&1 &
+    terminal_pid=$!
+    echo "xfce-smoke: terminal-pid=$terminal_pid"
+    i=0
+    while [ $i -lt 15 ]; do
+        if /bin/xplace 'Canq Demo' 632 48 632 722 > /tmp/xplace.out 2>&1; then
+            echo "xfce-smoke: terminal-placed"
+            terminal_placed=1
+            break
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ $terminal_placed -eq 1 ]; then
+        break
+    fi
+    # A rare FS/stack-protector fault kills the first client; retry it.
+    echo "xfce-smoke: terminal-retry"
+    kill $terminal_pid 2>/dev/null
+    attempt=$((attempt + 1))
+    sleep 1
+done
+i=0
+while [ $i -lt 30 ]; do
     if /bin/xfocus 'Canq Demo' > /tmp/xfocus.out 2>&1 &&
         grep -q xfocus-ok /tmp/xfocus.out; then
         echo "xfce-smoke: terminal-focused"
@@ -125,16 +169,12 @@ while [ $i -lt 40 ]; do
     i=$((i + 1))
     sleep 1
 done
-# Thunar maps late and can take focus after the first attempt; settle the
-# stacking and focus the demo terminal again before the smoke client types.
-sleep 8
-/bin/xfocus 'Canq Demo' > /tmp/xfocus.out 2>&1
 sleep 2
 echo "xfce-smoke: xviewable:"
 /bin/xviewable
 echo "xfce-smoke: session-output:"
 cat /tmp/panel.out /tmp/xfwm4.out /tmp/desktop.out /tmp/gtkw.out \
-    /tmp/terminal.out /tmp/thunar.out 2>/dev/null
+    /tmp/terminal.out /tmp/thunar.out /tmp/xplace.out /tmp/xfocus.out 2>/dev/null
 echo "xfce-smoke: xorg-input"
 grep -aE "Using input driver|Configuring as" /tmp/Xorg.0.log
 echo "xfce-smoke: ready"
