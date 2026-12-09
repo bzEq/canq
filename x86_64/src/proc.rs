@@ -652,6 +652,25 @@ pub fn signal(pid: u64, sig: u64) -> bool {
     false
 }
 
+/// Reset caught signal dispositions for an exec.  Linux preserves ignored
+/// signals and the signal mask, but every handled signal returns to SIG_DFL
+/// so a new image cannot jump into a handler inherited from its parent.
+pub fn reset_sigactions(pid: u64) {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &mut *table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            for action in p.sigactions.iter_mut() {
+                if action.handler != 1 {
+                    *action = SigAction::DEFAULT;
+                }
+            }
+            return;
+        }
+    }
+}
+
 /// Take the lowest pending, unblocked signal for `pid`.
 pub fn take_pending(pid: u64, blocked: u64) -> Option<u64> {
     let _guard = LOCK.lock();

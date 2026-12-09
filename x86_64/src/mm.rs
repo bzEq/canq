@@ -715,7 +715,31 @@ pub fn page_fault(va: u64, error: u64, _rip: u64) -> bool {
 
     // Not present: allocate a zeroed anonymous page if a VMA covers it.
     if error & 0x1 == 0 {
-        return unsafe { address_space.anon_fault(va) };
+        let ok = unsafe { address_space.anon_fault(va) };
+        if !ok {
+            let page = va & !(PAGE_SIZE - 1);
+            match address_space.find(page) {
+                Some(vma) => {
+                    let (free, allocated, reserved) = frames::stats();
+                    crate::println!(
+                        "canq-x86: pf-fail va={va:#x} page={page:#x} error={error:#x} \
+                         vma={:#x}-{:#x} prot={:#x} frames free={free} allocated={allocated} \
+                         reserved={reserved}",
+                        vma.start,
+                        vma.end,
+                        vma.prot
+                    );
+                }
+                None => {
+                    let (free, allocated, reserved) = frames::stats();
+                    crate::println!(
+                        "canq-x86: pf-fail va={va:#x} page={page:#x} error={error:#x} \
+                         no-vma frames free={free} allocated={allocated} reserved={reserved}"
+                    );
+                }
+            }
+        }
+        return ok;
     }
 
     // Present + write + user: a write to a read-only present user page.

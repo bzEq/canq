@@ -141,6 +141,7 @@ isr_common:
     mov rsi, [rbp + 16*8]
     mov rdx, [rbp + 17*8]
     mov rcx, [rbp + 18*8]
+    mov r8,  [rbp + 20*8]
     call interrupt_dispatch
     mov rsp, rbp
     call task_fpu_restore
@@ -270,7 +271,13 @@ pub unsafe fn load() {
 }
 
 #[no_mangle]
-pub extern "C" fn interrupt_dispatch(vector: u64, error: u64, rip: u64, cs: u64) {
+pub extern "C" fn interrupt_dispatch(
+    vector: u64,
+    error: u64,
+    rip: u64,
+    cs: u64,
+    user_rsp: u64,
+) {
     match vector {
         32 => {
             trace::record(trace::IRQ_TIMER, vector, crate::apic::ticks(), 0);
@@ -299,7 +306,7 @@ pub extern "C" fn interrupt_dispatch(vector: u64, error: u64, rip: u64, cs: u64)
                 return;
             }
             if cs & 3 != 0 {
-                crate::user::user_fault(vector, error, va, rip);
+                crate::user::user_fault(vector, error, va, rip, user_rsp);
             }
             crate::println!("canq-x86: PAGE FAULT va={va:#x} error={error:#x} rip={rip:#x}");
             crate::cpu::halt();
@@ -322,7 +329,7 @@ pub extern "C" fn interrupt_dispatch(vector: u64, error: u64, rip: u64, cs: u64)
         _ => {
             let cr2 = unsafe { crate::cpu::read_cr2() };
             if cs & 3 != 0 {
-                crate::user::user_fault(vector, error, cr2, rip);
+                crate::user::user_fault(vector, error, cr2, rip, user_rsp);
             }
             crate::println!(
                 "canq-x86: EXCEPTION vector={vector} error={error:#x} cr2={cr2:#x} rip={rip:#x}"

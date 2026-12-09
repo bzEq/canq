@@ -4617,6 +4617,7 @@ unsafe fn sys_exec_elf(
     crate::proc::note_exec(pid, new_root);
     crate::proc::note_comm(pid, path);
     crate::proc::close_cloexec(pid);
+    crate::proc::reset_sigactions(pid);
     crate::page_table::teardown_user(old_root, HHDM_BASE);
 
     frame.reset_for_exec_at(entry, stack);
@@ -4654,6 +4655,7 @@ unsafe fn sys_exec_image(image_id: u64, arg: u64, frame: &mut SyscallFrame) -> i
     let new_root = (*aspace).root;
     crate::task::set_current_root(new_root);
     crate::proc::note_exec(pid, new_root);
+    crate::proc::reset_sigactions(pid);
     crate::page_table::teardown_user(old_root, HHDM_BASE);
 
     frame.reset_for_exec(arg);
@@ -4758,13 +4760,17 @@ pub unsafe fn enter_user(rip: u64, rsp: u64, arg: u64) -> ! {
 }
 
 /// Handle an unhandled user-mode exception by terminating the task.
-pub fn user_fault(vector: u64, error: u64, va: u64, rip: u64) -> ! {
+pub fn user_fault(vector: u64, error: u64, va: u64, rip: u64, user_rsp: u64) -> ! {
     let mut code = [0u8; 16];
     let code_ok = unsafe { crate::mm::read_user_bytes(rip, &mut code) };
     let pid = crate::task::current_pid();
     let tid = crate::task::current_tid();
+    let fs_selector: u16;
+    unsafe {
+        core::arch::asm!("mov {0:x}, fs", out(reg) fs_selector);
+    }
     crate::println!(
-        "canq-x86: user fault pid={pid} tid={tid} vector={vector} error={error:#x} va={va:#x} rip={rip:#x} fs={:#x}",
+        "canq-x86: user fault pid={pid} tid={tid} vector={vector} error={error:#x} va={va:#x} rip={rip:#x} rsp={user_rsp:#x} fs={:#x} fs_sel={fs_selector:#x}",
         crate::task::current_fs_base()
     );
     if code_ok {

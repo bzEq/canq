@@ -205,10 +205,11 @@ screenshot; that covers PS/2 input, Xorg evdev, VTE, the PTY and the shell.
   `EINTR` for pending signals, and the signal frame starts below the 128-byte
   red zone.  `xfce-rcS.sh` runs `sigchld-check` at boot, and the Thunar
   file-manager service files are enabled again.
-- A rare user fault (vector 13 while reading the stack-protector canary from
-  `%fs:0x28`) can kill the first xfce4-terminal instance.  The session retries
-  the terminal up to three times; the underlying FS/segment state or code-page
-  corruption still needs a root cause.
+- `execve` now resets caught signal dispositions to `SIG_DFL` (ignored signals
+  stay ignored, as on Linux).  Before this, a shell's SIGCHLD handler was
+  inherited by GTK clients; the first child exit jumped into the shell's code
+  at the same PIE address and killed Thunar or xfce4-terminal.  The startup
+  retries remain only as a safety net.
 
 ## Order of work
 
