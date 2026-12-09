@@ -955,14 +955,37 @@ states for 2 CPUs and 3 tasks (2 of them stealable) with no error.
 
 `specs/GlobalQueue.tla` models the Stage 1 x86_64 scheduler: one global FIFO
 ready queue, a per-CPU current task, pinned tasks, and the
-spawn/yield/block/wake/finish transitions.  The queue is FIFO among tasks
-eligible for the scheduling CPU.  It checks `UniquePlacement` and `NoLost`
-(a task is in exactly one place), `NoDuplicateInQueue`, and
-`PinnedStaysHome`.  `GlobalQueue.cfg` disables blocking and checks `AllDone`
-under fairness (116 distinct states); `GlobalQueuePinned.cfg` pins task 1 to
-CPU 0, enables blocking, and checks `ReadyRuns` (179 distinct states).
-Running-task migration and the idle-CPU wakeup race are outside this model;
-Stage 1 only changes affinity, and a running task moves after its next yield.
+spawn/schedule/yield/block/wake/finish/switch transitions.  The queue is FIFO
+among tasks eligible for the scheduling CPU.  During a handoff a task may
+already be in the queue while still `on_cpu`; `Schedule` skips it until
+`Switch` completes, which is the model counterpart of `Task.on_cpu` and
+`finish_switch`.  It checks `UniquePlacement`/`NoLost`, `NoDuplicateInQueue`,
+`NoDoubleRun`, `OnCpuMatchesRun`, and `PinnedStaysHome`.  `irq_enabled` and
+`Preempt` model the local interrupt mask and timer/IPI preemption at action
+boundaries: `Preempt` is enabled only while interrupts are on, and
+Yield/Block/Finish enter the scheduler with interrupts off; `Switch`
+re-enables them.  This is still an action-boundary model, not an
+instruction-level model of GS/swapgs or a stale current-task read.
+`GlobalQueue.cfg` disables blocking and checks `AllDone` under fairness (494
+distinct states); `GlobalQueuePinned.cfg` pins task 1 to CPU 0, enables
+blocking, and checks `ReadyRuns` (780 distinct states).  `GlobalQueueRace.cfg`
+deliberately sets `RespectOnCpu = FALSE`; `make tlc-race` requires TLC to
+report a `NoDoubleRun` violation (CPU 1 schedules a task after CPU 0 yielded
+it but before the context switch completed), which demonstrates that the
+invariant catches the handoff race.  Idle contexts are represented by
+`run[c] = None`, not by a task in the queue.  Running-task migration and the
+idle-CPU wakeup race are outside this model; Stage 1 only changes affinity,
+and a running task moves after its next yield.
+
+`specs/GlobalQueueIrq.tla` is the smaller intra-core companion: syscall
+entry/exit (`swapgs`, IF masking), `SyscallSti`, `ReadCurrent`, `UseCurrent`,
+`Preempt`, `Schedule` and `LeaveKernel`.  It models a task that reads its CPU
+snapshot, is preempted in the kernel and resumes on another CPU.  The correct
+configuration checks `GsMatchesMode`, `NoDoubleRun` and `NoStaleUse` (18
+distinct states).  `GlobalQueueIrqStale.cfg` enables `BuggyUse` and requires
+TLC to report `NoStaleUse`; `GlobalQueueIrqGs.cfg` enables `BuggyGs` and
+requires `GsMatchesMode`.  `make tlc-irq-race` runs both intentionally failing
+configurations.
 
 `make kani` runs the bounded proofs in `verify/` against the exact kernel
 source: 5 frame-allocator harnesses (reserved frames never allocated,

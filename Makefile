@@ -1,8 +1,12 @@
-.PHONY: build run check tlc tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check tlc tlc-race tlc-irq-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
-TLC = $(JAVA) -XX:+UseParallelGC -jar $(TLA_TOOLS) -deadlock -cleanup -workers 4
+# TLC is multithreaded.  Small models are dominated by JVM/TLC startup, so
+# raising this much above the default usually does not help.  Override for a
+# large run: `make tlc TLC_WORKERS=16`.
+TLC_WORKERS ?= 8
+TLC = $(JAVA) -XX:+UseParallelGC -jar $(TLA_TOOLS) -deadlock -cleanup -workers $(TLC_WORKERS)
 
 build:
 	cargo build --release
@@ -22,7 +26,35 @@ tlc:
 	$(TLC) -config specs/WorkStealing.cfg specs/WorkStealing.tla
 	$(TLC) -config specs/GlobalQueue.cfg specs/GlobalQueue.tla
 	$(TLC) -config specs/GlobalQueuePinned.cfg specs/GlobalQueue.tla
+	$(TLC) -config specs/GlobalQueueIrq.cfg specs/GlobalQueueIrq.tla
 	scripts/tlc-witnesses.sh
+
+# Deliberately disable the on_cpu check and require TLC to find the
+# double-run race.  This keeps the model honest about why Task.on_cpu exists.
+tlc-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/GlobalQueueRace.cfg specs/GlobalQueue.tla > target/tlc-race.log 2>&1; then \
+		echo "GlobalQueueRace: expected NoDoubleRun violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant NoDoubleRun is violated" target/tlc-race.log
+	@echo "GlobalQueueRace: NoDoubleRun violation reproduced (on_cpu required)"
+
+# The two intentionally failing GlobalQueueIrq configs exercise the
+# instruction-level current-CPU and GS/swapgs races.
+tlc-irq-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/GlobalQueueIrqStale.cfg specs/GlobalQueueIrq.tla > target/tlc-irq-stale.log 2>&1; then \
+		echo "GlobalQueueIrqStale: expected NoStaleUse violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant NoStaleUse is violated" target/tlc-irq-stale.log
+	@if $(TLC) -config specs/GlobalQueueIrqGs.cfg specs/GlobalQueueIrq.tla > target/tlc-irq-gs.log 2>&1; then \
+		echo "GlobalQueueIrqGs: expected GsMatchesMode violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant GsMatchesMode is violated" target/tlc-irq-gs.log
+	@echo "GlobalQueueIrq: stale-CPU and GS/swapgs violations reproduced"
 
 # Kept separately callable when only the reachability witnesses are needed.
 tlc-witness:
