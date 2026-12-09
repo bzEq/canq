@@ -150,22 +150,26 @@ def build_ps_helper():
     clang = os.environ.get("CANQ_CLANG") or shutil.which("clang")
     if clang is None:
         raise SystemExit("clang not found; set CANQ_CLANG")
-    out = os.path.join(ROOT, "bin", "canq-ps")
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    run(
-        clang,
-        "--target=x86_64-linux-musl",
-        "-nostdlib",
-        "-static",
-        "-no-pie",
-        "-fno-stack-protector",
-        "-O2",
-        "-o",
-        out,
-        os.path.join(ROOT_DIR, "helpers", "canq-ps.c"),
-        "-Wl,-e,_start",
-        "-Wl,--build-id=none",
-    )
+    for source, binary in (
+        ("canq-ps.c", "canq-ps"),
+        ("sigchld-check.c", "sigchld-check"),
+    ):
+        out = os.path.join(ROOT, "bin", binary)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        run(
+            clang,
+            "--target=x86_64-linux-musl",
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-fno-stack-protector",
+            "-O2",
+            "-o",
+            out,
+            os.path.join(ROOT_DIR, "helpers", source),
+            "-Wl,-e,_start",
+            "-Wl,--build-id=none",
+        )
 
 
 def build_trace_helper():

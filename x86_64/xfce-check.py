@@ -83,6 +83,9 @@ def main():
         else:
             raise RuntimeError("session did not start")
         time.sleep(float(os.environ.get("CANQ_XFCE_DELAY", "40")))
+        log = open(SERIAL, errors="replace").read()
+        if "sigchld-check: ok" not in log:
+            raise RuntimeError("SIGCHLD/poll regression check failed")
         qmp = Qmp(QMP)
         qmp.command("screendump", filename=SHOT)
         qmp.close()
@@ -117,6 +120,16 @@ def main():
                     terminal_region += 1
         if terminal_region < 2000:
             raise RuntimeError(f"terminal window missing: {terminal_region} samples")
+        # Thunar tiles the upper-left; its content pane is white.  The
+        # desktop icons live in the far-left column and the terminal starts
+        # at x=632, so this region is empty without the file manager.
+        thunar_region = 0
+        for y in range(120, 200, 2):
+            for x in range(200, 580, 2):
+                if pixel(x, y) == (255, 255, 255):
+                    thunar_region += 1
+        if thunar_region < 2000:
+            raise RuntimeError(f"Thunar window missing: {thunar_region} samples")
         if panel < 1200 or window < 2000 or terminal < 8000 or desktop < 1500:
             raise RuntimeError(
                 "desktop incomplete: "

@@ -4,6 +4,7 @@
 # manager and desktop directly: xfce4-session tears its ICE session down after
 # the startup timeout under emulation and takes the panel and WM with it.
 echo "xfce-smoke: start"
+/bin/sigchld-check
 mkdir -p /tmp/.X11-unix /run/dbus /tmp/.ICE-unix /tmp/home/Desktop
 chmod 1777 /tmp/.ICE-unix
 mkdir -p /tmp/home/.config /tmp/home/.cache /tmp/run
@@ -107,29 +108,56 @@ while [ $i -lt 40 ]; do
     i=$((i + 1))
     sleep 2
 done
-/usr/bin/thunar /tmp/home/Desktop > /tmp/thunar.out 2>&1 &
-echo "xfce-smoke: thunar-pid=$!"
 # Tile the demo windows: Thunar and the GTK sample on the left, the terminal
 # filling the right column.  xplace waits for each client to be reparented by
-# xfwm4, so a slow map cannot race the placement.
-i=0
-while [ $i -lt 30 ]; do
-    if /bin/xplace 'Desktop - Thunar' 16 48 600 450 > /tmp/xplace.out 2>&1; then
-        echo "xfce-smoke: thunar-placed"
+# xfwm4, so a slow map cannot race the placement.  A rare user fault can kill
+# a client during startup; retry each one instead of leaving an empty tile.
+thunar_attempt=0
+thunar_placed=0
+while [ $thunar_attempt -lt 3 ]; do
+    /usr/bin/thunar /tmp/home/Desktop > /tmp/thunar.out 2>&1 &
+    thunar_pid=$!
+    echo "xfce-smoke: thunar-pid=$thunar_pid"
+    i=0
+    while [ $i -lt 10 ]; do
+        if /bin/xplace 'Desktop - Thunar' 16 48 600 450 > /tmp/xplace.out 2>&1; then
+            echo "xfce-smoke: thunar-placed"
+            thunar_placed=1
+            break
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ $thunar_placed -eq 1 ]; then
         break
     fi
-    i=$((i + 1))
+    echo "xfce-smoke: thunar-retry"
+    kill $thunar_pid 2>/dev/null
+    thunar_attempt=$((thunar_attempt + 1))
     sleep 1
 done
-/bin/gtk-window > /tmp/gtkw.out 2>&1 &
-echo "xfce-smoke: gtk-window-pid=$!"
-i=0
-while [ $i -lt 30 ]; do
-    if /bin/xplace 'Canq GTK3' 16 534 600 230 > /tmp/xplace.out 2>&1; then
-        echo "xfce-smoke: gtk-window-placed"
+gtk_attempt=0
+gtk_placed=0
+while [ $gtk_attempt -lt 3 ]; do
+    /bin/gtk-window > /tmp/gtkw.out 2>&1 &
+    gtk_pid=$!
+    echo "xfce-smoke: gtk-window-pid=$gtk_pid"
+    i=0
+    while [ $i -lt 10 ]; do
+        if /bin/xplace 'Canq GTK3' 16 534 600 230 > /tmp/xplace.out 2>&1; then
+            echo "xfce-smoke: gtk-window-placed"
+            gtk_placed=1
+            break
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ $gtk_placed -eq 1 ]; then
         break
     fi
-    i=$((i + 1))
+    echo "xfce-smoke: gtk-window-retry"
+    kill $gtk_pid 2>/dev/null
+    gtk_attempt=$((gtk_attempt + 1))
     sleep 1
 done
 attempt=0

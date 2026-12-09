@@ -198,12 +198,13 @@ screenshot; that covers PS/2 input, Xorg evdev, VTE, the PTY and the shell.
   its ICE authentication are not used.
 - Input is the q35 PS/2 controller.  PCI enumeration and virtio-input would
   match the RISC-V device model more closely.
-- D-Bus activation of a service whose process is already running can wedge
-  the session bus: the activation babysitter waits forever on its
-  exec-status pipe and the bus then stops accepting connections.  The image
-  drops the three Thunar file-manager service files, which are the only
-  activation path the demo hits, so late GTK clients (and their xfconf
-  lookups) keep working.  Fixing the underlying pipe wait is still to do.
+- D-Bus activation used to wedge the session bus: the activation babysitter
+  blocks in `poll` waiting for SIGCHLD, and the kernel neither delivered
+  SIGCHLD nor preserved the x86-64 red zone in signal frames.  Child exit now
+  signals the parent, blocking `poll`/`epoll`/`wait4`/socket calls return
+  `EINTR` for pending signals, and the signal frame starts below the 128-byte
+  red zone.  `xfce-rcS.sh` runs `sigchld-check` at boot, and the Thunar
+  file-manager service files are enabled again.
 - A rare user fault (vector 13 while reading the stack-protector canary from
   `%fs:0x28`) can kill the first xfce4-terminal instance.  The session retries
   the terminal up to three times; the underlying FS/segment state or code-page

@@ -311,6 +311,7 @@ pub unsafe fn task_reaped(pid: u64, status: i64) -> Option<*mut AddressSpace> {
 
     let mut released = false;
     let mut aspace = None;
+    let mut parent = 0;
     {
         let _guard = LOCK.lock();
         let table = procs();
@@ -328,6 +329,7 @@ pub unsafe fn task_reaped(pid: u64, status: i64) -> Option<*mut AddressSpace> {
             LAST_EXIT.store(status as u64, Ordering::Release);
             REAPED.fetch_add(1, Ordering::Relaxed);
             released = true;
+            parent = p.parent;
             if p.parent == 0 {
                 aspace = take_locked(slot);
             }
@@ -336,6 +338,11 @@ pub unsafe fn task_reaped(pid: u64, status: i64) -> Option<*mut AddressSpace> {
     }
     if released {
         release_all_fds(pid);
+        if parent != 0 {
+            // The parent only discovers the new zombie through wait4; wake
+            // its poll loop so SIGCHLD handlers and D-Bus babysitters run.
+            signal(parent, 17);
+        }
     }
     aspace
 }
@@ -662,6 +669,19 @@ pub fn take_pending(pid: u64, blocked: u64) -> Option<u64> {
         }
     }
     None
+}
+
+/// Whether `pid` has an unblocked signal that still needs delivery.
+pub fn has_pending(pid: u64, blocked: u64) -> bool {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            return p.pending & !blocked != 0;
+        }
+    }
+    false
 }
 
 /// Copy the current working directory of `pid` into `out`.

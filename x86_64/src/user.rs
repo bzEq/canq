@@ -740,6 +740,7 @@ const O_CLOEXEC: u64 = 0x8_0000;
 
 const ENOENT: i64 = 2;
 const EPERM: i64 = 1;
+const EINTR: i64 = 4;
 const ESRCH: i64 = 3;
 const EACCES: i64 = 13;
 const EEXIST: i64 = 17;
@@ -2808,6 +2809,12 @@ unsafe fn socket_read(index: u16, buf: u64, len: u64, flags: u64) -> i64 {
             if flags & O_NONBLOCK != 0 {
                 return -EAGAIN;
             }
+            if crate::proc::has_pending(
+                crate::task::current_pid(),
+                crate::task::current_blocked(),
+            ) {
+                return -EINTR;
+            }
             crate::task::yield_now();
             continue;
         }
@@ -2836,6 +2843,12 @@ unsafe fn socket_write(index: u16, buf: u64, len: u64, flags: u64) -> i64 {
         if n == -crate::net::EAGAIN {
             if flags & O_NONBLOCK != 0 {
                 return if done != 0 { done as i64 } else { -EAGAIN };
+            }
+            if crate::proc::has_pending(
+                crate::task::current_pid(),
+                crate::task::current_blocked(),
+            ) {
+                return if done != 0 { done as i64 } else { -EINTR };
             }
             crate::task::yield_now();
             continue;
@@ -3508,6 +3521,9 @@ unsafe fn poll_wait(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
         if count != 0 {
             return count;
         }
+        if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+            return -(EINTR as i32);
+        }
         if let Some(deadline) = deadline {
             if crate::apic::pit_ticks() >= deadline {
                 return 0;
@@ -3547,6 +3563,9 @@ unsafe fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i64 {
         return 0;
     }
     let ready = poll_wait(&mut fds[..nfds as usize], timeout_ms);
+    if ready < 0 {
+        return ready as i64;
+    }
     for index in 0..nfds as usize {
         let mut raw = [0u8; 8];
         raw[0..4].copy_from_slice(&fds[index].fd.to_ne_bytes());
@@ -3601,6 +3620,9 @@ unsafe fn sys_epoll_wait(epfd: u64, events_ptr: u64, maxevents: u64, timeout_ms:
         }
         if ready != 0 {
             return ready as i64;
+        }
+        if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+            return -EINTR;
         }
         if let Some(deadline) = deadline {
             if crate::apic::pit_ticks() >= deadline {
@@ -4146,7 +4168,9 @@ unsafe fn deliver_pending(frame: &mut SyscallFrame) {
             crate::task::exit_current(128 + sig as i64);
         }
 
-        let stack = frame.user_rsp;
+        // The x86-64 ABI promises signal handlers leave the 128-byte red
+        // zone below the interrupted RSP intact, so start the frame below it.
+        let stack = frame.user_rsp.wrapping_sub(128);
         let frame_base = (stack.wrapping_sub(560) & !15).wrapping_sub(8);
         let context = frame_base + 8;
         let info = context + 424;
@@ -4488,6 +4512,9 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
             crate::proc::WaitOutcome::Running => {
                 if options & 1 != 0 {
                     return 0;
+                }
+                if crate::proc::has_pending(parent, crate::task::current_blocked()) {
+                    return -EINTR;
                 }
                 crate::task::yield_now();
             }
