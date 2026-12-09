@@ -66,6 +66,8 @@ struct TimerFd {
     used: bool,
     next_ns: u64,
     interval_ns: u64,
+    /// Whether the current expiry has already poked the poll waiters.
+    notified: bool,
 }
 
 impl TimerFd {
@@ -73,6 +75,7 @@ impl TimerFd {
         used: false,
         next_ns: u64::MAX,
         interval_ns: 0,
+        notified: false,
     };
 }
 
@@ -143,6 +146,8 @@ pub fn eventfd_write(index: u16, value: u64) -> i64 {
         return -EBADF;
     }
     slot.counter = slot.counter.saturating_add(value);
+    drop(_guard);
+    crate::task::notify();
     8
 }
 
@@ -199,6 +204,9 @@ pub fn timerfd_settime(index: u16, flags: u64, interval_ns: u64, value_ns: u64) 
         now.saturating_add(value_ns)
     };
     slot.interval_ns = interval_ns;
+    slot.notified = false;
+    drop(_guard);
+    crate::task::notify();
     0
 }
 
@@ -231,6 +239,7 @@ pub fn timerfd_read(index: u16) -> i64 {
     if now < slot.next_ns {
         return -EAGAIN;
     }
+    slot.notified = false;
     if slot.interval_ns == 0 {
         slot.next_ns = u64::MAX;
         return 8;
@@ -258,6 +267,28 @@ pub fn timerfd_close(index: u16) {
     let _guard = LOCK.lock();
     if let Some(slot) = timerfds().get_mut(index as usize) {
         *slot = TimerFd::EMPTY;
+    }
+}
+
+/// Periodic timer hook: wake poll waiters once for each due timerfd.
+pub fn timer_tick() {
+    let mut due = false;
+    {
+        let _guard = LOCK.lock();
+        let now = now_ns();
+        for slot in timerfds().iter_mut() {
+            if slot.used
+                && !slot.notified
+                && slot.next_ns != u64::MAX
+                && now >= slot.next_ns
+            {
+                slot.notified = true;
+                due = true;
+            }
+        }
+    }
+    if due {
+        crate::task::notify();
     }
 }
 

@@ -336,6 +336,7 @@ fn push_keyboard(state: &mut State, code: u16, value: i32) {
 /// Handle one keyboard interrupt.
 pub fn keyboard_irq() {
     let mut guard = STATE.lock();
+    let before = guard.rings[0].tail;
     let state = &mut *guard;
     for _ in 0..32 {
         let status = unsafe { inb(STATUS) };
@@ -369,6 +370,11 @@ pub fn keyboard_irq() {
         state.extended = false;
         push_keyboard(state, code, if released { 0 } else { 1 });
     }
+    let changed = state.rings[0].tail != before;
+    drop(guard);
+    if changed {
+        crate::task::notify();
+    }
 }
 
 fn push_mouse_button(state: &mut State, mask: u32, code: u16) {
@@ -379,6 +385,7 @@ fn push_mouse_button(state: &mut State, mask: u32, code: u16) {
 /// Handle one mouse interrupt.
 pub fn mouse_irq() {
     let mut guard = STATE.lock();
+    let before = guard.rings[1].tail;
     let state = &mut *guard;
     for _ in 0..32 {
         let status = unsafe { inb(STATUS) };
@@ -421,6 +428,11 @@ pub fn mouse_irq() {
             state.rings[1].push(EV_ABS, ABS_Y, state.mouse.y);
         }
         state.rings[1].push(EV_SYN, 0, 0);
+    }
+    let changed = state.rings[1].tail != before;
+    drop(guard);
+    if changed {
+        crate::task::notify();
     }
 }
 

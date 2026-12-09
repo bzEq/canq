@@ -153,6 +153,7 @@ def build_ps_helper():
     for source, binary in (
         ("canq-ps.c", "canq-ps"),
         ("sigchld-check.c", "sigchld-check"),
+        ("block-check.c", "block-check"),
     ):
         out = os.path.join(ROOT, "bin", binary)
         os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -163,6 +164,7 @@ def build_ps_helper():
             "-static",
             "-no-pie",
             "-fno-stack-protector",
+            "-fno-builtin",
             "-O2",
             "-o",
             out,

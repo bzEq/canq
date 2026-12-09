@@ -68,6 +68,14 @@ clone/futex threads, signals, sockets and poll/epoll work.  Xorg's fbdev
 driver runs and clients can draw windows.  Evdev input, PTYs and the
 D-Bus/GTK/XFCE stack followed; the remaining desktop work is listed below.
 
+Blocking waits no longer spin: `poll`, `select`, `epoll_wait`, `wait4`,
+socket accept/read and `nanosleep` register a wait generation and sleep until
+a socket, PTY, PS/2, eventfd/timerfd, signal or child-exit notification, with
+timeouts armed in PIT ticks.  After starting the desktop the BSP enters the
+scheduler idle loop instead of yielding in a busy loop, so an idle demo no
+longer keeps a host core busy.  `/bin/block-check` runs at boot and verifies
+the poll/epoll/wait4 wakeups and timed sleeps.
+
 ### 2. Linux syscall ABI
 
 The x86_64 `syscall` instruction uses the Linux register convention

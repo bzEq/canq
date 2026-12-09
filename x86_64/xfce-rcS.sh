@@ -5,6 +5,7 @@
 # the startup timeout under emulation and takes the panel and WM with it.
 echo "xfce-smoke: start"
 /bin/sigchld-check
+/bin/block-check
 mkdir -p /tmp/.X11-unix /run/dbus /tmp/.ICE-unix /tmp/home/Desktop
 chmod 1777 /tmp/.ICE-unix
 mkdir -p /tmp/home/.config /tmp/home/.cache /tmp/run

@@ -293,6 +293,8 @@ pub fn connect(index: u16, path: &[u8]) -> i64 {
     let listener = get(listener).unwrap();
     listener.pending[listener.pending_len as usize] = server_id;
     listener.pending_len += 1;
+    drop(_guard);
+    crate::task::notify();
     0
 }
 
@@ -313,6 +315,8 @@ pub fn accept(index: u16) -> i64 {
         sock.pending[slot - 1] = sock.pending[slot];
     }
     sock.pending_len -= 1;
+    drop(_guard);
+    crate::task::notify();
     server as i64
 }
 
@@ -360,6 +364,8 @@ pub fn send(index: u16, bytes: &[u8]) -> i64 {
         peer.tail = (peer.tail + 1) % BUF_SIZE;
     }
     peer.len += n;
+    drop(_guard);
+    crate::task::notify();
     n as i64
 }
 
@@ -384,6 +390,8 @@ pub fn recv(index: u16, out: &mut [u8]) -> i64 {
         sock.head = (sock.head + 1) % BUF_SIZE;
     }
     sock.len -= n;
+    drop(_guard);
+    crate::task::notify();
     n as i64
 }
 

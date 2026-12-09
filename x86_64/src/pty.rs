@@ -95,62 +95,83 @@ const EMPTY_PTY: Pty = Pty {
 static PTYS: IrqSpinLock<[Pty; MAX_PTYS]> = IrqSpinLock::new([EMPTY_PTY; MAX_PTYS]);
 
 fn with(index: usize, f: impl FnOnce(&mut Pty) -> Result<usize, isize>) -> Result<usize, isize> {
-    let mut table = PTYS.lock();
-    let pty = table.get_mut(index).ok_or(EIO)?;
-    if !pty.used {
-        return Err(EIO);
+    let result = {
+        let mut table = PTYS.lock();
+        let pty = table.get_mut(index).ok_or(EIO)?;
+        if !pty.used {
+            return Err(EIO);
+        }
+        f(pty)
+    };
+    if result.is_ok() {
+        crate::task::notify();
     }
-    f(pty)
+    result
 }
 
 pub fn create_master() -> Result<usize, isize> {
-    let mut table = PTYS.lock();
-    let mut i = 0;
-    while i < MAX_PTYS {
-        if !table[i].used {
-            table[i] = EMPTY_PTY;
-            table[i].used = true;
-            table[i].master_refs = 1;
-            return Ok(i);
+    let result = {
+        let mut table = PTYS.lock();
+        let mut result = Err(EMFILE);
+        for (index, pty) in table.iter_mut().enumerate() {
+            if !pty.used {
+                *pty = EMPTY_PTY;
+                pty.used = true;
+                pty.master_refs = 1;
+                result = Ok(index);
+                break;
+            }
         }
-        i += 1;
+        result
+    };
+    if result.is_ok() {
+        crate::task::notify();
     }
-    Err(EMFILE)
+    result
 }
 
 pub fn open_slave(index: usize) -> Result<(), isize> {
-    let mut table = PTYS.lock();
-    let pty = table.get_mut(index).ok_or(ENOENT)?;
-    if !pty.used || pty.master_refs == 0 {
-        return Err(ENOENT);
+    {
+        let mut table = PTYS.lock();
+        let pty = table.get_mut(index).ok_or(ENOENT)?;
+        if !pty.used || pty.master_refs == 0 {
+            return Err(ENOENT);
+        }
+        if pty.slave_refs == 0 {
+            pty.slave_refs = 1;
+        }
+        if pty.fg_pgrp == 0 {
+            pty.fg_pgrp = crate::task::current_pid() as u32;
+        }
     }
-    if pty.slave_refs == 0 {
-        pty.slave_refs = 1;
-    }
-    if pty.fg_pgrp == 0 {
-        pty.fg_pgrp = crate::task::current_pid() as u32;
-    }
+    crate::task::notify();
     Ok(())
 }
 
 pub fn close_master(index: usize) {
-    let mut table = PTYS.lock();
-    if let Some(pty) = table.get_mut(index) {
-        pty.master_refs = pty.master_refs.saturating_sub(1);
-        if pty.master_refs == 0 && pty.slave_refs == 0 {
-            *pty = EMPTY_PTY;
+    {
+        let mut table = PTYS.lock();
+        if let Some(pty) = table.get_mut(index) {
+            pty.master_refs = pty.master_refs.saturating_sub(1);
+            if pty.master_refs == 0 && pty.slave_refs == 0 {
+                *pty = EMPTY_PTY;
+            }
         }
     }
+    crate::task::notify();
 }
 
 pub fn close_slave(index: usize) {
-    let mut table = PTYS.lock();
-    if let Some(pty) = table.get_mut(index) {
-        pty.slave_refs = pty.slave_refs.saturating_sub(1);
-        if pty.master_refs == 0 && pty.slave_refs == 0 {
-            *pty = EMPTY_PTY;
+    {
+        let mut table = PTYS.lock();
+        if let Some(pty) = table.get_mut(index) {
+            pty.slave_refs = pty.slave_refs.saturating_sub(1);
+            if pty.master_refs == 0 && pty.slave_refs == 0 {
+                *pty = EMPTY_PTY;
+            }
         }
     }
+    crate::task::notify();
 }
 
 pub fn read_master(index: usize, dst: &mut [u8]) -> Result<usize, isize> {

@@ -1066,6 +1066,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
     unsafe {
         deliver_pending(frame);
     }
+    crate::task::poll_wakeups();
     crate::task::clear_current_syscall();
     trace::record(trace::SYSCALL_EXIT, nr, frame.rax, 0);
 }
@@ -1457,12 +1458,13 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     }
     if desc.kind == crate::proc::KIND_EVENTFD {
         loop {
+            let epoch = crate::task::wait_epoch();
             let value = crate::event::eventfd_read(desc.index);
             if value == -crate::event::EAGAIN {
                 if desc.flags & O_NONBLOCK != 0 {
                     return -EAGAIN;
                 }
-                crate::task::yield_now();
+                crate::task::block_current_wait(epoch, 0);
                 continue;
             }
             if value < 0 {
@@ -1477,12 +1479,13 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     }
     if desc.kind == crate::proc::KIND_TIMERFD {
         loop {
+            let epoch = crate::task::wait_epoch();
             let value = crate::event::timerfd_read(desc.index);
             if value == -crate::event::EAGAIN {
                 if desc.flags & O_NONBLOCK != 0 {
                     return -EAGAIN;
                 }
-                crate::task::yield_now();
+                crate::task::block_current_wait(epoch, 0);
                 continue;
             }
             if value < 0 {
@@ -2803,6 +2806,7 @@ unsafe fn socket_read(index: u16, buf: u64, len: u64, flags: u64) -> i64 {
     }
     let mut chunk = [0u8; 4096];
     loop {
+        let epoch = crate::task::wait_epoch();
         let want = core::cmp::min(chunk.len() as u64, len) as usize;
         let n = crate::net::recv(index, &mut chunk[..want]);
         if n == -crate::net::EAGAIN {
@@ -2815,7 +2819,7 @@ unsafe fn socket_read(index: u16, buf: u64, len: u64, flags: u64) -> i64 {
             ) {
                 return -EINTR;
             }
-            crate::task::yield_now();
+            crate::task::block_current_wait(epoch, 0);
             continue;
         }
         if n <= 0 {
@@ -2934,6 +2938,7 @@ unsafe fn sys_accept(fd: u64, addr: u64, addrlen_ptr: u64, flags: u64, _accept4:
     };
     let nonblock = desc.flags & O_NONBLOCK != 0 || flags & O_NONBLOCK != 0;
     loop {
+        let epoch = crate::task::wait_epoch();
         let index = crate::net::accept(desc.index);
         if index >= 0 {
             let Some(new_fd) =
@@ -2964,7 +2969,7 @@ unsafe fn sys_accept(fd: u64, addr: u64, addrlen_ptr: u64, flags: u64, _accept4:
         if nonblock {
             return -EAGAIN;
         }
-        crate::task::yield_now();
+        crate::task::block_current_wait(epoch, 0);
     }
 }
 
@@ -3506,6 +3511,7 @@ unsafe fn poll_wait(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
         Some(ticks + (timeout_ms as u64 + 9) / 10)
     };
     loop {
+        let epoch = crate::task::wait_epoch();
         let mut count = 0;
         for entry in fds.iter_mut() {
             entry.revents = 0;
@@ -3529,7 +3535,7 @@ unsafe fn poll_wait(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
                 return 0;
             }
         }
-        crate::task::yield_now();
+        crate::task::block_current_wait(epoch, deadline.unwrap_or(0));
     }
 }
 
@@ -3554,13 +3560,24 @@ unsafe fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i64 {
         };
     }
     if nfds == 0 {
-        if timeout_ms > 0 {
-            let start = crate::apic::pit_ticks();
-            while crate::apic::pit_ticks() < start + (timeout_ms as u64 + 9) / 10 {
-                crate::task::yield_now();
+        let pid = crate::task::current_pid();
+        let deadline = if timeout_ms < 0 {
+            None
+        } else {
+            Some(crate::apic::pit_ticks() + (timeout_ms as u64 + 9) / 10)
+        };
+        loop {
+            if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+                return -EINTR;
             }
+            if let Some(deadline) = deadline {
+                if crate::apic::pit_ticks() >= deadline {
+                    return 0;
+                }
+            }
+            let epoch = crate::task::wait_epoch();
+            crate::task::block_current_wait(epoch, deadline.unwrap_or(0));
         }
-        return 0;
     }
     let ready = poll_wait(&mut fds[..nfds as usize], timeout_ms);
     if ready < 0 {
@@ -3603,6 +3620,7 @@ unsafe fn sys_epoll_wait(epfd: u64, events_ptr: u64, maxevents: u64, timeout_ms:
     };
     let mut raw_entries = [(0i32, 0u32, 0u64); crate::net::MAX_EPOLL_ENTRIES];
     loop {
+        let epoch = crate::task::wait_epoch();
         let count = crate::net::epoll_entries(desc.index, &mut raw_entries[..limit]);
         let mut ready = 0usize;
         for &(fd, events, data) in raw_entries[..count].iter() {
@@ -3629,7 +3647,7 @@ unsafe fn sys_epoll_wait(epfd: u64, events_ptr: u64, maxevents: u64, timeout_ms:
                 return 0;
             }
         }
-        crate::task::yield_now();
+        crate::task::block_current_wait(epoch, deadline.unwrap_or(0));
     }
 }
 
@@ -3718,13 +3736,24 @@ unsafe fn sys_select(
         count += 1;
     }
     if count == 0 {
-        if timeout_ms > 0 {
-            let start = crate::apic::pit_ticks();
-            while crate::apic::pit_ticks() < start + (timeout_ms as u64 + 9) / 10 {
-                crate::task::yield_now();
+        let pid = crate::task::current_pid();
+        let deadline = if timeout_ms < 0 {
+            None
+        } else {
+            Some(crate::apic::pit_ticks() + (timeout_ms as u64 + 9) / 10)
+        };
+        loop {
+            if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+                return -EINTR;
             }
+            if let Some(deadline) = deadline {
+                if crate::apic::pit_ticks() >= deadline {
+                    return 0;
+                }
+            }
+            let epoch = crate::task::wait_epoch();
+            crate::task::block_current_wait(epoch, deadline.unwrap_or(0));
         }
-        return 0;
     }
     let ready = poll_wait(&mut fds[..count], timeout_ms);
     let mut result_sets = [[0u8; 128]; 3];
@@ -3757,9 +3786,10 @@ unsafe fn sys_nanosleep(req: u64, _rem: u64) -> i64 {
     let nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
     let ms = sec.saturating_mul(1000) + (nsec + 999_999) / 1_000_000;
     let start = crate::apic::pit_ticks();
-    let ticks = (ms.max(0) as u64 + 9) / 10;
-    while crate::apic::pit_ticks() < start + ticks {
-        crate::task::yield_now();
+    let deadline = start + (ms.max(0) as u64 + 9) / 10;
+    while crate::apic::pit_ticks() < deadline {
+        let epoch = crate::task::wait_epoch();
+        crate::task::block_current_wait(epoch, deadline);
     }
     0
 }
@@ -4489,6 +4519,7 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
     }
 
     loop {
+        let epoch = crate::task::wait_epoch();
         match crate::proc::try_wait(parent, want) {
             crate::proc::WaitOutcome::Reaped {
                 pid,
@@ -4516,7 +4547,7 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
                 if crate::proc::has_pending(parent, crate::task::current_blocked()) {
                     return -EINTR;
                 }
-                crate::task::yield_now();
+                crate::task::block_current_wait(epoch, 0);
             }
             crate::proc::WaitOutcome::NoChild => return -ECHILD,
         }
@@ -4917,8 +4948,12 @@ unsafe fn install_aspace(aspace: *mut AddressSpace, root: u64) {
 }
 
 unsafe fn wait_user_exits(count: u64, exited_before: u64, what: &str) {
+    // USER_EXITS also counts grandchildren (for example the command run by
+    // BusyBox sh), so it can reach the expected count before the init process
+    // has reaped its own last child.  Requiring no live processes as well
+    // makes the checks below observe the final counters.
     let start = cpu::rdtsc();
-    while USER_EXITS.load(Ordering::Acquire) < count {
+    while USER_EXITS.load(Ordering::Acquire) < count || crate::proc::live_count() != 0 {
         if cpu::rdtsc().wrapping_sub(start) > 15_000_000_000 {
             panic!("{what}: timeout waiting for exits");
         }
@@ -4948,6 +4983,11 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
         crate::println!("canq-x86: CPU does not support SYSCALL/SYSRET");
         cpu::halt();
     }
+
+    // Timer preemption must stay enabled while kernel tasks wait for user
+    // tasks.  A blocked user task is resumed by a timer or IPI, and the
+    // kernel context it returns to must not keep interrupts disabled.
+    cpu::interrupts_enable();
 
     if let Some(archive) = crate::initramfs() {
         crate::vfs::init(archive);
@@ -5253,9 +5293,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     if crate::vfs::lookup(b"/desktop").is_some() {
         DESKTOP_MODE.store(true, Ordering::Relaxed);
         crate::println!("canq-x86: desktop init started pid={elf_pid}");
-        loop {
-            crate::task::yield_now();
-        }
+        crate::task::idle();
     }
 
     let has_busybox = crate::vfs::lookup(b"/bin/busybox").is_some();

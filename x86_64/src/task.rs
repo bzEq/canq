@@ -96,6 +96,11 @@ struct Task {
     clear_child_tid: u64,
     /// Blocked signal mask (bits 0..63 correspond to signals 1..64).
     blocked: u64,
+    /// Wait generation observed when this task blocked in poll/epoll/wait4.
+    /// Zero for tasks blocked on a futex or otherwise not poll-waiting.
+    wait_epoch: u64,
+    /// PIT tick at which a blocked wait times out; zero means no deadline.
+    wake_at: u64,
     /// Last syscall number entered, for diagnostics.
     last_syscall: u64,
 }
@@ -119,6 +124,8 @@ impl Task {
         fs_base: 0,
         clear_child_tid: 0,
         blocked: 0,
+        wait_epoch: 0,
+        wake_at: 0,
         last_syscall: 0,
     };
 }
@@ -215,6 +222,15 @@ static EXITED: AtomicU64 = AtomicU64::new(0);
 static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 static PREEMPTIONS_CPU: [AtomicU64; percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; percpu::MAX_CPUS];
+/// Bumped whenever a waited-on object becomes readable, writable or ready to
+/// reap.  Blocked poll waiters compare this with the generation they slept on.
+static WAIT_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Poll waiters blocked on each CPU, used to skip wake IPIs to idle CPUs.
+static WAITERS_CPU: [AtomicU64; percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; percpu::MAX_CPUS];
+/// Last generation processed by each CPU.
+static SEEN_EPOCH: [AtomicU64; percpu::MAX_CPUS] =
+    [const { AtomicU64::new(1) }; percpu::MAX_CPUS];
 
 fn task(index: usize) -> *mut Task {
     assert!(index < MAX_TASKS, "task index out of range");
@@ -336,6 +352,8 @@ pub fn init() {
             fs_base: 0,
             clear_child_tid: 0,
             blocked: 0,
+            wait_epoch: 0,
+            wake_at: 0,
             last_syscall: 0,
         };
         CURRENT[0].store(0, Ordering::Release);
@@ -386,6 +404,8 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             fs_base: 0,
             clear_child_tid: 0,
             blocked: 0,
+            wait_epoch: 0,
+            wake_at: 0,
             last_syscall: 0,
         };
         CURRENT[cpu_index].store(cpu_index, Ordering::Release);
@@ -676,6 +696,8 @@ unsafe fn spawn_raw(
             fs_base,
             clear_child_tid,
             blocked: unsafe { (*tasks.add(CURRENT[cpu].load(Ordering::Acquire))).blocked },
+            wait_epoch: 0,
+            wake_at: 0,
             last_syscall: 0,
         };
         init_fpu_state(index);
@@ -792,6 +814,120 @@ fn needs_resched(cpu: usize) -> bool {
     unsafe { (*tasks.add(index)).migrate_to.is_some() }
 }
 
+/// Wake blocked poll waiters on `cpu` whose generation changed or whose
+/// deadline expired.  The caller must hold `SCHED_LOCK`.
+unsafe fn wake_waiters_locked(cpu: usize) {
+    let epoch = WAIT_EPOCH.load(Ordering::Acquire);
+    SEEN_EPOCH[cpu].store(epoch, Ordering::Relaxed);
+    if WAITERS_CPU[cpu].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let now = crate::apic::pit_ticks();
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        let t = &mut *tasks.add(index);
+        if t.state != TaskState::Blocked || t.cpu != cpu || t.wait_epoch == 0 {
+            continue;
+        }
+        if t.wait_epoch == epoch && (t.wake_at == 0 || now < t.wake_at) {
+            continue;
+        }
+        t.state = TaskState::Ready;
+        t.wait_epoch = 0;
+        t.wake_at = 0;
+        WAITERS_CPU[cpu].fetch_sub(1, Ordering::Relaxed);
+        queue_push(cpu, index);
+    }
+}
+
+/// Current wait generation.  Callers snapshot this before checking readiness,
+/// then pass it to [`block_current_wait`] so an event between the check and
+/// the block cannot be lost.
+pub fn wait_epoch() -> u64 {
+    WAIT_EPOCH.load(Ordering::Acquire)
+}
+
+/// Tell the scheduler that a polled object changed state.  This only bumps a
+/// generation and pokes CPUs that have blocked waiters; it never takes a
+/// scheduler or object lock, so event sources may call it freely.
+pub fn notify() {
+    WAIT_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let current = this_cpu();
+    for cpu in 0..percpu::MAX_CPUS {
+        if cpu == current || WAITERS_CPU[cpu].load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        let pc = percpu::get(cpu);
+        if pc.is_null() || unsafe { (*pc).online } == 0 {
+            continue;
+        }
+        unsafe {
+            apic::send_ipi_to((*pc).lapic_id as u8, apic::RESCHEDULE_VECTOR);
+        }
+    }
+}
+
+/// Block the running task until `epoch` changes or `wake_at` passes.  Returns
+/// false when the generation already changed, so the caller should re-check
+/// readiness instead of sleeping.
+pub fn block_current_wait(epoch: u64, wake_at: u64) -> bool {
+    assert!(
+        INITIALIZED.load(Ordering::Acquire),
+        "scheduler not initialized"
+    );
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    let blocked = {
+        let _guard = SCHED_LOCK.lock();
+        let t = unsafe { &mut *task(index) };
+        if t.state == TaskState::Running && WAIT_EPOCH.load(Ordering::Acquire) == epoch {
+            t.state = TaskState::Blocked;
+            t.wait_epoch = epoch;
+            t.wake_at = wake_at;
+            WAITERS_CPU[cpu].fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+    if !blocked {
+        return false;
+    }
+    yield_now();
+
+    // A waker normally clears these fields.  Clear a leftover registration
+    // defensively and make the caller re-check readiness.
+    let mut leftover = false;
+    {
+        let _guard = SCHED_LOCK.lock();
+        let t = unsafe { &mut *task(index) };
+        if t.wait_epoch != 0 {
+            t.wait_epoch = 0;
+            t.wake_at = 0;
+            WAITERS_CPU[cpu].fetch_sub(1, Ordering::Relaxed);
+            leftover = true;
+        }
+    }
+    !leftover
+}
+
+/// Process local poll wakeups after a syscall or before scheduling.
+pub fn poll_wakeups() {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let cpu = this_cpu();
+    if WAITERS_CPU[cpu].load(Ordering::Relaxed) == 0
+        || SEEN_EPOCH[cpu].load(Ordering::Relaxed) == WAIT_EPOCH.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let _guard = SCHED_LOCK.lock();
+    unsafe {
+        wake_waiters_locked(cpu);
+    }
+}
+
 /// Timer-IRQ hook: switch to another runnable task when one is queued.
 pub fn on_timer() {
     if !INITIALIZED.load(Ordering::Acquire) || !PREEMPT_ENABLED.load(Ordering::Acquire) {
@@ -800,6 +936,9 @@ pub fn on_timer() {
     let cpu = this_cpu();
     if {
         let _guard = SCHED_LOCK.lock();
+        unsafe {
+            wake_waiters_locked(cpu);
+        }
         needs_resched(cpu)
     } {
         PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
@@ -821,6 +960,9 @@ pub fn on_ipi() {
     let cpu = this_cpu();
     if {
         let _guard = SCHED_LOCK.lock();
+        unsafe {
+            wake_waiters_locked(cpu);
+        }
         needs_resched(cpu)
     } {
         yield_now();
@@ -869,6 +1011,9 @@ unsafe fn reap_exited_locked(cpu: usize) {
                     (*aspace).destroy();
                 }
             }
+            if t.wait_epoch != 0 {
+                WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
+            }
             *t = Task::EMPTY;
             EXITED.fetch_add(1, Ordering::Relaxed);
         }
@@ -891,6 +1036,9 @@ pub fn yield_now() {
         let _guard = SCHED_LOCK.lock();
         let tasks = TASKS.get().cast::<Task>();
         prev = CURRENT[cpu].load(Ordering::Relaxed);
+        unsafe {
+            wake_waiters_locked(cpu);
+        }
 
         unsafe {
             if (*tasks.add(prev)).state == TaskState::Running {
@@ -927,7 +1075,26 @@ pub fn yield_now() {
                 Some(_) => {
                     (*tasks.add(prev)).state = TaskState::Running;
                 }
-                None => {}
+                None => {
+                    // A blocked task may be the only user context on this
+                    // CPU.  Fall back to the per-CPU idle context instead of
+                    // returning into the blocked task.
+                    let idle = if cpu == 0 { 0 } else { cpu };
+                    if prev != idle
+                        && (*tasks.add(prev)).state != TaskState::Running
+                        && (*tasks.add(idle)).state == TaskState::Running
+                    {
+                        CURRENT[cpu].store(idle, Ordering::Release);
+                        next_info = Some((
+                            idle,
+                            (*tasks.add(idle)).rsp,
+                            (*tasks.add(idle)).root,
+                            (*tasks.add(idle)).aspace,
+                            (*tasks.add(prev)).root,
+                            (*tasks.add(prev)).aspace,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1134,6 +1301,11 @@ pub fn wake_task(id: u64) -> bool {
             let t = unsafe { &mut *tasks.add(index) };
             if t.id == id && t.state == TaskState::Blocked {
                 t.state = TaskState::Ready;
+                if t.wait_epoch != 0 {
+                    t.wait_epoch = 0;
+                    t.wake_at = 0;
+                    WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
+                }
                 queue_push(t.cpu, index);
                 target = Some(t.cpu);
                 break;
@@ -1173,6 +1345,11 @@ pub fn exit_other_threads(status: i64) {
             }
             if t.state == TaskState::Running {
                 wake_cpus[t.cpu] = true;
+            }
+            if t.wait_epoch != 0 {
+                t.wait_epoch = 0;
+                t.wake_at = 0;
+                WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
             }
             t.exit_status = status;
             t.state = TaskState::Exited;

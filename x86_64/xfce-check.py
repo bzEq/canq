@@ -86,6 +86,8 @@ def main():
         log = open(SERIAL, errors="replace").read()
         if "sigchld-check: ok" not in log:
             raise RuntimeError("SIGCHLD/poll regression check failed")
+        if "block-check: ok" not in log:
+            raise RuntimeError("poll/epoll/wait4 blocking check failed")
         qmp = Qmp(QMP)
         qmp.command("screendump", filename=SHOT)
         qmp.close()
@@ -126,7 +128,9 @@ def main():
         thunar_region = 0
         for y in range(120, 200, 2):
             for x in range(200, 580, 2):
-                if pixel(x, y) == (255, 255, 255):
+                # GTK3 draws view backgrounds #ffffff when focused and
+                # #fcfcfc in the backdrop state.
+                if pixel(x, y) in ((255, 255, 255), (252, 252, 252)):
                     thunar_region += 1
         if thunar_region < 2000:
             raise RuntimeError(f"Thunar window missing: {thunar_region} samples")

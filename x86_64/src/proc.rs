@@ -640,16 +640,24 @@ pub fn signal(pid: u64, sig: u64) -> bool {
     if sig < 1 || sig > 64 {
         return false;
     }
-    let _guard = LOCK.lock();
-    let table = procs();
-    for slot in 0..MAX_PROCS {
-        let p = unsafe { &mut *table.add(slot) };
-        if p.state == State::Live && p.pid == pid {
-            p.pending |= 1u64 << (sig - 1);
-            return true;
+    let found = {
+        let _guard = LOCK.lock();
+        let table = procs();
+        let mut found = false;
+        for slot in 0..MAX_PROCS {
+            let p = unsafe { &mut *table.add(slot) };
+            if p.state == State::Live && p.pid == pid {
+                p.pending |= 1u64 << (sig - 1);
+                found = true;
+                break;
+            }
         }
+        found
+    };
+    if found {
+        crate::task::notify();
     }
-    false
+    found
 }
 
 /// Reset caught signal dispositions for an exec.  Linux preserves ignored
