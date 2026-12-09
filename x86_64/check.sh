@@ -108,6 +108,8 @@ grep -q "canq-user: signals ok" "$LOG" \
     || fail "signal test failed"
 grep -q "canq-user: sockets and polling ok" "$LOG" \
     || fail "socket/poll test failed"
+grep -q "canq-user: eventfd and timerfd ok" "$LOG" \
+    || fail "eventfd/timerfd test failed"
 grep -q "canq-user: /hello status 7" "$LOG" \
     || fail "VFS /hello exec/wait failed"
 grep -q "canq-user: mmap/brk ok" "$LOG" \

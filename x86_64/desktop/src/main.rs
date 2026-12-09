@@ -176,6 +176,30 @@ fn dump_log() {
 extern "C" fn desktop_main() -> i32 {
     write(1, b"desktop-init: starting\n");
 
+    let rc = open(b"/etc/rcS\0");
+    if rc >= 0 {
+        close(rc as u64);
+        let shell_argv = [
+            b"/bin/sh\0".as_ptr(),
+            b"/etc/rcS\0".as_ptr(),
+            core::ptr::null(),
+        ];
+        let shell_env = [
+            b"PATH=/bin:/usr/bin\0".as_ptr(),
+            b"HOME=/root\0".as_ptr(),
+            b"DISPLAY=:0\0".as_ptr(),
+            core::ptr::null(),
+        ];
+        let child = syscall3(SYS_FORK, 0, 0, 0);
+        if child == 0 {
+            exec(b"/bin/sh\0", &shell_argv, &shell_env);
+        }
+        write(1, b"desktop-init: rcS started\n");
+        loop {
+            sleep(10);
+        }
+    }
+
     let envp = [
         ENV[0].as_ptr(),
         ENV[1].as_ptr(),

@@ -24,6 +24,9 @@ const SYS_BIND: u64 = 49;
 const SYS_LISTEN: u64 = 50;
 const SYS_SOCKETPAIR: u64 = 53;
 const SYS_EPOLL_CREATE1: u64 = 291;
+const SYS_EVENTFD2: u64 = 290;
+const SYS_TIMERFD_CREATE: u64 = 283;
+const SYS_TIMERFD_SETTIME: u64 = 286;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_RT_SIGACTION: u64 = 13;
@@ -575,6 +578,49 @@ pub extern "C" fn user_main() -> i32 {
     close(client as u64);
     close(listener as u64);
     write(1, b"canq-user: sockets and polling ok\n");
+
+    let event = syscall3(SYS_EVENTFD2, 0, 0, 0);
+    if event < 0 || write(event as u64, &5u64.to_ne_bytes()) != 8 {
+        return fail(151, b"canq-user: eventfd write failed\n");
+    }
+    let mut ready = [0u8; 8];
+    ready[0..4].copy_from_slice(&(event as i32).to_ne_bytes());
+    ready[4..6].copy_from_slice(&1u16.to_ne_bytes());
+    if syscall3(SYS_POLL, ready.as_mut_ptr() as u64, 1, 1000) != 1 {
+        return fail(152, b"canq-user: eventfd poll failed\n");
+    }
+    let mut counter = [0u8; 8];
+    if read(event as u64, &mut counter) != 8 || u64::from_ne_bytes(counter) != 5 {
+        return fail(153, b"canq-user: eventfd read failed\n");
+    }
+    close(event as u64);
+
+    let timer = syscall3(SYS_TIMERFD_CREATE, 0, 0, 0);
+    let mut spec = [0u8; 32];
+    spec[24..32].copy_from_slice(&10_000_000u64.to_ne_bytes());
+    if timer < 0
+        || syscall4(
+            SYS_TIMERFD_SETTIME,
+            timer as u64,
+            0,
+            spec.as_ptr() as u64,
+            0,
+        ) != 0
+    {
+        return fail(154, b"canq-user: timerfd settime failed\n");
+    }
+    let mut timer_ready = [0u8; 8];
+    timer_ready[0..4].copy_from_slice(&(timer as i32).to_ne_bytes());
+    timer_ready[4..6].copy_from_slice(&1u16.to_ne_bytes());
+    if syscall3(SYS_POLL, timer_ready.as_mut_ptr() as u64, 1, 2000) != 1 {
+        return fail(155, b"canq-user: timerfd poll failed\n");
+    }
+    let mut ticks = [0u8; 8];
+    if read(timer as u64, &mut ticks) != 8 || u64::from_ne_bytes(ticks) == 0 {
+        return fail(156, b"canq-user: timerfd read failed\n");
+    }
+    close(timer as u64);
+    write(1, b"canq-user: eventfd and timerfd ok\n");
 
     let mapping = mmap(3 * 4096, PROT_READ | PROT_WRITE);
     if mapping < 0 {

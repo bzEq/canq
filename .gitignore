@@ -10,3 +10,4 @@
 /loom_models/target/
 /scripts/__pycache__/
 /fuzz-out/
+/x86_64/__pycache__/

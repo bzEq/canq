@@ -1,0 +1,125 @@
+#!/bin/sh
+# Start Xorg, the session D-Bus, xfconf and the XFCE desktop on the x86_64
+# framebuffer.  Like the RISC-V demo session this starts the panel, window
+# manager and desktop directly: xfce4-session tears its ICE session down after
+# the startup timeout under emulation and takes the panel and WM with it.
+echo "xfce-smoke: start"
+mkdir -p /tmp/.X11-unix /run/dbus /tmp/.ICE-unix /tmp/home/Desktop
+chmod 1777 /tmp/.ICE-unix
+mkdir -p /tmp/home/.config /tmp/home/.cache /tmp/run
+chmod 700 /tmp/run
+/usr/libexec/Xorg :0 -ac -nolisten tcp -keeptty -nolock -noreset \
+    -logfile /tmp/Xorg.0.log -extension GLX -extension MIT-SHM \
+    > /tmp/xorg.out 2> /tmp/xorg.err &
+xorg_pid=$!
+echo "xfce-smoke: xorg-pid=$xorg_pid"
+i=0
+while [ $i -lt 20 ]; do
+    if DISPLAY=:0 /usr/bin/xsetroot -solid '#204060'; then
+        echo "xfce-smoke: xorg-ok"
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+export DISPLAY=:0
+sleep 2
+/usr/bin/xsetroot -solid '#204060'
+echo "xfce-smoke: xorg-recheck-status=$?"
+export HOME=/tmp/home
+export XDG_CONFIG_HOME=/tmp/home/.config
+export XDG_CACHE_HOME=/tmp/home/.cache
+export XDG_RUNTIME_DIR=/tmp/run
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export NO_AT_BRIDGE=1
+export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
+export GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas
+export ICEAUTHORITY=/tmp/home/.ICEauthority
+# libwnck's GResource fallback icon and the two gdk-pixbuf cairo helpers are
+# provided by this preloaded shim (see helpers/gdkpixbuf-compat.c).
+export LD_PRELOAD=/usr/lib/libwnck-shim.so
+
+# A minimal system bus is enough for upower and the volume monitors.  Run it
+# in the foreground of a background job so the shell never has to collect a
+# forked daemon's output.
+/usr/bin/dbus-daemon --config-file=/etc/dbus-1/canq-system.conf --nofork \
+    --print-address=1 > /tmp/system-dbus.out 2>&1 &
+i=0
+while [ $i -lt 20 ] && [ ! -s /tmp/system-dbus.out ]; do
+    i=$((i + 1))
+    sleep 1
+done
+read -r DBUS_SYSTEM_BUS_ADDRESS < /tmp/system-dbus.out
+export DBUS_SYSTEM_BUS_ADDRESS
+echo "xfce-smoke: system-dbus-address=$DBUS_SYSTEM_BUS_ADDRESS"
+/usr/libexec/upowerd > /tmp/upower.out 2>&1 &
+# The session bus passes its own environment to D-Bus activated services;
+# export the desktop variables before starting it.
+/usr/bin/dbus-daemon --config-file=/etc/dbus-1/canq-session.conf --nofork \
+    --print-address=1 > /tmp/dbus.out 2>&1 &
+i=0
+while [ $i -lt 20 ] && [ ! -s /tmp/dbus.out ]; do
+    i=$((i + 1))
+    sleep 1
+done
+read -r DBUS_SESSION_BUS_ADDRESS < /tmp/dbus.out
+export DBUS_SESSION_BUS_ADDRESS
+echo "xfce-smoke: dbus-address=$DBUS_SESSION_BUS_ADDRESS"
+/usr/libexec/gvfs/gvfsd > /tmp/gvfsd.out 2>&1 &
+/usr/lib/tumbler-1/tumblerd > /tmp/tumbler.out 2>&1 &
+sleep 1
+/usr/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+    /org/freedesktop/DBus org.freedesktop.DBus.ListNames \
+    > /tmp/names.out 2> /tmp/names.err
+if grep -q "org.gtk.vfs.Daemon" /tmp/names.out; then
+    echo "xfce-smoke: gvfs-ready"
+fi
+if grep -q "org.freedesktop.thumbnails.Thumbnailer1" /tmp/names.out; then
+    echo "xfce-smoke: thumbnailer-ready"
+fi
+/usr/lib/xfce4/xfconf/xfconfd > /tmp/xfconfd.out 2>&1 &
+sleep 1
+
+# The panel goes first: it publishes the strut that keeps new windows out of
+# the top edge.  xfwm4 then registers the WM check window used by the smoke.
+/usr/bin/xfce4-panel > /tmp/panel.out 2>&1 &
+echo "xfce-smoke: panel-pid=$!"
+sleep 2
+/usr/bin/xfwm4 --compositor=off > /tmp/xfwm4.out 2>&1 &
+echo "xfce-smoke: wm-pid=$!"
+i=0
+while [ $i -lt 60 ]; do
+    if /bin/xrootprop 2>/dev/null | grep -q "_NET_CURRENT_DESKTOP: format"; then
+        echo "xfce-smoke: wm-ready"
+        break
+    fi
+    i=$((i + 1))
+    sleep 2
+done
+/usr/bin/xfdesktop > /tmp/desktop.out 2>&1 &
+echo "xfce-smoke: desktop-pid=$!"
+i=0
+while [ $i -lt 40 ]; do
+    if /bin/xviewable 2>/dev/null | grep -q "state=2:1024x30+0+0"; then
+        echo "xfce-smoke: panel-ready"
+        break
+    fi
+    i=$((i + 1))
+    sleep 2
+done
+/bin/gtk-window > /tmp/gtkw.out 2>&1 &
+echo "xfce-smoke: gtk-window-pid=$!"
+SHELL=/bin/sh /usr/bin/xterm -geometry 76x20+360+180 -e /bin/sh -i \
+    > /tmp/xterm.out 2>&1 &
+echo "xfce-smoke: xterm-pid=$!"
+sleep 2
+echo "xfce-smoke: xviewable:"
+/bin/xviewable
+echo "xfce-smoke: session-output:"
+cat /tmp/panel.out /tmp/xfwm4.out /tmp/desktop.out /tmp/gtkw.out /tmp/xterm.out 2>/dev/null
+echo "xfce-smoke: xorg-input"
+grep -aE "Using input driver|Configuring as" /tmp/Xorg.0.log
+echo "xfce-smoke: ready"
+while true; do
+    sleep 10
+done

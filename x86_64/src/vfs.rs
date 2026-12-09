@@ -9,21 +9,27 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::initramfs;
 use crate::sync::SyncUnsafeCell;
 
-pub const MAX_FILES: usize = 8192;
+pub const MAX_FILES: usize = 32768;
 pub const ROOT_INDEX: u16 = 0;
 pub const FB_INDEX: u16 = 0xff00;
 pub const NULL_INDEX: u16 = 0xfe00;
 pub const ZERO_INDEX: u16 = 0xfe01;
+pub const EVENT0_INDEX: u16 = 0xfe02;
+pub const EVENT1_INDEX: u16 = 0xfe03;
+pub const PTMX_INDEX: u16 = 0xfe04;
+pub const TTY_INDEX: u16 = 0xfe05;
+pub const PTY_MASTER_BASE: u16 = 0xfd00;
+pub const PTY_SLAVE_BASE: u16 = 0xfd10;
 const WRITABLE_BASE: u16 = 0x8000;
-const MAX_WRITABLE: usize = 256;
+const MAX_WRITABLE: usize = 4096;
 const FILE_CAP: usize = 128 * 1024;
-const POOL_SIZE: usize = 8 * 1024 * 1024;
-const MAX_PATH: usize = 128;
+const POOL_SIZE: usize = 64 * 1024 * 1024;
+const MAX_PATH: usize = 256;
 
 #[derive(Clone, Copy)]
 struct File {
     path: [u8; MAX_PATH],
-    path_len: u8,
+    path_len: u16,
     data: &'static [u8],
 }
 
@@ -43,8 +49,9 @@ impl File {
 struct Writable {
     used: bool,
     dir: bool,
+    symlink: bool,
     path: [u8; MAX_PATH],
-    path_len: u8,
+    path_len: u16,
     start: u32,
     cap: u32,
     len: u32,
@@ -54,6 +61,7 @@ impl Writable {
     const EMPTY: Self = Self {
         used: false,
         dir: false,
+        symlink: false,
         path: [0; MAX_PATH],
         path_len: 0,
         start: 0,
@@ -113,6 +121,16 @@ pub fn is_writable(index: u16) -> bool {
     writable(index).is_some()
 }
 
+/// Whether an initramfs or overlay path carries execute permission.
+pub fn is_executable(index: u16) -> bool {
+    let path = path_of(index);
+    path.starts_with(b"/bin/")
+        || path.starts_with(b"/sbin/")
+        || path.starts_with(b"/usr/bin/")
+        || path.starts_with(b"/usr/sbin/")
+        || path.starts_with(b"/usr/libexec/")
+}
+
 /// Populate the static table and create the writable roots.
 pub fn init(archive: &'static [u8]) {
     let table = files();
@@ -127,7 +145,7 @@ pub fn init(archive: &'static [u8]) {
         full[1..1 + copy].copy_from_slice(&path[..copy]);
         table[count] = File {
             path: full,
-            path_len: (copy + 1) as u8,
+            path_len: (copy + 1) as u16,
             data,
         };
         if count < 16 {
@@ -188,8 +206,38 @@ fn device_index(path: &[u8]) -> Option<u16> {
         b"/dev/fb0" => Some(FB_INDEX),
         b"/dev/null" => Some(NULL_INDEX),
         b"/dev/zero" => Some(ZERO_INDEX),
+        b"/dev/event0" => Some(EVENT0_INDEX),
+        b"/dev/event1" => Some(EVENT1_INDEX),
+        b"/dev/ptmx" => Some(PTMX_INDEX),
+        b"/dev/tty" => Some(TTY_INDEX),
         _ => None,
     }
+}
+
+/// PTY master number for a descriptor index.
+pub fn pty_master(index: u16) -> Option<usize> {
+    if index >= PTY_MASTER_BASE && index < PTY_MASTER_BASE + crate::pty::MAX_PTYS as u16 {
+        Some((index - PTY_MASTER_BASE) as usize)
+    } else {
+        None
+    }
+}
+
+/// PTY slave number for a descriptor index.
+pub fn pty_slave(index: u16) -> Option<usize> {
+    if index >= PTY_SLAVE_BASE && index < PTY_SLAVE_BASE + crate::pty::MAX_PTYS as u16 {
+        Some((index - PTY_SLAVE_BASE) as usize)
+    } else {
+        None
+    }
+}
+
+pub fn pty_master_index(number: usize) -> u16 {
+    PTY_MASTER_BASE + number as u16
+}
+
+pub fn pty_slave_index(number: usize) -> u16 {
+    PTY_SLAVE_BASE + number as u16
 }
 
 /// Resolve an absolute path to a VFS index (0 is the root directory).
@@ -199,6 +247,22 @@ pub fn lookup(path: &[u8]) -> Option<u16> {
     }
     if let Some(index) = device_index(path) {
         return Some(index);
+    }
+    if let Some(rest) = path.strip_prefix(b"/dev/pts/") {
+        let mut number = 0usize;
+        let mut digits = 0;
+        for &byte in rest {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            number = number
+                .checked_mul(10)?
+                .checked_add((byte - b'0') as usize)?;
+            digits += 1;
+        }
+        if digits != 0 && number < crate::pty::MAX_PTYS {
+            return Some(pty_slave_index(number));
+        }
     }
     let table = files();
     for index in 0..COUNT.load(Ordering::Acquire) {
@@ -228,7 +292,23 @@ pub fn is_zero(index: u16) -> bool {
 }
 
 pub fn is_device(index: u16) -> bool {
-    is_fb(index) || is_null(index) || is_zero(index)
+    is_fb(index)
+        || is_null(index)
+        || is_zero(index)
+        || input_index(index).is_some()
+        || index == PTMX_INDEX
+        || index == TTY_INDEX
+        || pty_master(index).is_some()
+        || pty_slave(index).is_some()
+}
+
+/// Evdev device number for `/dev/eventN`, if `index` is an input device.
+pub fn input_index(index: u16) -> Option<usize> {
+    match index {
+        EVENT0_INDEX => Some(0),
+        EVENT1_INDEX => Some(1),
+        _ => None,
+    }
 }
 
 pub fn is_dir(index: u16) -> bool {
@@ -299,7 +379,19 @@ pub fn path_of(index: u16) -> &'static [u8] {
         FB_INDEX => b"/dev/fb0",
         NULL_INDEX => b"/dev/null",
         ZERO_INDEX => b"/dev/zero",
+        EVENT0_INDEX => b"/dev/event0",
+        EVENT1_INDEX => b"/dev/event1",
+        PTMX_INDEX => b"/dev/ptmx",
+        TTY_INDEX => b"/dev/tty",
         _ => {
+            if pty_master(index).is_some() {
+                return b"/dev/ptmx";
+            }
+            if let Some(number) = pty_slave(index) {
+                const SLAVES: [&[u8]; 4] =
+                    [b"/dev/pts/0", b"/dev/pts/1", b"/dev/pts/2", b"/dev/pts/3"];
+                return SLAVES[number.min(3)];
+            }
             if let Some(entry) = writable(index) {
                 return entry.path();
             }
@@ -342,7 +434,7 @@ fn create_entry(path: &[u8], dir: bool) -> Option<u16> {
         entry.used = true;
         entry.dir = dir;
         entry.path[..path.len()].copy_from_slice(path);
-        entry.path_len = path.len() as u8;
+        entry.path_len = path.len() as u16;
         table[slot] = entry;
         return Some(WRITABLE_BASE + slot as u16);
     }
@@ -356,6 +448,27 @@ pub fn create(path: &[u8]) -> Option<u16> {
 
 pub fn create_dir(path: &[u8]) -> Option<u16> {
     create_entry(path, true)
+}
+
+/// Create an overlay symlink whose target is stored as its contents.
+pub fn create_symlink(path: &[u8], target: &[u8]) -> Option<u16> {
+    let index = create_entry(path, false)?;
+    let entry = writable(index)?;
+    entry.symlink = true;
+    if write(index, 0, target) != target.len() {
+        entry.used = false;
+        return None;
+    }
+    Some(index)
+}
+
+/// Target of an overlay symlink, if that path is one.
+pub fn symlink_target(index: u16) -> Option<&'static [u8]> {
+    let entry = writable(index)?;
+    if !entry.symlink {
+        return None;
+    }
+    data(index)
 }
 
 /// Write bytes into a writable file at `offset`, growing it when needed.
@@ -411,6 +524,42 @@ pub fn unlink(path: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Rename an overlay file.  Static initramfs files are copied because the
+/// read-only image cannot be modified.
+pub fn rename_path(old: &[u8], new: &[u8]) -> bool {
+    if new.is_empty() || new.len() >= MAX_PATH || old == new {
+        return false;
+    }
+    let Some(parent) = parent_path(new).map(|(parent, _)| parent) else {
+        return false;
+    };
+    if !lookup(parent).is_some_and(is_dir) {
+        return false;
+    }
+    let table = writables();
+    for slot in 0..MAX_WRITABLE {
+        if !table[slot].used || table[slot].path() != old || table[slot].dir {
+            continue;
+        }
+        if lookup(new).is_some() && !unlink(new) {
+            return false;
+        }
+        table[slot].path[..new.len()].copy_from_slice(new);
+        table[slot].path_len = new.len() as u16;
+        return true;
+    }
+    let Some(index) = lookup(old) else {
+        return false;
+    };
+    let Some(data) = data(index) else {
+        return false;
+    };
+    let Some(created) = create(new) else {
+        return false;
+    };
+    write(created, 0, data) == data.len()
 }
 
 #[derive(Clone, Copy)]

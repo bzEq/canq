@@ -3,6 +3,9 @@
 use core::fmt::{self, Write};
 
 use crate::cpu::{inb, outb};
+use crate::sync::IrqSpinLock;
+
+static LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
 const COM1: u16 = 0x3f8;
 
@@ -10,6 +13,7 @@ struct Serial;
 
 impl Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        let _guard = LOCK.lock();
         for byte in s.bytes() {
             putc(byte);
         }
@@ -43,6 +47,14 @@ pub fn putc(byte: u8) {
 
 pub fn _print(args: fmt::Arguments<'_>) {
     let _ = Serial.write_fmt(args);
+}
+
+/// Write raw bytes atomically with respect to other console writers.
+pub fn write_bytes(bytes: &[u8]) {
+    let _guard = LOCK.lock();
+    for &byte in bytes {
+        putc(byte);
+    }
 }
 
 #[macro_export]

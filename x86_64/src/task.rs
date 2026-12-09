@@ -17,8 +17,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 use crate::{apic, cpu, frames, gdt, mm, percpu, vmalloc};
 
-const MAX_TASKS: usize = 32;
-const STACK_PAGES: usize = 32;
+const MAX_TASKS: usize = 128;
+const STACK_PAGES: usize = 64;
 
 global_asm!(
     r#"
@@ -96,6 +96,8 @@ struct Task {
     clear_child_tid: u64,
     /// Blocked signal mask (bits 0..63 correspond to signals 1..64).
     blocked: u64,
+    /// Last syscall number entered, for diagnostics.
+    last_syscall: u64,
 }
 
 impl Task {
@@ -117,6 +119,7 @@ impl Task {
         fs_base: 0,
         clear_child_tid: 0,
         blocked: 0,
+        last_syscall: 0,
     };
 }
 
@@ -333,6 +336,7 @@ pub fn init() {
             fs_base: 0,
             clear_child_tid: 0,
             blocked: 0,
+            last_syscall: 0,
         };
         CURRENT[0].store(0, Ordering::Release);
         unsafe {
@@ -382,6 +386,7 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             fs_base: 0,
             clear_child_tid: 0,
             blocked: 0,
+            last_syscall: 0,
         };
         CURRENT[cpu_index].store(cpu_index, Ordering::Release);
         (*QUEUES.get()).len[cpu_index] = 0;
@@ -671,6 +676,7 @@ unsafe fn spawn_raw(
             fs_base,
             clear_child_tid,
             blocked: unsafe { (*tasks.add(CURRENT[cpu].load(Ordering::Acquire))).blocked },
+            last_syscall: 0,
         };
         init_fpu_state(index);
         if matches!(start, TaskStart::ForkedUser(_)) && pid != 0 {
@@ -1001,6 +1007,36 @@ pub fn exit_current(status: i64) -> ! {
 }
 
 /// FS base of the running task.
+pub fn set_current_syscall(nr: u64) {
+    let cpu = this_cpu();
+    let index = CURRENT[cpu].load(Ordering::Acquire);
+    unsafe {
+        (*task(index)).last_syscall = nr;
+    }
+}
+
+/// Print a compact task table to the serial console.
+pub fn dump() {
+    let _guard = SCHED_LOCK.lock();
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        let t = unsafe { &*tasks.add(index) };
+        if t.state == TaskState::Unused {
+            continue;
+        }
+        crate::println!(
+            "canq-ps: task={index} id={} pid={} tid={} state={:?} cpu={} syscall={} rsp={:#x}",
+            t.id,
+            t.pid,
+            t.tid,
+            t.state,
+            t.cpu,
+            t.last_syscall,
+            t.rsp
+        );
+    }
+}
+
 pub fn current_fs_base() -> u64 {
     let cpu = this_cpu();
     let index = CURRENT[cpu].load(Ordering::Acquire);

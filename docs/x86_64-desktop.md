@@ -29,8 +29,12 @@ backs musl's pthread primitives.  Signal handlers receive a Linux x86_64
 sockets, pipes, poll/select/epoll and nonblocking descriptors work, and
 Xorg 21.1 runs with the fbdev driver on `/dev/fb0`.  `xorg-check.py` starts
 Xorg, sets a red root with `xsetroot` and verifies an `xev` window in a QMP
-screenshot.  Input drivers and the XFCE/GTK stack are still missing, so the
-XFCE image cannot run yet.
+screenshot.  A GTK3 demo and the full XFCE stack also run: the panel,
+xfwm4, xfdesktop, a decorated GTK window and an xterm with a working PTY are
+all visible on the framebuffer.  PS/2 evdev input (`/dev/event0/1`) drives
+the Xorg evdev driver, and `/dev/ptmx` plus `/dev/pts/N` back xterm and shell
+jobs.  `xfce-check.py` verifies the panel, window and terminal colours in a
+QMP screenshot.
 
 The RISC-V port already boots a session-managed XFCE 4.20 desktop; see
 [`desktop.md`](desktop.md).  The x86_64 goal is the same desktop with x86_64
@@ -99,36 +103,75 @@ should be moved behind an x86_64 arch layer rather than reimplemented.
 
 - `/dev/fb0` on the Limine framebuffer with the fbdev ioctls and shared mmap.
   Xorg's fbdev driver probes and drives it today.
-- Virtual evdev nodes (`/dev/event0`, `/dev/event1`) with the EVIOC
-  capability ioctls and an event ring, plus `/dev/input` enumeration.  The
-  Xorg `evdev` driver is already in the image but has no nodes to open.
-- PTYs for `xterm` and terminal applications.
+- Evdev nodes (`/dev/event0`, `/dev/event1`) with the EVIOC capability
+  ioctls and per-device event rings.  The x86_64 backend is the q35 i8042
+  PS/2 controller: the keyboard reports EV_KEY and the mouse reports absolute
+  EV_ABS coordinates plus buttons, matching the virtio-tablet setup used by
+  the RISC-V desktop.  `/dev/input` enumeration is still missing.
+- PTYs for `xterm` and terminal applications.  `/dev/ptmx` allocates a
+  master, `/dev/pts/N` opens the slave, and `/dev/tty` follows the process
+  controlling terminal (set by `TIOCSCTTY` or by opening a slave without
+  `O_NOCTTY`).  There is no full line discipline yet; a minimal ECHO path
+  covers terminals that leave echo enabled.
 - PCI enumeration on q35 and virtio-input (modern or legacy PCI) as a later
-  alternative to virtual evdev; PS/2 keyboard/mouse as a fallback.
+  alternative to PS/2 input.
 - UART RX interrupts, PIT/HPET/LAPIC timekeeping and an RTC.
 - Block storage later; the desktop image can boot entirely from the initramfs.
 
 ### 5. Desktop
 
 - Xorg with the fbdev driver, XKB data, fonts and the `gtk-window` helper.
-- Session D-Bus, xfconfd, xfwm4, xfce4-panel, xfdesktop, Thunar and
-  xfce4-terminal from the x86_64 package set.
-- Port `scripts/xfce-initramfs.py` and `scripts/xfce-smoke.py` to select an
-  architecture, then add `x86_64/Makefile` targets mirroring `make
-  xfce-smoke`/`xfce-interactive`.
+- Session D-Bus, xfconfd, xfwm4, xfce4-panel, xfdesktop and the GTK stack
+  from the x86_64 package set.  `x86_64/xfce-image.py` builds the image and
+  `x86_64/xfce-check.py` runs the QMP screenshot check.
+- `x86_64/xfce-rcS.sh` starts the panel, WM and desktop directly instead of
+  through `xfce4-session`: the session manager tears its ICE session down
+  after the emulated startup timeout and takes the panel and WM with it.
+- gdk-pixbuf on Alpine edge delegates decoding to glycin, whose helper needs
+  `SCM_RIGHTS` descriptor passing that the x86_64 port does not implement
+  yet.  The image overlays Alpine 3.21 gdk-pixbuf (native PNG/JPEG loaders)
+  and preloads `helpers/gdkpixbuf-compat.c` for the two cairo/X11 helpers
+  that build omits.
+- `xfce4-terminal` and Thunar windows still need a visible end-to-end pass;
+  xterm covers the PTY path until then.
 
 Acceptance: `scripts/xfce-smoke.py` under QEMU q35 photographs the XFCE
 desktop, and the interactive test types into xfce4-terminal.
 
 ## Milestones
 
-| Milestone | Kernel/userland | Test |
-| --- | --- | --- |
-| M1 | Limine initramfs + ELF64 + serial init | `x86_64/check.sh` |
-| M2 | descriptors, VFS, shell | `shell-smoke` equivalent |
-| M3 | ramfb + evdev + Xorg | `xorg-smoke` equivalent |
-| M4 | D-Bus + GLib + GTK | `gtk-smoke` equivalent |
-| M5 | XFCE session, panel, WM, terminal | `xfce-smoke` equivalent |
+| Milestone | Kernel/userland | Test | Status |
+| --- | --- | --- | --- |
+| M1 | Limine initramfs + ELF64 + serial init | `x86_64/check.sh` | done |
+| M2 | descriptors, VFS, shell | `shell-smoke` equivalent | done |
+| M3 | ramfb + evdev + Xorg | `CANQ_XORG=1 ./build.sh` + `xorg-check.py` | done |
+| M4 | D-Bus + GLib + GTK | `CANQ_GTK=1 ./build.sh` + `gtk-check.py` | done |
+| M5 | XFCE panel, WM, desktop, xterm | `CANQ_XFCE=1 ./build.sh` + `xfce-check.py` | done |
+
+## Building the desktop images
+
+The package caches live under `x86_64/target/*-apks`.  On a fresh tree,
+populate them with the shared xorg fetcher plus the package lists:
+
+```sh
+scripts/fetch-xorg.sh
+cd x86_64
+./fetch-apks.sh gtk-packages.txt target/gtk-apks
+./fetch-apks.sh xfce-packages.txt target/xfce-apks
+./fetch-apks.sh legacy-packages.txt target/legacy-apks v3.21
+```
+
+Then build and run the checks:
+
+```sh
+CANQ_XORG=1 ./build.sh && python3 xorg-check.py
+CANQ_GTK=1 ./build.sh && python3 gtk-check.py
+CANQ_XFCE=1 ./build.sh && CANQ_XFCE_DELAY=25 python3 xfce-check.py
+./check.sh
+```
+
+`CANQ_XFCE_DELAY` is measured from the `xfce-smoke: ready` marker, after the
+panel, WM, desktop, GTK window and xterm have been launched.
 
 ## Order of work
 

@@ -27,7 +27,7 @@ pub const USER_INTERP_BASE: u64 = 0x0000_0000_4000_0000;
 pub const USER_MMAP_BASE: u64 = 0x0000_0001_0000_0000;
 pub const USER_MMAP_LIMIT: u64 = 0x0000_0003_0000_0000;
 pub const USER_BRK_BASE: u64 = 0x0000_0002_0000_0000;
-pub const USER_BRK_LIMIT: u64 = USER_BRK_BASE + 32 * 1024 * 1024;
+pub const USER_BRK_LIMIT: u64 = USER_BRK_BASE + 512 * 1024 * 1024;
 
 // First VMALLOC pages, used for the local APIC and IOAPIC MMIO windows during
 // bring-up.

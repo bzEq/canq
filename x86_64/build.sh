@@ -27,6 +27,14 @@ if [ -n "${CANQ_XORG:-}" ]; then
     ISO=target/canq-x86-xorg.iso
     INITRAMFS=target/xorg-initramfs.cpio
 fi
+if [ -n "${CANQ_GTK:-}" ]; then
+    ISO=target/canq-x86-gtk.iso
+    INITRAMFS=target/gtk-initramfs.cpio
+fi
+if [ -n "${CANQ_XFCE:-}" ]; then
+    ISO=target/canq-x86-xfce.iso
+    INITRAMFS=target/xfce-initramfs.cpio
+fi
 
 cargo build --release
 
@@ -55,9 +63,15 @@ python3 user/mkcpio.py target/user/initramfs.cpio \
     motd user/motd.txt \
     "${extra[@]}"
 
+(cd desktop && cargo build --release)
 if [ -n "${CANQ_XORG:-}" ]; then
-    (cd desktop && cargo build --release)
     python3 xorg-image.py
+fi
+if [ -n "${CANQ_GTK:-}" ]; then
+    python3 gtk-image.py
+fi
+if [ -n "${CANQ_XFCE:-}" ]; then
+    python3 xfce-image.py
 fi
 
 rm -rf "$ISO_ROOT"

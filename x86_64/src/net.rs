@@ -6,8 +6,8 @@
 
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
-pub const MAX_SOCKETS: usize = 32;
-pub const MAX_EPOLL: usize = 8;
+pub const MAX_SOCKETS: usize = 128;
+pub const MAX_EPOLL: usize = 16;
 pub const MAX_EPOLL_ENTRIES: usize = 64;
 pub const BUF_SIZE: usize = 32 * 1024;
 pub const NONE: u16 = 0xffff;
@@ -40,6 +40,7 @@ struct Socket {
     path_len: u8,
     peer: u16,
     peer_closed: bool,
+    passcred: bool,
     backlog: u8,
     pending: [u16; 8],
     pending_len: u8,
@@ -59,6 +60,7 @@ impl Socket {
         path_len: 0,
         peer: NONE,
         peer_closed: false,
+        passcred: false,
         backlog: 0,
         pending: [NONE; 8],
         pending_len: 0,
@@ -144,6 +146,7 @@ fn init_socket(sock: &mut Socket, state: u8, domain: u16, kind: u16, peer: u16) 
     sock.path_len = 0;
     sock.peer = peer;
     sock.peer_closed = false;
+    sock.passcred = false;
     sock.backlog = 0;
     sock.pending_len = 0;
     sock.head = 0;
@@ -313,6 +316,27 @@ pub fn accept(index: u16) -> i64 {
     server as i64
 }
 
+/// Enable `SO_PASSCRED` on a socket.
+pub fn set_passcred(index: u16, enabled: bool) -> bool {
+    let _guard = LOCK.lock();
+    match get(index) {
+        Some(sock) => {
+            sock.passcred = enabled;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether the receiver asked for `SCM_CREDENTIALS` with `SO_PASSCRED`.
+pub fn wants_cred(index: u16) -> bool {
+    let _guard = LOCK.lock();
+    match get(index) {
+        Some(sock) => sock.passcred,
+        None => false,
+    }
+}
+
 /// Send bytes to the peer's receive ring.  Returns bytes accepted.
 pub fn send(index: u16, bytes: &[u8]) -> i64 {
     let _guard = LOCK.lock();
@@ -349,7 +373,10 @@ pub fn recv(index: u16, out: &mut [u8]) -> i64 {
         return -107; // ENOTCONN
     }
     if sock.len == 0 {
-        return if sock.peer_closed { 0 } else { -EAGAIN };
+        if sock.peer_closed {
+            return 0;
+        }
+        return -EAGAIN;
     }
     let n = core::cmp::min(out.len(), sock.len);
     for slot in 0..n {
@@ -415,6 +442,30 @@ pub fn close(index: u16) {
             other.peer_closed = true;
             other.peer = NONE;
         }
+    }
+}
+
+/// Print the socket table with states and bound paths.
+pub fn dump() {
+    let _guard = LOCK.lock();
+    let table = sockets();
+    for slot in 0..MAX_SOCKETS {
+        let s = &table[slot];
+        if !s.used {
+            continue;
+        }
+        let mut path = [0u8; 64];
+        let used = core::cmp::min(s.path_len as usize, path.len());
+        path[..used].copy_from_slice(&s.path[..used]);
+        crate::println!(
+            "canq-ps: sock id={slot} state={} path_len={} path={:?} peer={} pending={} len={}",
+            s.state,
+            s.path_len,
+            core::str::from_utf8(&path[..used]).unwrap_or("?"),
+            s.peer,
+            s.pending_len,
+            s.len
+        );
     }
 }
 

@@ -86,7 +86,7 @@ const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
 
-pub const MAX_STRING_ARGS: usize = 16;
+pub const MAX_STRING_ARGS: usize = 32;
 pub const MAX_STRING_LEN: usize = 512;
 
 /// Fixed-size argument/environment table read from the old user stack.

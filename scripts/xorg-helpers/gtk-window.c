@@ -19,6 +19,34 @@ extern GtkWidget *gtk_label_new(const char *text);
 extern void gtk_container_add(GtkWidget *container, GtkWidget *widget);
 extern void gtk_widget_show_all(GtkWidget *widget);
 extern void gtk_main(void);
+extern unsigned long g_signal_connect_data(void *instance, const char *signal,
+                                           void *handler, void *data,
+                                           void *destroy, int flags);
+
+struct KeyEvent {
+    int type;
+    int pad;
+    void *window;
+    signed char send_event;
+    char pad2[3];
+    unsigned int time;
+    unsigned int state;
+    unsigned int keyval;
+    unsigned int length;
+    char *string;
+    unsigned short hardware_keycode;
+    unsigned char group;
+    unsigned char is_modifier;
+};
+
+static int on_key(void *widget, void *event, void *data) {
+    (void)widget;
+    (void)data;
+    struct KeyEvent *key = (struct KeyEvent *)event;
+    printf("gtk-window: keyval=%u state=%u\n", key->keyval, key->state);
+    fflush(stdout);
+    return 0;
+}
 extern int gtk_window_set_icon_from_file(GtkWindow *window, const char *filename,
                                          GError **error);
 extern void g_error_free(GError *error);
@@ -33,6 +61,7 @@ int main(int argc, char **argv) {
     GtkWidget *label = gtk_label_new("Canq GTK3");
     gtk_container_add(window, label);
     gtk_widget_show_all(window);
+    g_signal_connect_data(window, "key-press-event", (void *)on_key, 0, 0, 0);
     GError *error = 0;
     if (gtk_window_set_icon_from_file(
             (GtkWindow *)window,

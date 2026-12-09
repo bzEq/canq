@@ -6,6 +6,7 @@ mod apic;
 mod console;
 mod cpu;
 mod elf;
+mod event;
 mod fb;
 mod frame_alloc;
 mod frames;
@@ -18,11 +19,14 @@ mod net;
 mod page_table;
 mod percpu;
 mod proc;
+mod ps2;
+mod pty;
 mod smp;
 mod sync;
 mod task;
 mod tlb;
 mod trace;
+mod tty;
 mod user;
 mod vfs;
 mod vmalloc;
@@ -1392,6 +1396,9 @@ pub extern "C" fn kmain() -> ! {
         // QEMU/PC firmware maps ISA IRQ0 to GSI2 (the standard IRQ0
         // override), so the PIT is on IOAPIC pin 2.
         ioapic::route_irq(ioapic_base, 2, 33, bsp_lapic_id);
+        ioapic::route_irq(ioapic_base, 1, 34, bsp_lapic_id);
+        ioapic::route_irq(ioapic_base, 12, 35, bsp_lapic_id);
+        ps2::init();
     }
     if virt_to_phys(ioapic_base).is_some() {
         panic!("virt_to_phys accepted a VMALLOC ioremap address");

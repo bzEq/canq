@@ -8,7 +8,7 @@ use crate::sync::SyncUnsafeCell;
 use crate::trace;
 
 const IDT_ENTRIES: usize = 256;
-const ISR_COUNT: usize = 34; // 0..31, LAPIC timer 32, PIT IRQ0 33
+const ISR_COUNT: usize = 36; // 0..31, LAPIC timer 32, PIT 33, PS/2 34-35
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -104,6 +104,8 @@ global_asm!(
     ISR_NOERR 31
     ISR_NOERR 32
     ISR_NOERR 33
+    ISR_NOERR 34
+    ISR_NOERR 35
 
     .global isr_ipi
 isr_ipi:
@@ -208,6 +210,8 @@ isr_table:
     .quad isr31
     .quad isr32
     .quad isr33
+    .quad isr34
+    .quad isr35
 "#
 );
 
@@ -276,6 +280,18 @@ pub extern "C" fn interrupt_dispatch(vector: u64, error: u64, rip: u64, cs: u64)
         33 => {
             trace::record(trace::IRQ_PIT, vector, crate::apic::pit_ticks(), 0);
             crate::apic::pit_tick();
+        }
+        34 => {
+            crate::ps2::keyboard_irq();
+            unsafe {
+                crate::apic::eoi();
+            }
+        }
+        35 => {
+            crate::ps2::mouse_irq();
+            unsafe {
+                crate::apic::eoi();
+            }
         }
         14 => {
             let va = unsafe { crate::cpu::read_cr2() };

@@ -17,7 +17,7 @@ use crate::page_table::{
     PTE_PWT, PTE_USER, PTE_WRITE,
 };
 
-pub const MAX_VMAS: usize = 512;
+pub const MAX_VMAS: usize = 2048;
 
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
@@ -607,7 +607,16 @@ unsafe fn user_write_page(address_space: *mut AddressSpace, va: u64) -> Option<(
     if vma.prot & PROT_WRITE == 0 {
         return None;
     }
-    let mut mapping = walk((*address_space).root, page, HHDM_BASE)?;
+    let mut mapping = match walk((*address_space).root, page, HHDM_BASE) {
+        Some(mapping) => mapping,
+        None => {
+            // A lazy anonymous page: fault it in before copying to user.
+            if !(*address_space).anon_fault(page) {
+                return None;
+            }
+            walk((*address_space).root, page, HHDM_BASE)?
+        }
+    };
     if mapping.level != 1 || mapping.flags & PTE_USER == 0 {
         return None;
     }
@@ -651,8 +660,20 @@ pub unsafe fn write_user_bytes(va: u64, bytes: &[u8]) -> bool {
 /// Translate one readable user page.
 unsafe fn user_read_page(address_space: *mut AddressSpace, va: u64) -> Option<(u64, u64)> {
     let page = va & !(PAGE_SIZE - 1);
-    (*address_space).find(va)?;
-    let mapping = walk((*address_space).root, page, HHDM_BASE)?;
+    let vma = (*address_space).find(va)?;
+    if vma.prot & PROT_READ == 0 {
+        return None;
+    }
+    let mapping = match walk((*address_space).root, page, HHDM_BASE) {
+        Some(mapping) => mapping,
+        None => {
+            // Fault in a lazy anonymous page so its zero contents can be read.
+            if !(*address_space).anon_fault(page) {
+                return None;
+            }
+            walk((*address_space).root, page, HHDM_BASE)?
+        }
+    };
     if mapping.level != 1 || mapping.flags & PTE_USER == 0 || mapping.flags & PTE_PRESENT == 0 {
         return None;
     }
