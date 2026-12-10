@@ -275,7 +275,8 @@ static IDLE_TASKS: [AtomicUsize; percpu::MAX_CPUS] =
 static CURRENT: [AtomicUsize; percpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; percpu::MAX_CPUS];
 /// Task that the current CPU is switching away from.  The incoming context
 /// clears its `on_cpu` flag after the stack switch completes.
-static PREV_TASK: [AtomicUsize; percpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; percpu::MAX_CPUS];
+static PREV_TASK: [AtomicUsize; percpu::MAX_CPUS] =
+    [const { AtomicUsize::new(usize::MAX) }; percpu::MAX_CPUS];
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static SWITCHES_CPU: [AtomicU64; percpu::MAX_CPUS] =
@@ -1207,9 +1208,23 @@ unsafe fn reap_exited_locked(cpu: usize) {
 /// `SCHED_LOCK` held.
 unsafe fn finish_switch(cpu: usize) {
     let outgoing = PREV_TASK[cpu].load(Ordering::Acquire);
+    assert_eq!(cpu, this_cpu(), "finish_switch on the wrong CPU");
+    assert!(
+        outgoing < MAX_TASKS,
+        "finish_switch without a pending switch"
+    );
+    assert_eq!(
+        CURRENT[cpu].load(Ordering::Acquire),
+        current_index(),
+        "finish_switch ran in the wrong incoming task"
+    );
     if let Task::Normal(thread) = &mut *task(outgoing) {
+        assert!(thread.on_cpu, "finish_switch after on_cpu was already clear");
         thread.on_cpu = false;
     }
+    // One switch has exactly one finish.  A second call or a new switch
+    // before this point would see the sentinel and fail the assertions.
+    PREV_TASK[cpu].store(usize::MAX, Ordering::Release);
     wake_idle_cpus();
     reap_exited_locked(cpu);
 }
@@ -1308,6 +1323,11 @@ pub fn yield_now() {
         unsafe {
             activate_stack(next);
         }
+        assert_eq!(
+            PREV_TASK[cpu].load(Ordering::Acquire),
+            usize::MAX,
+            "CPU started a switch with an unfinished handoff"
+        );
         PREV_TASK[cpu].store(prev, Ordering::Release);
         mm::switch_to(prev_aspace, next_aspace);
         if next_root != prev_root {

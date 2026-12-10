@@ -42,7 +42,10 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   stacks, saved context switching, cooperative yielding and per-CPU
   LAPIC-timer preemption; per-task CR3, `TSS.RSP0` and syscall stack.
   `Task.on_cpu` keeps a task out of another CPU's hands until its outgoing
-  context has actually switched stacks.  Self-tests cover
+  context has actually switched stacks.  `finish_switch` consumes a per-CPU
+  `PREV_TASK` handoff exactly once and asserts that it runs on the CPU that
+  started the switch and in the incoming task; `yield_now` refuses to start a
+  switch while a handoff is still pending.  Self-tests cover
   shared/private-root kernel threads, BSP/AP timer preemption and one pinned
   kernel task per AP.
 - Address-space serialization: a reentrant `mm` lock covers user copies,
@@ -56,8 +59,10 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   user word outside `FUTEX_LOCK`, and a wake sequence closes the
   registration/block window.  The concurrent COW, futex and TLB/MM lock
   protocols are modelled in `specs/CowConcurrent.tla`,
-  `specs/FutexWake.tla` and `specs/MmFutexTlb.tla`.  `make tlc-futex-race`
-  and `make tlc-mm-race` reproduce the old lost-wake and lock-order bugs.
+  `specs/FutexWake.tla`, `specs/MmFutexTlb.tla` and
+  `specs/SwitchHandoff.tla`.  `make tlc-futex-race`, `make tlc-mm-race` and
+  `make tlc-handoff-race` reproduce the old lost-wake, lock-order and
+  live-stack/wrong-finish handoff bugs.
   PCD/PWT MMIO pages are copied through the user mapping with SMAP
   temporarily overridden instead of through the RAM-only HHDM.  APs
   initialize the SYSCALL MSRs at boot so a task migrated between syscall
