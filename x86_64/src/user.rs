@@ -81,6 +81,10 @@ extern "C" {
     static user_remap_code_end: u8;
     static user_pi_code_start: u8;
     static user_pi_code_end: u8;
+    static user_pi_chain_code_start: u8;
+    static user_pi_chain_code_end: u8;
+    static user_pi_exit_code_start: u8;
+    static user_pi_exit_code_end: u8;
     static user_fork_code_start: u8;
     static user_fork_code_end: u8;
     static user_exec_code_start: u8;
@@ -211,7 +215,7 @@ user_pi_code_start:
     mov dword ptr [0x600008], 1
     mov ecx, 0x20000000
 10:
-    cmp dword ptr [0x600010], 0
+    cmp dword ptr [0x600014], 0
     jne 11f
     dec ecx
     jnz 10b
@@ -224,16 +228,55 @@ user_pi_code_start:
     syscall
     test rax, rax
     js 90f
-    mov dword ptr [0x600014], 1
+    mov dword ptr [0x600020], 1
     mov eax, 60
     xor edi, edi
     syscall
 
-    // High-priority waiter: the kernel starts this after the owner has the
-    // futex.  It announces the attempt, blocks in LOCK_PI, then acquires and
-    // releases the direct handoff.
+    // Medium-priority waiter.
 20:
+    cmp rdi, 2
+    jne 30f
+    mov ecx, 0x20000000
+21:
+    cmp dword ptr [0x600008], 1
+    je 22f
+    dec ecx
+    jnz 21b
+    jmp 90f
+22:
     mov dword ptr [0x60000c], 2
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x60001c], 1
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+    // High-priority waiter: the kernel starts this after the medium waiter
+    // has registered.  Unlock must hand the futex to this task first.
+30:
+    mov ecx, 0x20000000
+31:
+    cmp dword ptr [0x600008], 1
+    je 32f
+    dec ecx
+    jnz 31b
+    jmp 90f
+32:
+    mov dword ptr [0x600010], 3
     mov eax, 202
     mov edi, 0x600000
     mov esi, 6
@@ -266,6 +309,194 @@ user_pi_code_end:
 
 fn pi_code() -> &'static [u8] {
     unsafe { blob(&user_pi_code_start, &user_pi_code_end) }
+}
+
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_pi_chain_code_start
+    .global user_pi_chain_code_end
+user_pi_chain_code_start:
+    cmp rdi, 1
+    jne 20f
+
+    // T2: own the second PI futex and wait for the kernel's go word.
+    mov eax, 202
+    mov edi, 0x600004
+    mov esi, 6
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x600008], 1
+10:
+    cmp dword ptr [0x600014], 0
+    je 10b
+    mov eax, 202
+    mov edi, 0x600004
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x600020], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+20:
+    cmp rdi, 2
+    jne 30f
+    // T1: own L1, then block on L2 while still owning L1.
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x60000c], 1
+    mov eax, 202
+    mov edi, 0x600004
+    mov esi, 6
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x600018], 1
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov eax, 202
+    mov edi, 0x600004
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x600024], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+30:
+    // T3: wait until T1 owns L1, then block on L1.
+    mov ecx, 0x20000000
+31:
+    cmp dword ptr [0x60000c], 1
+    je 32f
+    dec ecx
+    jnz 31b
+    jmp 90f
+32:
+    mov dword ptr [0x600010], 3
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x60001c], 1
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+90:
+    mov eax, 60
+    mov edi, 1
+    syscall
+91:
+    jmp 91b
+user_pi_chain_code_end:
+    .section .text
+"#
+);
+
+fn pi_chain_code() -> &'static [u8] {
+    unsafe { blob(&user_pi_chain_code_start, &user_pi_chain_code_end) }
+}
+
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_pi_exit_code_start
+    .global user_pi_exit_code_end
+user_pi_exit_code_start:
+    cmp rdi, 1
+    jne 20f
+
+    // Owner: take the futex, wait for the kernel's go word, then exit
+    // without unlocking.  The kernel must hand ownership to the waiter.
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x600008], 1
+10:
+    cmp dword ptr [0x600010], 0
+    je 10b
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+    // Waiter: announce, block in LOCK_PI, then release the inherited futex.
+20:
+    mov ecx, 0x20000000
+21:
+    cmp dword ptr [0x600008], 1
+    je 22f
+    dec ecx
+    jnz 21b
+    jmp 90f
+22:
+    mov dword ptr [0x60000c], 1
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x600014], 1
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+90:
+    mov eax, 60
+    mov edi, 1
+    syscall
+91:
+    jmp 91b
+user_pi_exit_code_end:
+    .section .text
+"#
+);
+
+fn pi_exit_code() -> &'static [u8] {
+    unsafe { blob(&user_pi_exit_code_start, &user_pi_exit_code_end) }
 }
 
 global_asm!(
@@ -4499,6 +4730,13 @@ unsafe fn pi_find_locked(root: u64, va: u64) -> Option<usize> {
     None
 }
 
+/// Current effective priority of a registered waiter.  The stored `prio` is
+/// only a fallback: a waiter that owns another PI futex can be boosted while
+/// it is already blocked here.
+unsafe fn pi_waiter_priority(waiter: &PiWaiter) -> u8 {
+    crate::task::effective_priority(waiter.tid as u64).unwrap_or(waiter.prio)
+}
+
 /// Highest-priority waiter, FIFO on equal priority.  The caller holds PI_LOCK.
 unsafe fn pi_best_waiter(entry: &PiFutex) -> Option<usize> {
     let mut best = None;
@@ -4510,8 +4748,10 @@ unsafe fn pi_best_waiter(entry: &PiFutex) -> Option<usize> {
             None => best = Some(index),
             Some(current) => {
                 let old = entry.waiters[current];
-                if waiter.prio > old.prio
-                    || (waiter.prio == old.prio && waiter.ticket < old.ticket)
+                let waiter_prio = pi_waiter_priority(waiter);
+                let old_prio = pi_waiter_priority(&old);
+                if waiter_prio > old_prio
+                    || (waiter_prio == old_prio && waiter.ticket < old.ticket)
                 {
                     best = Some(index);
                 }
@@ -4548,8 +4788,11 @@ unsafe fn pi_recompute_chain_locked(tid: u32, depth: usize) {
             continue;
         }
         for waiter in entry.waiters.iter() {
-            if waiter.used && waiter.prio > best {
-                best = waiter.prio;
+            if waiter.used {
+                let prio = pi_waiter_priority(waiter);
+                if prio > best {
+                    best = prio;
+                }
             }
         }
     }
@@ -4575,6 +4818,103 @@ unsafe fn pi_recompute_locked(tid: u32) {
 unsafe fn pi_recompute(tid: u32) {
     let _guard = PI_LOCK.lock();
     pi_recompute_locked(tid);
+}
+
+/// Clean up a task that is exiting: remove it from every PI waiter list and
+/// transfer or mark dead every PI futex it owned.  User memory is touched
+/// only after PI_LOCK is dropped, preserving the MM-lock ordering.
+pub unsafe fn pi_task_exit(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut handoffs = [(0u64, 0u32, 0u64); MAX_PI_FUTEX];
+    let mut handoff_count = 0usize;
+    let mut owners = [0u32; MAX_PI_FUTEX * 2];
+    let mut owner_count = 0usize;
+
+    {
+        let _guard = PI_LOCK.lock();
+        let table = PI_FUTEX.get();
+        for index in 0..MAX_PI_FUTEX {
+            if !(*table)[index].used {
+                continue;
+            }
+            let mut removed_waiter = false;
+            for waiter in (*table)[index].waiters.iter_mut() {
+                if waiter.used && waiter.tid == tid {
+                    waiter.used = false;
+                    removed_waiter = true;
+                    break;
+                }
+            }
+            if removed_waiter {
+                let owner = (*table)[index].owner_tid;
+                if owner != 0 && !owners[..owner_count].contains(&owner) {
+                    if owner_count < owners.len() {
+                        owners[owner_count] = owner;
+                        owner_count += 1;
+                    }
+                }
+            }
+            if (*table)[index].owner_tid == tid {
+                let uaddr = (*table)[index].va;
+                let next = pi_best_waiter(&(*table)[index]).map(|slot| {
+                    (*table)[index].waiters[slot]
+                });
+                if let Some(next) = next {
+                    for waiter in (*table)[index].waiters.iter_mut() {
+                        if waiter.used && waiter.task == next.task {
+                            waiter.used = false;
+                            break;
+                        }
+                    }
+                    (*table)[index].owner_tid = next.tid;
+                    if handoff_count < handoffs.len() {
+                        handoffs[handoff_count] = (uaddr, next.tid, next.task);
+                        handoff_count += 1;
+                    }
+                    if !owners[..owner_count].contains(&next.tid) {
+                        if owner_count < owners.len() {
+                            owners[owner_count] = next.tid;
+                            owner_count += 1;
+                        }
+                    }
+                } else {
+                    (*table)[index].owner_tid = 0;
+                    if handoff_count < handoffs.len() {
+                        handoffs[handoff_count] = (uaddr, 0, 0);
+                        handoff_count += 1;
+                    }
+                    if !(*table)[index].waiters.iter().any(|w| w.used) {
+                        (*table)[index].used = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // The old owner is gone.  Mark the user word before waking the next
+    // owner so its LOCK_PI retry observes OWNER_DIED rather than a stale tid.
+    let mut bytes = [0u8; 4];
+    for &(uaddr, next_tid, next_task) in &handoffs[..handoff_count] {
+        if uaddr != 0 && crate::mm::read_user_bytes(uaddr, &mut bytes) {
+            let word = u32::from_ne_bytes(bytes);
+            if word & FUTEX_TID_MASK == tid {
+                let new_word = if next_tid != 0 {
+                    next_tid | FUTEX_OWNER_DIED
+                } else {
+                    FUTEX_OWNER_DIED
+                };
+                let _ = crate::mm::user_cmpxchg_u32(uaddr, word, new_word);
+            }
+        }
+        if next_task != 0 {
+            crate::task::wake_task(next_task);
+        }
+    }
+    for &owner in &owners[..owner_count] {
+        pi_recompute(owner);
+    }
 }
 
 unsafe fn pi_deregister(root: u64, va: u64, task: u64) -> bool {
@@ -5471,7 +5811,8 @@ unsafe fn pi_futex_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu
     let exited_before = crate::task::exited();
     let rsp = USER_STACK_TOP - 16;
     let low_prio = crate::task::PRIO_NORMAL + 1;
-    let low = crate::task::spawn_user_on_prio(
+    let medium_prio = crate::task::PRIO_HIGH - 4;
+    let owner = crate::task::spawn_user_on_prio(
         cpu,
         USER_CODE_BASE,
         rsp,
@@ -5480,8 +5821,176 @@ unsafe fn pi_futex_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu
         as_ptr,
         low_prio,
     );
-    wait_pi_word(image.root, 8, 1, "PI low owner");
+    wait_pi_word(image.root, 8, 1, "PI owner lock");
+    let medium = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        2,
+        image.root,
+        as_ptr,
+        medium_prio,
+    );
+    wait_pi_word(image.root, 12, 2, "PI medium attempt");
     let high = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        3,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_HIGH,
+    );
+    wait_pi_word(image.root, 16, 3, "PI high attempt");
+
+    let start = cpu::rdtsc();
+    while crate::task::effective_priority(owner).unwrap_or(0) < crate::task::PRIO_HIGH {
+        if cpu::rdtsc().wrapping_sub(start) > 20_000_000_000 {
+            panic!("PI owner did not inherit the highest waiter priority");
+        }
+        core::hint::spin_loop();
+    }
+    pi_data_set(image.root, 20, 1);
+    wait_pi_word(image.root, 24, 1, "PI high acquire");
+    wait_pi_word(image.root, 28, 1, "PI medium acquire");
+    wait_user_exits(3, exited_before, "PI futex tasks");
+    for task in [owner, medium, high] {
+        assert!(
+            crate::task::effective_priority(task).is_none(),
+            "PI task was not reaped"
+        );
+    }
+
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "PI multi-waiter test leaked frames"
+    );
+    crate::println!(
+        "canq-x86: PI multi-waiter self-test ok: owner={owner} medium={medium} high={high}"
+    );
+}
+
+/// Three tasks and two PI futexes: T1 owns L1 and blocks on L2 owned by T2,
+/// while T3 blocks on L1.  T1 must inherit T3's priority and the boost must
+/// propagate through T1 to T2 (PiChain.tla).
+unsafe fn pi_chain_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: usize) {
+    if cpu == 0 {
+        crate::println!("canq-x86: PI chain self-test skipped (no AP)");
+        return;
+    }
+    let stats_before = crate::frames::stats();
+    let as_ptr = USER_AS.get();
+    let image = build_image(source, kernel_root, pi_chain_code());
+    install_aspace(as_ptr, image.root);
+
+    USER_EXITS.store(0, Ordering::Release);
+    let exited_before = crate::task::exited();
+    let rsp = USER_STACK_TOP - 16;
+    let medium = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        1,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_NORMAL,
+    );
+    wait_pi_word(image.root, 8, 1, "PI chain T2 lock");
+    let low = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        2,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_NORMAL + 1,
+    );
+    wait_pi_word(image.root, 12, 1, "PI chain T1 L1 lock");
+    let high = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        3,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_HIGH,
+    );
+    wait_pi_word(image.root, 16, 3, "PI chain T3 attempt");
+
+    let start = cpu::rdtsc();
+    loop {
+        let t1 = crate::task::effective_priority(low).unwrap_or(0);
+        let t2 = crate::task::effective_priority(medium).unwrap_or(0);
+        if t1 >= crate::task::PRIO_HIGH && t2 >= crate::task::PRIO_HIGH {
+            break;
+        }
+        if cpu::rdtsc().wrapping_sub(start) > 20_000_000_000 {
+            let flags = [
+                pi_data_word(image.root, 8),
+                pi_data_word(image.root, 12),
+                pi_data_word(image.root, 16),
+                pi_data_word(image.root, 24),
+                pi_data_word(image.root, 28),
+                pi_data_word(image.root, 32),
+                pi_data_word(image.root, 36),
+            ];
+            panic!(
+                "PI chain did not propagate: t1={t1} t2={t2} flags={flags:?} exits={}",
+                USER_EXITS.load(Ordering::Acquire)
+            );
+        }
+        core::hint::spin_loop();
+    }
+    pi_data_set(image.root, 20, 1);
+    wait_pi_word(image.root, 24, 1, "PI chain T1 L2 acquire");
+    wait_pi_word(image.root, 28, 1, "PI chain T3 L1 acquire");
+    wait_pi_word(image.root, 32, 1, "PI chain T2 done");
+    wait_pi_word(image.root, 36, 1, "PI chain T1 done");
+    wait_user_exits(3, exited_before, "PI chain tasks");
+    for task in [medium, low, high] {
+        assert!(
+            crate::task::effective_priority(task).is_none(),
+            "PI chain task was not reaped"
+        );
+    }
+
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "PI chain test leaked frames"
+    );
+    crate::println!("canq-x86: PI chain self-test ok: tasks={medium},{low},{high}");
+}
+
+/// Owner exits while holding a PI futex; the waiter must receive ownership
+/// with OWNER_DIED and complete the unlock path without hanging.
+unsafe fn pi_exit_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: usize) {
+    if cpu == 0 {
+        crate::println!("canq-x86: PI owner-exit self-test skipped (no AP)");
+        return;
+    }
+    let stats_before = crate::frames::stats();
+    let as_ptr = USER_AS.get();
+    let image = build_image(source, kernel_root, pi_exit_code());
+    install_aspace(as_ptr, image.root);
+
+    USER_EXITS.store(0, Ordering::Release);
+    let exited_before = crate::task::exited();
+    let rsp = USER_STACK_TOP - 16;
+    let owner = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        1,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_NORMAL + 1,
+    );
+    wait_pi_word(image.root, 8, 1, "PI exit owner lock");
+    let waiter = crate::task::spawn_user_on_prio(
         cpu,
         USER_CODE_BASE,
         rsp,
@@ -5490,38 +5999,32 @@ unsafe fn pi_futex_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu
         as_ptr,
         crate::task::PRIO_HIGH,
     );
-    wait_pi_word(image.root, 12, 2, "PI high attempt");
+    wait_pi_word(image.root, 12, 1, "PI exit waiter attempt");
 
     let start = cpu::rdtsc();
-    while crate::task::effective_priority(low).unwrap_or(0) < crate::task::PRIO_HIGH {
+    while crate::task::effective_priority(owner).unwrap_or(0) < crate::task::PRIO_HIGH {
         if cpu::rdtsc().wrapping_sub(start) > 20_000_000_000 {
-            panic!("PI owner did not inherit the waiter priority");
+            panic!("PI exit owner did not inherit the waiter priority");
         }
         core::hint::spin_loop();
     }
     pi_data_set(image.root, 16, 1);
-    wait_pi_word(image.root, 20, 1, "PI low unlock");
-    wait_pi_word(image.root, 24, 1, "PI high acquire");
-    wait_user_exits(2, exited_before, "PI futex tasks");
-    assert!(
-        crate::task::effective_priority(low).is_none(),
-        "PI low task was not reaped"
-    );
-    assert!(
-        crate::task::effective_priority(high).is_none(),
-        "PI high task was not reaped"
-    );
+    wait_pi_word(image.root, 20, 1, "PI exit waiter acquire");
+    wait_user_exits(2, exited_before, "PI owner-exit tasks");
+    for task in [owner, waiter] {
+        assert!(
+            crate::task::effective_priority(task).is_none(),
+            "PI owner-exit task was not reaped"
+        );
+    }
 
     (*as_ptr).destroy();
     assert_eq!(
         crate::frames::stats(),
         stats_before,
-        "PI futex test leaked frames"
+        "PI owner-exit test leaked frames"
     );
-    crate::println!(
-        "canq-x86: PI futex self-test ok: owner={low} waiter={high} inherited={:#x}",
-        crate::task::PRIO_HIGH
-    );
+    crate::println!("canq-x86: PI owner-exit self-test ok: owner={owner} waiter={waiter}");
 }
 
 unsafe fn wait_user_exits(count: u64, exited_before: u64, what: &str) {
@@ -5682,6 +6185,8 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     );
 
     pi_futex_self_test(source, kernel_root, child_cpu);
+    pi_chain_self_test(source, kernel_root, child_cpu);
+    pi_exit_self_test(source, kernel_root, child_cpu);
 
     // Phase 2: two threads share one root and one AddressSpace.
     let stats_same_before = crate::frames::stats();

@@ -60,11 +60,16 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   the new priority bucket before the waiter blocks.  Unlock hands ownership
   directly to the highest-priority waiter, transfers the remaining waiters'
   donations to it, restores the old owner to its base priority and wakes the
-  new owner.  The user futex word is CASed outside `PI_LOCK`; the table lock
-  never takes `MM_LOCK`, preserving the TLB/MM lock order.  The bucket and PI
-  protocols are modelled in `specs/PriorityQueue.tla` and
-  `specs/FutexPi.tla`; `make tlc-priority-race` and `make tlc-pi-race`
-  reproduce the on_cpu double-run and missing donation/bucket-move bugs.
+  new owner.  A boosted owner that is itself waiting on another PI futex
+  propagates the boost with the shared `MAX_PI_CHAIN` bound; an exiting owner
+  hands the futex to the highest waiter with `FUTEX_OWNER_DIED` or marks the
+  word owner-dead.  The user futex word is CASed outside `PI_LOCK`; the table
+  lock never takes `MM_LOCK`, preserving the TLB/MM lock order.  The bucket
+  and PI protocols are modelled in `specs/PriorityQueue.tla`,
+  `specs/FutexPi.tla` and `specs/PiChain.tla`; the race targets reproduce the
+  on_cpu double-run, missing donation/bucket-move and missing chain
+  propagation bugs.  Ring-3 probes cover a multi-waiter handoff, a two-lock
+  chain and owner exit.
 - Address-space serialization: a reentrant `mm` lock covers user copies,
   fork-copy, COW faults, map/unmap/protect and address-space teardown.
   Teardown is deferred out of the scheduler/process locks so waiting for the
@@ -168,8 +173,9 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   and hand ownership off on unlock.  `gettid` reports per-thread ids, and
   `exit_group` marks sibling threads.  The userland probe starts a thread,
   signals the parent through a futex and joins implicitly through exit; the
-  kernel PI probe runs a low-priority owner and a high-priority waiter on an
-  AP and observes the inherited effective priority and direct handoff.
+  kernel PI probes run a multi-waiter handoff, a two-lock owner chain and an
+  owner exit on an AP, observing inherited priorities, direct handoff and
+  owner-death cleanup.
 - Signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`, `tkill`
   and `tgkill`.  Handlers get a Linux x86_64 `rt_sigframe` with a saved
   `ucontext`, and ignored/terminating defaults follow Linux.  The userland

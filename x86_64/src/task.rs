@@ -1556,6 +1556,11 @@ pub fn exit_current(status: i64) -> ! {
             crate::user::clear_child_tid(clear);
         }
     }
+    // Release PI futex waiters/ownership while this task's address space is
+    // still current so the owner-death handoff can update the user word.
+    unsafe {
+        crate::user::pi_task_exit(current_tid() as u32);
+    }
     {
         let _guard = SCHED_LOCK.lock();
         queue_remove(index);
