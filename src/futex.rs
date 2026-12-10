@@ -191,7 +191,9 @@ use canq_common::futex::{
     OWNER_DIED as FUTEX_OWNER_DIED, TID_MASK, WAITERS as FUTEX_WAITERS,
 };
 
-const MAX_PI_STATES: usize = 64;
+/// PI futex entries.  Keep this aligned with the x86 table size; the
+/// turnstile owns the waiters, so the cap only limits distinct futexes.
+const MAX_PI_STATES: usize = 512;
 const EDEADLK: isize = -35;
 const EPERM: isize = -1;
 const EOWNERDEAD: isize = -130;

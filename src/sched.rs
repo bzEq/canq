@@ -73,8 +73,8 @@ impl TaskPath {
 /// Value of `Task::on_cpu` when the task is not executing anywhere.
 pub const NO_CPU: u32 = u32::MAX;
 
+use canq_common::futex::Visited;
 pub use canq_common::priority::{PRIO_HIGH, PRIO_IDLE, PRIO_LOW, PRIO_MAX, PRIO_MED};
-use canq_common::priority::MAX_PI_CHAIN;
 
 /// ra + sp + s0..s11, see asm/switch.S.
 const CTX_FRAME_SIZE: usize = 112;
@@ -1580,16 +1580,13 @@ unsafe fn kick_task(t: *mut Task) {
 /// Called with IRQs disabled while the caller holds a turnstile lock; the
 /// chain is read through atomics, so no other turnstile lock is taken.
 pub unsafe fn propagate_priority(mut task: *mut Task, mut prio: u8) {
-    let mut seen = [core::ptr::null_mut::<Task>(); MAX_PI_CHAIN];
-    let mut depth = 0;
+    let mut seen = Visited::<*mut Task, MAX_TASKS>::new();
 
-    while !task.is_null() && depth < MAX_PI_CHAIN {
-        if seen[..depth].contains(&task) {
+    while !task.is_null() {
+        if !seen.insert(task) {
             // Turnstile chain cycle: the locks are already deadlocked.
             break;
         }
-        seen[depth] = task;
-        depth += 1;
 
         let (old, new) = (*task).raise_priority(prio);
         if new == old {
