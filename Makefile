@@ -1,4 +1,4 @@
-.PHONY: build run check common-test tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-group-exit tlc-group-exit-race tlc-task-reap tlc-task-reap-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check common-test tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-group-exit tlc-group-exit-race tlc-task-reap tlc-task-reap-race tlc-pi-complete-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -36,6 +36,12 @@ tlc:
 	$(TLC) -config specs/GroupExit.cfg specs/GroupExit.tla
 	$(TLC) -config specs/TaskReap.cfg specs/TaskReap.tla
 	$(TLC) -config specs/TaskReapParented.cfg specs/TaskReap.tla
+	$(TLC) -config specs/PiDeath.cfg specs/PiDeath.tla
+	$(TLC) -config specs/PiRequeue.cfg specs/PiRequeue.tla
+	$(TLC) -config specs/RobustList.cfg specs/RobustList.tla
+	$(TLC) -config specs/PiChainDepthFixed.cfg specs/PiChainDepth.tla
+	$(TLC) -config specs/PiPool.cfg specs/PiPool.tla
+	$(TLC) -config specs/PiKey.cfg specs/PiKey.tla
 	$(TLC) -config specs/MmFutexTlb.cfg specs/MmFutexTlb.tla
 	$(TLC) -config specs/SwitchHandoff.cfg specs/SwitchHandoff.tla
 	scripts/tlc-witnesses.sh
@@ -143,6 +149,12 @@ tlc-task-reap:
 	@mkdir -p target
 	$(TLC) -config specs/TaskReap.cfg specs/TaskReap.tla
 	$(TLC) -config specs/TaskReapParented.cfg specs/TaskReap.tla
+	$(TLC) -config specs/PiDeath.cfg specs/PiDeath.tla
+	$(TLC) -config specs/PiRequeue.cfg specs/PiRequeue.tla
+	$(TLC) -config specs/RobustList.cfg specs/RobustList.tla
+	$(TLC) -config specs/PiChainDepthFixed.cfg specs/PiChainDepth.tla
+	$(TLC) -config specs/PiPool.cfg specs/PiPool.tla
+	$(TLC) -config specs/PiKey.cfg specs/PiKey.tla
 
 # Old forced exit leaves live registrations; the robust-list syscall is still
 # a stub, so a task can be reaped with a robust-list registration.
@@ -214,6 +226,38 @@ tlc-handoff-race:
 	fi
 	@grep -q "Invariant OnCpuIsCurrentOrOutgoing is violated" target/tlc-handoff-finish.log
 	@echo "SwitchHandoff: live-stack reap and wrong-finish handoff reproduced"
+
+# Every PI audit item has a deliberately failing witness config.
+tlc-pi-complete-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/PiDeathRepair.cfg specs/PiDeath.tla > target/tlc-pi-death-repair.log 2>&1; then \
+		echo "PiDeathRepair: expected TableMatchesWord violation" >&2; exit 1; fi
+	@grep -q "Invariant TableMatchesWord is violated" target/tlc-pi-death-repair.log
+	@if $(TLC) -config specs/PiDeathReport.cfg specs/PiDeath.tla > target/tlc-pi-death-report.log 2>&1; then \
+		echo "PiDeathReport: expected DeathDelivered violation" >&2; exit 1; fi
+	@grep -q "Invariant DeathDelivered is violated" target/tlc-pi-death-report.log
+	@if $(TLC) -config specs/PiDeathWaiters.cfg specs/PiDeath.tla > target/tlc-pi-death-waiters.log 2>&1; then \
+		echo "PiDeathWaiters: expected WaitersBit violation" >&2; exit 1; fi
+	@grep -q "Invariant WaitersBit is violated" target/tlc-pi-death-waiters.log
+	@if $(TLC) -config specs/PiRequeueBug.cfg specs/PiRequeue.tla > target/tlc-pi-requeue-bug.log 2>&1; then \
+		echo "PiRequeueBug: expected SignaledGetsMutex violation" >&2; exit 1; fi
+	@grep -q "Invariant SignaledGetsMutex is violated" target/tlc-pi-requeue-bug.log
+	@if $(TLC) -config specs/RobustListStub.cfg specs/RobustList.tla > target/tlc-robust-stub.log 2>&1; then \
+		echo "RobustListStub: expected NoStaleOwner violation" >&2; exit 1; fi
+	@grep -q "Invariant NoStaleOwner is violated" target/tlc-robust-stub.log
+	@if $(TLC) -config specs/PiChainDepth.cfg specs/PiChainDepth.tla > target/tlc-pi-chain-depth.log 2>&1; then \
+		echo "PiChainDepth: expected OwnerInherits violation" >&2; exit 1; fi
+	@grep -q "Invariant OwnerInherits is violated" target/tlc-pi-chain-depth.log
+	@if $(TLC) -config specs/PiPoolBug.cfg specs/PiPool.tla > target/tlc-pi-pool-bug.log 2>&1; then \
+		echo "PiPoolBug: expected NoRejectedWaiter violation" >&2; exit 1; fi
+	@grep -q "Invariant NoRejectedWaiter is violated" target/tlc-pi-pool-bug.log
+	@if $(TLC) -config specs/PiKeyShared.cfg specs/PiKey.tla > target/tlc-pi-key-shared.log 2>&1; then \
+		echo "PiKeyShared: expected SharedSameEntry violation" >&2; exit 1; fi
+	@grep -q "Invariant SharedSameEntry is violated" target/tlc-pi-key-shared.log
+	@if $(TLC) -config specs/PiKeyTeardown.cfg specs/PiKey.tla > target/tlc-pi-key-teardown.log 2>&1; then \
+		echo "PiKeyTeardown: expected NoDeadRootEntry violation" >&2; exit 1; fi
+	@grep -q "Invariant NoDeadRootEntry is violated" target/tlc-pi-key-teardown.log
+	@echo "Pi complete: owner death, WAITERS, requeue, robust list, chain depth, pool and key bugs reproduced"
 
 # Kept separately callable when only the reachability witnesses are needed.
 tlc-witness:

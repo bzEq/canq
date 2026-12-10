@@ -10,17 +10,20 @@
 \*
 \*   Eprio(t) = max(Base(t), max Eprio(w) for w waiting on a lock owned by t)
 \*
-\* with a bounded recursion depth, matching MAX_PI_CHAIN in the kernels.
-\* Propagate = FALSE keeps only the base priority and makes the missing
-\* chain donation visible as an OwnerInherits violation.
+\* with cycle/depth handling.  The old kernels used MAX_PI_CHAIN = 8;
+\* FixedChain = TRUE uses the number of live tasks instead, which is the
+\* longest possible acyclic ownership chain.  Propagate = FALSE keeps only
+\* the base priority and makes the missing chain donation visible as an
+\* OwnerInherits violation.
 
 EXTENDS Naturals, FiniteSets, TLC
 
-CONSTANTS Tasks, Locks, MaxChain, Propagate
+CONSTANTS Tasks, Locks, MaxChain, Propagate, FixedChain
 
 ASSUME Tasks # {}
 ASSUME Locks # {}
 ASSUME MaxChain \in Nat /\ MaxChain > 0
+ASSUME FixedChain \in BOOLEAN
 
 T_INIT    == 0
 T_RUN     == 1
@@ -49,7 +52,10 @@ Fetch(t, k) ==
              vals == {Fetch(w, k - 1): w \in ws}
          IN MaxSet({Base(t)} \cup vals)
 
-Eprio(t) == IF Propagate THEN Fetch(t, MaxChain) ELSE Base(t)
+Eprio(t) ==
+    IF Propagate
+    THEN Fetch(t, IF FixedChain THEN Cardinality(Tasks) ELSE MaxChain)
+    ELSE Base(t)
 
 BestWaiter(l) ==
     CHOOSE x \in waiters[l]:
