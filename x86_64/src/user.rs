@@ -5129,6 +5129,15 @@ unsafe fn pi_recompute_chain_locked(tid: u32) {
         if turnstile.is_null() {
             break;
         }
+        // A task clears `pi_waiting` when it leaves a turnstile, but validate
+        // the pointer before dereferencing it: a stale link must never take
+        // down a scheduling path.
+        let base = PI_FUTEX.get() as usize;
+        let end = base + core::mem::size_of::<[PiFutex; MAX_PI_FUTEX]>();
+        let ptr = turnstile as usize;
+        if ptr < base || ptr >= end {
+            break;
+        }
         let Some(owner) = (*turnstile).owner() else {
             break;
         };
