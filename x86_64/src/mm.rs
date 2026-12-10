@@ -729,8 +729,7 @@ fn current_cpu() -> usize {
     }
 }
 
-/// Store the current address space in this CPU's per-CPU block and update the
-/// active-CPU masks of the outgoing and incoming address spaces.
+/// Update the active-CPU masks of the outgoing and incoming address spaces.
 pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
     let pc = unsafe { percpu::current() };
     if pc.is_null() {
@@ -738,9 +737,6 @@ pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
     }
     let cpu = unsafe { (*pc).cpu_index as usize };
     if prev == next {
-        unsafe {
-            (*pc).current_as = next as u64;
-        }
         return;
     }
     if !prev.is_null() {
@@ -753,24 +749,13 @@ pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
             (*next).mark_cpu(cpu);
         }
     }
-    unsafe {
-        (*pc).current_as = next as u64;
-    }
 }
 
+/// Address space of the running task.  Idle and kernel threads have no user
+/// address space and therefore no user copies; they must not silently borrow
+/// another process's mappings from a per-CPU cache.
 pub fn current() -> *mut AddressSpace {
-    // The task's own slot is authoritative.  The per-CPU `current_as` cache
-    // can be stale (it is only a scheduler hint), and using it here made a
-    // user copy or exec operate on another process's address space.
-    let task_aspace = crate::task::current_aspace();
-    if !task_aspace.is_null() {
-        return task_aspace;
-    }
-    let pc = unsafe { crate::percpu::current() };
-    if pc.is_null() {
-        return core::ptr::null_mut();
-    }
-    unsafe { (*pc).current_as as *mut AddressSpace }
+    crate::task::current_aspace()
 }
 
 pub fn cow_faults() -> u64 {

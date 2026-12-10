@@ -1442,10 +1442,18 @@ pub fn current_fs_base() -> u64 {
 }
 
 /// Address space recorded in the running task's thread slot.  This is the
-/// authoritative pointer for user-memory access; the per-CPU `current_as`
-/// cache is only a fallback for contexts without a normal task (idle).
+/// only authoritative pointer for user-memory access.  Idle and kernel
+/// threads return null: they have no user mappings and must not perform user
+/// copies on behalf of another process.
 pub fn current_aspace() -> *mut crate::mm::AddressSpace {
-    let index = current_index();
+    let pc = unsafe { crate::percpu::current() };
+    if pc.is_null() {
+        return core::ptr::null_mut();
+    }
+    let index = unsafe { crate::percpu::current_task() };
+    if index >= MAX_TASKS {
+        return core::ptr::null_mut();
+    }
     match unsafe { &*task(index) } {
         Task::Normal(thread) => thread.aspace,
         Task::Idle(_) => core::ptr::null_mut(),

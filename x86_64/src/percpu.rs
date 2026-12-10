@@ -30,11 +30,10 @@ pub struct PerCpu {
     pub apic_base: u64,   // 32
     pub online: u64,      // 40
     pub ipi_count: u64,   // 48
-    pub current_as: u64,  // 56
-    pub timer_ticks: u64, // 64
+    pub timer_ticks: u64, // 56
     /// Task index for the local fast path; see [`current_task`].  Kept after
     /// the syscall ABI fields so `gs:0`/`gs:8` do not move.
-    pub current_task: u64, // 72
+    pub current_task: u64, // 64
 }
 
 impl PerCpu {
@@ -46,7 +45,6 @@ impl PerCpu {
         apic_base: 0,
         online: 0,
         ipi_count: 0,
-        current_as: 0,
         timer_ticks: 0,
         current_task: 0,
     };
@@ -55,7 +53,7 @@ impl PerCpu {
 const _: () = {
     assert!(core::mem::offset_of!(PerCpu, user_rsp) == 0);
     assert!(core::mem::offset_of!(PerCpu, kernel_rsp) == 8);
-    assert!(core::mem::offset_of!(PerCpu, current_task) == 72);
+    assert!(core::mem::offset_of!(PerCpu, current_task) == 64);
 };
 
 static PERCPU: SyncUnsafeCell<[PerCpu; MAX_CPUS]> = SyncUnsafeCell::new([PerCpu::EMPTY; MAX_CPUS]);
