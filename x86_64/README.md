@@ -91,7 +91,12 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   a child is a zombie, copies the Linux wait status out and reaps its address
   space; `execve` replaces the current embedded image and tears down the old
   page tables after switching CR3; `exit`/`exit_group` record a status and
-  orphans are reaped after their last task switches away.
+  orphans are reaped after their last task switches away.  `fork` from a
+  multi-threaded process does not require the address space to be idle:
+  `fork_copy` holds the MM lock while the other threads keep running.  A
+  stale writable TLB entry can still make a concurrent write visible to the
+  child; the desktop uses fork+exec and replaces the child image immediately,
+  and the XFCE check fails if any fork returns `EAGAIN`.
 - Linux x86_64 syscall ABI: `write`, `getpid`, `fork`, `execve`, `wait4`,
   `exit`/`exit_group` and the Canq remap probe use the standard register and
   error conventions; user pointers are validated page by page and COW pages

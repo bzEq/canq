@@ -88,6 +88,9 @@ def main():
             raise RuntimeError("SIGCHLD/poll regression check failed")
         if "block-check: ok" not in log:
             raise RuntimeError("poll/epoll/wait4 blocking check failed")
+        for needle in ("fork denied", "fork_child failed", "Failed to fork"):
+            if needle in log:
+                raise RuntimeError(f"fork regression: {needle}")
         qmp = Qmp(QMP)
         qmp.command("screendump", filename=SHOT)
         qmp.close()

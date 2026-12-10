@@ -4510,19 +4510,12 @@ unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
     if aspace.is_null() {
         return -EAGAIN;
     }
-    // Other threads of this process may still be running on other CPUs.
-    // Wait for them to be switched out before copying the shared address
-    // space; the caller itself is the only task that must remain live.
-    let mut waited = 0;
-    while (*aspace).active_elsewhere() {
-        crate::task::yield_now();
-        waited += 1;
-        if waited > 10000 {
-            crate::println!("canq-x86: fork denied pid={pid} address space busy");
-            return -EAGAIN;
-        }
-    }
-
+    // fork_copy holds the address-space lock for the whole PTE walk.  Other
+    // threads of this process may keep running on other CPUs; their page
+    // faults and mmap/unmap calls wait for the lock.  A stale writable TLB
+    // entry can only affect fork-visible data, not frame reference counts
+    // (see the fork_copy comment), so requiring the address space to be idle
+    // here made multi-threaded desktop apps fail with EAGAIN.
     let mut source = crate::frames::PageSource;
     let Some((child_pid, child)) = crate::proc::fork_child(pid, aspace, &mut source) else {
         crate::println!("canq-x86: fork_child failed pid={pid}");
