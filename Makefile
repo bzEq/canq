@@ -1,4 +1,4 @@
-.PHONY: build run check tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -27,8 +27,11 @@ tlc:
 	$(TLC) -config specs/GlobalQueue.cfg specs/GlobalQueue.tla
 	$(TLC) -config specs/GlobalQueuePinned.cfg specs/GlobalQueue.tla
 	$(TLC) -config specs/GlobalQueueIrq.cfg specs/GlobalQueueIrq.tla
+	$(TLC) -config specs/PriorityQueue.cfg specs/PriorityQueue.tla
+	$(TLC) -config specs/PriorityQueuePinned.cfg specs/PriorityQueue.tla
 	$(TLC) -config specs/CowConcurrent.cfg specs/CowConcurrent.tla
 	$(TLC) -config specs/FutexWake.cfg specs/FutexWake.tla
+	$(TLC) -config specs/FutexPi.cfg specs/FutexPi.tla
 	$(TLC) -config specs/MmFutexTlb.cfg specs/MmFutexTlb.tla
 	$(TLC) -config specs/SwitchHandoff.cfg specs/SwitchHandoff.tla
 	scripts/tlc-witnesses.sh
@@ -59,6 +62,33 @@ tlc-irq-race:
 	fi
 	@grep -q "Invariant GsMatchesMode is violated" target/tlc-irq-gs.log
 	@echo "GlobalQueueIrq: stale-CPU and GS/swapgs violations reproduced"
+
+# Ignoring on_cpu while selecting from a priority bucket lets two CPUs run the
+# same task.  The fixed PriorityQueue configs pass with RespectOnCpu = TRUE.
+tlc-priority-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/PriorityQueueRace.cfg specs/PriorityQueue.tla > target/tlc-priority-race.log 2>&1; then \
+		echo "PriorityQueueRace: expected NoDoubleRun violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant NoDoubleRun is violated" target/tlc-priority-race.log
+	@echo "PriorityQueueRace: on_cpu double-run reproduced"
+
+# Disabling donation loses the owner boost.  Raising eprio without moving a
+# queued owner keeps the scheduler looking in the old bucket.
+tlc-pi-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/FutexPiNoDonate.cfg specs/FutexPi.tla > target/tlc-pi-nodonate.log 2>&1; then \
+		echo "FutexPiNoDonate: expected OwnerInherits violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant OwnerInherits is violated" target/tlc-pi-nodonate.log
+	@if $(TLC) -config specs/FutexPiNoMove.cfg specs/FutexPi.tla > target/tlc-pi-nomove.log 2>&1; then \
+		echo "FutexPiNoMove: expected BucketMatchesEprio violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant BucketMatchesEprio is violated" target/tlc-pi-nomove.log
+	@echo "FutexPi: missing donation and missing bucket move reproduced"
 
 # Without serializing a COW fault, both CPUs drop the shared old frame while
 # the parent still maps it.
