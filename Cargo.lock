@@ -6,9 +6,14 @@ version = 4
 name = "canq"
 version = "0.16.0"
 dependencies = [
+ "canq-common",
  "intrusive-collections",
  "intrusive-heap",
 ]
+
+[[package]]
+name = "canq-common"
+version = "0.1.0"
 
 [[package]]
 name = "intrusive-collections"
