@@ -254,6 +254,14 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     );
     tmpfs::self_test();
 
+    // The slab self-test compares per-class `in_use` snapshots.  Run it on
+    // the boot hart before the APs start and before any task can exit, so no
+    // other CPU can allocate or free a block while the snapshots are taken.
+    assert!(
+        crate::slab_kernel::self_test(),
+        "slab allocator self-test failed"
+    );
+
     if ramfb::init() {
         crate::println!("canq: ramfb {}x{} XRGB8888", ramfb::WIDTH, ramfb::HEIGHT);
     } else {
@@ -772,9 +780,6 @@ extern "C" fn test_main(_arg: usize) {
     // ---- user mode, address spaces, syscalls, per-mm shootdown ----
     user::run_tests();
 
-    // ---- slab allocator: every size class alloc/free round-trip ----
-    let slab_ok = crate::slab_kernel::self_test();
-
     // Optional interactive shell, requested by the QEMU bootargs.
     if crate::fs::shell_requested() {
         user::run_shell();
@@ -791,14 +796,13 @@ extern "C" fn test_main(_arg: usize) {
         && ws_ok
         && reclaim_ok
         && irq_ok
-        && slab_ok
         && timer_ids_ok
     {
         crate::println!("ALL TESTS PASSED");
         exit_qemu(0);
     } else {
         crate::println!(
-            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} ceiling_ok={ceiling_ok} ws_ok={ws_ok} reclaim_ok={reclaim_ok} irq_ok={irq_ok} slab_ok={slab_ok} timer_ids_ok={timer_ids_ok}"
+            "TEST FAILED: value={value} expected={EXPECTED} blocked={blocked} pi_ok={pi_ok} ceiling_ok={ceiling_ok} ws_ok={ws_ok} reclaim_ok={reclaim_ok} irq_ok={irq_ok} timer_ids_ok={timer_ids_ok}"
         );
         exit_qemu(1);
     }
