@@ -46,7 +46,8 @@ A minimal, runnable SMP RISC-V 64 kernel:
   `socketpair`, `SCM_RIGHTS`, `SO_PEERCRED` and filesystem socket names),
   `poll`/`ppoll`, epoll, eventfd, timerfd, signalfd, memfd and shared tmpfs
   mappings, writable `/run` and `/dev/shm`, `SA_SIGINFO`/`SA_RESTART`, and
-  priority-inheriting `FUTEX_LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI`.
+  priority-inheriting `FUTEX_LOCK_PI`/`LOCK_PI2`/`UNLOCK_PI`/`TRYLOCK_PI`,
+  `EOWNERDEAD`/`OWNER_DIED` reporting and robust futex lists.
 
 The v0.8.0 release scope was: kernel threads plus user-mode
 processes and threads sharing a reference-counted Sv39 address space, an

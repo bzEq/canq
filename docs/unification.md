@@ -7,7 +7,8 @@ The repository currently contains two independent kernel crates:
 | binary | `canq` | `canq-x86` |
 | architecture | RISC-V 64, QEMU `virt` | x86_64 long mode, Limine/QEMU `q35` |
 | scheduler | per-CPU priority runqueues, work stealing | global per-priority FIFO buckets |
-| PI | turnstiles + `FUTEX_LOCK_PI` | first PI futex port, bucket-aware |
+| PI | turnstiles + `FUTEX_LOCK_PI` | PI futex table now backed by turnstiles |
+| Task | single struct with state | `enum Task { Idle, Normal }` |
 | MM | Sv39, VMAs, COW, TLB shootdown | 4-level paging, VMAs, COW, TLB shootdown |
 | userland | full Linux ABI, VFS, signals, IPC | desktop-oriented Linux subset |
 | tests | `./check.sh`, Kani/Loom/fuzz | `x86_64/check.sh`, XFCE/fuzz |
@@ -22,80 +23,149 @@ arch/riscv64   boot, trap entry, page-table primitives, timer/IPI, devices
 arch/x86_64    boot, IDT/GDT, paging primitives, LAPIC/IOAPIC, devices
 ```
 
+## Non-negotiable target
+
+1. **PI is turnstile-based everywhere.**  A turnstile owns the owner and an
+   intrusive priority/FIFO waiter list.  There is no separate PI waiter pool
+   and no per-futex fixed waiter array.
+2. **One global priority ready queue.**  CPUs keep only a current task and an
+   idle context; RISC-V's per-CPU runqueues and work stealing are retired.
+3. **`Task` is an enum.**  Idle contexts are a separate variant and can never
+   be enqueued as runnable tasks.
+
+The first two PI implementations deliberately differed.  The merged design
+keeps the RISC-V turnstile semantics (owner, donation, handoff, `owned` /
+`waiting_on`, Loom model) and the x86 PI semantics (`EOWNERDEAD`,
+`OWNER_DIED`, `WAITERS`, `FUTEX_LOCK_PI2`, PI requeue, robust list, shared
+key).  Because `Task` is an enum, turnstile waiters are generation-tagged
+`TaskRef` handles rather than raw intrusive `Task` pointers.
+
+## Better-side choices
+
+| Area | Better side | Merged result |
+|---|---|---|
+| Global priority queue | x86 | per-priority FIFO buckets, `on_cpu` handoff |
+| `Task` enum | x86 | `Idle` is not runnable; `Normal` carries scheduler state |
+| Task lifetime | RISC-V | reference count + generation-tagged slot reuse |
+| Task reaping model | x86 | `TaskReap` + `GroupExit` + `SwitchHandoff` |
+| Turnstile structure | RISC-V | owner/donation/handoff, intrusive waiters, Loom model |
+| PI semantics | x86 | `EOWNERDEAD`, `WAITERS`, PI2, requeue, robust list, shared key |
+| PI timeout | RISC-V | timed PI wait merged into the turnstile engine |
+| normal futex wake | x86 | immediate block/wake, `WAITERS`, bitsets |
+| normal futex timeout/requeue | RISC-V | timed wait and `REQUEUE`/`CMP_REQUEUE` |
+| robust list | x86 | set/get + exit walk |
+| shared futex key | x86 | physical page + offset; private key root+VA |
+| VMA/COW core | RISC-V | shared algorithm, arch paging backend |
+| Linux ABI/VFS/signals/IPC | RISC-V | full ABI is the unified syscall layer |
+| desktop/platform drivers | x86 | kept in `arch/x86_64` |
+| exact-code proofs | RISC-V | Loom refcount/turnstile/shootdown |
+
 ## What is already shared
 
-- TLA+ models in `specs/` are repository-wide and now cover both priority
-  buckets (`PriorityQueue.tla`) and PI futex donation/handoff (`FutexPi.tla`).
-- `common/` now holds the priority levels and `MAX_PI_CHAIN`; both kernels
-  depend on it instead of keeping private copies.
-- The two ports deliberately use the same Linux futex ABI (`FUTEX_LOCK_PI`,
-  `FUTEX_UNLOCK_PI`, `FUTEX_TRYLOCK_PI`) and the same priority semantics:
-  higher effective priority runs first, FIFO within a priority, a boosted
-  queued owner moves to its new bucket.
+- `common/src/futex.rs`: Linux futex opcodes, flags, word masks, shared/
+  private `Key`, waiter ordering and the bounded `Visited` set.
+- `common/src/turnstile.rs`: the architecture-independent turnstile queue
+  and PI chain ordering.
+- `common/src/priority.rs`: priority levels and the legacy chain bound.
+- `common/src/path.rs`: lexical path normalization.
+- x86 PI futexes now use turnstiles (`x86_64/src/turnstile.rs` binds the
+  shared queue to task slots); the fixed `[PiWaiter; 1024]` pool is gone.
+- RISC-V reports `EOWNERDEAD`, accepts `FUTEX_LOCK_PI2`, records
+  uncontended PI owners so exit can publish `OWNER_DIED`, and implements
+  `SYS_SET_ROBUST_LIST` / `SYS_GET_ROBUST_LIST` plus the exit walk.
+- RISC-V PI chains use the shared `Visited` set bounded by `MAX_TASKS`;
+  the PI table is 512 entries, matching x86.
 
 ## Staged plan
 
-### Stage 1: shared protocol core (current)
+### Phase 0: freeze the baseline (done)
 
-- Move pure, testable pieces into `common/`:
-  - priority levels/chain bound (done);
-  - Linux futex opcodes and word masks;
-  - lexical path normalization (the x86 `ls .` bug was fixed here);
-  - initramfs parsing, ELF header checks and other pure helpers.
-- Keep boot, traps, page tables and drivers in the arch trees.
+- Commit the x86 turnstile PI refactor and the RISC-V/Linux baseline.
+- Keep the existing `check.sh` and XFCE gates green.
 
-### Stage 2: one scheduler model
+### Phase 1: shared futex ABI and turnstile algorithm (done)
 
-- Use the root kernel's per-CPU priority runqueue and turnstile PI as the
-  semantic reference.  The x86 global bucket queue is a useful stage-1
-  implementation, but per-CPU queues avoid scanning pinned-away tasks and
-  make cross-CPU PI wakeups cheaper.
-- Extract the scheduler state machine behind a small interface:
-  `enqueue`, `dequeue`, `block`, `wake`, `raise_priority`, `switch`.
-- Keep `Task` layout arch-specific at first; share the algorithms, not the
-  intrusive links.
-- Require both kernels to pass the same scheduler/PI self-tests and TLA
-  models before changing the queue layout again.
+- Move opcodes, word masks, key equality, waiter ordering and the visited
+  set into `common/`.
+- Move the turnstile queue algorithm into `common/`; x86 binds it to task
+  slots while keeping its PI probes green.
 
-### Stage 3: shared address-space core
+### Phase 2: enum Task + global priority queue
 
-- Put VMA lookup, COW refcount rules, fork-copy and TLB-shootdown sequencing
-  in `kernel-core`; parameterize page-table walk/map/unmap/protect.
-- Keep Sv39 and 4-level x86 page-table primitives in their arch crates.
-- The existing `CowConcurrent.tla`, `MmFutexTlb.tla` and `SwitchHandoff.tla`
-  remain the gate for this move.
+- x86 is already the reference: `enum Task`, per-priority global buckets,
+  `on_cpu` / `PREV_TASK` handoff.
+- Convert RISC-V's `Task` struct into an enum variant layout, replace the
+  per-CPU runqueues and work stealing with the global queue, and add
+  generation-tagged `TaskRef` handles plus the RISC-V reference count.
+- Retire `WorkStealing.tla` as the scheduler model; use
+  `PriorityQueue.tla` / `GlobalQueue.tla` plus `SwitchHandoff.tla`.
+- Gate: RISC-V `check.sh`, x86 `check.sh`/XFCE, `make tlc`.
 
-### Stage 4: shared syscall/VFS/process layer
+### Phase 3: one turnstile PI engine
 
-- The root kernel is the feature reference: VFS mounts, signals, IPC, PTYs,
-  init, and the Linux ABI.
-- Port the x86 syscall dispatcher to the shared interfaces incrementally,
-  keeping the XFCE image and its smoke test green after each step.
-- Share the path normalization and descriptor-table algorithms first; file
-  systems and device backends remain arch- or platform-specific.
+- Run both kernels' PI futexes through `common::turnstile`.
+- Port x86's `EOWNERDEAD`/`WAITERS`/PI2/requeue/robust/shared-key
+  semantics onto the shared engine; keep RISC-V's PI timeout.
+- Gate: `PiDeath`, `PiRequeue`, `RobustList`, `PiPool`, `PiKey`,
+  `FutexPi` and the Loom turnstile model; x86 PI probes and RISC-V IPC test.
 
-### Stage 5: drivers and boot
+### Phase 4: task reclamation
 
-- Define arch traits for console, timer, IPI, interrupt controller, block and
-  input devices.
-- Keep `arch/riscv64` and `arch/x86_64` boot paths; only the interfaces are
-  shared.
-- A single build should produce both images from the same core sources.
+- Use x86's `TaskReap` inventory, `GroupExit` safe-point exit and
+  `SwitchHandoff` reaping rules.
+- Add RISC-V's last-release `RefCount` Loom proof to the generation-tagged
+  task handles; merge the RISC-V orphan/wait4 lifecycle.
+- Gate: `TaskReap`, `GroupExit`, `SwitchHandoff`, Loom refcount, runtime
+  reaping checks.
+
+### Phase 5: normal futex parity
+
+- x86 gains RISC-V timed waits.
+- RISC-V gains x86's `WAITERS` bit, bitset filtering, robust-list wake path
+  and shared-key normal futexes.
+- Gate: `FutexWake`, `MmFutexTlb`; musl pthread/condvar tests.
+
+### Phase 6: shared address-space core
+
+- Move VMA lookup, COW refcount rules, fork-copy and TLB-shootdown
+  sequencing into `kernel-core`; parameterize page-table walk/map/unmap/
+  protect.
+- Keep Sv39 and 4-level x86 paging primitives in the arch crates; use the
+  x86 page-identity hook for shared futex keys.
+- Gate: `CowConcurrent`, `AddressSpaceCopy`, `TlbShootdown`.
+
+### Phase 7: shared syscall/VFS/process layer
+
+- Use the root kernel as the feature reference: VFS mounts, signals, IPC,
+  PTYs, init and the Linux ABI.
+- Port the x86 syscall dispatcher incrementally; keep the XFCE image and
+  smoke test green after each step.
+
+### Phase 8: drivers and boot
+
+- Define arch traits for console, timer, IPI, interrupt controller, block
+  and input devices.
+- Keep `arch/riscv64` and `arch/x86_64` boot paths; a single build should
+  produce both images from the same core sources.
 
 ## Invariants for the migration
 
-1. No stage lands without the existing RISC-V `make check` and the x86
+1. No phase lands without the existing RISC-V `make check` and the x86
    boot/XFCE checks passing.
-2. Concurrency protocols are modelled before they are changed
-   (`PriorityQueue`, `FutexPi`, `FutexWake`, `MmFutexTlb`, `SwitchHandoff`).
+2. Concurrency protocols are modelled before they are changed.
 3. The x86 desktop demo stays runnable while the shared core is extracted.
 4. `common/` remains `no_std` and has no architecture dependencies.
 5. Shared code is moved only after a behavior-preserving test exists; do not
    rewrite both copies at once.
+6. PI waiters are task handles inside a turnstile; no new PI waiter pool may
+   be introduced.
 
-## Near-term work after this document
+## Remaining gaps
 
-- Add a runtime nested-PI test that exercises the `PiChain.tla` path.
-- Move futex opcode/word-mask constants and path normalization into
-  `common/`.
-- Then start Stage 2 with the scheduler interface, not with a big-bang merge.
+- RISC-V still uses the per-CPU runqueue/work-stealing scheduler and a
+  struct `Task`; Phase 2 is the next major change.
+- RISC-V PI requeue and cross-address-space shared PI keys are not implemented
+  yet; the TLA models `PiRequeue.tla` and `PiKey.tla` already describe the
+  intended protocols.
+- x86 normal futex timed waits are still rejected; RISC-V already has timed
+  waits and `REQUEUE`/`CMP_REQUEUE` (x86 now also has normal requeue).
