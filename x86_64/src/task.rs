@@ -22,6 +22,16 @@ use crate::{apic, cpu, frames, gdt, mm, percpu, vmalloc};
 const MAX_TASKS: usize = 128;
 const STACK_PAGES: usize = 64;
 
+/// Fixed-priority buckets.  Higher values run first; equal priorities are
+/// FIFO within one bucket.
+pub const PRIO_IDLE: u8 = 0;
+pub const PRIO_LOW: u8 = 8;
+pub const PRIO_NORMAL: u8 = 16;
+pub const PRIO_HIGH: u8 = 24;
+pub const PRIO_MAX: u8 = 31;
+const PRIO_LEVELS: usize = 32;
+const TASK_NIL: u16 = u16::MAX;
+
 global_asm!(
     r#"
     .section .text
@@ -79,6 +89,15 @@ enum TaskState {
 struct Thread {
     id: u64,
     state: TaskState,
+    /// Static priority; effective priority is `base_prio` plus PI donations.
+    base_prio: u8,
+    eprio: u8,
+    /// Intrusive links for the global ready bucket list.  These are task
+    /// indices, not pointers, so `Thread` stays `Copy`.
+    queued: bool,
+    q_prio: u8,
+    q_next: u16,
+    q_prev: u16,
     rsp: u64,
     stack_top: u64,
     stack_pages: usize,
@@ -126,6 +145,12 @@ impl Thread {
     const EMPTY: Self = Self {
         id: 0,
         state: TaskState::Unused,
+        base_prio: PRIO_LOW,
+        eprio: PRIO_LOW,
+        queued: false,
+        q_prio: 0,
+        q_next: TASK_NIL,
+        q_prev: TASK_NIL,
         rsp: 0,
         stack_top: 0,
         stack_pages: 0,
@@ -183,20 +208,24 @@ impl RunnableTask {
     fn index(self) -> usize {
         self.0
     }
-
-    const EMPTY: Self = Self(0);
 }
 
+/// One FIFO bucket per priority.  `nonempty` makes finding the highest
+/// occupied bucket O(1); `heads`/`tails` and the per-thread links make
+/// enqueue, selection and arbitrary removal O(1) apart from skipping tasks
+/// that are pinned elsewhere or still `on_cpu`.
 #[derive(Clone, Copy)]
-struct RunQueue {
-    items: [RunnableTask; MAX_TASKS],
-    len: usize,
+struct ReadyQueue {
+    heads: [u16; PRIO_LEVELS],
+    tails: [u16; PRIO_LEVELS],
+    nonempty: u32,
 }
 
-impl RunQueue {
+impl ReadyQueue {
     const EMPTY: Self = Self {
-        items: [RunnableTask::EMPTY; MAX_TASKS],
-        len: 0,
+        heads: [TASK_NIL; PRIO_LEVELS],
+        tails: [TASK_NIL; PRIO_LEVELS],
+        nonempty: 0,
     };
 }
 
@@ -266,7 +295,7 @@ pub fn save_current_fpu() {
         asm!("fxsave64 [{}]", in(reg) fpu_state(index), options(nostack));
     }
 }
-static READY: SyncUnsafeCell<RunQueue> = SyncUnsafeCell::new(RunQueue::EMPTY);
+static READY: SyncUnsafeCell<ReadyQueue> = SyncUnsafeCell::new(ReadyQueue::EMPTY);
 /// CPUs currently halted in the idle loop, as a bitmask.
 static IDLE_CPUS: AtomicU64 = AtomicU64::new(0);
 /// Per-CPU idle context index.  Not part of the runnable task set.
@@ -304,14 +333,18 @@ fn task(index: usize) -> *mut Task {
 unsafe fn normal(index: usize) -> &'static Thread {
     match &*task(index) {
         Task::Normal(thread) => thread,
-        Task::Idle(_) => panic!("idle context used as a normal task"),
+        Task::Idle(_) => panic!("idle context used as a normal task index={index}"),
     }
 }
 
+#[track_caller]
 unsafe fn normal_mut(index: usize) -> &'static mut Thread {
     match &mut *task(index) {
         Task::Normal(thread) => thread,
-        Task::Idle(_) => panic!("idle context used as a normal task"),
+        Task::Idle(_) => panic!(
+            "idle context used as a normal task index={index} caller={:?}",
+            core::panic::Location::caller()
+        ),
     }
 }
 
@@ -338,132 +371,154 @@ fn set_current(cpu: usize, index: usize) {
     }
 }
 
-/// Append a ready task to the single global FIFO queue.
+/// Append a ready task to its effective-priority bucket.
 fn queue_push(index: RunnableTask) {
+    let i = index.index();
+    let t = unsafe { normal_mut(i) as *mut Thread };
     let queue = READY.get();
     unsafe {
-        let len = (*queue).len;
-        assert!(len < MAX_TASKS, "ready queue full");
-        (*queue).items[len] = index;
-        (*queue).len = len + 1;
+        assert!(!(*t).queued, "task queued twice");
+        let p = (*t).eprio as usize;
+        assert!(p < PRIO_LEVELS, "bad task priority");
+        let head = (*queue).heads[p];
+        let tail = (*queue).tails[p];
+        (*t).queued = true;
+        (*t).q_prio = p as u8;
+        (*t).q_prev = tail;
+        (*t).q_next = TASK_NIL;
+        if head == TASK_NIL {
+            (*queue).heads[p] = i as u16;
+        } else {
+            let tail_t = normal_mut(tail as usize) as *mut Thread;
+            (*tail_t).q_next = i as u16;
+        }
+        (*queue).tails[p] = i as u16;
+        (*queue).nonempty |= 1u32 << p;
     }
     wake_idle_cpus();
+    kick_lower_priority(unsafe { (*t).eprio }, unsafe { (*t).affinity });
+}
+
+/// Unlink a queued task from its bucket.  O(1) with the embedded indices.
+fn queue_unlink(index: usize) -> bool {
+    let t = unsafe { normal_mut(index) as *mut Thread };
+    let queue = READY.get();
+    unsafe {
+        if !(*t).queued {
+            return false;
+        }
+        let p = (*t).q_prio as usize;
+        assert!(p < PRIO_LEVELS, "bad queued priority");
+        let prev = (*t).q_prev;
+        let next = (*t).q_next;
+        if prev != TASK_NIL {
+            let prev_t = normal_mut(prev as usize) as *mut Thread;
+            (*prev_t).q_next = next;
+        } else {
+            (*queue).heads[p] = next;
+        }
+        if next != TASK_NIL {
+            let next_t = normal_mut(next as usize) as *mut Thread;
+            (*next_t).q_prev = prev;
+        } else {
+            (*queue).tails[p] = prev;
+        }
+        (*t).queued = false;
+        (*t).q_prio = 0;
+        (*t).q_next = TASK_NIL;
+        (*t).q_prev = TASK_NIL;
+        if (*queue).heads[p] == TASK_NIL {
+            (*queue).nonempty &= !(1u32 << p);
+        }
+        true
+    }
 }
 
 /// Remove a queue entry for a normal task.  The task may already have left
 /// the Ready state (running handoff or another thread marking it Exited), so
 /// this takes the raw index rather than a `RunnableTask`.
 fn queue_remove(index: usize) -> bool {
+    queue_unlink(index)
+}
+
+/// Find the first eligible task in one bucket.  Within a priority the order
+/// is: pinned to this CPU, unpinned last run here, then any unpinned.  The
+/// three passes preserve the current affinity heuristic.
+unsafe fn bucket_find(p: usize, cpu: usize) -> Option<usize> {
+    if p >= PRIO_LEVELS {
+        return None;
+    }
+    let queue = READY.get();
+    let tasks = TASKS.get().cast::<Task>();
+    for pass in 0..3 {
+        let mut index = (*queue).heads[p];
+        while index != TASK_NIL {
+            let i = index as usize;
+            let Task::Normal(thread) = &*tasks.add(i) else {
+                return None;
+            };
+            let next = thread.q_next;
+            if thread.queued
+                && thread.q_prio as usize == p
+                && thread.state == TaskState::Ready
+                && !thread.on_cpu
+            {
+                let eligible = match pass {
+                    0 => thread.affinity == Some(cpu),
+                    1 => thread.affinity.is_none() && thread.cpu == cpu,
+                    _ => thread.affinity.is_none(),
+                };
+                if eligible {
+                    return Some(i);
+                }
+            }
+            index = next;
+        }
+    }
+    None
+}
+
+/// Highest priority bucket with an eligible task for this CPU.
+fn queue_highest_for(cpu: usize) -> Option<u8> {
     let queue = READY.get();
     unsafe {
-        let len = (*queue).len;
-        let mut found = None;
-        for slot in 0..len {
-            if (*queue).items[slot].index() == index {
-                found = Some(slot);
-                break;
+        for p in (0..PRIO_LEVELS).rev() {
+            if (*queue).nonempty & (1u32 << p) == 0 {
+                continue;
+            }
+            if bucket_find(p, cpu).is_some() {
+                return Some(p as u8);
             }
         }
-        let Some(slot) = found else {
-            return false;
-        };
-        for i in slot + 1..len {
-            (*queue).items[i - 1] = (*queue).items[i];
-        }
-        (*queue).len = len - 1;
-        true
     }
+    None
 }
 
 /// Can this CPU run any queued task?  A task pinned to another CPU does not
 /// make this CPU runnable.
 fn queue_has_work_for(cpu: usize) -> bool {
-    let queue = READY.get();
-    unsafe {
-        let len = (*queue).len;
-        let tasks = TASKS.get().cast::<Task>();
-        for slot in 0..len {
-            let item = (*queue).items[slot];
-            let Task::Normal(thread) = &*tasks.add(item.index()) else {
-                continue;
-            };
-            if thread.state == TaskState::Ready
-                && !thread.on_cpu
-                && (thread.affinity.is_none() || thread.affinity == Some(cpu))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    queue_highest_for(cpu).is_some()
 }
 
-/// Pop the next task this CPU may run.  Prefer hard affinity, then the CPU
-/// the task last ran on, then any unpinned task.  The caller must hold
+/// Pop the next highest-priority eligible task for this CPU.  FIFO holds
+/// within one priority and one affinity pass.  The caller must hold
 /// `SCHED_LOCK`.
 fn queue_pop_for(cpu: usize) -> Option<RunnableTask> {
-    let queue = READY.get();
-    unsafe {
-        let len = (*queue).len;
-        if len == 0 {
-            return None;
-        }
-        let tasks = TASKS.get().cast::<Task>();
-        let mut slot = None;
+    let p = queue_highest_for(cpu)? as usize;
+    let index = unsafe { bucket_find(p, cpu) }?;
+    queue_unlink(index);
+    Some(RunnableTask::new(index).expect("selected task is not runnable"))
+}
 
-        for candidate in 0..len {
-            let item = (*queue).items[candidate];
-            let Task::Normal(thread) = &*tasks.add(item.index()) else {
-                continue;
-            };
-            if thread.state == TaskState::Ready
-                && !thread.on_cpu
-                && thread.affinity == Some(cpu)
-            {
-                slot = Some(candidate);
-                break;
-            }
-        }
-        if slot.is_none() {
-            for candidate in 0..len {
-                let item = (*queue).items[candidate];
-                let Task::Normal(thread) = &*tasks.add(item.index()) else {
-                    continue;
-                };
-                if thread.state == TaskState::Ready
-                    && !thread.on_cpu
-                    && thread.affinity.is_none()
-                    && thread.cpu == cpu
-                {
-                    slot = Some(candidate);
-                    break;
-                }
-            }
-        }
-        if slot.is_none() {
-            for candidate in 0..len {
-                let item = (*queue).items[candidate];
-                let Task::Normal(thread) = &*tasks.add(item.index()) else {
-                    continue;
-                };
-                if thread.state == TaskState::Ready
-                    && !thread.on_cpu
-                    && thread.affinity.is_none()
-                {
-                    slot = Some(candidate);
-                    break;
-                }
-            }
-        }
-
-        let slot = slot?;
-        let item = (*queue).items[slot];
-        for i in slot + 1..len {
-            (*queue).items[i - 1] = (*queue).items[i];
-        }
-        (*queue).len = len - 1;
-        Some(item)
+/// Move a queued task to the bucket for its current effective priority.
+/// The caller must already have updated `thread.eprio`.
+fn queue_reprioritize(index: usize) {
+    if !unsafe { normal(index).queued } {
+        return;
     }
+    queue_unlink(index);
+    let runnable = RunnableTask::new(index).expect("queued task is not runnable");
+    queue_push(runnable);
 }
 
 /// Send a reschedule IPI to one CPU, if it is online and not the caller.
@@ -477,6 +532,37 @@ fn kick(cpu: usize) {
     }
     unsafe {
         apic::send_ipi_to((*pc).lapic_id as u8, apic::RESCHEDULE_VECTOR);
+    }
+}
+
+fn eprio_of(index: usize) -> u8 {
+    match unsafe { &*task(index) } {
+        Task::Normal(thread) => thread.eprio,
+        Task::Idle(_) => PRIO_IDLE,
+    }
+}
+
+/// Wake a CPU whose current task is lower priority than the new arrival so a
+/// boosted owner or a woken high-priority waiter does not wait for the next
+/// timer tick.
+fn kick_lower_priority(prio: u8, affinity: Option<usize>) {
+    for cpu in 0..percpu::MAX_CPUS {
+        if cpu == this_cpu() {
+            continue;
+        }
+        if let Some(home) = affinity {
+            if home != cpu {
+                continue;
+            }
+        }
+        let pc = percpu::get(cpu);
+        if pc.is_null() || unsafe { (*pc).online } == 0 {
+            continue;
+        }
+        let current = CURRENT[cpu].load(Ordering::Acquire);
+        if eprio_of(current) < prio {
+            kick(cpu);
+        }
     }
 }
 
@@ -509,6 +595,12 @@ pub fn init() {
         *t = Task::Normal(Thread {
             id: 0,
             state: TaskState::Running,
+            base_prio: PRIO_NORMAL,
+            eprio: PRIO_NORMAL,
+            queued: false,
+            q_prio: 0,
+            q_next: TASK_NIL,
+            q_prev: TASK_NIL,
             rsp: 0,
             stack_top: percpu::bsp_kernel_stack_top(),
             stack_pages: 0,
@@ -562,6 +654,12 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
         *task(cpu_index) = Task::Idle(Thread {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             state: TaskState::Running,
+            base_prio: PRIO_IDLE,
+            eprio: PRIO_IDLE,
+            queued: false,
+            q_prio: 0,
+            q_next: TASK_NIL,
+            q_prev: TASK_NIL,
             rsp: 0,
             stack_top,
             stack_pages: 0,
@@ -642,6 +740,12 @@ pub unsafe fn spawn(entry: fn()) -> u64 {
 /// # Safety
 /// Same requirements as [`spawn`]; `cpu` must be an online CPU index.
 pub unsafe fn spawn_on(cpu: usize, entry: fn()) -> u64 {
+    spawn_on_prio(cpu, entry, PRIO_NORMAL)
+}
+
+/// Spawn a kernel thread at an explicit base priority.  Used by the PI and
+/// priority-bucket self-tests; production kernel threads use `spawn_on`.
+pub unsafe fn spawn_on_prio(cpu: usize, entry: fn(), prio: u8) -> u64 {
     spawn_raw(
         TaskStart::Kernel(entry),
         crate::page_table::kernel_root(),
@@ -653,6 +757,7 @@ pub unsafe fn spawn_on(cpu: usize, entry: fn()) -> u64 {
         0,
         0,
         true,
+        prio,
     )
 }
 
@@ -675,6 +780,7 @@ pub unsafe fn spawn_in(entry: fn(), root: u64) -> u64 {
         0,
         0,
         false,
+        PRIO_NORMAL,
     )
 }
 
@@ -710,6 +816,20 @@ pub unsafe fn spawn_user_on(
     root: u64,
     aspace: *mut crate::mm::AddressSpace,
 ) -> u64 {
+    spawn_user_on_prio(cpu, rip, rsp, arg, root, aspace, PRIO_NORMAL)
+}
+
+/// Create a raw ring-3 task at an explicit priority.  Used by the PI futex
+/// self-test; normal user tasks use [`spawn_user_on`].
+pub unsafe fn spawn_user_on_prio(
+    cpu: usize,
+    rip: u64,
+    rsp: u64,
+    arg: u64,
+    root: u64,
+    aspace: *mut crate::mm::AddressSpace,
+    prio: u8,
+) -> u64 {
     assert!(!aspace.is_null(), "user task without an address space");
     assert!(cpu < percpu::MAX_CPUS, "user task CPU out of range");
     spawn_raw(
@@ -723,6 +843,7 @@ pub unsafe fn spawn_user_on(
         0,
         0,
         true,
+        prio,
     )
 }
 
@@ -759,6 +880,7 @@ pub unsafe fn spawn_user_process_on(
         0,
         0,
         false,
+        PRIO_NORMAL,
     )
 }
 
@@ -791,6 +913,7 @@ pub unsafe fn spawn_forked_user_on(
         current_fs_base(),
         0,
         false,
+        PRIO_NORMAL,
     )
 }
 
@@ -827,6 +950,7 @@ pub unsafe fn spawn_thread_user_on(
         fs_base,
         clear_child_tid,
         false,
+        PRIO_NORMAL,
     )
 }
 
@@ -841,16 +965,22 @@ unsafe fn spawn_raw(
     fs_base: u64,
     clear_child_tid: u64,
     pin: bool,
+    prio: u8,
 ) -> u64 {
     assert!(
         INITIALIZED.load(Ordering::Acquire),
         "scheduler not initialized"
     );
+    assert!(prio <= PRIO_MAX, "invalid task priority");
     assert!(cpu < percpu::MAX_CPUS, "task CPU out of range");
 
     let mut source = frames::PageSource;
     let top = vmalloc::kernel_stack(&mut source, STACK_PAGES);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    // Kernel tasks and raw ring-3 test tasks have no process table entry;
+    // give them the scheduler id as their Linux TID so priority lookup and
+    // PI futex ownership are well-defined.
+    let tid = if tid == 0 { id } else { tid };
 
     {
         let _guard = SCHED_LOCK.lock();
@@ -885,6 +1015,12 @@ unsafe fn spawn_raw(
         *tasks.add(index) = Task::Normal(Thread {
             id,
             state: TaskState::Ready,
+            base_prio: prio,
+            eprio: prio,
+            queued: false,
+            q_prio: 0,
+            q_next: TASK_NIL,
+            q_prev: TASK_NIL,
             rsp: sp,
             stack_top: top,
             stack_pages: STACK_PAGES,
@@ -965,19 +1101,25 @@ pub fn migrate(task_id: u64, cpu: usize) -> bool {
     true
 }
 
-/// Does this CPU have queued work, or a current task that must leave?
-/// The caller must hold `SCHED_LOCK`.
+/// Does this CPU have to switch?  A normal running task is preempted only by
+/// an equal-or-higher-priority eligible task; lower priorities wait until the
+/// current task blocks, yields, or is boosted.  Equal priority still
+/// round-robins on the timer.  The caller must hold `SCHED_LOCK`.
 fn needs_resched(cpu: usize) -> bool {
-    if queue_has_work_for(cpu) {
-        return true;
-    }
     let index = CURRENT[cpu].load(Ordering::Relaxed);
     match unsafe { &*task(index) } {
         Task::Normal(thread) => {
-            thread.state != TaskState::Running
+            if thread.state != TaskState::Running
                 || matches!(thread.affinity, Some(home) if home != cpu)
+            {
+                return true;
+            }
+            match queue_highest_for(cpu) {
+                Some(prio) => prio >= thread.eprio,
+                None => false,
+            }
         }
-        Task::Idle(_) => false,
+        Task::Idle(_) => queue_has_work_for(cpu),
     }
 }
 
@@ -1100,6 +1242,25 @@ pub fn poll_wakeups() {
     let cpu = this_cpu();
     unsafe {
         wake_waiters_locked(cpu);
+    }
+}
+
+/// Let a newly handed-off, higher-priority task run before returning to
+/// user mode.  Called after a PI unlock has dropped all futex locks.
+pub fn preempt_if_higher() {
+    let cpu = this_cpu();
+    let run = {
+        let _guard = SCHED_LOCK.lock();
+        match queue_highest_for(cpu) {
+            Some(prio) => {
+                let current = CURRENT[cpu].load(Ordering::Acquire);
+                prio > eprio_of(current)
+            }
+            None => false,
+        }
+    };
+    if run {
+        yield_now();
     }
 }
 
@@ -1527,6 +1688,61 @@ pub fn current_tid() -> u64 {
     unsafe { normal(index).tid }
 }
 
+/// Effective priority of the running task.
+pub fn current_eprio() -> u8 {
+    let index = current_index();
+    unsafe { normal(index).eprio }
+}
+
+fn task_index_for_tid_locked(tid: u64) -> Option<usize> {
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        if let Task::Normal(t) = unsafe { &*tasks.add(index) } {
+            if t.tid == tid && t.state != TaskState::Unused {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+/// Static (base) priority of a live task.  Used by the PI futex code when it
+/// recomputes an owner after a donation.
+pub fn base_priority(tid: u64) -> Option<u8> {
+    let _guard = SCHED_LOCK.lock();
+    task_index_for_tid_locked(tid).map(|index| unsafe { normal(index).base_prio })
+}
+
+/// Effective priority of a live task by scheduler id, for self-tests.
+pub fn effective_priority(id: u64) -> Option<u8> {
+    let _guard = SCHED_LOCK.lock();
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        if let Task::Normal(t) = unsafe { &*tasks.add(index) } {
+            if t.id == id && t.state != TaskState::Unused {
+                return Some(t.eprio);
+            }
+        }
+    }
+    None
+}
+
+/// Set a task's effective priority to `prio` (clamped to its base priority).
+/// PI restore uses this after recomputing the highest remaining waiter.
+pub fn set_effective_priority(tid: u64, prio: u8) -> bool {
+    let _guard = SCHED_LOCK.lock();
+    let Some(index) = task_index_for_tid_locked(tid) else {
+        return false;
+    };
+    let t = unsafe { normal_mut(index) };
+    let new = core::cmp::max(t.base_prio, prio).min(PRIO_MAX);
+    if new != t.eprio {
+        t.eprio = new;
+        queue_reprioritize(index);
+    }
+    true
+}
+
 /// Mark the running task blocked and switch away.  A waker must call
 /// [`wake_task`] to queue it again.
 pub fn current_wake_seq() -> u64 {
@@ -1657,6 +1873,12 @@ pub fn idle() -> ! {
     {
         let _guard = SCHED_LOCK.lock();
         let index = CURRENT[cpu].load(Ordering::Acquire);
+        // The boot context may still have a queue entry from the last
+        // no-next fallback in yield_now.  It must not survive the conversion
+        // to an idle context.  AP contexts are already Idle here.
+        if matches!(unsafe { &*task(index) }, Task::Normal(_)) {
+            queue_remove(index);
+        }
         let t = unsafe { &mut *task(index) };
         let mut thread = *t.context();
         thread.state = TaskState::Running;
@@ -1776,6 +1998,47 @@ pub fn self_test() {
         "canq-x86: task self-test ok: ids={id_a},{id_b},{id_c} a=3 b=3 c=1 switches={} cr3=private stacks reclaimed",
         SWITCHES.load(Ordering::Relaxed)
     );
+}
+
+static PRIO_TEST_DONE: AtomicBool = AtomicBool::new(false);
+
+fn priority_worker() {
+    PRIO_TEST_DONE.store(true, Ordering::Release);
+}
+
+/// Spawn a low-priority task, boost it while it is still queued, and verify
+/// the bucket move makes it run.  The caller keeps running, so the worker
+/// cannot have started before the boost.
+pub fn priority_self_test() {
+    assert!(
+        INITIALIZED.load(Ordering::Acquire),
+        "scheduler not initialized"
+    );
+    PRIO_TEST_DONE.store(false, Ordering::Release);
+    let before_exited = EXITED.load(Ordering::Acquire);
+    let worker = unsafe { spawn_on_prio(0, priority_worker, PRIO_LOW) };
+    assert!(
+        set_effective_priority(worker, PRIO_HIGH),
+        "could not boost queued worker"
+    );
+    yield_now();
+    assert!(
+        PRIO_TEST_DONE.load(Ordering::Acquire),
+        "boosted queued worker did not run"
+    );
+
+    let start = cpu::rdtsc();
+    while EXITED.load(Ordering::Acquire).wrapping_sub(before_exited) < 1 {
+        if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
+            panic!("boosted worker stack was not reclaimed");
+        }
+        yield_now();
+    }
+    assert!(
+        effective_priority(worker).is_none(),
+        "boosted worker was not reaped"
+    );
+    crate::println!("canq-x86: priority bucket self-test ok: task={worker} low->high");
 }
 
 static STOP_SPINNER: AtomicBool = AtomicBool::new(false);

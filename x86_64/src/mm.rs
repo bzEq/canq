@@ -5,7 +5,7 @@
 //! VFS, signals, ASIDs and TLB shootdowns arrive with the core kernel port.
 
 use core::ptr;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::percpu;
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
@@ -832,6 +832,34 @@ pub unsafe fn write_user_bytes(va: u64, bytes: &[u8]) -> bool {
         cur = cur.wrapping_add(n as u64);
     }
     true
+}
+
+/// Atomically compare and exchange one aligned user `u32`.  The PI futex
+/// path must not hold its table lock while taking `MM_LOCK` (a TLB shootdown
+/// can otherwise wait forever for the lock holder), so callers use this
+/// helper before/after the table critical section and retry on failure.
+pub unsafe fn user_cmpxchg_u32(va: u64, expected: u32, new: u32) -> Result<u32, ()> {
+    if va & 3 != 0 {
+        return Err(());
+    }
+    let address_space = current();
+    if address_space.is_null() {
+        return Err(());
+    }
+    // Keep the VMA/PTE and leaf frame alive for the atomic access.
+    let _mm = MM_LOCK.lock();
+    let Some((pa, page_offset, device)) = user_write_page(address_space, va) else {
+        return Err(());
+    };
+    if device || page_offset + 4 > PAGE_SIZE {
+        return Err(());
+    }
+    let ptr = (HHDM_BASE + pa + page_offset) as *const AtomicU32;
+    let atomic = unsafe { &*ptr };
+    match atomic.compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(old) => Ok(old),
+        Err(old) => Ok(old),
+    }
 }
 
 /// Translate one readable user page.  The boolean marks a PCD/PWT device

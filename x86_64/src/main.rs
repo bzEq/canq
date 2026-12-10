@@ -1320,6 +1320,7 @@ pub extern "C" fn kmain() -> ! {
         mm::self_test();
     }
     task::self_test();
+    task::priority_self_test();
 
     let lapic_id = unsafe { apic::init_bsp() };
     if lapic_id as u32 != bsp_lapic_id {

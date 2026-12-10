@@ -37,17 +37,34 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   write-protection, page-fault COW resolution, and full user-half teardown.
   A kernel self-test verifies frame sharing/isolation; the ring-3 test
   exercises the COW fault path from user mode.
-- Global task scheduler: one FIFO ready queue, per-CPU current/idle
-  contexts, AP idle tasks, targeted IPI wakeups, per-task VMALLOC guard-page
-  stacks, saved context switching, cooperative yielding and per-CPU
-  LAPIC-timer preemption; per-task CR3, `TSS.RSP0` and syscall stack.
-  `Task.on_cpu` keeps a task out of another CPU's hands until its outgoing
-  context has actually switched stacks.  `finish_switch` consumes a per-CPU
-  `PREV_TASK` handoff exactly once and asserts that it runs on the CPU that
-  started the switch and in the incoming task; `yield_now` refuses to start a
-  switch while a handoff is still pending.  Self-tests cover
-  shared/private-root kernel threads, BSP/AP timer preemption and one pinned
-  kernel task per AP.
+- Global task scheduler: one FIFO bucket per effective priority, per-CPU
+  current/idle contexts, AP idle tasks, targeted IPI wakeups, per-task
+  VMALLOC guard-page stacks, saved context switching, cooperative yielding
+  and per-CPU LAPIC-timer preemption; per-task CR3, `TSS.RSP0` and syscall
+  stack.  A non-empty bitmap selects the highest priority bucket and the
+  per-thread index links make enqueue, selection and arbitrary removal O(1)
+  apart from skipping tasks that are pinned elsewhere or still `on_cpu`.
+  Effective priority is separate from the static base priority so a PI
+  donation can move a queued owner to a new bucket without touching its
+  base priority.  `Task.on_cpu` keeps a task out of another CPU's hands until
+  its outgoing context has actually switched stacks.  `finish_switch`
+  consumes a per-CPU `PREV_TASK` handoff exactly once and asserts that it
+  runs on the CPU that started the switch and in the incoming task;
+  `yield_now` refuses to start a switch while a handoff is still pending.
+  Self-tests cover shared/private-root kernel threads, BSP/AP timer
+  preemption, one pinned kernel task per AP, and boosting a queued task from
+  the low to the high bucket.
+- PI futexes: `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI` and `FUTEX_TRYLOCK_PI`
+  use a separate fixed-size owner/waiter table.  A contending waiter donates
+  its effective priority to the owner; if the owner is queued, it moves to
+  the new priority bucket before the waiter blocks.  Unlock hands ownership
+  directly to the highest-priority waiter, transfers the remaining waiters'
+  donations to it, restores the old owner to its base priority and wakes the
+  new owner.  The user futex word is CASed outside `PI_LOCK`; the table lock
+  never takes `MM_LOCK`, preserving the TLB/MM lock order.  The bucket and PI
+  protocols are modelled in `specs/PriorityQueue.tla` and
+  `specs/FutexPi.tla`; `make tlc-priority-race` and `make tlc-pi-race`
+  reproduce the on_cpu double-run and missing donation/bucket-move bugs.
 - Address-space serialization: a reentrant `mm` lock covers user copies,
   fork-copy, COW faults, map/unmap/protect and address-space teardown.
   Teardown is deferred out of the scheduler/process locks so waiting for the
@@ -147,9 +164,12 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   userland probe exercises create, write, read-back, unlink and both devices.
 - Threads: `clone` creates tasks that share the address space and file table,
   with per-thread FS bases and `CLONE_CHILD_CLEARTID`.  `futex` wait/wake
-  blocks and wakes tasks; `gettid` reports per-thread ids, and `exit_group`
-  marks sibling threads.  The userland probe starts a thread, signals the
-  parent through a futex and joins implicitly through exit.
+  blocks and wakes tasks; PI futexes donate the waiter priority to the owner
+  and hand ownership off on unlock.  `gettid` reports per-thread ids, and
+  `exit_group` marks sibling threads.  The userland probe starts a thread,
+  signals the parent through a futex and joins implicitly through exit; the
+  kernel PI probe runs a low-priority owner and a high-priority waiter on an
+  AP and observes the inherited effective priority and direct handoff.
 - Signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`, `tkill`
   and `tgkill`.  Handlers get a Linux x86_64 `rt_sigframe` with a saved
   `ucontext`, and ignored/terminating defaults follow Linux.  The userland
