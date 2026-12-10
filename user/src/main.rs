@@ -171,6 +171,30 @@ static PI_MED_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI2_WORD: AtomicU32 = AtomicU32::new(0);
 static PI_DEAD_WORD: AtomicU32 = AtomicU32::new(0);
 
+#[repr(C)]
+struct RobustHead {
+    next: usize,
+    futex_offset: isize,
+    pending: usize,
+}
+
+#[repr(C)]
+struct RobustEntry {
+    next: usize,
+    word: AtomicU32,
+}
+
+static mut ROBUST_HEAD: RobustHead = RobustHead {
+    next: 0,
+    futex_offset: -8,
+    pending: 0,
+};
+
+static mut ROBUST_ENTRY: RobustEntry = RobustEntry {
+    next: 0,
+    word: AtomicU32::new(0),
+};
+
 core::arch::global_asm!(
     r#"
     .section .text
@@ -2479,6 +2503,50 @@ extern "C" fn pi_high(_arg: usize) -> ! {
     exit(0);
 }
 
+fn robust_word() -> u32 {
+    unsafe { (*core::ptr::addr_of!(ROBUST_ENTRY)).word.load(Ordering::Acquire) }
+}
+
+fn robust_word_clear() {
+    unsafe {
+        (*core::ptr::addr_of!(ROBUST_ENTRY))
+            .word
+            .store(0, Ordering::Release);
+    }
+}
+
+extern "C" fn robust_owner(_arg: usize) -> ! {
+    let head = core::ptr::addr_of_mut!(ROBUST_HEAD);
+    let entry = core::ptr::addr_of_mut!(ROBUST_ENTRY);
+    unsafe {
+        (*head).next = entry as usize;
+        (*head).futex_offset = -8;
+        (*head).pending = 0;
+        (*entry).next = head as usize;
+        (*entry).word.store(linux_gettid() as u32, Ordering::Release);
+    }
+    if syscall3(99, head as usize, 24, 0) != 0 {
+        exit(370);
+    }
+    let mut got_head = 0usize;
+    let mut got_len = 0usize;
+    if syscall3(
+        100,
+        0,
+        &mut got_head as *mut usize as usize,
+        &mut got_len as *mut usize as usize,
+    ) != 0
+    {
+        exit(371);
+    }
+    if got_head != head as usize || got_len != 24 {
+        exit(372);
+    }
+    // Exit while the robust entry names this tid.  The exit walk must set
+    // OWNER_DIED and clear the tid.
+    exit(0);
+}
+
 extern "C" fn pi_dead_owner(_arg: usize) -> ! {
     if pi_lock(pi_dead_addr()) != 0 {
         exit(360);
@@ -3313,6 +3381,38 @@ fn ipc_test() -> ! {
         exit(368);
     }
     write(b"[user] dead owner unlocked\n");
+    // Normal robust-list exit: the owner registers a one-entry list and
+    // exits; the kernel must mark the futex OWNER_DIED.
+    robust_word_clear();
+    let robust_stack = mmap(64 * 1024, PROT_READ | PROT_WRITE);
+    if robust_stack <= 0 {
+        exit(373);
+    }
+    let robust_pid = clone(
+        robust_owner as usize,
+        robust_stack as usize + 64 * 1024,
+        0,
+        1,
+    );
+    if robust_pid <= 0 {
+        exit(374);
+    }
+    let mut spins = 0;
+    loop {
+        if robust_word() & 0x4000_0000 != 0 {
+            break;
+        }
+        if spins >= 2000 {
+            exit(375);
+        }
+        let _ = sleep(1);
+        spins += 1;
+    }
+    if robust_word() & 0x3fff_ffff != 0 {
+        exit(376);
+    }
+    let _ = munmap(robust_stack as usize, 64 * 1024);
+
     let _ = munmap(dead_stack as usize, 64 * 1024);
     let _ = munmap(low_stack as usize, 64 * 1024);
     let _ = munmap(high_stack as usize, 64 * 1024);

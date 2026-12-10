@@ -183,6 +183,9 @@ pub struct Task {
     pub tgid: AtomicU32,
     /// User address cleared and futex-woken when this thread exits.
     pub clear_child_tid: AtomicUsize,
+    /// Robust futex list head and its user-supplied length.
+    pub robust_list: AtomicUsize,
+    pub robust_list_len: AtomicUsize,
     /// Set when another thread called exit_group(); the scheduler checks it
     /// at trap exit and blocking syscall boundaries.
     pub group_exit: AtomicBool,
@@ -686,6 +689,8 @@ unsafe fn alloc_task_struct(
             exec_path: IrqSpinLock::new(TaskPath::new()),
             tgid: AtomicU32::new(id),
             clear_child_tid: AtomicUsize::new(0),
+            robust_list: AtomicUsize::new(0),
+            robust_list_len: AtomicUsize::new(0),
             group_exit: AtomicBool::new(false),
             group_status: AtomicUsize::new(0),
             vfork_parent: AtomicPtr::new(core::ptr::null_mut()),
@@ -1463,6 +1468,10 @@ pub fn task_exit_with_status(status: usize) -> ! {
     }
     let _flags = irq_save();
     unsafe {
+        let robust = (*cur).robust_list.swap(0, Ordering::AcqRel);
+        if robust != 0 {
+            crate::user::robust_list_exit((*cur).id, robust);
+        }
         crate::futex::task_exit(cur);
         debug_assert!((*cur).waiting_on.load(Ordering::Relaxed).is_null());
         assert!((*cur).owned.is_empty(), "task exited while holding a turnstile");

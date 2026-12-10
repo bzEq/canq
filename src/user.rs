@@ -85,6 +85,7 @@ const SYS_SETPRIO: usize = 1002;
 const LINUX_SET_TID_ADDRESS: usize = 96;
 const LINUX_FUTEX: usize = 98;
 const LINUX_SET_ROBUST_LIST: usize = 99;
+const LINUX_GET_ROBUST_LIST: usize = 100;
 const LINUX_OPENAT: usize = 56;
 const LINUX_CLOSE: usize = 57;
 const LINUX_LSEEK: usize = 62;
@@ -216,6 +217,7 @@ const EAGAIN: isize = -11;
 const EINTR: isize = -4;
 const EFAULT: isize = -14;
 const EINVAL: isize = -22;
+const ESRCH: isize = -3;
 const ENOMEM: isize = -12;
 const ENOSYS: isize = -38;
 const ENOENT: isize = -2;
@@ -1510,6 +1512,7 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_WAIT4
             | LINUX_SET_TID_ADDRESS
             | LINUX_SET_ROBUST_LIST
+            | LINUX_GET_ROBUST_LIST
             | LINUX_FUTEX
             | LINUX_BRK
     )
@@ -1688,7 +1691,8 @@ fn linux_ecall(
         }
         LINUX_WAIT4 => sys_waitpid_linux(a0 as isize, a1, a2),
         LINUX_SET_TID_ADDRESS => sys_set_tid_address(a0),
-        LINUX_SET_ROBUST_LIST => 0,
+        LINUX_SET_ROBUST_LIST => sys_set_robust_list(a0, a1),
+        LINUX_GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
         LINUX_FUTEX => sys_futex(a0, a1, a2, a3, a4, a5),
         _ => ENOSYS,
     };
@@ -4721,6 +4725,118 @@ fn sys_set_tid_address(ptr: usize) -> isize {
     let task = current_task();
     unsafe { (*task).clear_child_tid.store(ptr, Ordering::Release) };
     unsafe { (*task).id as isize }
+}
+
+const ROBUST_LIST_HEAD_SIZE: usize = 24;
+
+/// Mark one robust-list futex owner-dead and wake a normal-futex waiter.
+unsafe fn robust_futex_death(tid: u32, addr: usize) {
+    if addr == 0 || addr & 3 != 0 {
+        return;
+    }
+    let task = current_task();
+    if task.is_null() || (*task).mm.is_null() {
+        return;
+    }
+    let mm = (*task).mm;
+    // PI entries are handed off by futex::task_exit.  Handling one here as a
+    // normal futex would race with that handoff and lose the next owner.
+    if crate::futex::has_pi(mm, addr) {
+        return;
+    }
+    for _ in 0..4 {
+        let word = match copy_u32_from_user(addr) {
+            Ok(word) => word,
+            Err(_) => return,
+        };
+        if word & canq_common::futex::TID_MASK != tid {
+            return;
+        }
+        let new_word = (word & canq_common::futex::WAITERS)
+            | canq_common::futex::OWNER_DIED;
+        match user_cmpxchg_u32(addr, word, new_word) {
+            Ok(old) if old == word => {
+                let _ = crate::futex::wake(mm, addr, 1);
+                return;
+            }
+            Ok(_) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+/// Walk a thread's robust list on exit.  `entry - futex_offset` is the user
+/// futex word; entries owned by another thread are skipped.
+pub unsafe fn robust_list_exit(tid: u32, head: usize) {
+    if head == 0 {
+        return;
+    }
+    let mut raw = [0u8; ROBUST_LIST_HEAD_SIZE];
+    if copy_from_user(head, &mut raw).is_err() {
+        return;
+    }
+    let next = usize::from_ne_bytes(raw[0..8].try_into().unwrap());
+    let futex_offset = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+    let pending = usize::from_ne_bytes(raw[16..24].try_into().unwrap());
+    if pending != 0 {
+        robust_futex_death(tid, pending.wrapping_sub(futex_offset as usize));
+    }
+    let mut entry = next;
+    let mut count = 0usize;
+    while entry != 0 && entry != head && count < 2048 {
+        robust_futex_death(tid, entry.wrapping_sub(futex_offset as usize));
+        let mut link = [0u8; 8];
+        if copy_from_user(entry, &mut link).is_err() {
+            break;
+        }
+        entry = usize::from_ne_bytes(link);
+        count += 1;
+    }
+}
+
+fn sys_set_robust_list(head: usize, len: usize) -> isize {
+    unsafe {
+    if head == 0 {
+        if len != 0 {
+            return EINVAL;
+        }
+        let task = current_task();
+        (*task).robust_list.store(0, Ordering::Release);
+        (*task).robust_list_len.store(0, Ordering::Release);
+        return 0;
+    }
+    if len != ROBUST_LIST_HEAD_SIZE || head & 7 != 0 {
+        return EINVAL;
+    }
+    let task = current_task();
+    (*task).robust_list.store(head, Ordering::Release);
+    (*task).robust_list_len.store(len, Ordering::Release);
+    0
+    }
+}
+
+fn sys_get_robust_list(pid: usize, head_ptr: usize, len_ptr: usize) -> isize {
+    unsafe {
+    let task = if pid == 0 {
+        current_task()
+    } else {
+        sched::find_task(pid as u32)
+    };
+    if task.is_null() {
+        return ESRCH;
+    }
+    if head_ptr == 0 || len_ptr == 0 {
+        return EFAULT;
+    }
+    let head = (*task).robust_list.load(Ordering::Acquire);
+    let len = (*task).robust_list_len.load(Ordering::Acquire);
+    if copy_to_user(head_ptr, &head.to_ne_bytes()).is_err()
+        || copy_to_user(len_ptr, &len.to_ne_bytes()).is_err()
+    {
+        return EFAULT;
+    }
+    0
+    }
 }
 
 fn sys_futex(

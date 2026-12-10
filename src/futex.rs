@@ -579,6 +579,14 @@ pub fn max_waiter_prio(task: *mut crate::sched::Task) -> u8 {
     best
 }
 
+/// True when the current address space has a PI state for this futex.
+/// Robust-list death must leave PI entries to `task_exit`, which performs
+/// the ownership handoff under the PI lock.
+pub fn has_pi(mm: *mut crate::mm::AddressSpace, addr: usize) -> bool {
+    let table = PI.lock();
+    find_state(&table, mm, addr).is_some()
+}
+
 /// Clean up a task that is exiting: remove it from any PI wait queue and
 /// transfer or mark dead every PI futex it owns.
 pub fn task_exit(task: *mut crate::sched::Task) {
