@@ -14,6 +14,23 @@ static TRACE_LAST: AtomicU64 = AtomicU64::new(0);
 static TRACE_MASK: AtomicU64 = AtomicU64::new(0);
 static TRACE_TID: AtomicU64 = AtomicU64::new(0);
 
+use canq_common::futex::{
+    BITSET_MATCH_ANY as FUTEX_BITSET_MATCH_ANY,
+    CMP_REQUEUE_PI as FUTEX_CMP_REQUEUE_PI,
+    Key as PiKey,
+    LOCK_PI as FUTEX_LOCK_PI,
+    LOCK_PI2 as FUTEX_LOCK_PI2,
+    OWNER_DIED as FUTEX_OWNER_DIED,
+    TID_MASK as FUTEX_TID_MASK,
+    TRYLOCK_PI as FUTEX_TRYLOCK_PI,
+    UNLOCK_PI as FUTEX_UNLOCK_PI,
+    WAIT as FUTEX_WAIT,
+    WAITERS as FUTEX_WAITERS_BIT,
+    WAIT_BITSET as FUTEX_WAIT_BITSET,
+    WAIT_REQUEUE_PI as FUTEX_WAIT_REQUEUE_PI,
+    WAKE as FUTEX_WAKE,
+    WAKE_BITSET as FUTEX_WAKE_BITSET,
+};
 use crate::addr::{
     HHDM_BASE, KERNEL_BASE, USER_CODE_BASE, USER_DATA_BASE, USER_REPORT_BASE, USER_STACK_TOP,
 };
@@ -1363,21 +1380,6 @@ const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
-const FUTEX_WAIT: u64 = 0;
-const FUTEX_WAKE: u64 = 1;
-const FUTEX_LOCK_PI: u64 = 6;
-const FUTEX_UNLOCK_PI: u64 = 7;
-const FUTEX_TRYLOCK_PI: u64 = 8;
-const FUTEX_WAIT_BITSET: u64 = 9;
-const FUTEX_WAKE_BITSET: u64 = 10;
-const FUTEX_CMP_REQUEUE_PI: u64 = 12;
-const FUTEX_WAIT_REQUEUE_PI: u64 = 11;
-const FUTEX_LOCK_PI2: u64 = 13;
-const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
-
-const FUTEX_WAITERS_BIT: u32 = 0x8000_0000;
-const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
-const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 const EOWNERDEAD: i64 = 130;
 const MAX_PI_FUTEX: usize = 512;
 const EDEADLK: i64 = 35;
@@ -5027,45 +5029,12 @@ unsafe fn sys_clone(frame: &SyscallFrame) -> i64 {
     tid as i64
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PiKey {
-    shared: bool,
-    root: u64,
-    va: u64,
-    page: u64,
-    off: u64,
-}
-
-impl PartialEq for PiKey {
-    fn eq(&self, other: &Self) -> bool {
-        if self.shared || other.shared {
-            self.shared == other.shared && self.page == other.page && self.off == other.off
-        } else {
-            self.root == other.root && self.va == other.va
-        }
-    }
-}
-
-impl Eq for PiKey {}
-
 fn pi_key_private(root: u64, va: u64) -> PiKey {
-    PiKey {
-        shared: false,
-        root,
-        va,
-        page: 0,
-        off: 0,
-    }
+    PiKey::private(root, va)
 }
 
 fn pi_key_shared(root: u64, va: u64, page: u64, off: u64) -> PiKey {
-    PiKey {
-        shared: true,
-        root,
-        va,
-        page,
-        off,
-    }
+    PiKey::shared(root, va, page, off)
 }
 
 /// One futex key plus its turnstile.  The table maps user-visible futexes to
@@ -5085,13 +5054,7 @@ struct PiFutex {
 impl PiFutex {
     const EMPTY: Self = Self {
         used: false,
-        key: PiKey {
-            shared: false,
-            root: 0,
-            va: 0,
-            page: 0,
-            off: 0,
-        },
+        key: PiKey::private(0, 0),
         va: 0,
         owner_tid: 0,
         turnstile: crate::turnstile::Turnstile::new(),
@@ -5201,7 +5164,7 @@ pub unsafe fn pi_forget_root(root: u64) {
     let _guard = PI_LOCK.lock();
     let table = &mut *PI_FUTEX.get();
     for entry in table.iter_mut() {
-        if entry.used && !entry.key.shared && entry.key.root == root {
+        if entry.used && !entry.key.const_shared() && entry.key.root() == root {
             entry.turnstile.reset();
             *entry = PiFutex::EMPTY;
         }
@@ -5775,14 +5738,18 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, va
         return -EINVAL;
     }
     let root = (*aspace).root;
-    let cmd = op & 0x7f;
+    let cmd = canq_common::futex::cmd(op as u32);
 
     match cmd {
         FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
-            return futex_lock_pi(uaddr, false, op & 0x80 == 0)
+            return futex_lock_pi(uaddr, false, !canq_common::futex::private(op as u32))
         }
-        FUTEX_TRYLOCK_PI => return futex_lock_pi(uaddr, true, op & 0x80 == 0),
-        FUTEX_UNLOCK_PI => return futex_unlock_pi(uaddr, op & 0x80 == 0),
+        FUTEX_TRYLOCK_PI => {
+            return futex_lock_pi(uaddr, true, !canq_common::futex::private(op as u32))
+        }
+        FUTEX_UNLOCK_PI => {
+            return futex_unlock_pi(uaddr, !canq_common::futex::private(op as u32))
+        }
         FUTEX_CMP_REQUEUE_PI => {
             return futex_cmp_requeue_pi(uaddr, val, timeout, uaddr2, val3)
         }

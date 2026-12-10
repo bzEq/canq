@@ -4731,16 +4731,13 @@ fn sys_futex(
     uaddr2: usize,
     val3: usize,
 ) -> isize {
-    const FUTEX_WAIT: usize = 0;
-    const FUTEX_WAKE: usize = 1;
-    const FUTEX_WAIT_BITSET: usize = 9;
-    const FUTEX_LOCK_PI: usize = 6;
-    const FUTEX_UNLOCK_PI: usize = 7;
-    const FUTEX_TRYLOCK_PI: usize = 8;
-    const FUTEX_REQUEUE: usize = 3;
-    const FUTEX_CMP_REQUEUE: usize = 4;
-    const FUTEX_WAKE_BITSET: usize = 10;
-    let cmd = op & 0x7f;
+    use canq_common::futex::{
+        CMP_REQUEUE as FUTEX_CMP_REQUEUE, LOCK_PI as FUTEX_LOCK_PI,
+        REQUEUE as FUTEX_REQUEUE, TRYLOCK_PI as FUTEX_TRYLOCK_PI,
+        UNLOCK_PI as FUTEX_UNLOCK_PI, WAIT as FUTEX_WAIT, WAIT_BITSET as FUTEX_WAIT_BITSET,
+        WAKE as FUTEX_WAKE, WAKE_BITSET as FUTEX_WAKE_BITSET,
+    };
+    let cmd = canq_common::futex::cmd(op as u32);
     let task = current_task();
     let mm = unsafe { (*task).mm };
     if mm.is_null() {

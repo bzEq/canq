@@ -187,10 +187,11 @@ pub fn requeue(
 
 use crate::sync::Turnstile;
 
+use canq_common::futex::{
+    OWNER_DIED as FUTEX_OWNER_DIED, TID_MASK, WAITERS as FUTEX_WAITERS,
+};
+
 const MAX_PI_STATES: usize = 64;
-const FUTEX_WAITERS: u32 = 0x8000_0000;
-const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
-const TID_MASK: u32 = 0x3fff_ffff;
 const EDEADLK: isize = -35;
 const EPERM: isize = -1;
 
