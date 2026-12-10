@@ -18,15 +18,15 @@
 
 use core::sync::atomic::Ordering;
 
-use intrusive_collections::{LinkedList, UnsafeRef};
+use canq_common::turnstile::Turnstile as WaitQueue;
 
 use crate::cpu::{irq_restore, irq_save};
-use crate::sched::{self, current_task, Task, TASK_BLOCKED, WaitAdapter};
-use crate::sync::{take_highest_waiter, IrqSpinLock};
+use crate::sched::{self, current_task, Task, TASK_BLOCKED};
+use crate::sync::{new_wait_ticket, IrqSpinLock, TaskWaiters};
 use crate::timer::DeadlineWake;
 
 struct SemInner {
-    waiters: LinkedList<WaitAdapter>,
+    waiters: WaitQueue<TaskWaiters>,
     count: usize,
 }
 
@@ -38,7 +38,7 @@ impl Semaphore {
     pub const fn new(count: usize) -> Self {
         Self {
             inner: IrqSpinLock::new(SemInner {
-                waiters: LinkedList::new(WaitAdapter::new()),
+                waiters: WaitQueue::new(),
                 count,
             }),
         }
@@ -58,7 +58,8 @@ impl Semaphore {
                     unsafe {
                         (*cur).state.store(TASK_BLOCKED, Ordering::Relaxed);
                         (*cur).blocks.fetch_add(1, Ordering::Relaxed);
-                        s.waiters.push_back(UnsafeRef::from_raw(cur));
+                        (*cur).wait_ticket = new_wait_ticket();
+                        s.waiters.enqueue_at(cur, core::ptr::null_mut());
                     }
                     false
                 }
@@ -110,7 +111,8 @@ impl Semaphore {
                 }
                 unsafe {
                     (*cur).blocks.fetch_add(1, Ordering::Relaxed);
-                    s.waiters.push_back(UnsafeRef::from_raw(cur));
+                    (*cur).wait_ticket = new_wait_ticket();
+                    s.waiters.enqueue_at(cur, core::ptr::null_mut());
                 }
                 // arm() marks us blocked and inserts the timer while the
                 // wait-queue lock is held, so a post or expiry cannot slip
@@ -149,7 +151,11 @@ impl Semaphore {
         let wake = {
             let mut s = self.inner.lock_raw();
             s.count += 1;
-            take_highest_waiter(&mut s.waiters)
+            let next = s.waiters.best();
+            if let Some(task) = next {
+                let _ = s.waiters.remove(task);
+            }
+            next
         };
         if let Some(w) = wake {
             // SAFETY: `w` was just popped from our waiter list by us and is
@@ -164,19 +170,6 @@ impl Semaphore {
 
 /// Remove `task` from a semaphore waiter list.  Returns true when it was
 /// still queued and has now been removed.
-fn remove_waiter(list: &mut LinkedList<WaitAdapter>, task: *mut Task) -> bool {
-    let mut present = false;
-    for waiter in list.iter() {
-        if waiter as *const Task as *mut Task == task {
-            present = true;
-            break;
-        }
-    }
-    if !present {
-        return false;
-    }
-    let mut cursor = unsafe { list.cursor_mut_from_ptr(task) };
-    let removed = cursor.remove().is_some();
-    drop(cursor);
-    removed
+fn remove_waiter(list: &mut WaitQueue<TaskWaiters>, task: *mut Task) -> bool {
+    list.remove(task)
 }

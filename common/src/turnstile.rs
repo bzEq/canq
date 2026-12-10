@@ -69,12 +69,19 @@ impl<Orders: WaiterOps> Turnstile<Orders> {
         false
     }
 
-    /// Push a waiter.  The caller assigns its FIFO ticket first.
-    pub fn enqueue(&mut self, handle: Orders::Handle) {
+    /// Push a waiter and record `waiting` in the task's blocked-on field.
+    /// The caller assigns its FIFO ticket first.
+    pub fn enqueue_at(&mut self, handle: Orders::Handle, waiting: *mut ()) {
         Orders::set_next(handle, self.head);
-        Orders::set_waiting(handle, self as *mut Self as *mut ());
+        Orders::set_waiting(handle, waiting);
         self.head = Some(handle);
         self.count += 1;
+    }
+
+    /// Push a waiter whose blocked-on pointer is this turnstile.
+    pub fn enqueue(&mut self, handle: Orders::Handle) {
+        let waiting = self as *mut Self as *mut ();
+        self.enqueue_at(handle, waiting);
     }
 
     /// Remove one waiter.  Returns true when it was queued.

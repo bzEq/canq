@@ -1,15 +1,15 @@
 /* Linux-style context switch.
  *
- * extern "C" fn __switch_to(prev: *mut Task, next: *mut Task) -> *mut Task
+ * extern "C" fn __switch_to(prev_sp: *mut usize, next_sp: *const usize)
  *
  * Only callee-saved state is saved; caller-saved registers are already
- * dead at a function call boundary. The kernel stack pointer is stored
- * in the first field of Task (offset 0).
+ * dead at a function call boundary.  The arguments point at TaskData.sp,
+ * not at Task: the enum payload is not at offset 0, so indexing through
+ * the Task pointer would need a layout assumption.
  *
- * The return value trick is the same as Linux: a0 is not part of the
- * saved frame, so when a task is resumed it "returns" from the call
- * made by the task that switched it in, with a0 = that task. This lets
- * schedule() learn who ran before it.
+ * a0 is not part of the saved frame, so a resumed task returns with
+ * whatever the switching task left in a0.  The outgoing task is taken
+ * from Cpu.prev_task in finish_task_switch() instead.
  */
 
 .section .text
@@ -34,8 +34,8 @@ __switch_to:
     sd s10, 96(sp)
     sd s11,104(sp)
 
-    sd sp, 0(a0)            /* prev->sp = sp (Task.sp is at offset 0) */
-    ld sp, 0(a1)            /* sp = next->sp */
+    sd sp, 0(a0)            /* *prev_sp = sp */
+    ld sp, 0(a1)            /* sp = *next_sp */
 
     ld ra,   0(sp)
     ld s0,  16(sp)

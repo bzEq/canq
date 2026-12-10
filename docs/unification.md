@@ -6,9 +6,9 @@ The repository currently contains two independent kernel crates:
 |---|---|---|
 | binary | `canq` | `canq-x86` |
 | architecture | RISC-V 64, QEMU `virt` | x86_64 long mode, Limine/QEMU `q35` |
-| scheduler | per-CPU priority runqueues, work stealing | global per-priority FIFO buckets |
+| scheduler | global priority ready queue, per-task affinity | global per-priority FIFO buckets |
 | PI | turnstiles + `FUTEX_LOCK_PI` | PI futex table now backed by turnstiles |
-| Task | single struct with state | `enum Task { Idle, Normal }` |
+| Task | `enum Task { Idle, Normal }` | `enum Task { Idle, Normal }` |
 | MM | Sv39, VMAs, COW, TLB shootdown | 4-level paging, VMAs, COW, TLB shootdown |
 | userland | full Linux ABI, VFS, signals, IPC | desktop-oriented Linux subset |
 | tests | `./check.sh`, Kani/Loom/fuzz | `x86_64/check.sh`, XFCE/fuzz |
@@ -91,13 +91,20 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - Move the turnstile queue algorithm into `common/`; x86 binds it to task
   slots while keeping its PI probes green.
 
-### Phase 2: enum Task + global priority queue
+### Phase 2: enum Task + global priority queue (scheduler done, TaskRef pending)
 
 - x86 is already the reference: `enum Task`, per-priority global buckets,
   `on_cpu` / `PREV_TASK` handoff.
-- Convert RISC-V's `Task` struct into an enum variant layout, replace the
-  per-CPU runqueues and work stealing with the global queue, and add
-  generation-tagged `TaskRef` handles plus the RISC-V reference count.
+- RISC-V now uses `enum Task { Idle(TaskData), Normal(TaskData) }` with a
+  `Deref` view so existing field accesses stay readable.  The enum payload
+  means `__switch_to` receives pointers to the saved `sp` slots rather than
+  `Task` pointers.
+- RISC-V's per-CPU runqueues and work stealing are retired.  A single
+  `GLOBAL_RQ` serves every hart; `spawn_on` pins a task with an `affinity`
+  field, while `spawn_on_stealable` leaves it unpinned.  The outgoing task
+  crosses the assembly switch in `Cpu.prev_task`.
+- Still pending: generation-tagged `TaskRef` handles and the final RISC-V
+  reference-count wiring.
 - Retire `WorkStealing.tla` as the scheduler model; use
   `PriorityQueue.tla` / `GlobalQueue.tla` plus `SwitchHandoff.tla`.
 - Gate: RISC-V `check.sh`, x86 `check.sh`/XFCE, `make tlc`.
@@ -163,8 +170,9 @@ pointers; the current x86 binding still uses task-slot indices internally.
 
 ## Remaining gaps
 
-- RISC-V still uses the per-CPU runqueue/work-stealing scheduler and a
-  struct `Task`; Phase 2 is the next major change.
+- RISC-V's scheduler conversion is complete (enum `Task`, one global ready
+  queue, per-task affinity); generation-tagged `TaskRef` handles and the
+  final reference-count wiring remain.
 - RISC-V PI requeue and cross-address-space shared PI keys are not implemented
   yet; the TLA models `PiRequeue.tla` and `PiKey.tla` already describe the
   intended protocols.

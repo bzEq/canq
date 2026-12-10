@@ -18,12 +18,53 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
-use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink, UnsafeRef};
+use canq_common::turnstile::{Turnstile as WaitQueue, WaiterOps};
+use intrusive_collections::{intrusive_adapter, LinkedListLink, UnsafeRef};
 
 use crate::cpu::{irq_restore, irq_save, irqs_enabled};
-use crate::sched::{self, current_task, Task, TASK_BLOCKED, WaitAdapter};
+use crate::sched::{self, current_task, Task, TASK_BLOCKED};
+
+pub(crate) struct TaskWaiters;
+
+impl WaiterOps for TaskWaiters {
+    type Handle = *mut Task;
+
+    fn next(handle: *mut Task) -> Option<*mut Task> {
+        let next = unsafe { (*handle).wait_next };
+        (!next.is_null()).then_some(next)
+    }
+
+    fn set_next(handle: *mut Task, next: Option<*mut Task>) {
+        unsafe {
+            (*handle).wait_next = next.unwrap_or(core::ptr::null_mut());
+        }
+    }
+
+    fn set_waiting(handle: *mut Task, turnstile: *mut ()) {
+        unsafe {
+            (*handle)
+                .waiting_on
+                .store(turnstile as *mut Turnstile, Ordering::Relaxed);
+        }
+    }
+
+    fn priority(handle: *mut Task) -> u8 {
+        unsafe { (*handle).eprio() }
+    }
+
+    fn ticket(handle: *mut Task) -> u64 {
+        unsafe { (*handle).wait_ticket }
+    }
+}
+
+static WAIT_TICKET: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a FIFO ticket for a turnstile/semaphore waiter.
+pub(crate) fn new_wait_ticket() -> u64 {
+    WAIT_TICKET.fetch_add(1, Ordering::AcqRel)
+}
 
 pub struct IrqSpinLock<T> {
     locked: AtomicBool,
@@ -110,7 +151,7 @@ impl<T> DerefMut for IrqSpinLockGuard<'_, T> {
 }
 
 struct TurnstileInner {
-    waiters: LinkedList<WaitAdapter>,
+    waiters: WaitQueue<TaskWaiters>,
     blocked_total: u64,
 }
 
@@ -142,7 +183,7 @@ impl Turnstile {
             ceiling,
             owner_link: LinkedListLink::new(),
             inner: IrqSpinLock::new(TurnstileInner {
-                waiters: LinkedList::new(WaitAdapter::new()),
+                waiters: WaitQueue::new(),
                 blocked_total: 0,
             }),
         }
@@ -174,7 +215,7 @@ impl Turnstile {
     /// highest waiter.  The caller must have IRQs disabled.
     pub(crate) fn max_waiter_prio(&self) -> u8 {
         let inner = self.inner.lock_raw();
-        max_waiter_prio(&inner.waiters).max(self.ceiling)
+        inner.waiters.max_priority().max(self.ceiling)
     }
 
     pub(crate) fn owner_ptr(&self) -> *mut Task {
@@ -192,11 +233,11 @@ impl Turnstile {
         unsafe {
             (*task).state.store(TASK_BLOCKED, Ordering::Relaxed);
             (*task).blocks.fetch_add(1, Ordering::Relaxed);
-            (*task)
-                .waiting_on
-                .store(self as *const Turnstile as *mut Turnstile, Ordering::Relaxed);
+            (*task).wait_ticket = new_wait_ticket();
             inner.blocked_total += 1;
-            inner.waiters.push_back(UnsafeRef::from_raw(task));
+            inner
+                .waiters
+                .enqueue_at(task, self as *const Turnstile as *mut ());
             let prio = (*task).eprio();
             let owner = self.owner.load(Ordering::Relaxed);
             if !owner.is_null() {
@@ -209,48 +250,22 @@ impl Turnstile {
     /// it was still queued.
     pub(crate) fn remove_waiter(&self, task: *mut Task) -> bool {
         let mut inner = self.inner.lock_raw();
-        let mut present = false;
-        for waiter in inner.waiters.iter() {
-            if waiter as *const Task as *mut Task == task {
-                present = true;
-                break;
-            }
-        }
-        if !present {
-            return false;
-        }
-        let mut cursor = unsafe { inner.waiters.cursor_mut_from_ptr(task) };
-        let removed = cursor.remove().is_some();
-        drop(cursor);
-        if removed {
-            unsafe {
-                if (*task).waiting_on.load(Ordering::Relaxed)
-                    == self as *const Turnstile as *mut Turnstile
-                {
-                    (*task).waiting_on.store(core::ptr::null_mut(), Ordering::Relaxed);
-                }
-            }
-        }
-        removed
+        inner.waiters.remove(task)
     }
 
     /// Pop the highest-priority waiter and clear its `waiting_on` link.
     pub(crate) fn take_highest_waiter(&self) -> Option<*mut Task> {
         let mut inner = self.inner.lock_raw();
-        let task = take_highest_waiter(&mut inner.waiters)?;
-        unsafe {
-            if (*task).waiting_on.load(Ordering::Relaxed)
-                == self as *const Turnstile as *mut Turnstile
-            {
-                (*task).waiting_on.store(core::ptr::null_mut(), Ordering::Relaxed);
-            }
+        let task = inner.waiters.best()?;
+        if !inner.waiters.remove(task) {
+            return None;
         }
         Some(task)
     }
 
     pub(crate) fn waiter_count(&self) -> usize {
         let inner = self.inner.lock_raw();
-        inner.waiters.iter().count()
+        inner.waiters.count()
     }
 }
 
@@ -264,54 +279,6 @@ unsafe impl<T: Send> Send for Mutex<T> {}
 
 pub struct MutexGuard<'a, T> {
     mutex: &'a Mutex<T>,
-}
-
-/// Pop the highest-eprio waiter, FIFO among equals, preserving the order
-/// of the remaining waiters.
-pub(crate) fn take_highest_waiter(list: &mut LinkedList<WaitAdapter>) -> Option<*mut Task> {
-    if list.is_empty() {
-        return None;
-    }
-
-    let mut best: *mut Task = core::ptr::null_mut();
-    let mut best_prio = 0u8;
-    for t in list.iter() {
-        let p = t as *const Task as *mut Task;
-        let prio = unsafe { (*p).eprio() };
-        if best.is_null() || prio > best_prio {
-            best = p;
-            best_prio = prio;
-        }
-    }
-    if best.is_null() {
-        return None;
-    }
-
-    let mut rest: LinkedList<WaitAdapter> = LinkedList::new(WaitAdapter::new());
-    let mut removed = false;
-    while let Some(t) = list.pop_front() {
-        let p = UnsafeRef::into_raw(t);
-        if !removed && p == best {
-            removed = true;
-        } else {
-            unsafe { rest.push_back(UnsafeRef::from_raw(p)) };
-        }
-    }
-    while let Some(t) = rest.pop_front() {
-        list.push_back(t);
-    }
-    Some(best)
-}
-
-fn max_waiter_prio(list: &LinkedList<WaitAdapter>) -> u8 {
-    let mut max = 0u8;
-    for t in list.iter() {
-        let prio = t.eprio();
-        if prio > max {
-            max = prio;
-        }
-    }
-    max
 }
 
 impl<T> Mutex<T> {
@@ -371,9 +338,9 @@ impl<T> Mutex<T> {
                         unsafe {
                             (*cur).state.store(TASK_BLOCKED, Ordering::Relaxed);
                             (*cur).blocks.fetch_add(1, Ordering::Relaxed);
-                            (*cur).waiting_on.store(ts, Ordering::Relaxed);
+                            (*cur).wait_ticket = new_wait_ticket();
                             t.blocked_total += 1;
-                            t.waiters.push_back(UnsafeRef::from_raw(cur));
+                            t.waiters.enqueue_at(cur, ts as *mut ());
                             // Priority inheritance: donate our effective
                             // priority to the owner and up its chain.
                             let prio = (*cur).eprio();
@@ -410,18 +377,13 @@ impl<T> Mutex<T> {
         {
             let mut t = self.turnstile.inner.lock_raw();
 
-            assert_eq!(
-                self.turnstile.owner.load(Ordering::Relaxed),
-                cur,
-                "unlock by a non-owner"
-            );
+            let owner = self.turnstile.owner.load(Ordering::Relaxed);
+            assert_eq!(owner, cur, "unlock by a non-owner");
 
             self.turnstile.unlink_owner(cur);
 
-            if let Some(w) = take_highest_waiter(&mut t.waiters) {
-                unsafe {
-                    (*w).waiting_on.store(core::ptr::null_mut(), Ordering::Relaxed);
-                }
+            if let Some(w) = t.waiters.best() {
+                t.waiters.remove(w);
                 self.turnstile.owner.store(w, Ordering::Relaxed);
                 self.turnstile.link_owner(w);
                 wake = w;

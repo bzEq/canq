@@ -160,6 +160,10 @@ enter_user:
 
 .Lret_kernel:
     csrw sscratch, zero
+    # tp is per-hart, not per-task.  A preempted task may resume on another
+    # hart, so the tp saved at trap entry may belong to the old hart; keep
+    # the hart's current value instead of restoring x4 from the frame.
+    sd tp, 32(sp)
 
 .Lrestore:
     ld x1,   8(sp)

@@ -1,8 +1,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
-use crate::sched::{RunQueue, Task};
-use crate::sync::IrqSpinLock;
+use crate::sched::Task;
 
 /// Keep in sync with MAX_CPUS in asm/boot.S.
 pub const MAX_CPUS: usize = 4;
@@ -19,7 +18,9 @@ pub struct Cpu {
     /// Last task-free epoch observed at a scheduling point on this hart.
     pub task_epoch: AtomicU64,
     pub idle: AtomicPtr<Task>,
-    pub rq: IrqSpinLock<RunQueue>,
+    /// Outgoing task of the current context switch, consumed by
+    /// finish_task_switch() in the incoming context.
+    pub prev_task: AtomicPtr<Task>,
 }
 
 // asm/trap.S reads Cpu.id at offset 0 to index TRAP_STATE.
@@ -35,7 +36,7 @@ impl Cpu {
             current: AtomicPtr::new(core::ptr::null_mut()),
             task_epoch: AtomicU64::new(0),
             idle: AtomicPtr::new(core::ptr::null_mut()),
-            rq: IrqSpinLock::new(RunQueue::new()),
+            prev_task: AtomicPtr::new(core::ptr::null_mut()),
         }
     }
 }
@@ -80,14 +81,17 @@ pub fn enable_fpu() {
 
 pub fn irq_save() -> usize {
     let old: usize;
-    unsafe { asm!("csrrci {}, sstatus, 2", out(reg) old, options(nomem, nostack)) };
+    // Do not mark this `nomem`: memory accesses must not move across the
+    // point where interrupts are disabled, or a load of `cpu.current` can
+    // be hoisted into the preemption window and observe the previous task.
+    unsafe { asm!("csrrci {}, sstatus, 2", out(reg) old, options(nostack)) };
     old & 2
 }
 
 #[inline(always)]
 pub fn irq_restore(flags: usize) {
     if flags & 2 != 0 {
-        unsafe { asm!("csrsi sstatus, 2", options(nomem, nostack)) };
+        unsafe { asm!("csrsi sstatus, 2", options(nostack)) };
     }
 }
 
@@ -100,12 +104,12 @@ pub fn irqs_enabled() -> bool {
 
 #[inline(always)]
 pub fn enable_irqs() {
-    unsafe { asm!("csrsi sstatus, 2", options(nomem, nostack)) };
+    unsafe { asm!("csrsi sstatus, 2", options(nostack)) };
 }
 
 #[inline(always)]
 pub fn disable_irqs() {
-    unsafe { asm!("csrci sstatus, 2", options(nomem, nostack)) };
+    unsafe { asm!("csrci sstatus, 2", options(nostack)) };
 }
 
 #[inline(always)]

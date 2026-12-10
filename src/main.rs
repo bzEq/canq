@@ -11,11 +11,14 @@
 //! shootdown, a sleepable per-mm range lock, runtime page-table reclamation,
 //! a timer queue with blocking sleep, fork/wait/exit status, and
 //! implementation-level Kani/runtime/Loom verification plus a seeded syscall
-//! fuzzer.  Tasks are still pinned per CPU; there is no load balancing or
-//! file system yet.
+//! fuzzer.  The ready queue is global; tasks are pinned unless a test leaves
+//! them unpinned.
 
 #![no_std]
 #![no_main]
+// `Task` is an enum that derefs to `TaskData`; raw kernel task pointers are
+// validated by the scheduler, so field access through them is intentional.
+#![allow(dangerous_implicit_autorefs)]
 
 mod alloc;
 mod asid_alloc;
@@ -152,7 +155,7 @@ static SLEEP_B_SEQ: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_MANY_DONE: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_PROBE_WAKES: AtomicUsize = AtomicUsize::new(0);
 
-// Work-stealing test state.
+// Global-queue test state.
 const WS_TASKS: usize = 8;
 const WS_PRIO: u8 = 3;
 const WS_WORK: usize = 2_000_000;
@@ -349,9 +352,11 @@ fn spawn_tests() {
         return;
     }
 
-    // Grab the mutex early and hold it across yields, so the workers are
-    // forced into the turnstile blocking path.
-    spawn_on(0, "hog", hog, 0, PRIO_LOW);
+    // Hold SHARED across yields so the workers take the turnstile blocking
+    // path.  The hog stays in the worker priority band but is spawned first,
+    // so FIFO selection runs it before the workers on CPU 0; the dedicated PI
+    // tests below cover priority donation.
+    spawn_on(0, "hog", hog, 0, PRIO_MED);
 
     let mut id = 0;
     for cpu in 0..MAX_CPUS {
@@ -468,11 +473,10 @@ extern "C" fn test_main(_arg: usize) {
     let (free_frames, allocated_frames, reserved_frames) = frames::stats();
     crate::println!("[test] counter={value} expected={EXPECTED} turnstile_blocks={blocked}");
 
-    // ---- work stealing: idle CPUs pull runnable tasks from CPU 0 ----
+    // ---- global ready queue: every online CPU pulls from the same queue ----
     WS_GO.store(false, Ordering::Relaxed);
     WS_DONE.store(0, Ordering::Relaxed);
     WS_MASK.store(0, Ordering::Relaxed);
-    let steals_before = sched::steal_count();
     for i in 0..WS_TASKS {
         spawn_on_stealable(0, "ws-worker", ws_worker, i, WS_PRIO);
     }
@@ -482,10 +486,9 @@ extern "C" fn test_main(_arg: usize) {
         yield_now();
     }
     let ws_cpus = WS_MASK.load(Ordering::Acquire);
-    let ws_steals = sched::steal_count().saturating_sub(steals_before);
-    let ws_ok = ws_cpus.count_ones() >= 2 && ws_steals > 0;
+    let ws_ok = ws_cpus.count_ones() >= 2;
     crate::println!(
-        "[test] work stealing: cpus={ws_cpus:#x} steals={ws_steals} {}",
+        "[test] global queue: cpus={ws_cpus:#x} {}",
         if ws_ok { "ok" } else { "FAILED" }
     );
 
@@ -1007,7 +1010,7 @@ fn turnstile_chain_test() {
     );
 }
 
-/// One stealable task for the work-stealing test.
+/// One unpinned task for the global-queue test.
 extern "C" fn ws_worker(arg: usize) {
     while !WS_GO.load(Ordering::Acquire) {
         yield_now();
