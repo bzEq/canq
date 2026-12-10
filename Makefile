@@ -1,4 +1,4 @@
-.PHONY: build run check tlc tlc-race tlc-irq-race tlc-cow-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -28,6 +28,8 @@ tlc:
 	$(TLC) -config specs/GlobalQueuePinned.cfg specs/GlobalQueue.tla
 	$(TLC) -config specs/GlobalQueueIrq.cfg specs/GlobalQueueIrq.tla
 	$(TLC) -config specs/CowConcurrent.cfg specs/CowConcurrent.tla
+	$(TLC) -config specs/FutexWake.cfg specs/FutexWake.tla
+	$(TLC) -config specs/MmFutexTlb.cfg specs/MmFutexTlb.tla
 	scripts/tlc-witnesses.sh
 
 # Deliberately disable the on_cpu check and require TLC to find the
@@ -67,6 +69,33 @@ tlc-cow-race:
 	fi
 	@grep -q "Invariant MappedLive is violated" target/tlc-cow-bug.log
 	@echo "CowConcurrent: concurrent COW refcount race reproduced"
+
+# A wake that lands between futex registration and block_current disappears
+# when wake_task only considers already-Blocked tasks.
+tlc-futex-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/FutexWakeBug.cfg specs/FutexWake.tla > target/tlc-futex-bug.log 2>&1; then \
+		echo "FutexWakeBug: expected NoLostWake violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant NoLostWake is violated" target/tlc-futex-bug.log
+	@echo "FutexWake: registration/block lost wake reproduced"
+
+# sys_futex must not wait for MM_LOCK while holding FUTEX_LOCK: the TLB
+# shootdown then waits for a CPU that spins with interrupts disabled.
+tlc-mm-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/MmFutexTlbBug.cfg specs/MmFutexTlb.tla > target/tlc-mm-bug.log 2>&1; then \
+		echo "MmFutexTlbBug: expected NoFutexWaitMm violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant NoFutexWaitMm is violated" target/tlc-mm-bug.log
+	@if $(TLC) -config specs/MmFutexTlbDeadlock.cfg specs/MmFutexTlb.tla > target/tlc-mm-deadlock.log 2>&1; then \
+		echo "MmFutexTlbDeadlock: expected NoTlbDeadlock violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant NoTlbDeadlock is violated" target/tlc-mm-deadlock.log
+	@echo "MmFutexTlb: TLB/futex/MM circular wait reproduced"
 
 # Kept separately callable when only the reachability witnesses are needed.
 tlc-witness:
