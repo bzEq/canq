@@ -4,6 +4,7 @@
 //! crate is the first step of unifying them: protocol constants and pure
 //! algorithms live here so both kernels cannot drift apart silently.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
+pub mod path;
 pub mod priority;

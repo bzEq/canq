@@ -1333,50 +1333,13 @@ unsafe fn read_path(ptr: u64) -> Result<([u8; 256], usize), i64> {
 }
 
 /// Make a path absolute, collapse repeated slashes, and resolve `.`/`..`
-/// components lexically.  The VFS stores exact full paths, so ordinary
-/// directory-relative operations such as `opendir(".")` depend on this.
+/// components.  The VFS stores exact full paths, so ordinary directory-
+/// relative operations such as `opendir(".")` depend on this.
 fn normalize_path(path: &[u8], out: &mut [u8; 256]) -> Result<usize, i64> {
-    if path.is_empty() || path.len() >= out.len() {
+    if path.is_empty() {
         return Err(-ENAMETOOLONG);
     }
-    out[0] = b'/';
-    let mut len = 1usize;
-    let mut i = 0usize;
-    while i < path.len() {
-        while i < path.len() && path[i] == b'/' {
-            i += 1;
-        }
-        let start = i;
-        while i < path.len() && path[i] != b'/' {
-            i += 1;
-        }
-        let component = &path[start..i];
-        if component.is_empty() || component == b"." {
-            continue;
-        }
-        if component == b".." {
-            while len > 1 && out[len - 1] != b'/' {
-                len -= 1;
-            }
-            if len > 1 {
-                len -= 1;
-            }
-            continue;
-        }
-        if len > 1 {
-            if len == out.len() {
-                return Err(-ENAMETOOLONG);
-            }
-            out[len] = b'/';
-            len += 1;
-        }
-        if len + component.len() > out.len() {
-            return Err(-ENAMETOOLONG);
-        }
-        out[len..len + component.len()].copy_from_slice(component);
-        len += component.len();
-    }
-    Ok(len)
+    canq_common::path::normalize(path, out).ok_or(-ENAMETOOLONG)
 }
 
 /// Check dot-component handling without needing a user process.

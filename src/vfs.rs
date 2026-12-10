@@ -139,41 +139,7 @@ pub fn normalize(base: &[u8], path: &[u8], out: &mut [u8; 128]) -> Result<usize,
         n + path.len()
     };
 
-    out[0] = b'/';
-    let mut olen = 1usize;
-    let mut i = 0usize;
-    while i < n {
-        while i < n && tmp[i] == b'/' {
-            i += 1;
-        }
-        let start = i;
-        while i < n && tmp[i] != b'/' {
-            i += 1;
-        }
-        let comp = &tmp[start..i];
-        if comp.is_empty() || comp == b"." {
-            continue;
-        }
-        if comp == b".." {
-            while olen > 1 && out[olen - 1] != b'/' {
-                olen -= 1;
-            }
-            if olen > 1 {
-                olen -= 1;
-            }
-            continue;
-        }
-        if olen > 1 {
-            out[olen] = b'/';
-            olen += 1;
-        }
-        if olen + comp.len() > out.len() {
-            return Err(ENAMETOOLONG);
-        }
-        out[olen..olen + comp.len()].copy_from_slice(comp);
-        olen += comp.len();
-    }
-    Ok(olen)
+    canq_common::path::normalize(&tmp[..n], out).ok_or(ENAMETOOLONG)
 }
 
 fn inode_of(path: &[u8]) -> u64 {

@@ -1,4 +1,6 @@
 /target/
+/common/target/
+/common/Cargo.lock
 /tools/
 /states/
 /verify/target/
