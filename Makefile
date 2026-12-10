@@ -1,4 +1,4 @@
-.PHONY: build run check common-test tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check common-test tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-group-exit tlc-group-exit-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -33,6 +33,7 @@ tlc:
 	$(TLC) -config specs/FutexWake.cfg specs/FutexWake.tla
 	$(TLC) -config specs/FutexPi.cfg specs/FutexPi.tla
 	$(TLC) -config specs/PiChain.cfg specs/PiChain.tla
+	$(TLC) -config specs/GroupExit.cfg specs/GroupExit.tla
 	$(TLC) -config specs/MmFutexTlb.cfg specs/MmFutexTlb.tla
 	$(TLC) -config specs/SwitchHandoff.cfg specs/SwitchHandoff.tla
 	scripts/tlc-witnesses.sh
@@ -101,6 +102,33 @@ tlc-pi-chain-race:
 	fi
 	@grep -q "Invariant OwnerInherits is violated" target/tlc-pi-chain.log
 	@echo "PiChain: missing chain propagation reproduced"
+
+# exit_group must not mark a running sibling Exited while its kernel stack
+# still owns MM_LOCK.  The old forced-exit protocol loses the guard and leaves
+# every later user copy spinning; the safe protocol defers the exit to the
+# return-to-user check.
+tlc-group-exit:
+	@mkdir -p target
+	$(TLC) -config specs/GroupExit.cfg specs/GroupExit.tla
+
+tlc-group-exit-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/GroupExitForced.cfg specs/GroupExit.tla > target/tlc-group-exit-forced.log 2>&1; then \
+		echo "GroupExitForced: expected ForcedExitWaitsForLock violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -qE "Invariant (ForcedExitWaitsForLock|LockOwnerLive) is violated" target/tlc-group-exit-forced.log
+	@if $(TLC) -config specs/GroupExitReap.cfg specs/GroupExit.tla > target/tlc-group-exit-reap.log 2>&1; then \
+		echo "GroupExitReap: expected NoReapWithLock violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant NoReapWithLock is violated" target/tlc-group-exit-reap.log
+	@if $(TLC) -config specs/GroupExitLive.cfg specs/GroupExit.tla > target/tlc-group-exit-live.log 2>&1; then \
+		echo "GroupExitLive: expected LockEventuallyFree violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Temporal properties were violated" target/tlc-group-exit-live.log
+	@echo "GroupExit: forced sibling exit, live-guard stack reap and stuck MM_LOCK reproduced"
 
 # Without serializing a COW fault, both CPUs drop the shared old frame while
 # the parent still maps it.
