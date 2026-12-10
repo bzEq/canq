@@ -815,6 +815,7 @@ const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 const MAX_PI_FUTEX: usize = 32;
 const MAX_PI_WAITERS: usize = 8;
+const MAX_PI_CHAIN: usize = 8;
 const EDEADLK: i64 = 35;
 
 const AT_FDCWD: i64 = -100;
@@ -4557,11 +4558,24 @@ unsafe fn pi_best_waiter(entry: &PiFutex) -> Option<usize> {
     best
 }
 
-/// Move the owner's effective priority to the highest waiter priority on any
-/// PI futex it owns, clamped to its base priority.  Lock order is PI_LOCK ->
-/// SCHED_LOCK; no scheduler path takes PI_LOCK.
-unsafe fn pi_recompute_locked(tid: u32) {
-    if tid == 0 {
+/// Owner of the PI futex that `tid` is currently waiting on, if any.
+unsafe fn pi_waiter_owner_locked(tid: u32) -> Option<u32> {
+    let table = &*PI_FUTEX.get();
+    for entry in table.iter() {
+        if entry.used
+            && entry.waiters.iter().any(|waiter| waiter.used && waiter.tid == tid)
+        {
+            return Some(entry.owner_tid);
+        }
+    }
+    None
+}
+
+/// Recompute one task's effective priority and propagate a boost through an
+/// owner that is itself waiting on another PI futex.  The chain walk is
+/// bounded, matching the turnstile implementation's cycle guard.
+unsafe fn pi_recompute_chain_locked(tid: u32, depth: usize) {
+    if tid == 0 || depth > MAX_PI_CHAIN {
         return;
     }
     let mut best = 0u8;
@@ -4579,6 +4593,20 @@ unsafe fn pi_recompute_locked(tid: u32) {
     let base = crate::task::base_priority(tid as u64).unwrap_or(crate::task::PRIO_LOW);
     let prio = core::cmp::max(base, best);
     crate::task::set_effective_priority(tid as u64, prio);
+
+    if let Some(owner) = pi_waiter_owner_locked(tid) {
+        if owner != 0 && owner != tid {
+            pi_recompute_chain_locked(owner, depth + 1);
+        }
+    }
+}
+
+/// Move the owner's effective priority to the highest waiter priority on any
+/// PI futex it owns, clamped to its base priority, and propagate through a
+/// chain of blocked owners.  Lock order is PI_LOCK -> SCHED_LOCK; no
+/// scheduler path takes PI_LOCK.
+unsafe fn pi_recompute_locked(tid: u32) {
+    pi_recompute_chain_locked(tid, 0);
 }
 
 unsafe fn pi_recompute(tid: u32) {
