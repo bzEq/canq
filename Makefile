@@ -1,4 +1,4 @@
-.PHONY: build run check tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -30,6 +30,7 @@ tlc:
 	$(TLC) -config specs/CowConcurrent.cfg specs/CowConcurrent.tla
 	$(TLC) -config specs/FutexWake.cfg specs/FutexWake.tla
 	$(TLC) -config specs/MmFutexTlb.cfg specs/MmFutexTlb.tla
+	$(TLC) -config specs/SwitchHandoff.cfg specs/SwitchHandoff.tla
 	scripts/tlc-witnesses.sh
 
 # Deliberately disable the on_cpu check and require TLC to find the
@@ -96,6 +97,23 @@ tlc-mm-race:
 	fi
 	@grep -q "Invariant NoTlbDeadlock is violated" target/tlc-mm-deadlock.log
 	@echo "MmFutexTlb: TLB/futex/MM circular wait reproduced"
+
+# finish_switch must clear this CPU's PREV_TASK and only reap tasks that are
+# no longer on_cpu.  The bug configs show the live-stack free and the
+# wrong-outgoing finish that leaves a task stuck on_cpu.
+tlc-handoff-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/SwitchHandoffReap.cfg specs/SwitchHandoff.tla > target/tlc-handoff-reap.log 2>&1; then \
+		echo "SwitchHandoffReap: expected NoReapLive violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant NoReapLive is violated" target/tlc-handoff-reap.log
+	@if $(TLC) -config specs/SwitchHandoffFinish.cfg specs/SwitchHandoff.tla > target/tlc-handoff-finish.log 2>&1; then \
+		echo "SwitchHandoffFinish: expected OnCpuIsCurrentOrOutgoing violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant OnCpuIsCurrentOrOutgoing is violated" target/tlc-handoff-finish.log
+	@echo "SwitchHandoff: live-stack reap and wrong-finish handoff reproduced"
 
 # Kept separately callable when only the reachability witnesses are needed.
 tlc-witness:
