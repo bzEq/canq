@@ -6,5 +6,6 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod futex;
 pub mod path;
 pub mod priority;
