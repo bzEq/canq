@@ -1,4 +1,4 @@
-.PHONY: build run check common-test tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-group-exit tlc-group-exit-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check common-test tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-group-exit tlc-group-exit-race tlc-task-reap tlc-task-reap-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -34,6 +34,8 @@ tlc:
 	$(TLC) -config specs/FutexPi.cfg specs/FutexPi.tla
 	$(TLC) -config specs/PiChain.cfg specs/PiChain.tla
 	$(TLC) -config specs/GroupExit.cfg specs/GroupExit.tla
+	$(TLC) -config specs/TaskReap.cfg specs/TaskReap.tla
+	$(TLC) -config specs/TaskReapParented.cfg specs/TaskReap.tla
 	$(TLC) -config specs/MmFutexTlb.cfg specs/MmFutexTlb.tla
 	$(TLC) -config specs/SwitchHandoff.cfg specs/SwitchHandoff.tla
 	scripts/tlc-witnesses.sh
@@ -123,12 +125,40 @@ tlc-group-exit-race:
 		exit 1; \
 	fi
 	@grep -q "Invariant NoReapWithLock is violated" target/tlc-group-exit-reap.log
+	@if $(TLC) -config specs/GroupExitBlocked.cfg specs/GroupExit.tla > target/tlc-group-exit-blocked.log 2>&1; then \
+		echo "GroupExitBlocked: expected NoReapWithPiState violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant NoReapWithPiState is violated" target/tlc-group-exit-blocked.log
 	@if $(TLC) -config specs/GroupExitLive.cfg specs/GroupExit.tla > target/tlc-group-exit-live.log 2>&1; then \
 		echo "GroupExitLive: expected LockEventuallyFree violation, but TLC passed" >&2; \
 		exit 1; \
 	fi
 	@grep -q "Temporal properties were violated" target/tlc-group-exit-live.log
-	@echo "GroupExit: forced sibling exit, live-guard stack reap and stuck MM_LOCK reproduced"
+	@echo "GroupExit: forced exit, live-guard stack reap, skipped futex cleanup and stuck MM_LOCK reproduced"
+
+# Complete reaping checklist: MM_LOCK, PI owner/waiter, normal futex waiter,
+# poll wait, clear_child_tid, ready queue, on_cpu and stack.
+tlc-task-reap:
+	@mkdir -p target
+	$(TLC) -config specs/TaskReap.cfg specs/TaskReap.tla
+	$(TLC) -config specs/TaskReapParented.cfg specs/TaskReap.tla
+
+# Old forced exit leaves live registrations; the robust-list syscall is still
+# a stub, so a task can be reaped with a robust-list registration.
+tlc-task-reap-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/TaskReapForced.cfg specs/TaskReap.tla > target/tlc-task-reap-forced.log 2>&1; then \
+		echo "TaskReapForced: expected ReapRequiresTaskClean violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant ReapRequiresTaskClean is violated" target/tlc-task-reap-forced.log
+	@if $(TLC) -config specs/TaskReapRobust.cfg specs/TaskReap.tla > target/tlc-task-reap-robust.log 2>&1; then \
+		echo "TaskReapRobust: expected NoReapRobustList violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant NoReapRobustList is violated" target/tlc-task-reap-robust.log
+	@echo "TaskReap: forced-exit leaks and missing robust-list cleanup reproduced"
 
 # Without serializing a COW fault, both CPUs drop the shared old frame while
 # the parent still maps it.

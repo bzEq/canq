@@ -1195,6 +1195,9 @@ pub fn block_current_wait(epoch: u64, wake_at: u64) -> bool {
         INITIALIZED.load(Ordering::Acquire),
         "scheduler not initialized"
     );
+    if let Some(status) = exit_requested() {
+        exit_current(status);
+    }
     let (cpu, index) = {
         let _guard = SCHED_LOCK.lock();
         let cpu = this_cpu();
@@ -1211,6 +1214,9 @@ pub fn block_current_wait(epoch: u64, wake_at: u64) -> bool {
         }
     };
     yield_now();
+    if let Some(status) = exit_requested() {
+        exit_current(status);
+    }
 
     // A waker normally clears these fields.  Clear a leftover registration
     // defensively and make the caller re-check readiness.
@@ -1573,7 +1579,10 @@ pub fn exit_current(status: i64) -> ! {
     }
     // Release PI futex waiters/ownership while this task's address space is
     // still current so the owner-death handoff can update the user word.
+    // A task killed while blocked never returns through the futex syscall,
+    // so its normal futex waiter entry must be removed here as well.
     unsafe {
+        crate::user::futex_task_exit(current_task_id());
         crate::user::pi_task_exit(current_tid() as u32);
     }
     let last_syscall = unsafe { normal(index).last_syscall };
@@ -1587,6 +1596,11 @@ pub fn exit_current(status: i64) -> ! {
         queue_remove(index);
         unsafe {
             let t = normal_mut(index);
+            if t.wait_epoch != 0 {
+                t.wait_epoch = 0;
+                t.wake_at = 0;
+                WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
+            }
             t.exit_status = status;
             t.state = TaskState::Exited;
         }
@@ -1605,6 +1619,7 @@ pub fn exit_requested() -> Option<i64> {
     if !INITIALIZED.load(Ordering::Acquire) {
         return None;
     }
+    let _guard = SCHED_LOCK.lock();
     let index = current_index();
     if index >= MAX_TASKS {
         return None;
@@ -1795,6 +1810,9 @@ pub fn current_wake_seq() -> u64 {
 /// snapshotted.  `wake_task` bumps the sequence even while the waiter is
 /// still Running, closing the registration/block window.
 pub fn block_current_wake_seq(seq: u64) {
+    if let Some(status) = exit_requested() {
+        exit_current(status);
+    }
     let index = current_index();
     {
         let _guard = SCHED_LOCK.lock();
@@ -1811,6 +1829,9 @@ pub fn block_current_wake_seq(seq: u64) {
         }
     }
     yield_now();
+    if let Some(status) = exit_requested() {
+        exit_current(status);
+    }
 }
 
 /// Wake a blocked task by id, queueing it on its pinned CPU.
@@ -1846,13 +1867,23 @@ pub fn wake_task(id: u64) -> bool {
     found
 }
 
-/// Mark every other task of the running process as exited.
+/// Ask every other task of the running process to exit.
+///
+/// No sibling is marked `Exited` here.  A Running or Ready thread may still
+/// be inside a syscall holding `MM_LOCK` or another kernel lock, and a
+/// Blocked thread may own a PI futex or be registered in the PI/normal futex
+/// waiter tables.  Both need to run `exit_current` in their own context:
+/// Running/Ready threads reach the return-to-user check, and Blocked threads
+/// are woken so their blocking helper can exit them after the syscall frame
+/// has released its locks.
 pub fn exit_other_threads(status: i64) {
     let pid = current_pid();
     if pid == 0 {
         return;
     }
     let mut wake_cpus = [false; percpu::MAX_CPUS];
+    let mut wake_ids = [0u64; MAX_TASKS];
+    let mut wake_count = 0usize;
     {
         let _guard = SCHED_LOCK.lock();
         let cpu = this_cpu();
@@ -1871,30 +1902,27 @@ pub fn exit_other_threads(status: i64) {
             t.exit_status = status;
             match t.state {
                 TaskState::Running | TaskState::Ready => {
-                    // Never change the state of a thread that may be inside
-                    // a syscall: its kernel stack can hold MM_LOCK or another
-                    // lock, and abandoning it would wedge every CPU that
-                    // later needs that lock.  Let it reach the return-to-user
-                    // check, where the syscall's guards are gone.
                     t.force_exit = true;
                     if t.state == TaskState::Running {
                         wake_cpus[t.cpu] = true;
                     }
                 }
                 TaskState::Blocked => {
-                    // A blocked task is not executing kernel code, so its
-                    // stack has no live spinlock guard.  Reap it directly.
-                    if t.wait_epoch != 0 {
-                        t.wait_epoch = 0;
-                        t.wake_at = 0;
-                        WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
+                    t.force_exit = true;
+                    if wake_count < wake_ids.len() {
+                        wake_ids[wake_count] = t.id;
+                        wake_count += 1;
                     }
-                    t.state = TaskState::Exited;
                     wake_cpus[t.cpu] = true;
                 }
                 TaskState::Unused | TaskState::Exited => {}
             }
         }
+    }
+    // Waking bumps wake_seq and clears any poll registration, so a thread
+    // blocked in futex_wait/lock_pi cannot miss the exit request.
+    for &id in &wake_ids[..wake_count] {
+        wake_task(id);
     }
     let cpu = this_cpu();
     for (index, needed) in wake_cpus.iter().enumerate() {

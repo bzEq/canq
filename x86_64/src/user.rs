@@ -4639,6 +4639,23 @@ static PI_FUTEX: crate::sync::SyncUnsafeCell<[PiFutex; MAX_PI_FUTEX]> =
 static PI_LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(());
 static PI_TICKET: AtomicU64 = AtomicU64::new(1);
 
+/// Remove every normal futex waiter entry owned by `task`.  A task that is
+/// killed while blocked never returns through `futex_deregister`, so this
+/// runs from `exit_current`; leaving the entry behind leaks one of the fixed
+/// waiter slots and can later wake a dead scheduler id.
+pub unsafe fn futex_task_exit(task: u64) {
+    if task == 0 {
+        return;
+    }
+    let _guard = FUTEX_LOCK.lock();
+    let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
+    for waiter in waiters.iter_mut() {
+        if waiter.used && waiter.task == task {
+            waiter.used = false;
+        }
+    }
+}
+
 /// Remove the current task's futex entry after the post-registration value
 /// recheck.  The futex table is the only state touched here; in particular
 /// this must not take `MM_LOCK` (see `specs/MmFutexTlb.tla`).

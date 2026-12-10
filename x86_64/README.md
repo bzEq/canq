@@ -72,12 +72,24 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   chain and owner exit.
 - `exit_group` thread-exit safety: `specs/GroupExit.tla` models a sibling
   that owns `MM_LOCK` inside a syscall while another thread calls
-  `SYS_EXIT_GROUP`.  Running/ready siblings now carry `force_exit` and leave
-  at the return-to-user check, after the syscall/interrupt frame has dropped
-  every lock guard; blocked siblings are reaped directly.  `exit_current`
-  and the reaper also clear a stale `MM_LOCK` owner as a defensive recovery.
-  `make tlc-group-exit` passes; `make tlc-group-exit-race` reproduces the old
-  forced exit, the live-guard stack reap and the resulting stuck spin.
+  `SYS_EXIT_GROUP`.  Every sibling now carries `force_exit`; running/ready
+  threads leave at the return-to-user check, and blocked threads are woken
+  so they run their own `exit_current`, including PI and normal futex waiter
+  cleanup.  `exit_current` and the reaper also clear a stale `MM_LOCK` owner
+  as a defensive recovery.  `make tlc-group-exit` passes;
+  `make tlc-group-exit-race` reproduces the old forced exit, the live-guard
+  stack reap and the resulting stuck spin.
+- Task reaping: `specs/TaskReap.tla` enumerates every per-task object that
+  must be detached before a slot returns to `Task::EMPTY`: MM_LOCK and other
+  kernel lock guards, PI futex owner/waiter, normal futex waiter, poll wait
+  registration, `clear_child_tid`, ready-queue membership, `on_cpu`, kernel
+  stack and the robust list.  Process-level fds, address space (including a
+  kernel-owned root) and metadata are released when the last task is reaped
+  or the zombie is waited for.  The safe orphan
+  and parented configs pass; the forced-exit config reproduces the old
+  leaks, and the robust-list-stub config reproduces the still-missing
+  `SYS_SET_ROBUST_LIST` cleanup.  `make tlc-task-reap` and
+  `make tlc-task-reap-race` cover both paths.
 - Address-space serialization: a reentrant `mm` lock covers user copies,
   fork-copy, COW faults, map/unmap/protect and address-space teardown.
   Teardown is deferred out of the scheduler/process locks so waiting for the
