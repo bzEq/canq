@@ -61,7 +61,8 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   directly to the highest-priority waiter, transfers the remaining waiters'
   donations to it, restores the old owner to its base priority and wakes the
   new owner.  A boosted owner that is itself waiting on another PI futex
-  propagates the boost with the shared `MAX_PI_CHAIN` bound; an exiting owner
+  propagates the boost with an iterative visited-set walk (no arbitrary
+  eight-lock depth); an exiting owner
   hands the futex to the highest waiter with `FUTEX_OWNER_DIED` or marks the
   word owner-dead.  The user futex word is CASed outside `PI_LOCK`; the table
   lock never takes `MM_LOCK`, preserving the TLB/MM lock order.  The bucket

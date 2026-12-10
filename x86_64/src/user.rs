@@ -85,6 +85,14 @@ extern "C" {
     static user_pi_chain_code_end: u8;
     static user_pi_exit_code_start: u8;
     static user_pi_exit_code_end: u8;
+    static user_pi_many_code_start: u8;
+    static user_pi_many_code_end: u8;
+    static user_robust_code_start: u8;
+    static user_robust_code_end: u8;
+    static user_requeue_code_start: u8;
+    static user_requeue_code_end: u8;
+    static user_pi_dead_code_start: u8;
+    static user_pi_dead_code_end: u8;
     static user_fork_code_start: u8;
     static user_fork_code_end: u8;
     static user_exec_code_start: u8;
@@ -450,6 +458,8 @@ user_pi_exit_code_start:
 10:
     cmp dword ptr [0x600010], 0
     je 10b
+    mov eax, dword ptr [0x600000]
+    mov dword ptr [0x600030], eax
     mov eax, 60
     xor edi, edi
     syscall
@@ -471,7 +481,12 @@ user_pi_exit_code_start:
     xor edx, edx
     syscall
     test rax, rax
-    js 90f
+    jns 23f
+    cmp eax, 0xffffff7e
+    jne 90f
+23:
+    mov eax, dword ptr [0x600000]
+    mov dword ptr [0x600034], eax
     mov dword ptr [0x600014], 1
     mov eax, 202
     mov edi, 0x600000
@@ -497,6 +512,320 @@ user_pi_exit_code_end:
 
 fn pi_exit_code() -> &'static [u8] {
     unsafe { blob(&user_pi_exit_code_start, &user_pi_exit_code_end) }
+}
+
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_pi_many_code_start
+    .global user_pi_many_code_end
+user_pi_many_code_start:
+    mov r12d, edi
+    cmp rdi, 1
+    jne 20f
+
+    // Owner: take the PI futex, wait for 12 waiters, then unlock.
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x600008], 1
+10:
+    cmp dword ptr [0x600010], 0
+    je 10b
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x600014], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+20:
+    // Waiter: count an attempt, block, acquire, count, unlock, exit.
+    lock inc dword ptr [0x600018]
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    syscall
+    test rax, rax
+    jns 21f
+    cmp eax, 0xffffff7e
+    jne 90f
+21:
+    lock inc dword ptr [0x60001c]
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+90:
+    mov dword ptr [0x600020], r12d
+    mov eax, 60
+    mov edi, 1
+    syscall
+91:
+    jmp 91b
+user_pi_many_code_end:
+    .section .text
+"#
+);
+
+fn pi_many_code() -> &'static [u8] {
+    unsafe { blob(&user_pi_many_code_start, &user_pi_many_code_end) }
+}
+
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_robust_code_start
+    .global user_robust_code_end
+user_robust_code_start:
+    cmp rdi, 1
+    jne 20f
+
+    // Owner: publish tid as a normal futex word, register a one-entry robust
+    // list, wait for the waiter, then exit without unlocking.
+    mov eax, 186
+    syscall
+    mov dword ptr [0x600000], eax
+    mov qword ptr [0x600040], 0x600100
+    mov qword ptr [0x600100], 0x600040
+    mov qword ptr [0x600108], 0x40
+    mov qword ptr [0x600110], 0
+    mov eax, 273
+    mov edi, 0x600100
+    mov esi, 24
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov eax, 274
+    xor edi, edi
+    mov esi, 0x600120
+    mov edx, 0x600128
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x600008], 1
+10:
+    cmp dword ptr [0x600010], 0
+    je 10b
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+20:
+    // Waiter: block on the normal futex, then report the word after the
+    // robust walk wakes it.
+    mov ecx, 0x20000000
+21:
+    cmp dword ptr [0x600008], 1
+    je 22f
+    dec ecx
+    jnz 21b
+    jmp 90f
+22:
+    mov dword ptr [0x60000c], 1
+    mov eax, 202
+    mov edi, 0x600000
+    xor esi, esi
+    mov edx, dword ptr [0x600000]
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js 90f
+    mov eax, dword ptr [0x600000]
+    mov dword ptr [0x600030], eax
+    mov dword ptr [0x600014], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+90:
+    mov eax, 60
+    mov edi, 1
+    syscall
+91:
+    jmp 91b
+user_robust_code_end:
+    .section .text
+"#
+);
+
+fn robust_code() -> &'static [u8] {
+    unsafe { blob(&user_robust_code_start, &user_robust_code_end) }
+}
+
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_requeue_code_start
+    .global user_requeue_code_end
+user_requeue_code_start:
+    cmp rdi, 1
+    jne 20f
+
+    // Waiter: WAIT_REQUEUE_PI on the condition, then report the acquired PI
+    // mutex word before unlocking it.
+    mov dword ptr [0x60000c], 1
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 11
+    xor edx, edx
+    xor r10d, r10d
+    mov r8d, 0x600004
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js 90f
+    mov eax, dword ptr [0x600004]
+    mov dword ptr [0x600030], eax
+    mov dword ptr [0x600014], 1
+    mov eax, 202
+    mov edi, 0x600004
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+20:
+    // Signaler: wait until the waiter has published FUTEX_WAITERS, then
+    // CMP_REQUEUE_PI the condition onto the PI mutex.
+    mov ecx, 0x20000000
+21:
+    cmp dword ptr [0x60000c], 1
+    je 22f
+    dec ecx
+    jnz 21b
+    jmp 90f
+22:
+    mov ecx, 0x20000000
+23:
+    mov eax, dword ptr [0x600000]
+    test eax, 0x80000000
+    jnz 24f
+    dec ecx
+    jnz 23b
+    jmp 90f
+24:
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 12
+    mov edx, 1
+    mov r10, 1
+    mov r8d, 0x600004
+    xor r9d, r9d
+    syscall
+    cmp rax, 1
+    jne 90f
+    mov dword ptr [0x600018], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+90:
+    mov eax, 60
+    mov edi, 1
+    syscall
+91:
+    jmp 91b
+user_requeue_code_end:
+    .section .text
+"#
+);
+
+fn requeue_code() -> &'static [u8] {
+    unsafe { blob(&user_requeue_code_start, &user_requeue_code_end) }
+}
+
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_pi_dead_code_start
+    .global user_pi_dead_code_end
+user_pi_dead_code_start:
+    cmp rdi, 1
+    jne 20f
+
+    // Owner: lock and exit without a waiter.
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov dword ptr [0x600008], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+20:
+    // Late locker: must acquire with EOWNERDEAD, observe OWNER_DIED, unlock.
+    mov ecx, 0x20000000
+21:
+    cmp dword ptr [0x600008], 1
+    je 22f
+    dec ecx
+    jnz 21b
+    jmp 90f
+22:
+    mov dword ptr [0x60000c], 1
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    syscall
+    cmp eax, 0xffffff7e
+    jne 90f
+    mov eax, dword ptr [0x600000]
+    mov dword ptr [0x600030], eax
+    mov dword ptr [0x600014], 1
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    js 90f
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+90:
+    mov eax, 60
+    mov edi, 1
+    syscall
+91:
+    jmp 91b
+user_pi_dead_code_end:
+    .section .text
+"#
+);
+
+fn pi_dead_code() -> &'static [u8] {
+    unsafe { blob(&user_pi_dead_code_start, &user_pi_dead_code_end) }
 }
 
 global_asm!(
@@ -978,6 +1307,7 @@ const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_SCHED_SETAFFINITY: u64 = 203;
 const SYS_MEMBARRIER: u64 = 324;
 const SYS_SET_ROBUST_LIST: u64 = 273;
+const SYS_GET_ROBUST_LIST: u64 = 274;
 const SYS_GETRANDOM: u64 = 318;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_GETPID: u64 = 39;
@@ -1040,13 +1370,18 @@ const FUTEX_UNLOCK_PI: u64 = 7;
 const FUTEX_TRYLOCK_PI: u64 = 8;
 const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
+const FUTEX_CMP_REQUEUE_PI: u64 = 12;
+const FUTEX_WAIT_REQUEUE_PI: u64 = 11;
+const FUTEX_LOCK_PI2: u64 = 13;
 const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
 
+const FUTEX_WAITERS_BIT: u32 = 0x8000_0000;
 const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
-const MAX_PI_FUTEX: usize = 32;
-const MAX_PI_WAITERS: usize = 8;
-use canq_common::priority::MAX_PI_CHAIN;
+const EOWNERDEAD: i64 = 130;
+const MAX_PI_FUTEX: usize = 512;
+const MAX_PI_WAITERS: usize = 1024;
+const PI_NIL: u16 = u16::MAX;
 const EDEADLK: i64 = 35;
 
 const AT_FDCWD: i64 = -100;
@@ -1139,7 +1474,10 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             crate::task::set_current_clear_child_tid(frame.rdi);
             crate::task::current_tid() as i64
         }
-        SYS_SET_ROBUST_LIST => 0,
+        SYS_SET_ROBUST_LIST => unsafe { sys_set_robust_list(frame.rdi, frame.rsi) },
+        SYS_GET_ROBUST_LIST => unsafe {
+            sys_get_robust_list(frame.rdi, frame.rsi, frame.rdx)
+        },
         SYS_RT_SIGACTION => unsafe { sys_rt_sigaction(frame.rdi, frame.rsi, frame.rdx, frame.r10) },
         SYS_RT_SIGPROCMASK => unsafe {
             sys_rt_sigprocmask(frame.rdi, frame.rsi, frame.rdx, frame.r10)
@@ -4594,55 +4932,6 @@ static FUTEX_WAITERS: crate::sync::SyncUnsafeCell<[FutexWaiter; MAX_FUTEX_WAITER
     crate::sync::SyncUnsafeCell::new([FutexWaiter::EMPTY; MAX_FUTEX_WAITERS]);
 static FUTEX_LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(());
 
-#[derive(Clone, Copy)]
-struct PiWaiter {
-    used: bool,
-    /// Scheduler task id, used by `wake_task`.
-    task: u64,
-    /// User-visible thread id stored in the futex word.
-    tid: u32,
-    prio: u8,
-    ticket: u64,
-}
-
-impl PiWaiter {
-    const EMPTY: Self = Self {
-        used: false,
-        task: 0,
-        tid: 0,
-        prio: 0,
-        ticket: 0,
-    };
-}
-
-#[derive(Clone, Copy)]
-struct PiFutex {
-    used: bool,
-    root: u64,
-    va: u64,
-    owner_tid: u32,
-    waiters: [PiWaiter; MAX_PI_WAITERS],
-}
-
-impl PiFutex {
-    const EMPTY: Self = Self {
-        used: false,
-        root: 0,
-        va: 0,
-        owner_tid: 0,
-        waiters: [PiWaiter::EMPTY; MAX_PI_WAITERS],
-    };
-}
-
-static PI_FUTEX: crate::sync::SyncUnsafeCell<[PiFutex; MAX_PI_FUTEX]> =
-    crate::sync::SyncUnsafeCell::new([PiFutex::EMPTY; MAX_PI_FUTEX]);
-static PI_LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(());
-static PI_TICKET: AtomicU64 = AtomicU64::new(1);
-
-/// Remove every normal futex waiter entry owned by `task`.  A task that is
-/// killed while blocked never returns through `futex_deregister`, so this
-/// runs from `exit_current`; leaving the entry behind leaks one of the fixed
-/// waiter slots and can later wake a dead scheduler id.
 pub unsafe fn futex_task_exit(task: u64) {
     if task == 0 {
         return;
@@ -4740,12 +5029,179 @@ unsafe fn sys_clone(frame: &SyscallFrame) -> i64 {
     tid as i64
 }
 
-unsafe fn pi_find_locked(root: u64, va: u64) -> Option<usize> {
+#[derive(Clone, Copy)]
+struct PiWaiter {
+    used: bool,
+    /// Scheduler task id, used by `wake_task`.
+    task: u64,
+    /// User-visible thread id stored in the futex word.
+    tid: u32,
+    prio: u8,
+    ticket: u64,
+    /// Next waiter in this futex's intrusive list.
+    next: u16,
+}
+
+impl PiWaiter {
+    const EMPTY: Self = Self {
+        used: false,
+        task: 0,
+        tid: 0,
+        prio: 0,
+        ticket: 0,
+        next: PI_NIL,
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PiKey {
+    shared: bool,
+    root: u64,
+    va: u64,
+    page: u64,
+    off: u64,
+}
+
+fn pi_key_private(root: u64, va: u64) -> PiKey {
+    PiKey {
+        shared: false,
+        root,
+        va,
+        page: 0,
+        off: 0,
+    }
+}
+
+fn pi_key_shared(root: u64, va: u64, page: u64, off: u64) -> PiKey {
+    PiKey {
+        shared: true,
+        root,
+        va,
+        page,
+        off,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PiFutex {
+    used: bool,
+    key: PiKey,
+    /// Last user VA used to access the word (owner/current process).
+    va: u64,
+    owner_tid: u32,
+    /// Head of the intrusive waiter list in `PI_WAITERS`.
+    waiters: u16,
+    waiter_count: u16,
+}
+
+impl PiFutex {
+    const EMPTY: Self = Self {
+        used: false,
+        key: PiKey { shared: false, root: 0, va: 0, page: 0, off: 0 },
+        va: 0,
+        owner_tid: 0,
+        waiters: PI_NIL,
+        waiter_count: 0,
+    };
+}
+
+static PI_FUTEX: crate::sync::SyncUnsafeCell<[PiFutex; MAX_PI_FUTEX]> =
+    crate::sync::SyncUnsafeCell::new([PiFutex::EMPTY; MAX_PI_FUTEX]);
+static PI_WAITERS: crate::sync::SyncUnsafeCell<[PiWaiter; MAX_PI_WAITERS]> =
+    crate::sync::SyncUnsafeCell::new([PiWaiter::EMPTY; MAX_PI_WAITERS]);
+static PI_LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(());
+static PI_TICKET: AtomicU64 = AtomicU64::new(1);
+
+
+unsafe fn pi_find_key_locked(key: PiKey) -> Option<usize> {
     let table = &*PI_FUTEX.get();
     for (index, entry) in table.iter().enumerate() {
-        if entry.used && entry.root == root && entry.va == va {
+        if entry.used && entry.key == key {
             return Some(index);
         }
+    }
+    None
+}
+
+unsafe fn pi_find_locked(root: u64, va: u64) -> Option<usize> {
+    pi_find_key_locked(pi_key_private(root, va))
+}
+
+/// Number of live waiter entries.  The caller holds PI_LOCK.
+unsafe fn pi_waiter_count(entry: &PiFutex) -> usize {
+    entry.waiter_count as usize
+}
+
+/// Allocate one waiter from the global pool.  The caller holds PI_LOCK.
+unsafe fn pi_alloc_waiter_locked() -> Option<u16> {
+    let waiters = &mut *PI_WAITERS.get();
+    for (index, waiter) in waiters.iter_mut().enumerate() {
+        if !waiter.used {
+            *waiter = PiWaiter::EMPTY;
+            waiter.used = true;
+            return Some(index as u16);
+        }
+    }
+    None
+}
+
+/// Push an allocated waiter onto a futex list.  The caller holds PI_LOCK.
+unsafe fn pi_link_waiter_locked(entry: &mut PiFutex, index: u16) {
+    let waiter = &mut (*PI_WAITERS.get())[index as usize];
+    waiter.next = entry.waiters;
+    entry.waiters = index;
+    entry.waiter_count = entry.waiter_count.saturating_add(1);
+}
+
+/// Unlink and free one waiter.  Returns a copy of the entry before it is
+/// cleared.  The caller holds PI_LOCK.
+unsafe fn pi_unlink_waiter_locked(entry: &mut PiFutex, index: u16) -> Option<PiWaiter> {
+    if index >= MAX_PI_WAITERS as u16 {
+        return None;
+    }
+    let waiters = &mut *PI_WAITERS.get();
+    let mut prev = PI_NIL;
+    let mut current = entry.waiters;
+    while current != PI_NIL {
+        if current == index {
+            let waiter = waiters[current as usize];
+            if prev == PI_NIL {
+                entry.waiters = waiter.next;
+            } else {
+                waiters[prev as usize].next = waiter.next;
+            }
+            entry.waiter_count = entry.waiter_count.saturating_sub(1);
+            waiters[index as usize] = PiWaiter::EMPTY;
+            return Some(waiter);
+        }
+        prev = current;
+        current = waiters[current as usize].next;
+    }
+    None
+}
+
+unsafe fn pi_find_waiter_task_locked(entry: &PiFutex, task: u64) -> Option<u16> {
+    let waiters = &*PI_WAITERS.get();
+    let mut current = entry.waiters;
+    while current != PI_NIL {
+        let waiter = waiters[current as usize];
+        if waiter.used && waiter.task == task {
+            return Some(current);
+        }
+        current = waiter.next;
+    }
+    None
+}
+
+unsafe fn pi_find_waiter_tid_locked(entry: &PiFutex, tid: u32) -> Option<u16> {
+    let waiters = &*PI_WAITERS.get();
+    let mut current = entry.waiters;
+    while current != PI_NIL {
+        let waiter = waiters[current as usize];
+        if waiter.used && waiter.tid == tid {
+            return Some(current);
+        }
+        current = waiter.next;
     }
     None
 }
@@ -4758,25 +5214,28 @@ unsafe fn pi_waiter_priority(waiter: &PiWaiter) -> u8 {
 }
 
 /// Highest-priority waiter, FIFO on equal priority.  The caller holds PI_LOCK.
-unsafe fn pi_best_waiter(entry: &PiFutex) -> Option<usize> {
+unsafe fn pi_best_waiter(entry: &PiFutex) -> Option<u16> {
+    let waiters = &*PI_WAITERS.get();
     let mut best = None;
-    for (index, waiter) in entry.waiters.iter().enumerate() {
-        if !waiter.used {
-            continue;
-        }
-        match best {
-            None => best = Some(index),
-            Some(current) => {
-                let old = entry.waiters[current];
-                let waiter_prio = pi_waiter_priority(waiter);
-                let old_prio = pi_waiter_priority(&old);
-                if waiter_prio > old_prio
-                    || (waiter_prio == old_prio && waiter.ticket < old.ticket)
-                {
-                    best = Some(index);
+    let mut current = entry.waiters;
+    while current != PI_NIL {
+        let waiter = waiters[current as usize];
+        if waiter.used {
+            match best {
+                None => best = Some(current),
+                Some(old_index) => {
+                    let old = waiters[old_index as usize];
+                    let waiter_prio = pi_waiter_priority(&waiter);
+                    let old_prio = pi_waiter_priority(&old);
+                    if waiter_prio > old_prio
+                        || (waiter_prio == old_prio && waiter.ticket < old.ticket)
+                    {
+                        best = Some(current);
+                    }
                 }
             }
         }
+        current = waiter.next;
     }
     best
 }
@@ -4785,44 +5244,61 @@ unsafe fn pi_best_waiter(entry: &PiFutex) -> Option<usize> {
 unsafe fn pi_waiter_owner_locked(tid: u32) -> Option<u32> {
     let table = &*PI_FUTEX.get();
     for entry in table.iter() {
-        if entry.used
-            && entry.waiters.iter().any(|waiter| waiter.used && waiter.tid == tid)
-        {
-            return Some(entry.owner_tid);
+        if entry.used {
+            let waiters = &*PI_WAITERS.get();
+            let mut current = entry.waiters;
+            while current != PI_NIL {
+                let waiter = waiters[current as usize];
+                if waiter.used && waiter.tid == tid {
+                    return Some(entry.owner_tid);
+                }
+                current = waiter.next;
+            }
         }
     }
     None
 }
 
 /// Recompute one task's effective priority and propagate a boost through an
-/// owner that is itself waiting on another PI futex.  The chain walk is
-/// bounded, matching the turnstile implementation's cycle guard.
-unsafe fn pi_recompute_chain_locked(tid: u32, depth: usize) {
-    if tid == 0 || depth > MAX_PI_CHAIN {
-        return;
-    }
-    let mut best = 0u8;
-    let table = &*PI_FUTEX.get();
-    for entry in table.iter() {
-        if !entry.used || entry.owner_tid != tid {
-            continue;
+/// owner that is itself waiting on another PI futex.  The walk is iterative:
+/// a chain cannot be longer than the live task table, and a visited set stops
+/// a cycle instead of silently losing the boost at an arbitrary depth.
+unsafe fn pi_recompute_chain_locked(tid: u32) {
+    let mut seen = [0u32; crate::task::MAX_TASKS];
+    let mut count = 0usize;
+    let mut current = tid;
+    loop {
+        if current == 0 || count >= seen.len() || seen[..count].contains(&current) {
+            break;
         }
-        for waiter in entry.waiters.iter() {
-            if waiter.used {
-                let prio = pi_waiter_priority(waiter);
-                if prio > best {
-                    best = prio;
+        seen[count] = current;
+        count += 1;
+
+        let mut best = 0u8;
+        let table = &*PI_FUTEX.get();
+        let waiters = &*PI_WAITERS.get();
+        for entry in table.iter() {
+            if !entry.used || entry.owner_tid != current {
+                continue;
+            }
+            let mut waiter_index = entry.waiters;
+            while waiter_index != PI_NIL {
+                let waiter = waiters[waiter_index as usize];
+                if waiter.used {
+                    let prio = pi_waiter_priority(&waiter);
+                    if prio > best {
+                        best = prio;
+                    }
                 }
+                waiter_index = waiter.next;
             }
         }
-    }
-    let base = crate::task::base_priority(tid as u64).unwrap_or(crate::task::PRIO_LOW);
-    let prio = core::cmp::max(base, best);
-    crate::task::set_effective_priority(tid as u64, prio);
+        let base = crate::task::base_priority(current as u64).unwrap_or(crate::task::PRIO_LOW);
+        crate::task::set_effective_priority(current as u64, core::cmp::max(base, best));
 
-    if let Some(owner) = pi_waiter_owner_locked(tid) {
-        if owner != 0 && owner != tid {
-            pi_recompute_chain_locked(owner, depth + 1);
+        match pi_waiter_owner_locked(current) {
+            Some(owner) if owner != 0 && owner != current => current = owner,
+            _ => break,
         }
     }
 }
@@ -4832,7 +5308,7 @@ unsafe fn pi_recompute_chain_locked(tid: u32, depth: usize) {
 /// chain of blocked owners.  Lock order is PI_LOCK -> SCHED_LOCK; no
 /// scheduler path takes PI_LOCK.
 unsafe fn pi_recompute_locked(tid: u32) {
-    pi_recompute_chain_locked(tid, 0);
+    pi_recompute_chain_locked(tid);
 }
 
 unsafe fn pi_recompute(tid: u32) {
@@ -4843,11 +5319,31 @@ unsafe fn pi_recompute(tid: u32) {
 /// Clean up a task that is exiting: remove it from every PI waiter list and
 /// transfer or mark dead every PI futex it owned.  User memory is touched
 /// only after PI_LOCK is dropped, preserving the MM-lock ordering.
+/// Drop every private PI entry belonging to a page-table root.  Called
+/// before exec replaces the root; waiters cannot survive a single-threaded
+/// exec, so their entries are freed without touching user memory.
+pub unsafe fn pi_forget_root(root: u64) {
+    let _guard = PI_LOCK.lock();
+    let table = &mut *PI_FUTEX.get();
+    let waiters = &mut *PI_WAITERS.get();
+    for entry in table.iter_mut() {
+        if entry.used && !entry.key.shared && entry.key.root == root {
+            let mut index = entry.waiters;
+            while index != PI_NIL {
+                let next = waiters[index as usize].next;
+                waiters[index as usize] = PiWaiter::EMPTY;
+                index = next;
+            }
+            *entry = PiFutex::EMPTY;
+        }
+    }
+}
+
 pub unsafe fn pi_task_exit(tid: u32) {
     if tid == 0 {
         return;
     }
-    let mut handoffs = [(0u64, 0u32, 0u64); MAX_PI_FUTEX];
+    let mut handoffs = [(0u64, 0u32, 0u64); MAX_PI_FUTEX]; // (va, new_word, task)
     let mut handoff_count = 0usize;
     let mut owners = [0u32; MAX_PI_FUTEX * 2];
     let mut owner_count = 0usize;
@@ -4859,15 +5355,10 @@ pub unsafe fn pi_task_exit(tid: u32) {
             if !(*table)[index].used {
                 continue;
             }
-            let mut removed_waiter = false;
-            for waiter in (*table)[index].waiters.iter_mut() {
-                if waiter.used && waiter.tid == tid {
-                    waiter.used = false;
-                    removed_waiter = true;
-                    break;
-                }
-            }
-            if removed_waiter {
+            let removed = pi_find_waiter_tid_locked(&(*table)[index], tid)
+                .and_then(|waiter_index| pi_unlink_waiter_locked(&mut (*table)[index], waiter_index))
+                .is_some();
+            if removed {
                 let owner = (*table)[index].owner_tid;
                 if owner != 0 && !owners[..owner_count].contains(&owner) {
                     if owner_count < owners.len() {
@@ -4878,19 +5369,17 @@ pub unsafe fn pi_task_exit(tid: u32) {
             }
             if (*table)[index].owner_tid == tid {
                 let uaddr = (*table)[index].va;
-                let next = pi_best_waiter(&(*table)[index]).map(|slot| {
-                    (*table)[index].waiters[slot]
-                });
-                if let Some(next) = next {
-                    for waiter in (*table)[index].waiters.iter_mut() {
-                        if waiter.used && waiter.task == next.task {
-                            waiter.used = false;
-                            break;
-                        }
-                    }
+                let next_index = pi_best_waiter(&(*table)[index]);
+                if let Some(next_index) = next_index {
+                    let next = pi_unlink_waiter_locked(&mut (*table)[index], next_index)
+                        .unwrap_or(PiWaiter::EMPTY);
                     (*table)[index].owner_tid = next.tid;
+                    let remaining = pi_waiter_count(&(*table)[index]);
+                    let new_word = next.tid
+                        | FUTEX_OWNER_DIED
+                        | if remaining != 0 { FUTEX_WAITERS_BIT } else { 0 };
                     if handoff_count < handoffs.len() {
-                        handoffs[handoff_count] = (uaddr, next.tid, next.task);
+                        handoffs[handoff_count] = (uaddr, new_word, next.task);
                         handoff_count += 1;
                     }
                     if !owners[..owner_count].contains(&next.tid) {
@@ -4902,10 +5391,10 @@ pub unsafe fn pi_task_exit(tid: u32) {
                 } else {
                     (*table)[index].owner_tid = 0;
                     if handoff_count < handoffs.len() {
-                        handoffs[handoff_count] = (uaddr, 0, 0);
+                        handoffs[handoff_count] = (uaddr, FUTEX_OWNER_DIED, 0);
                         handoff_count += 1;
                     }
-                    if !(*table)[index].waiters.iter().any(|w| w.used) {
+                    if pi_waiter_count(&(*table)[index]) == 0 {
                         (*table)[index].used = false;
                     }
                 }
@@ -4916,15 +5405,10 @@ pub unsafe fn pi_task_exit(tid: u32) {
     // The old owner is gone.  Mark the user word before waking the next
     // owner so its LOCK_PI retry observes OWNER_DIED rather than a stale tid.
     let mut bytes = [0u8; 4];
-    for &(uaddr, next_tid, next_task) in &handoffs[..handoff_count] {
+    for &(uaddr, new_word, next_task) in &handoffs[..handoff_count] {
         if uaddr != 0 && crate::mm::read_user_bytes(uaddr, &mut bytes) {
             let word = u32::from_ne_bytes(bytes);
             if word & FUTEX_TID_MASK == tid {
-                let new_word = if next_tid != 0 {
-                    next_tid | FUTEX_OWNER_DIED
-                } else {
-                    FUTEX_OWNER_DIED
-                };
                 let _ = crate::mm::user_cmpxchg_u32(uaddr, word, new_word);
             }
         }
@@ -4937,28 +5421,21 @@ pub unsafe fn pi_task_exit(tid: u32) {
     }
 }
 
-unsafe fn pi_deregister(root: u64, va: u64, task: u64) -> bool {
+unsafe fn pi_deregister(key: PiKey, task: u64) -> bool {
     let _guard = PI_LOCK.lock();
     let table = PI_FUTEX.get();
-    let Some(index) = pi_find_locked(root, va) else {
+    let Some(index) = pi_find_key_locked(key) else {
         return false;
     };
     let owner = (*table)[index].owner_tid;
-    let mut removed = false;
-    for waiter in (*table)[index].waiters.iter_mut() {
-        if waiter.used && waiter.task == task {
-            waiter.used = false;
-            removed = true;
-            break;
-        }
-    }
+    let waiter_index = pi_find_waiter_task_locked(&(*table)[index], task);
+    let removed = waiter_index
+        .and_then(|waiter_index| pi_unlink_waiter_locked(&mut (*table)[index], waiter_index))
+        .is_some();
     if removed && owner != 0 {
         pi_recompute_locked(owner);
     }
-    if removed
-        && owner == 0
-        && !(*table)[index].waiters.iter().any(|waiter| waiter.used)
-    {
+    if removed && owner == 0 && pi_waiter_count(&(*table)[index]) == 0 {
         (*table)[index].used = false;
     }
     removed
@@ -4966,48 +5443,106 @@ unsafe fn pi_deregister(root: u64, va: u64, task: u64) -> bool {
 
 /// Linux `FUTEX_LOCK_PI` / `FUTEX_TRYLOCK_PI`.  The user word is accessed
 /// outside PI_LOCK so a TLB shootdown can never wait on a PI-lock holder.
-unsafe fn futex_lock_pi(uaddr: u64, try_only: bool) -> i64 {
+unsafe fn futex_lock_pi(uaddr: u64, try_only: bool, shared: bool) -> i64 {
     let aspace = crate::mm::current();
     if aspace.is_null() || uaddr & 3 != 0 {
         return -EINVAL;
     }
     let root = (*aspace).root;
+    let key = if shared {
+        let Some((page, off)) = crate::mm::user_page_identity(uaddr) else {
+            return -EFAULT;
+        };
+        pi_key_shared(root, uaddr, page, off)
+    } else {
+        pi_key_private(root, uaddr)
+    };
     let tid = crate::task::current_tid() as u32;
     if tid == 0 {
         return -EINVAL;
     }
     let task = crate::task::current_task_id();
 
-    loop {
+    'retry: loop {
         let mut bytes = [0u8; 4];
         if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
             return -EFAULT;
         }
         let word = u32::from_ne_bytes(bytes);
         let owner = word & FUTEX_TID_MASK;
+        let owner_died = word & FUTEX_OWNER_DIED != 0;
 
+        if owner == tid {
+            return -EDEADLK;
+        }
+
+        // Unlocked (or owner-dead) word.  The table may still hold waiters
+        // from the previous owner, so preserve/set FUTEX_WAITERS_BIT and repair
+        // the table owner after the word CAS succeeds.
         if owner == 0 {
-            match crate::mm::user_cmpxchg_u32(uaddr, word, tid) {
-                Ok(old) if old == word => return 0,
+            let mut waiters = 0usize;
+            {
+                let _guard = PI_LOCK.lock();
+                let table = &*PI_FUTEX.get();
+                if let Some(index) = pi_find_key_locked(key) {
+                    waiters = pi_waiter_count(&table[index]);
+                }
+            }
+            let new_word =
+                tid | if waiters != 0 { FUTEX_WAITERS_BIT } else { 0 };
+            match crate::mm::user_cmpxchg_u32(uaddr, word, new_word) {
+                Ok(old) if old == word => {
+                    {
+                        let _guard = PI_LOCK.lock();
+                        let table = &mut *PI_FUTEX.get();
+                        if let Some(index) = pi_find_key_locked(key) {
+                            table[index].owner_tid = tid;
+                            table[index].va = uaddr;
+                            pi_recompute_locked(tid);
+                        }
+                    }
+                    return if owner_died { -EOWNERDEAD } else { 0 };
+                }
                 Ok(_) => {
                     if try_only {
                         return -EAGAIN;
                     }
-                    continue;
+                    continue 'retry;
                 }
                 Err(_) => return -EFAULT,
             }
         }
-        if owner == tid {
-            return -EDEADLK;
-        }
+
+        // The owner tid is not a live task.  Repair the table before taking
+        // the word so later waiters see the same owner, and report the death
+        // to the caller as EOWNERDEAD.
         if crate::task::base_priority(owner as u64).is_none() {
-            match crate::mm::user_cmpxchg_u32(uaddr, word, tid | FUTEX_OWNER_DIED) {
-                Ok(old) if old == word => return 0,
-                Ok(_) => continue,
+            let mut waiters = 0usize;
+            {
+                let _guard = PI_LOCK.lock();
+                let table = &mut *PI_FUTEX.get();
+                if let Some(index) = pi_find_key_locked(key) {
+                    waiters = pi_waiter_count(&table[index]);
+                    table[index].owner_tid = tid;
+                    table[index].va = uaddr;
+                    pi_recompute_locked(tid);
+                }
+            }
+            let new_word = tid
+                | FUTEX_OWNER_DIED
+                | if waiters != 0 { FUTEX_WAITERS_BIT } else { 0 };
+            match crate::mm::user_cmpxchg_u32(uaddr, word, new_word) {
+                Ok(old) if old == word => return -EOWNERDEAD,
+                Ok(_) => {
+                    if try_only {
+                        return -EAGAIN;
+                    }
+                    continue 'retry;
+                }
                 Err(_) => return -EFAULT,
             }
         }
+
         if try_only {
             return -EAGAIN;
         }
@@ -5018,12 +5553,12 @@ unsafe fn futex_lock_pi(uaddr: u64, try_only: bool) -> i64 {
         let mut full = false;
         {
             let _guard = PI_LOCK.lock();
-            let table = PI_FUTEX.get();
-            let index = match pi_find_locked(root, uaddr) {
+            let table = &mut *PI_FUTEX.get();
+            let index = match pi_find_key_locked(key) {
                 Some(index) => index,
                 None => {
                     let mut slot = None;
-                    for (index, entry) in (*table).iter().enumerate() {
+                    for (index, entry) in table.iter().enumerate() {
                         if !entry.used {
                             slot = Some(index);
                             break;
@@ -5032,41 +5567,35 @@ unsafe fn futex_lock_pi(uaddr: u64, try_only: bool) -> i64 {
                     let Some(index) = slot else {
                         return -ENOMEM;
                     };
-                    (*table)[index] = PiFutex {
+                    table[index] = PiFutex {
                         used: true,
-                        root,
+                        key,
                         va: uaddr,
                         owner_tid: owner,
-                        waiters: [PiWaiter::EMPTY; MAX_PI_WAITERS],
+                        waiters: PI_NIL,
+                        waiter_count: 0,
                     };
                     index
                 }
             };
-            if (*table)[index].owner_tid == 0 {
-                (*table)[index].owner_tid = owner;
+            if table[index].owner_tid != owner {
+                // The user word is authoritative.  A failed dead-owner
+                // repair or a concurrent handoff may have left the table
+                // owner stale; repair it before donating/registering, then
+                // revalidate the word again below.
+                table[index].owner_tid = owner;
             }
-            if (*table)[index].owner_tid != owner {
-                // The word changed while we were acquiring the table lock.
-                // Retry from the user-word read rather than donating to a
-                // stale owner.
-                continue;
-            }
-            let mut slot = None;
-            for (waiter_index, waiter) in (*table)[index].waiters.iter().enumerate() {
-                if !waiter.used {
-                    slot = Some(waiter_index);
-                    break;
-                }
-            }
-            match slot {
-                Some(slot) => {
-                    (*table)[index].waiters[slot] = PiWaiter {
+            match pi_alloc_waiter_locked() {
+                Some(waiter_index) => {
+                    (*PI_WAITERS.get())[waiter_index as usize] = PiWaiter {
                         used: true,
                         task,
                         tid,
                         prio,
                         ticket,
+                        next: PI_NIL,
                     };
+                    pi_link_waiter_locked(&mut table[index], waiter_index);
                     pi_recompute_locked(owner);
                 }
                 None => full = true,
@@ -5076,40 +5605,102 @@ unsafe fn futex_lock_pi(uaddr: u64, try_only: bool) -> i64 {
             return -ENOMEM;
         }
 
-        // Revalidate before blocking.  UNLOCK_PI may have run between the
-        // word read and waiter registration; in that case retry.
+        // Publish contention.  The owner's userspace fast path only enters
+        // the kernel when FUTEX_WAITERS_BIT is set.  If the owner changes before
+        // the bit is set, drop the waiter and retry from the word.
+        let mut retry = false;
+        loop {
+            if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
+                pi_deregister(key, task);
+                return -EFAULT;
+            }
+            let current = u32::from_ne_bytes(bytes);
+            let current_owner = current & FUTEX_TID_MASK;
+            if current_owner == tid {
+                pi_deregister(key, task);
+                return if current & FUTEX_OWNER_DIED != 0 {
+                    -EOWNERDEAD
+                } else {
+                    0
+                };
+            }
+            if current_owner != owner {
+                pi_deregister(key, task);
+                retry = true;
+                break;
+            }
+            if current & FUTEX_WAITERS_BIT != 0 {
+                break;
+            }
+            match crate::mm::user_cmpxchg_u32(uaddr, current, current | FUTEX_WAITERS_BIT) {
+                Ok(old) if old == current => break,
+                Ok(_) => continue,
+                Err(_) => {
+                    pi_deregister(key, task);
+                    return -EFAULT;
+                }
+            }
+        }
+        if retry {
+            continue 'retry;
+        }
+
+        // Revalidate before blocking.  UNLOCK_PI may have handed ownership to
+        // us, or to somebody else, after the waiter was registered.
         if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
-            pi_deregister(root, uaddr, task);
+            pi_deregister(key, task);
             return -EFAULT;
         }
-        if u32::from_ne_bytes(bytes) & FUTEX_TID_MASK != owner {
-            pi_deregister(root, uaddr, task);
-            continue;
+        let before = u32::from_ne_bytes(bytes);
+        if before & FUTEX_TID_MASK == tid {
+            pi_deregister(key, task);
+            return if before & FUTEX_OWNER_DIED != 0 {
+                -EOWNERDEAD
+            } else {
+                0
+            };
         }
+        if before & FUTEX_TID_MASK != owner {
+            pi_deregister(key, task);
+            continue 'retry;
+        }
+
         crate::task::block_current_wake_seq(seq);
 
         if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
-            pi_deregister(root, uaddr, task);
+            pi_deregister(key, task);
             return -EFAULT;
         }
-        if u32::from_ne_bytes(bytes) & FUTEX_TID_MASK == tid {
-            return 0;
+        let after = u32::from_ne_bytes(bytes);
+        pi_deregister(key, task);
+        if after & FUTEX_TID_MASK == tid {
+            return if after & FUTEX_OWNER_DIED != 0 {
+                -EOWNERDEAD
+            } else {
+                0
+            };
         }
-        // A wake that did not hand us ownership (or a race with a waker)
-        // must not leave a duplicate waiter behind.
-        pi_deregister(root, uaddr, task);
+        // Spurious wake, or another waiter was handed the futex.
     }
 }
 
 /// Linux `FUTEX_UNLOCK_PI`: hand ownership to the highest-priority waiter
 /// and transfer the remaining donations to it.  The user word is written
 /// outside PI_LOCK for the same MM-lock ordering reason as LOCK_PI.
-unsafe fn futex_unlock_pi(uaddr: u64) -> i64 {
+unsafe fn futex_unlock_pi(uaddr: u64, shared: bool) -> i64 {
     let aspace = crate::mm::current();
     if aspace.is_null() || uaddr & 3 != 0 {
         return -EINVAL;
     }
     let root = (*aspace).root;
+    let key = if shared {
+        let Some((page, off)) = crate::mm::user_page_identity(uaddr) else {
+            return -EFAULT;
+        };
+        pi_key_shared(root, uaddr, page, off)
+    } else {
+        pi_key_private(root, uaddr)
+    };
     let tid = crate::task::current_tid() as u32;
     if tid == 0 {
         return -EINVAL;
@@ -5127,38 +5718,43 @@ unsafe fn futex_unlock_pi(uaddr: u64) -> i64 {
 
         let mut target_tid = 0u32;
         let mut target_task = 0u64;
+        let mut remaining = 0usize;
         {
             let _guard = PI_LOCK.lock();
             let table = &*PI_FUTEX.get();
-            if let Some(index) = pi_find_locked(root, uaddr) {
+            if let Some(index) = pi_find_key_locked(key) {
+                let count = pi_waiter_count(&table[index]);
                 if let Some(waiter_index) = pi_best_waiter(&table[index]) {
-                    let waiter = table[index].waiters[waiter_index];
+                    let waiter = (*PI_WAITERS.get())[waiter_index as usize];
                     target_tid = waiter.tid;
                     target_task = waiter.task;
+                    remaining = count.saturating_sub(1);
                 }
             }
         }
+        let new_word = if target_tid != 0 {
+            target_tid | if remaining != 0 { FUTEX_WAITERS_BIT } else { 0 }
+        } else {
+            0
+        };
 
-        match crate::mm::user_cmpxchg_u32(uaddr, word, target_tid) {
+        match crate::mm::user_cmpxchg_u32(uaddr, word, new_word) {
             Ok(old) if old == word => {
                 {
                     let _guard = PI_LOCK.lock();
                     let table = &mut *PI_FUTEX.get();
-                    if let Some(index) = pi_find_locked(root, uaddr) {
+                    if let Some(index) = pi_find_key_locked(key) {
                         if target_tid != 0 {
-                            for waiter in table[index].waiters.iter_mut() {
-                                if waiter.used
-                                    && waiter.tid == target_tid
-                                    && waiter.task == target_task
-                                {
-                                    waiter.used = false;
-                                    break;
-                                }
+                            if let Some(waiter_index) =
+                                pi_find_waiter_task_locked(&table[index], target_task)
+                            {
+                                let _ = pi_unlink_waiter_locked(&mut table[index], waiter_index);
                             }
                             table[index].owner_tid = target_tid;
+                            table[index].va = uaddr;
                         } else {
                             table[index].owner_tid = 0;
-                            if !table[index].waiters.iter().any(|waiter| waiter.used) {
+                            if pi_waiter_count(&table[index]) == 0 {
                                 table[index].used = false;
                             }
                         }
@@ -5178,7 +5774,139 @@ unsafe fn futex_unlock_pi(uaddr: u64) -> i64 {
     }
 }
 
-unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, _uaddr2: u64, val3: u64) -> i64 {
+/// Simplified `FUTEX_CMP_REQUEUE_PI`: move one normal-futex waiter onto a PI
+/// mutex.  The waiter performs the actual PI lock after it runs, so the
+/// kernel never has to build a second queue under FUTEX_LOCK.
+unsafe fn futex_cmp_requeue_pi(
+    uaddr: u64,
+    _val: u64,
+    nr_requeue: u64,
+    uaddr2: u64,
+    val3: u64,
+) -> i64 {
+    if uaddr2 & 3 != 0 || nr_requeue == 0 {
+        return -EINVAL;
+    }
+    let aspace = crate::mm::current();
+    if aspace.is_null() {
+        return -EINVAL;
+    }
+    let root = (*aspace).root;
+    let mut bytes = [0u8; 4];
+    if !crate::mm::read_user_bytes(uaddr2, &mut bytes) {
+        return -EFAULT;
+    }
+    if u32::from_ne_bytes(bytes) != val3 as u32 {
+        return -EAGAIN;
+    }
+
+    let mut task = 0u64;
+    {
+        let _guard = FUTEX_LOCK.lock();
+        let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
+        for waiter in waiters.iter_mut() {
+            if waiter.used && waiter.root == root && waiter.va == uaddr {
+                waiter.used = false;
+                task = waiter.task;
+                break;
+            }
+        }
+    }
+    if task == 0 || !crate::task::set_futex_requeue(task, uaddr2) {
+        return 0;
+    }
+    crate::task::wake_task(task);
+    1
+}
+
+/// Simplified `FUTEX_WAIT_REQUEUE_PI`: sleep on the condition futex, then
+/// acquire the PI mutex named by CMP_REQUEUE_PI when the signal arrives.
+unsafe fn futex_wait_requeue_pi(uaddr: u64, val: u64, timeout: u64, uaddr2: u64) -> i64 {
+    if uaddr2 & 3 != 0 {
+        return -EINVAL;
+    }
+    if timeout != 0 {
+        return -ETIMEDOUT;
+    }
+    let aspace = crate::mm::current();
+    if aspace.is_null() {
+        return -EINVAL;
+    }
+    let root = (*aspace).root;
+    let mut bytes = [0u8; 4];
+    if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
+        return -EFAULT;
+    }
+    if u32::from_ne_bytes(bytes) != val as u32 {
+        return -EAGAIN;
+    }
+
+    let task = crate::task::current_task_id();
+    let seq = crate::task::current_wake_seq();
+    let mut full = false;
+    {
+        let _guard = FUTEX_LOCK.lock();
+        let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
+        let mut slot = None;
+        for (index, waiter) in waiters.iter().enumerate() {
+            if !waiter.used {
+                slot = Some(index);
+                break;
+            }
+        }
+        match slot {
+            Some(index) => {
+                waiters[index] = FutexWaiter {
+                    used: true,
+                    root,
+                    va: uaddr,
+                    task,
+                    bitset: FUTEX_BITSET_MATCH_ANY,
+                };
+            }
+            None => full = true,
+        }
+    }
+    if full {
+        return -EAGAIN;
+    }
+
+    if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
+        futex_deregister(task, root, uaddr);
+        return -EFAULT;
+    }
+    if u32::from_ne_bytes(bytes) != val as u32 {
+        futex_deregister(task, root, uaddr);
+        return -EAGAIN;
+    }
+    let expected = val as u32;
+    if expected & FUTEX_WAITERS_BIT == 0 {
+        match crate::mm::user_cmpxchg_u32(
+            uaddr,
+            expected,
+            expected | FUTEX_WAITERS_BIT,
+        ) {
+            Ok(old) if old == expected => {}
+            Ok(_) => {
+                futex_deregister(task, root, uaddr);
+                return -EAGAIN;
+            }
+            Err(_) => {
+                futex_deregister(task, root, uaddr);
+                return -EFAULT;
+            }
+        }
+    }
+    crate::task::block_current_wake_seq(seq);
+
+    futex_deregister(task, root, uaddr);
+    if let Some(target) = crate::task::take_futex_requeue() {
+        return futex_lock_pi(target, false, false);
+    }
+    0
+}
+
+unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> i64 {
     let aspace = crate::mm::current();
     if aspace.is_null() || uaddr % 4 != 0 {
         return -EINVAL;
@@ -5187,9 +5915,17 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, _uaddr2: u64, v
     let cmd = op & 0x7f;
 
     match cmd {
-        FUTEX_LOCK_PI => return futex_lock_pi(uaddr, false),
-        FUTEX_TRYLOCK_PI => return futex_lock_pi(uaddr, true),
-        FUTEX_UNLOCK_PI => return futex_unlock_pi(uaddr),
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
+            return futex_lock_pi(uaddr, false, op & 0x80 == 0)
+        }
+        FUTEX_TRYLOCK_PI => return futex_lock_pi(uaddr, true, op & 0x80 == 0),
+        FUTEX_UNLOCK_PI => return futex_unlock_pi(uaddr, op & 0x80 == 0),
+        FUTEX_CMP_REQUEUE_PI => {
+            return futex_cmp_requeue_pi(uaddr, val, timeout, uaddr2, val3)
+        }
+        FUTEX_WAIT_REQUEUE_PI => {
+            return futex_wait_requeue_pi(uaddr, val, timeout, uaddr2)
+        }
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             if timeout != 0 {
                 return -ETIMEDOUT;
@@ -5253,6 +5989,26 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, _uaddr2: u64, v
                 futex_deregister(task, root, uaddr);
                 return -EAGAIN;
             }
+            // Publish contention so the owner's userspace fast-path unlock
+            // enters FUTEX_WAKE instead of silently returning.
+            let expected = val as u32;
+            if expected & FUTEX_WAITERS_BIT == 0 {
+                match crate::mm::user_cmpxchg_u32(
+                    uaddr,
+                    expected,
+                    expected | FUTEX_WAITERS_BIT,
+                ) {
+                    Ok(old) if old == expected => {}
+                    Ok(_) => {
+                        futex_deregister(task, root, uaddr);
+                        return -EAGAIN;
+                    }
+                    Err(_) => {
+                        futex_deregister(task, root, uaddr);
+                        return -EFAULT;
+                    }
+                }
+            }
             crate::task::block_current_wake_seq(wake_seq);
             0
         }
@@ -5296,6 +6052,129 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, _uaddr2: u64, v
 ///
 /// # Safety
 /// The current address space must still be active.
+const ROBUST_LIST_HEAD_SIZE: u64 = 24;
+
+unsafe fn sys_set_robust_list(head: u64, len: u64) -> i64 {
+    if head == 0 {
+        if len != 0 {
+            return -EINVAL;
+        }
+        crate::task::set_current_robust_list(0, 0);
+        return 0;
+    }
+    if len != ROBUST_LIST_HEAD_SIZE || head & 7 != 0 {
+        return -EINVAL;
+    }
+    crate::task::set_current_robust_list(head, len);
+    0
+}
+
+unsafe fn sys_get_robust_list(pid: u64, head_ptr: u64, len_ptr: u64) -> i64 {
+    let tid = if pid == 0 { crate::task::current_tid() } else { pid };
+    let Some((head, len)) = crate::task::robust_list_for_tid(tid) else {
+        return -ESRCH;
+    };
+    if head_ptr == 0 || len_ptr == 0 {
+        return -EFAULT;
+    }
+    if !crate::mm::write_user_bytes(head_ptr, &head.to_ne_bytes())
+        || !crate::mm::write_user_bytes(len_ptr, &len.to_ne_bytes())
+    {
+        return -EFAULT;
+    }
+    0
+}
+
+unsafe fn pi_has_futex(root: u64, va: u64) -> bool {
+    let _guard = PI_LOCK.lock();
+    pi_find_locked(root, va).is_some()
+}
+
+unsafe fn futex_wake_one(root: u64, va: u64) -> bool {
+    let mut task = 0u64;
+    {
+        let _guard = FUTEX_LOCK.lock();
+        let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
+        for waiter in waiters.iter_mut() {
+            if waiter.used && waiter.root == root && waiter.va == va {
+                waiter.used = false;
+                task = waiter.task;
+                break;
+            }
+        }
+    }
+    if task != 0 {
+        crate::task::wake_task(task);
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn robust_futex_death(tid: u32, uaddr: u64) {
+    if uaddr == 0 || uaddr & 3 != 0 {
+        return;
+    }
+    let aspace = crate::mm::current();
+    if aspace.is_null() {
+        return;
+    }
+    let root = (*aspace).root;
+    // PI entries are handed off by pi_task_exit; handling them here as a
+    // normal futex would race with that handoff and lose the next waiter.
+    if pi_has_futex(root, uaddr) {
+        return;
+    }
+    let mut bytes = [0u8; 4];
+    for _ in 0..4 {
+        if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
+            return;
+        }
+        let word = u32::from_ne_bytes(bytes);
+        if word & FUTEX_TID_MASK != tid {
+            return;
+        }
+        let new_word = (word & FUTEX_WAITERS_BIT) | FUTEX_OWNER_DIED;
+        match crate::mm::user_cmpxchg_u32(uaddr, word, new_word) {
+            Ok(old) if old == word => {
+                futex_wake_one(root, uaddr);
+                return;
+            }
+            Ok(_) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+/// Walk a thread's robust list on exit.  `entry - futex_offset` is the user
+/// futex word; entries owned by another thread are skipped.
+pub unsafe fn robust_list_exit(tid: u32, head: u64) {
+    if head == 0 {
+        return;
+    }
+    let mut raw = [0u8; ROBUST_LIST_HEAD_SIZE as usize];
+    if !crate::mm::read_user_bytes(head, &mut raw) {
+        return;
+    }
+    let next = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+    let futex_offset = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+    let pending = u64::from_ne_bytes(raw[16..24].try_into().unwrap());
+    if pending != 0 {
+        robust_futex_death(tid, pending.wrapping_sub(futex_offset as u64));
+    }
+    let mut entry = next;
+    let mut count = 0usize;
+    while entry != 0 && entry != head && count < 2048 {
+        robust_futex_death(tid, entry.wrapping_sub(futex_offset as u64));
+        let mut link = [0u8; 8];
+        if !crate::mm::read_user_bytes(entry, &mut link) {
+            break;
+        }
+        entry = u64::from_ne_bytes(link);
+        count += 1;
+    }
+}
+
 pub unsafe fn clear_child_tid(addr: u64) {
     let _ = crate::mm::write_user_bytes(addr, &0u32.to_ne_bytes());
     let Some(aspace) = crate::mm::current().as_ref() else {
@@ -5496,6 +6375,7 @@ unsafe fn sys_exec_elf(
     crate::proc::note_comm(pid, path);
     crate::proc::close_cloexec(pid);
     crate::proc::reset_sigactions(pid);
+    pi_forget_root(old_root);
     crate::page_table::teardown_user(old_root, HHDM_BASE);
 
     frame.reset_for_exec_at(entry, stack);
@@ -5534,6 +6414,7 @@ unsafe fn sys_exec_image(image_id: u64, arg: u64, frame: &mut SyscallFrame) -> i
     crate::task::set_current_root(new_root);
     crate::proc::note_exec(pid, new_root);
     crate::proc::reset_sigactions(pid);
+    pi_forget_root(old_root);
     crate::page_table::teardown_user(old_root, HHDM_BASE);
 
     frame.reset_for_exec(arg);
@@ -5800,6 +6681,12 @@ unsafe fn pi_data_word(root: u64, offset: u64) -> u32 {
     ptr::read_volatile((HHDM_BASE + (mapping.phys & PTE_ADDR_MASK) + offset) as *const u32)
 }
 
+unsafe fn pi_data_u64(root: u64, offset: u64) -> u64 {
+    let mapping = walk(root, USER_DATA_BASE, HHDM_BASE).expect("PI data page missing");
+    assert!(offset + 8 <= PAGE_SIZE, "PI data offset out of range");
+    ptr::read_volatile((HHDM_BASE + (mapping.phys & PTE_ADDR_MASK) + offset) as *const u64)
+}
+
 unsafe fn pi_data_set(root: u64, offset: u64, value: u32) {
     let mapping = walk(root, USER_DATA_BASE, HHDM_BASE).expect("PI data page missing");
     assert!(offset + 4 <= PAGE_SIZE, "PI data offset out of range");
@@ -6035,6 +6922,16 @@ unsafe fn pi_exit_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu:
     }
     pi_data_set(image.root, 16, 1);
     wait_pi_word(image.root, 20, 1, "PI exit waiter acquire");
+    let owner_word = pi_data_word(image.root, 0x30);
+    assert!(
+        owner_word & FUTEX_WAITERS_BIT != 0,
+        "PI exit owner did not observe FUTEX_WAITERS: {owner_word:#x}"
+    );
+    let waiter_word = pi_data_word(image.root, 0x34);
+    assert!(
+        waiter_word & FUTEX_OWNER_DIED != 0,
+        "PI exit waiter did not observe OWNER_DIED: {waiter_word:#x}"
+    );
     wait_user_exits(2, exited_before, "PI owner-exit tasks");
     for task in [owner, waiter] {
         assert!(
@@ -6050,6 +6947,268 @@ unsafe fn pi_exit_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu:
         "PI owner-exit test leaked frames"
     );
     crate::println!("canq-x86: PI owner-exit self-test ok: owner={owner} waiter={waiter}");
+}
+
+/// Twelve waiters on one PI futex exercise the global waiter pool; the old
+/// per-futex [PiWaiter; 8] array returned ENOMEM for the ninth.
+unsafe fn pi_many_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: usize) {
+    if cpu == 0 {
+        crate::println!("canq-x86: PI many-waiter self-test skipped (no AP)");
+        return;
+    }
+    let stats_before = crate::frames::stats();
+    let as_ptr = USER_AS.get();
+    let image = build_image(source, kernel_root, pi_many_code());
+    install_aspace(as_ptr, image.root);
+
+    USER_EXITS.store(0, Ordering::Release);
+    let exited_before = crate::task::exited();
+    let rsp = USER_STACK_TOP - 16;
+    let owner = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        1,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_LOW,
+    );
+    wait_pi_word(image.root, 8, 1, "PI many owner lock");
+    let mut waiters = [0u64; 12];
+    for (index, waiter) in waiters.iter_mut().enumerate() {
+        *waiter = crate::task::spawn_user_on_prio(
+            cpu,
+            USER_CODE_BASE,
+            rsp,
+            index as u64 + 2,
+            image.root,
+            as_ptr,
+            crate::task::PRIO_NORMAL,
+        );
+    }
+    wait_pi_word(image.root, 0x18, 12, "PI many waiter attempts");
+    pi_data_set(image.root, 0x10, 1);
+    wait_pi_word(image.root, 0x14, 1, "PI many owner done");
+    wait_pi_word(image.root, 0x1c, 12, "PI many acquisitions");
+    assert_eq!(
+        pi_data_word(image.root, 0x20),
+        0,
+        "PI many-waiter task failed"
+    );
+    wait_user_exits(13, exited_before, "PI many tasks");
+    assert!(
+        crate::task::effective_priority(owner).is_none(),
+        "PI many owner was not reaped"
+    );
+    for waiter in waiters {
+        assert!(
+            crate::task::effective_priority(waiter).is_none(),
+            "PI many waiter was not reaped"
+        );
+    }
+
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "PI many-waiter test leaked frames"
+    );
+    crate::println!("canq-x86: PI many-waiter self-test ok: waiters=12");
+}
+
+/// A normal futex owner exits with a registered robust list.  The kernel
+/// must set OWNER_DIED (preserving FUTEX_WAITERS) and wake the sleeper.
+unsafe fn robust_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: usize) {
+    if cpu == 0 {
+        crate::println!("canq-x86: robust-list self-test skipped (no AP)");
+        return;
+    }
+    let stats_before = crate::frames::stats();
+    let as_ptr = USER_AS.get();
+    let image = build_image(source, kernel_root, robust_code());
+    install_aspace(as_ptr, image.root);
+
+    USER_EXITS.store(0, Ordering::Release);
+    let exited_before = crate::task::exited();
+    let rsp = USER_STACK_TOP - 16;
+    let owner = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        1,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_LOW,
+    );
+    wait_pi_word(image.root, 8, 1, "robust owner ready");
+    assert_eq!(
+        pi_data_u64(image.root, 0x120),
+        0x600100,
+        "GET_ROBUST_LIST head mismatch"
+    );
+    assert_eq!(
+        pi_data_u64(image.root, 0x128),
+        24,
+        "GET_ROBUST_LIST length mismatch"
+    );
+    let waiter = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        2,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_NORMAL,
+    );
+    wait_pi_word(image.root, 0x0c, 1, "robust waiter attempt");
+    pi_data_set(image.root, 0x10, 1);
+    wait_pi_word(image.root, 0x14, 1, "robust waiter wake");
+    let word = pi_data_word(image.root, 0x30);
+    assert!(
+        word & FUTEX_OWNER_DIED != 0,
+        "robust walk did not set OWNER_DIED: {word:#x}"
+    );
+    assert!(
+        word & FUTEX_WAITERS_BIT != 0,
+        "robust walk dropped FUTEX_WAITERS: {word:#x}"
+    );
+    wait_user_exits(2, exited_before, "robust-list tasks");
+    for task in [owner, waiter] {
+        assert!(
+            crate::task::effective_priority(task).is_none(),
+            "robust-list task was not reaped"
+        );
+    }
+
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "robust-list test leaked frames"
+    );
+    crate::println!("canq-x86: robust-list self-test ok: word={word:#x}");
+}
+
+/// A PI condvar wake: WAIT_REQUEUE_PI sleeps on the condition, the signaler
+/// requeues it to the PI mutex, and the waiter returns with the mutex held.
+unsafe fn requeue_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: usize) {
+    if cpu == 0 {
+        crate::println!("canq-x86: PI requeue self-test skipped (no AP)");
+        return;
+    }
+    let stats_before = crate::frames::stats();
+    let as_ptr = USER_AS.get();
+    let image = build_image(source, kernel_root, requeue_code());
+    install_aspace(as_ptr, image.root);
+
+    USER_EXITS.store(0, Ordering::Release);
+    let exited_before = crate::task::exited();
+    let rsp = USER_STACK_TOP - 16;
+    let waiter = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        1,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_NORMAL,
+    );
+    wait_pi_word(image.root, 0x0c, 1, "PI requeue waiter attempt");
+    let signaler = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        2,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_HIGH,
+    );
+    wait_pi_word(image.root, 0x18, 1, "PI requeue signaler");
+    wait_pi_word(image.root, 0x14, 1, "PI requeue acquire");
+    let word = pi_data_word(image.root, 0x30);
+    assert!(
+        word & FUTEX_TID_MASK != 0,
+        "PI requeue waiter did not acquire the mutex: {word:#x}"
+    );
+    assert!(
+        word & FUTEX_OWNER_DIED == 0,
+        "PI requeue unexpectedly reported OWNER_DIED: {word:#x}"
+    );
+    wait_user_exits(2, exited_before, "PI requeue tasks");
+    for task in [waiter, signaler] {
+        assert!(
+            crate::task::effective_priority(task).is_none(),
+            "PI requeue task was not reaped"
+        );
+    }
+
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "PI requeue test leaked frames"
+    );
+    crate::println!("canq-x86: PI requeue self-test ok: word={word:#x}");
+}
+
+/// A PI owner exits with no waiter; a late locker must acquire with
+/// EOWNERDEAD and see the OWNER_DIED bit.
+unsafe fn pi_dead_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: usize) {
+    if cpu == 0 {
+        crate::println!("canq-x86: PI dead-owner self-test skipped (no AP)");
+        return;
+    }
+    let stats_before = crate::frames::stats();
+    let as_ptr = USER_AS.get();
+    let image = build_image(source, kernel_root, pi_dead_code());
+    install_aspace(as_ptr, image.root);
+
+    USER_EXITS.store(0, Ordering::Release);
+    let mut exited_before = crate::task::exited();
+    let rsp = USER_STACK_TOP - 16;
+    let owner = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        1,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_NORMAL,
+    );
+    wait_pi_word(image.root, 8, 1, "PI dead owner lock");
+    wait_user_exits(1, exited_before, "PI dead owner");
+    exited_before = crate::task::exited();
+    let late = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        2,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_NORMAL,
+    );
+    wait_pi_word(image.root, 0x0c, 1, "PI dead late attempt");
+    wait_pi_word(image.root, 0x14, 1, "PI dead late acquire");
+    let word = pi_data_word(image.root, 0x30);
+    assert!(
+        word & FUTEX_OWNER_DIED != 0,
+        "PI dead-owner locker did not observe OWNER_DIED: {word:#x}"
+    );
+    wait_user_exits(1, exited_before, "PI dead late task");
+    for task in [owner, late] {
+        assert!(
+            crate::task::effective_priority(task).is_none(),
+            "PI dead-owner task was not reaped"
+        );
+    }
+
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "PI dead-owner test leaked frames"
+    );
+    crate::println!("canq-x86: PI dead-owner self-test ok: word={word:#x}");
 }
 
 unsafe fn wait_user_exits(count: u64, exited_before: u64, what: &str) {
@@ -6212,6 +7371,10 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     pi_futex_self_test(source, kernel_root, child_cpu);
     pi_chain_self_test(source, kernel_root, child_cpu);
     pi_exit_self_test(source, kernel_root, child_cpu);
+    pi_many_self_test(source, kernel_root, child_cpu);
+    robust_self_test(source, kernel_root, child_cpu);
+    requeue_self_test(source, kernel_root, child_cpu);
+    pi_dead_self_test(source, kernel_root, child_cpu);
 
     // Phase 2: two threads share one root and one AddressSpace.
     let stats_same_before = crate::frames::stats();

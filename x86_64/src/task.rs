@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 use crate::{apic, cpu, frames, gdt, mm, percpu, vmalloc};
 
-const MAX_TASKS: usize = 256;
+pub const MAX_TASKS: usize = 256;
 const STACK_PAGES: usize = 64;
 
 /// Fixed-priority buckets.  Higher values run first; equal priorities are
@@ -122,6 +122,12 @@ struct Thread {
     fs_base: u64,
     /// `CLONE_CHILD_CLEARTID` address, cleared when the thread exits.
     clear_child_tid: u64,
+    /// Robust futex list head and its user-supplied length.
+    robust_list: u64,
+    robust_list_len: u64,
+    /// PI requeue target set by FUTEX_CMP_REQUEUE_PI for this waiter.
+    futex_requeue: u64,
+    futex_requeue_pending: bool,
     /// Blocked signal mask (bits 0..63 correspond to signals 1..64).
     blocked: u64,
     /// Wait generation observed when this task blocked in poll/epoll/wait4.
@@ -168,6 +174,10 @@ impl Thread {
         force_exit: false,
         fs_base: 0,
         clear_child_tid: 0,
+        robust_list: 0,
+        robust_list_len: 0,
+        futex_requeue: 0,
+        futex_requeue_pending: false,
         blocked: 0,
         wait_epoch: 0,
         wake_at: 0,
@@ -619,6 +629,10 @@ pub fn init() {
             force_exit: false,
             fs_base: 0,
             clear_child_tid: 0,
+            robust_list: 0,
+            robust_list_len: 0,
+            futex_requeue: 0,
+            futex_requeue_pending: false,
             blocked: 0,
             wait_epoch: 0,
             wake_at: 0,
@@ -679,6 +693,10 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             force_exit: false,
             fs_base: 0,
             clear_child_tid: 0,
+            robust_list: 0,
+            robust_list_len: 0,
+            futex_requeue: 0,
+            futex_requeue_pending: false,
             blocked: 0,
             wait_epoch: 0,
             wake_at: 0,
@@ -1041,6 +1059,10 @@ unsafe fn spawn_raw(
             force_exit: false,
             fs_base,
             clear_child_tid,
+            robust_list: 0,
+            robust_list_len: 0,
+            futex_requeue: 0,
+            futex_requeue_pending: false,
             blocked: parent_blocked,
             wait_epoch: 0,
             wake_at: 0,
@@ -1577,6 +1599,15 @@ pub fn exit_current(status: i64) -> ! {
             crate::user::clear_child_tid(clear);
         }
     }
+    // Walk the robust list before the address space is current-teardown
+    // material: normal robust futexes need OWNER_DIED and a wakeup, while PI
+    // futexes in the same list are handled by pi_task_exit below.
+    let robust = unsafe { normal(index).robust_list };
+    unsafe {
+        if robust != 0 {
+            crate::user::robust_list_exit(current_tid() as u32, robust);
+        }
+    }
     // Release PI futex waiters/ownership while this task's address space is
     // still current so the owner-death handoff can update the user word.
     // A task killed while blocked never returns through the futex syscall,
@@ -1702,6 +1733,60 @@ pub fn set_current_clear_child_tid(addr: u64) {
     let index = current_index();
     unsafe {
         normal_mut(index).clear_child_tid = addr;
+    }
+}
+
+/// Store the robust-list head for the running thread.
+pub fn set_current_robust_list(head: u64, len: u64) {
+    let index = current_index();
+    unsafe {
+        let t = normal_mut(index);
+        t.robust_list = head;
+        t.robust_list_len = len;
+    }
+}
+
+/// Robust-list head and length for a live thread id.
+pub fn robust_list_for_tid(tid: u64) -> Option<(u64, u64)> {
+    let _guard = SCHED_LOCK.lock();
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        if let Task::Normal(t) = unsafe { &*tasks.add(index) } {
+            if t.tid == tid && t.state != TaskState::Unused {
+                return Some((t.robust_list, t.robust_list_len));
+            }
+        }
+    }
+    None
+}
+
+/// Set the PI requeue target for `task`.  Called by CMP_REQUEUE_PI before
+/// waking the waiter.
+pub fn set_futex_requeue(task: u64, uaddr: u64) -> bool {
+    let _guard = SCHED_LOCK.lock();
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        if let Task::Normal(t) = unsafe { &mut *tasks.add(index) } {
+            if t.id == task && t.state != TaskState::Unused {
+                t.futex_requeue = uaddr;
+                t.futex_requeue_pending = true;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Consume the running task's PI requeue target.
+pub fn take_futex_requeue() -> Option<u64> {
+    let _guard = SCHED_LOCK.lock();
+    let index = current_index();
+    let t = unsafe { normal_mut(index) };
+    if t.futex_requeue_pending {
+        t.futex_requeue_pending = false;
+        Some(t.futex_requeue)
+    } else {
+        None
     }
 }
 

@@ -848,6 +848,21 @@ pub unsafe fn write_user_bytes(va: u64, bytes: &[u8]) -> bool {
     true
 }
 
+/// Physical page and offset backing one writable user address.  Shared
+/// futexes are keyed by this identity rather than by a per-process VA.
+pub unsafe fn user_page_identity(va: u64) -> Option<(u64, u64)> {
+    let address_space = current();
+    if address_space.is_null() {
+        return None;
+    }
+    let _mm = MM_LOCK.lock();
+    let (pa, offset, device) = user_write_page(address_space, va)?;
+    if device {
+        return None;
+    }
+    Some((pa, offset))
+}
+
 /// Atomically compare and exchange one aligned user `u32`.  The PI futex
 /// path must not hold its table lock while taking `MM_LOCK` (a TLB shootdown
 /// can otherwise wait forever for the lock holder), so callers use this

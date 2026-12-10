@@ -19,7 +19,9 @@ pub const PRIO_MAX: u8 = 31;
 
 /// Bound for PI donation walks.  Both kernels use this to break ownership
 /// cycles while still covering ordinary nested-lock chains.
-pub const MAX_PI_CHAIN: usize = 8;
+/// Maximum live task count used by the RISC-V PI chain walk.  The x86_64
+/// port uses an explicit visited set instead of this fixed depth.
+pub const MAX_PI_CHAIN: usize = 256;
 
 /// Clamp a priority into the representable range.
 #[inline]
