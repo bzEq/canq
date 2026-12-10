@@ -33,6 +33,13 @@ export XDG_CONFIG_HOME=/tmp/home/.config
 export XDG_CACHE_HOME=/tmp/home/.cache
 export XDG_RUNTIME_DIR=/tmp/run
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+# BusyBox `ls` with no arguments opens "."; keep a serial marker so the
+# XFCE smoke check catches missing dot-component path normalization.
+if (cd / && /bin/ls > /tmp/ls.out 2>&1); then
+    echo "xfce-smoke: ls-ok"
+else
+    echo "xfce-smoke: ls-failed"
+fi
 export NO_AT_BRIDGE=1
 export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
 export GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas

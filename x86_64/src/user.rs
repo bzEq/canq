@@ -1242,40 +1242,69 @@ unsafe fn read_path(ptr: u64) -> Result<([u8; 256], usize), i64> {
     Err(-ENAMETOOLONG)
 }
 
-/// Make a path absolute and collapse repeated slashes.
+/// Make a path absolute, collapse repeated slashes, and resolve `.`/`..`
+/// components lexically.  The VFS stores exact full paths, so ordinary
+/// directory-relative operations such as `opendir(".")` depend on this.
 fn normalize_path(path: &[u8], out: &mut [u8; 256]) -> Result<usize, i64> {
     if path.is_empty() || path.len() >= out.len() {
         return Err(-ENAMETOOLONG);
     }
-    let mut len = 0usize;
-    if path[0] != b'/' {
-        out[0] = b'/';
-        len = 1;
-    }
-    let mut last_slash = len == 1;
-    for &byte in path {
-        if byte == b'/' {
-            if last_slash {
-                continue;
-            }
-            last_slash = true;
-        } else {
-            last_slash = false;
+    out[0] = b'/';
+    let mut len = 1usize;
+    let mut i = 0usize;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' {
+            i += 1;
         }
-        if len == out.len() {
+        let start = i;
+        while i < path.len() && path[i] != b'/' {
+            i += 1;
+        }
+        let component = &path[start..i];
+        if component.is_empty() || component == b"." {
+            continue;
+        }
+        if component == b".." {
+            while len > 1 && out[len - 1] != b'/' {
+                len -= 1;
+            }
+            if len > 1 {
+                len -= 1;
+            }
+            continue;
+        }
+        if len > 1 {
+            if len == out.len() {
+                return Err(-ENAMETOOLONG);
+            }
+            out[len] = b'/';
+            len += 1;
+        }
+        if len + component.len() > out.len() {
             return Err(-ENAMETOOLONG);
         }
-        out[len] = byte;
-        len += 1;
-    }
-    while len > 1 && out[len - 1] == b'/' {
-        len -= 1;
-    }
-    if len == 0 {
-        out[0] = b'/';
-        len = 1;
+        out[len..len + component.len()].copy_from_slice(component);
+        len += component.len();
     }
     Ok(len)
+}
+
+/// Check dot-component handling without needing a user process.
+fn path_normalize_tests() {
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"/", b"/"),
+        (b"/.", b"/"),
+        (b"/..", b"/"),
+        (b"/a/../b", b"/b"),
+        (b"/a/./b", b"/a/b"),
+        (b"//tmp//./home/../Desktop/", b"/tmp/Desktop"),
+    ];
+    let mut out = [0u8; 256];
+    for &(input, expected) in cases {
+        let len = normalize_path(input, &mut out).expect("path normalization failed");
+        assert_eq!(&out[..len], expected, "normalize {:?}", input);
+    }
+    crate::println!("canq-x86: path normalization ok");
 }
 
 unsafe fn resolve_path(ptr: u64, buf: &mut [u8; 256]) -> Result<usize, i64> {
@@ -5023,6 +5052,8 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     // tasks.  A blocked user task is resumed by a timer or IPI, and the
     // kernel context it returns to must not keep interrupts disabled.
     cpu::interrupts_enable();
+
+    path_normalize_tests();
 
     if let Some(archive) = crate::initramfs() {
         crate::vfs::init(archive);

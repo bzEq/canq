@@ -91,6 +91,8 @@ def main():
         for needle in ("fork denied", "fork_child failed", "Failed to fork"):
             if needle in log:
                 raise RuntimeError(f"fork regression: {needle}")
+        if "xfce-smoke: ls-failed" in log:
+            raise RuntimeError("ls of the current directory failed")
         qmp = Qmp(QMP)
         qmp.command("screendump", filename=SHOT)
         qmp.close()
