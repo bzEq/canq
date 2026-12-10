@@ -1,4 +1,4 @@
-.PHONY: build run check tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -32,6 +32,7 @@ tlc:
 	$(TLC) -config specs/CowConcurrent.cfg specs/CowConcurrent.tla
 	$(TLC) -config specs/FutexWake.cfg specs/FutexWake.tla
 	$(TLC) -config specs/FutexPi.cfg specs/FutexPi.tla
+	$(TLC) -config specs/PiChain.cfg specs/PiChain.tla
 	$(TLC) -config specs/MmFutexTlb.cfg specs/MmFutexTlb.tla
 	$(TLC) -config specs/SwitchHandoff.cfg specs/SwitchHandoff.tla
 	scripts/tlc-witnesses.sh
@@ -89,6 +90,17 @@ tlc-pi-race:
 	fi
 	@grep -q "Invariant BucketMatchesEprio is violated" target/tlc-pi-nomove.log
 	@echo "FutexPi: missing donation and missing bucket move reproduced"
+
+# Without chain propagation a boosted owner that is itself waiting on another
+# lock never donates the boost to that lock's owner.
+tlc-pi-chain-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/PiChainNoPropagate.cfg specs/PiChain.tla > target/tlc-pi-chain.log 2>&1; then \
+		echo "PiChainNoPropagate: expected OwnerInherits violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant OwnerInherits is violated" target/tlc-pi-chain.log
+	@echo "PiChain: missing chain propagation reproduced"
 
 # Without serializing a COW fault, both CPUs drop the shared old frame while
 # the parent still maps it.
