@@ -95,8 +95,7 @@ arch/x86_64    boot, IDT/GDT, paging primitives, LAPIC/IOAPIC, devices
 
 ## Near-term work after this document
 
-- Extend the PI chain model (`PiChain.tla`) to cover the x86 multi-hop
-  propagation and add a runtime nested-PI test.
+- Add a runtime nested-PI test that exercises the `PiChain.tla` path.
 - Move futex opcode/word-mask constants and path normalization into
   `common/`.
 - Then start Stage 2 with the scheduler interface, not with a big-bang merge.

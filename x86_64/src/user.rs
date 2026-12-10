@@ -815,7 +815,7 @@ const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 const MAX_PI_FUTEX: usize = 32;
 const MAX_PI_WAITERS: usize = 8;
-const MAX_PI_CHAIN: usize = 8;
+use canq_common::priority::MAX_PI_CHAIN;
 const EDEADLK: i64 = 35;
 
 const AT_FDCWD: i64 = -100;
