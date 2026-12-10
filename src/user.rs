@@ -4733,7 +4733,8 @@ fn sys_futex(
 ) -> isize {
     use canq_common::futex::{
         CMP_REQUEUE as FUTEX_CMP_REQUEUE, LOCK_PI as FUTEX_LOCK_PI,
-        REQUEUE as FUTEX_REQUEUE, TRYLOCK_PI as FUTEX_TRYLOCK_PI,
+        LOCK_PI2 as FUTEX_LOCK_PI2, REQUEUE as FUTEX_REQUEUE,
+        TRYLOCK_PI as FUTEX_TRYLOCK_PI,
         UNLOCK_PI as FUTEX_UNLOCK_PI, WAIT as FUTEX_WAIT, WAIT_BITSET as FUTEX_WAIT_BITSET,
         WAKE as FUTEX_WAKE, WAKE_BITSET as FUTEX_WAKE_BITSET,
     };
@@ -4786,7 +4787,7 @@ fn sys_futex(
             };
             crate::futex::wait(uaddr, val as u32, timeout_ns)
         }
-        FUTEX_LOCK_PI | FUTEX_TRYLOCK_PI => {
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 | FUTEX_TRYLOCK_PI => {
             let timeout_ns = if timeout == 0 {
                 None
             } else {

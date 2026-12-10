@@ -194,6 +194,7 @@ use canq_common::futex::{
 const MAX_PI_STATES: usize = 64;
 const EDEADLK: isize = -35;
 const EPERM: isize = -1;
+const EOWNERDEAD: isize = -130;
 
 struct PiState {
     used: bool,
@@ -300,6 +301,12 @@ fn get_or_create(
     Ok(index)
 }
 
+/// Record an uncontended PI owner so task exit can publish OWNER_DIED.
+fn record_owner(mm: *mut crate::mm::AddressSpace, addr: usize, task: *mut crate::sched::Task, tid: u32) {
+    let mut table = PI.lock();
+    let _ = get_or_create(&mut table, mm, addr, task, tid);
+}
+
 fn clear_waiters_bit(index: usize) {
     let addr = PI.lock()[index].addr;
     if let Ok(word) = crate::user::copy_u32_from_user(addr) {
@@ -317,7 +324,11 @@ fn abort_wait(addr: usize, tid: u32) -> isize {
     let table = PI.lock();
     if let Ok(word) = crate::user::copy_u32_from_user(addr) {
         if word & TID_MASK == tid {
-            return 0;
+            return if word & FUTEX_OWNER_DIED != 0 {
+                EOWNERDEAD
+            } else {
+                0
+            };
         }
     }
     if let Some(index) = find_state(&table, mm, addr) {
@@ -373,7 +384,12 @@ pub fn lock_pi(addr: usize, try_only: bool, timeout_ns: Option<u64>) -> isize {
         if owner_tid == 0 {
             let new = tid | (word & FUTEX_OWNER_DIED);
             if crate::user::user_cmpxchg_u32(addr, word, new).is_ok_and(|old| old == word) {
-                return 0;
+                record_owner(mm, addr, task, tid);
+                return if word & FUTEX_OWNER_DIED != 0 {
+                    EOWNERDEAD
+                } else {
+                    0
+                };
             }
             if try_only {
                 return EAGAIN;
@@ -390,11 +406,12 @@ pub fn lock_pi(addr: usize, try_only: bool, timeout_ns: Option<u64>) -> isize {
         };
         if owner.is_null() {
             // The owner is gone.  Take the lock and leave OWNER_DIED set so
-            // the caller can report EOWNERDEAD.
+            // the caller observes EOWNERDEAD.
             if crate::user::user_cmpxchg_u32(addr, word, tid | FUTEX_OWNER_DIED)
                 .is_ok_and(|old| old == word)
             {
-                return 0;
+                record_owner(mm, addr, task, tid);
+                return EOWNERDEAD;
             }
             if try_only {
                 return EAGAIN;
@@ -435,16 +452,32 @@ pub fn lock_pi(addr: usize, try_only: bool, timeout_ns: Option<u64>) -> isize {
             Err(error) => return error,
         };
         if word & TID_MASK == tid {
-            return 0;
+            return if word & FUTEX_OWNER_DIED != 0 {
+                EOWNERDEAD
+            } else {
+                0
+            };
         }
         if crate::signal::interrupted(task) {
             let result = abort_wait(addr, tid);
-            return if result == 0 { 0 } else { EINTR };
+            return if result == 0 {
+                0
+            } else if result == EOWNERDEAD {
+                EOWNERDEAD
+            } else {
+                EINTR
+            };
         }
         if let Some(deadline) = deadline {
             if crate::trap::rdtime() >= deadline {
                 let result = abort_wait(addr, tid);
-                return if result == 0 { 0 } else { ETIMEDOUT };
+                return if result == 0 {
+                    0
+                } else if result == EOWNERDEAD {
+                    EOWNERDEAD
+                } else {
+                    ETIMEDOUT
+                };
             }
         }
         let step = match deadline {
@@ -487,12 +520,12 @@ pub fn unlock_pi(addr: usize) -> isize {
     };
     if table[index].turnstile.waiter_count() == 0 {
         // No waiter to hand off.  Clear the cached owner together with the
-        // user word so the table does not keep a reference to a task that no
-        // longer owns the futex.
+        // user word and release the table slot.
         let result = match crate::user::user_cmpxchg_u32(addr, word, 0) {
             Ok(old) if old == word => {
                 table[index].owner_tid = 0;
                 table[index].set_owner(core::ptr::null_mut());
+                table[index].used = false;
                 0
             }
             Ok(_) => EAGAIN,

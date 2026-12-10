@@ -168,6 +168,8 @@ static PI_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI_LOW_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI_HIGH_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI_MED_SEQ: AtomicU32 = AtomicU32::new(0);
+static PI2_WORD: AtomicU32 = AtomicU32::new(0);
+static PI_DEAD_WORD: AtomicU32 = AtomicU32::new(0);
 
 core::arch::global_asm!(
     r#"
@@ -2428,6 +2430,14 @@ fn pi_addr() -> usize {
     &PI_WORD as *const AtomicU32 as usize
 }
 
+fn pi2_addr() -> usize {
+    &PI2_WORD as *const AtomicU32 as usize
+}
+
+fn pi_dead_addr() -> usize {
+    &PI_DEAD_WORD as *const AtomicU32 as usize
+}
+
 extern "C" fn pi_low(_arg: usize) -> ! {
     let _ = setprio(8);
     if pi_trylock(pi_addr()) != 0 {
@@ -2466,6 +2476,14 @@ extern "C" fn pi_high(_arg: usize) -> ! {
     if pi_unlock(pi_addr()) != 0 {
         exit(286);
     }
+    exit(0);
+}
+
+extern "C" fn pi_dead_owner(_arg: usize) -> ! {
+    if pi_lock(pi_dead_addr()) != 0 {
+        exit(360);
+    }
+    // Exit without unlocking: the kernel must publish FUTEX_OWNER_DIED.
     exit(0);
 }
 
@@ -3247,6 +3265,55 @@ fn ipc_test() -> ! {
     if low_seq == 0 || high_seq == 0 || med_seq == 0 || !(high_seq < med_seq) {
         exit(295);
     }
+
+    // FUTEX_LOCK_PI2 is an alias for LOCK_PI on this kernel.
+    PI2_WORD.store(0, Ordering::Release);
+    if futex_pi(pi2_addr(), 13) != 0 {
+        exit(361);
+    }
+    if futex_pi(pi2_addr(), 7) != 0 {
+        exit(362);
+    }
+
+    // A PI owner that exits without unlocking must hand the next locker
+    // EOWNERDEAD and leave FUTEX_OWNER_DIED set for the cleanup path.
+    PI_DEAD_WORD.store(0, Ordering::Release);
+    let dead_stack = mmap(64 * 1024, PROT_READ | PROT_WRITE);
+    if dead_stack <= 0 {
+        exit(363);
+    }
+    let dead_pid = clone(
+        pi_dead_owner as usize,
+        dead_stack as usize + 64 * 1024,
+        0,
+        1,
+    );
+    if dead_pid <= 0 {
+        exit(364);
+    }
+    // The clone thread is not a wait4 child.  Wait for the kernel's exit
+    // cleanup to publish OWNER_DIED, then take the futex with EOWNERDEAD.
+    let mut spins = 0;
+    while PI_DEAD_WORD.load(Ordering::Acquire) & 0x4000_0000 == 0 && spins < 2000 {
+        let _ = sleep(1);
+        spins += 1;
+    }
+    if PI_DEAD_WORD.load(Ordering::Acquire) & 0x4000_0000 == 0 {
+        exit(365);
+    }
+    write(b"[user] dead owner observed\n");
+    if pi_lock(pi_dead_addr()) != -130 {
+        exit(366);
+    }
+    write(b"[user] dead owner EOWNERDEAD\n");
+    if PI_DEAD_WORD.load(Ordering::Acquire) & 0x4000_0000 == 0 {
+        exit(367);
+    }
+    if pi_unlock(pi_dead_addr()) != 0 {
+        exit(368);
+    }
+    write(b"[user] dead owner unlocked\n");
+    let _ = munmap(dead_stack as usize, 64 * 1024);
     let _ = munmap(low_stack as usize, 64 * 1024);
     let _ = munmap(high_stack as usize, 64 * 1024);
     let _ = munmap(med_stack as usize, 64 * 1024);
