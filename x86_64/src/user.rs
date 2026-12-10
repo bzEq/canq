@@ -16,11 +16,13 @@ static TRACE_TID: AtomicU64 = AtomicU64::new(0);
 
 use canq_common::futex::{
     BITSET_MATCH_ANY as FUTEX_BITSET_MATCH_ANY,
+    CMP_REQUEUE as FUTEX_CMP_REQUEUE,
     CMP_REQUEUE_PI as FUTEX_CMP_REQUEUE_PI,
     Key as PiKey,
     LOCK_PI as FUTEX_LOCK_PI,
     LOCK_PI2 as FUTEX_LOCK_PI2,
     OWNER_DIED as FUTEX_OWNER_DIED,
+    REQUEUE as FUTEX_REQUEUE,
     TID_MASK as FUTEX_TID_MASK,
     TRYLOCK_PI as FUTEX_TRYLOCK_PI,
     UNLOCK_PI as FUTEX_UNLOCK_PI,
@@ -5732,6 +5734,70 @@ unsafe fn futex_wait_requeue_pi(uaddr: u64, val: u64, timeout: u64, uaddr2: u64)
     0
 }
 
+/// Move normal-futex waiters from `uaddr` to `uaddr2`, waking up to
+/// `wake_max` first.  Matches Linux `FUTEX_REQUEUE` / `FUTEX_CMP_REQUEUE`.
+unsafe fn futex_requeue(
+    root: u64,
+    uaddr: u64,
+    uaddr2: u64,
+    wake_max: usize,
+    requeue_max: usize,
+) -> i64 {
+    if uaddr2 & 3 != 0 {
+        return -EINVAL;
+    }
+    let mut wake = [0u64; MAX_FUTEX_WAITERS];
+    let mut wake_count = 0usize;
+    let mut moved = 0usize;
+    {
+        let _guard = FUTEX_LOCK.lock();
+        let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
+        for waiter in waiters.iter_mut() {
+            if !waiter.used || waiter.root != root || waiter.va != uaddr {
+                continue;
+            }
+            if wake_count < wake_max {
+                waiter.used = false;
+                wake[wake_count] = waiter.task;
+                wake_count += 1;
+            } else if moved < requeue_max {
+                waiter.va = uaddr2;
+                moved += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    for task in &wake[..wake_count] {
+        crate::task::wake_task(*task);
+    }
+    if moved != 0 {
+        // Userspace only enters the kernel when WAITERS is visible on the
+        // target word.  Do this outside FUTEX_LOCK to preserve the MM-lock
+        // ordering documented above.
+        for _ in 0..4 {
+            let mut bytes = [0u8; 4];
+            if !crate::mm::read_user_bytes(uaddr2, &mut bytes) {
+                break;
+            }
+            let word = u32::from_ne_bytes(bytes);
+            if word & FUTEX_WAITERS_BIT != 0 {
+                break;
+            }
+            match crate::mm::user_cmpxchg_u32(
+                uaddr2,
+                word,
+                word | FUTEX_WAITERS_BIT,
+            ) {
+                Ok(old) if old == word => break,
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    (wake_count + moved) as i64
+}
+
 unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> i64 {
     let aspace = crate::mm::current();
     if aspace.is_null() || uaddr % 4 != 0 {
@@ -5749,6 +5815,19 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, va
         }
         FUTEX_UNLOCK_PI => {
             return futex_unlock_pi(uaddr, !canq_common::futex::private(op as u32))
+        }
+        FUTEX_REQUEUE => {
+            return futex_requeue(root, uaddr, uaddr2, val as usize, timeout as usize)
+        }
+        FUTEX_CMP_REQUEUE => {
+            let mut bytes = [0u8; 4];
+            if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
+                return -EFAULT;
+            }
+            if u32::from_ne_bytes(bytes) != val3 as u32 {
+                return -EAGAIN;
+            }
+            return futex_requeue(root, uaddr, uaddr2, val as usize, timeout as usize);
         }
         FUTEX_CMP_REQUEUE_PI => {
             return futex_cmp_requeue_pi(uaddr, val, timeout, uaddr2, val3)
