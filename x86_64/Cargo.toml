@@ -8,6 +8,9 @@ license = "GPL-2.0-only"
 name = "canq-x86"
 path = "src/main.rs"
 
+[dependencies]
+canq-common = { path = "../common" }
+
 [profile.release]
 panic = "abort"
 opt-level = 2

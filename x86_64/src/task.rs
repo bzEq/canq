@@ -24,11 +24,9 @@ const STACK_PAGES: usize = 64;
 
 /// Fixed-priority buckets.  Higher values run first; equal priorities are
 /// FIFO within one bucket.
-pub const PRIO_IDLE: u8 = 0;
-pub const PRIO_LOW: u8 = 8;
-pub const PRIO_NORMAL: u8 = 16;
-pub const PRIO_HIGH: u8 = 24;
-pub const PRIO_MAX: u8 = 31;
+pub use canq_common::priority::{
+    MAX_PI_CHAIN, PRIO_HIGH, PRIO_IDLE, PRIO_LOW, PRIO_MAX, PRIO_NORMAL,
+};
 const PRIO_LEVELS: usize = 32;
 const TASK_NIL: u16 = u16::MAX;
 

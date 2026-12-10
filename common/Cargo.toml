@@ -1,0 +1,8 @@
+[package]
+name = "canq-common"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[lib]
+path = "src/lib.rs"

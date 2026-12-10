@@ -1,0 +1,9 @@
+//! Architecture-independent pieces shared by the RISC-V and x86_64 kernels.
+//!
+//! The two ports still have separate boot, paging and driver code.  This
+//! crate is the first step of unifying them: protocol constants and pure
+//! algorithms live here so both kernels cannot drift apart silently.
+
+#![no_std]
+
+pub mod priority;

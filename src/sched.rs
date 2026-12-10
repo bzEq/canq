@@ -73,16 +73,12 @@ impl TaskPath {
 /// Value of `Task::on_cpu` when the task is not executing anywhere.
 pub const NO_CPU: u32 = u32::MAX;
 
-pub const PRIO_IDLE: u8 = 0;
-pub const PRIO_LOW: u8 = 8;
-pub const PRIO_MED: u8 = 16;
-pub const PRIO_HIGH: u8 = 24;
-pub const PRIO_MAX: u8 = 31;
+pub use canq_common::priority::{PRIO_HIGH, PRIO_IDLE, PRIO_LOW, PRIO_MAX, PRIO_MED};
+use canq_common::priority::MAX_PI_CHAIN;
 
 /// ra + sp + s0..s11, see asm/switch.S.
 const CTX_FRAME_SIZE: usize = 112;
-/// Bound for turnstile-chain walks (also breaks deadlock cycles).
-const MAX_PI_CHAIN: usize = 8;
+
 pub use crate::child_table::MAX_CHILDREN;
 
 #[repr(C)]

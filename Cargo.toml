@@ -8,6 +8,7 @@ build = "build.rs"
 [dependencies]
 intrusive-collections = { version = "0.10", default-features = false }
 intrusive-heap = { path = "intrusive_heap" }
+canq-common = { path = "common" }
 
 [profile.dev]
 panic = "abort"
