@@ -5053,7 +5053,7 @@ impl PiWaiter {
     };
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 struct PiKey {
     shared: bool,
     root: u64,
@@ -5061,6 +5061,18 @@ struct PiKey {
     page: u64,
     off: u64,
 }
+
+impl PartialEq for PiKey {
+    fn eq(&self, other: &Self) -> bool {
+        if self.shared || other.shared {
+            self.shared == other.shared && self.page == other.page && self.off == other.off
+        } else {
+            self.root == other.root && self.va == other.va
+        }
+    }
+}
+
+impl Eq for PiKey {}
 
 fn pi_key_private(root: u64, va: u64) -> PiKey {
     PiKey {
@@ -7211,6 +7223,126 @@ unsafe fn pi_dead_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu:
     crate::println!("canq-x86: PI dead-owner self-test ok: word={word:#x}");
 }
 
+unsafe fn pi_test_insert(key: PiKey) -> usize {
+    let _guard = PI_LOCK.lock();
+    let table = &mut *PI_FUTEX.get();
+    for (index, entry) in table.iter_mut().enumerate() {
+        if !entry.used {
+            *entry = PiFutex {
+                used: true,
+                key,
+                va: USER_DATA_BASE,
+                owner_tid: 1,
+                waiters: PI_NIL,
+                waiter_count: 0,
+            };
+            return index;
+        }
+    }
+    panic!("PI test table full");
+}
+
+/// Two page-table roots mapping one physical data page must produce the same
+/// shared key and find the same PI table entry.
+unsafe fn shared_key_self_test(source: &mut dyn FrameSource, kernel_root: u64) {
+    let stats_before = crate::frames::stats();
+    let image_a = build_image(source, kernel_root, basic_code());
+    let image_b = build_image(source, kernel_root, basic_code());
+
+    crate::frames::share_frame(image_a.data_frame)
+        .expect("shared key test: share data frame");
+    let flags = walk(image_b.root, USER_DATA_BASE, HHDM_BASE)
+        .expect("shared key test: data mapping")
+        .flags;
+    assert!(
+        remap_4k(
+            image_b.root,
+            USER_DATA_BASE,
+            HHDM_BASE,
+            image_a.data_frame,
+            flags,
+        ),
+        "shared key test: remap failed"
+    );
+    crate::frames::free_frame(image_b.data_frame)
+        .expect("shared key test: free replaced data frame");
+
+    let id_a = crate::mm::user_page_identity_root(image_a.root, USER_DATA_BASE)
+        .expect("shared key test: identity A");
+    let id_b = crate::mm::user_page_identity_root(image_b.root, USER_DATA_BASE)
+        .expect("shared key test: identity B");
+    assert_eq!(id_a, id_b, "shared key page identity differs");
+    let key_a = pi_key_shared(image_a.root, USER_DATA_BASE, id_a.0, id_a.1);
+    let key_b = pi_key_shared(image_b.root, USER_DATA_BASE, id_b.0, id_b.1);
+    assert_eq!(key_a, key_b, "shared PI keys differ across roots");
+
+    let index = pi_test_insert(key_a);
+    {
+        let _guard = PI_LOCK.lock();
+        let table = &mut *PI_FUTEX.get();
+        assert_eq!(
+            pi_find_key_locked(key_b),
+            Some(index),
+            "shared PI key did not find the other root's entry"
+        );
+        table[index] = PiFutex::EMPTY;
+    }
+
+    crate::page_table::teardown_user(image_a.root, HHDM_BASE);
+    crate::page_table::teardown_user(image_b.root, HHDM_BASE);
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "shared key test leaked frames"
+    );
+    crate::println!("canq-x86: shared-key cross-root self-test ok: page={:#x}", id_a.0);
+}
+
+/// `pi_forget_root`, used by exec before replacing the old page tables, must
+/// drop only that root's private entries; other roots and shared entries stay.
+unsafe fn pi_root_forget_self_test(source: &mut dyn FrameSource, kernel_root: u64) {
+    let stats_before = crate::frames::stats();
+    let image_a = build_image(source, kernel_root, basic_code());
+    let image_b = build_image(source, kernel_root, basic_code());
+    let id_a = crate::mm::user_page_identity_root(image_a.root, USER_DATA_BASE)
+        .expect("root forget test: identity");
+    let private_a = pi_key_private(image_a.root, USER_DATA_BASE);
+    let private_b = pi_key_private(image_b.root, USER_DATA_BASE);
+    let shared = pi_key_shared(image_a.root, USER_DATA_BASE, id_a.0, id_a.1);
+    let index_a = pi_test_insert(private_a);
+    let index_b = pi_test_insert(private_b);
+    let index_s = pi_test_insert(shared);
+
+    pi_forget_root(image_a.root);
+    {
+        let _guard = PI_LOCK.lock();
+        let table = &mut *PI_FUTEX.get();
+        assert_eq!(pi_find_key_locked(private_a), None, "private root entry survived");
+        assert_eq!(
+            pi_find_key_locked(private_b),
+            Some(index_b),
+            "unrelated private root entry was removed"
+        );
+        assert_eq!(
+            pi_find_key_locked(shared),
+            Some(index_s),
+            "shared entry was removed by root teardown"
+        );
+        table[index_a] = PiFutex::EMPTY;
+        table[index_b] = PiFutex::EMPTY;
+        table[index_s] = PiFutex::EMPTY;
+    }
+
+    crate::page_table::teardown_user(image_a.root, HHDM_BASE);
+    crate::page_table::teardown_user(image_b.root, HHDM_BASE);
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "PI root-forget test leaked frames"
+    );
+    crate::println!("canq-x86: PI root-forget self-test ok");
+}
+
 unsafe fn wait_user_exits(count: u64, exited_before: u64, what: &str) {
     // USER_EXITS also counts grandchildren (for example the command run by
     // BusyBox sh), so it can reach the expected count before the init process
@@ -7375,6 +7507,8 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     robust_self_test(source, kernel_root, child_cpu);
     requeue_self_test(source, kernel_root, child_cpu);
     pi_dead_self_test(source, kernel_root, child_cpu);
+    shared_key_self_test(source, kernel_root);
+    pi_root_forget_self_test(source, kernel_root);
 
     // Phase 2: two threads share one root and one AddressSpace.
     let stats_same_before = crate::frames::stats();

@@ -848,6 +848,21 @@ pub unsafe fn write_user_bytes(va: u64, bytes: &[u8]) -> bool {
     true
 }
 
+/// Physical page and offset for an already-mapped user page in `root`.
+/// Unlike `user_page_identity`, this does not resolve a COW/lazy fault; it is
+/// used by the key/teardown self-tests after both roots have been built.
+pub unsafe fn user_page_identity_root(root: u64, va: u64) -> Option<(u64, u64)> {
+    let page = va & !(PAGE_SIZE - 1);
+    let mapping = walk(root, page, HHDM_BASE)?;
+    if mapping.level != 1
+        || mapping.flags & PTE_USER == 0
+        || mapping.flags & PTE_PRESENT == 0
+    {
+        return None;
+    }
+    Some((mapping.phys & PTE_ADDR_MASK, va - page))
+}
+
 /// Physical page and offset backing one writable user address.  Shared
 /// futexes are keyed by this identity rather than by a per-process VA.
 pub unsafe fn user_page_identity(va: u64) -> Option<(u64, u64)> {

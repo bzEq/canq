@@ -77,8 +77,10 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   `specs/PiPool.tla` and `specs/PiKey.tla`; `make tlc-pi-complete-race`
   reproduces every audit failure.  Ring-3 probes cover a multi-waiter
   handoff, twelve waiters on one futex, a two-lock chain, owner exit with
-  `FUTEX_WAITERS`/`EOWNERDEAD`, normal robust-list death, PI condvar requeue
-  and a dead owner with no waiter.  Known limits: requeue is a simplified
+  `FUTEX_WAITERS`/`EOWNERDEAD`, normal robust-list death, PI condvar requeue,
+  a dead owner with no waiter, a shared PI key across two page-table roots,
+  and the root-forget helper used by exec.  Known limits: requeue is a
+  simplified
   one-waiter implementation without timed waits or shared condvars, and the
   PI table/pool are still generous fixed caps rather than a heap.
 - `exit_group` thread-exit safety: `specs/GroupExit.tla` models a sibling
