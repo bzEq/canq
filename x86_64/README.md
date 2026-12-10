@@ -54,23 +54,33 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   Self-tests cover shared/private-root kernel threads, BSP/AP timer
   preemption, one pinned kernel task per AP, and boosting a queued task from
   the low to the high bucket.
-- PI futexes: `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI` and `FUTEX_TRYLOCK_PI`
-  use a separate fixed-size owner/waiter table.  A contending waiter donates
-  its effective priority to the owner; if the owner is queued, it moves to
-  the new priority bucket before the waiter blocks.  Unlock hands ownership
-  directly to the highest-priority waiter, transfers the remaining waiters'
-  donations to it, restores the old owner to its base priority and wakes the
-  new owner.  A boosted owner that is itself waiting on another PI futex
-  propagates the boost with an iterative visited-set walk (no arbitrary
-  eight-lock depth); an exiting owner
-  hands the futex to the highest waiter with `FUTEX_OWNER_DIED` or marks the
-  word owner-dead.  The user futex word is CASed outside `PI_LOCK`; the table
-  lock never takes `MM_LOCK`, preserving the TLB/MM lock order.  The bucket
-  and PI protocols are modelled in `specs/PriorityQueue.tla`,
-  `specs/FutexPi.tla` and `specs/PiChain.tla`; the race targets reproduce the
-  on_cpu double-run, missing donation/bucket-move and missing chain
-  propagation bugs.  Ring-3 probes cover a multi-waiter handoff, a two-lock
-  chain and owner exit.
+- PI futexes: `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI`, `FUTEX_TRYLOCK_PI` and
+  `FUTEX_LOCK_PI2` use one PI table and a global waiter pool, so a futex is
+  not limited to eight waiters.  A contending waiter donates its effective
+  priority to the owner; if the owner is queued, it moves to the new priority
+  bucket before the waiter blocks.  Unlock hands ownership directly to the
+  highest-priority waiter, transfers the remaining waiters' donations to it,
+  restores the old owner to its base priority and wakes the new owner.
+  `FUTEX_WAITERS` is published by normal and PI waiters and preserved across
+  handoff.  An exiting owner hands the futex to the highest waiter with
+  `FUTEX_OWNER_DIED`, and a dead-owner acquisition returns `EOWNERDEAD` and
+  repairs the table owner.  A boosted owner that is itself waiting on another
+  PI futex propagates the boost with an iterative visited-set walk (no
+  arbitrary eight-lock depth).  `FUTEX_WAIT_REQUEUE_PI` /
+  `FUTEX_CMP_REQUEUE_PI`, `SYS_SET_ROBUST_LIST` / `SYS_GET_ROBUST_LIST`, the
+  normal robust-list exit walk, shared-key (physical page + offset) futexes
+  and exec-time PI table cleanup are implemented.  The user futex word is
+  CASed outside `PI_LOCK`; the table lock never takes `MM_LOCK`, preserving
+  the TLB/MM lock order.  Models: `specs/PriorityQueue.tla`,
+  `specs/FutexPi.tla`, `specs/PiChain.tla`, `specs/PiDeath.tla`,
+  `specs/PiRequeue.tla`, `specs/RobustList.tla`, `specs/PiChainDepth.tla`,
+  `specs/PiPool.tla` and `specs/PiKey.tla`; `make tlc-pi-complete-race`
+  reproduces every audit failure.  Ring-3 probes cover a multi-waiter
+  handoff, twelve waiters on one futex, a two-lock chain, owner exit with
+  `FUTEX_WAITERS`/`EOWNERDEAD`, normal robust-list death, PI condvar requeue
+  and a dead owner with no waiter.  Known limits: requeue is a simplified
+  one-waiter implementation without timed waits or shared condvars, and the
+  PI table/pool are still generous fixed caps rather than a heap.
 - `exit_group` thread-exit safety: `specs/GroupExit.tla` models a sibling
   that owns `MM_LOCK` inside a syscall while another thread calls
   `SYS_EXIT_GROUP`.  Every sibling now carries `force_exit`; running/ready
