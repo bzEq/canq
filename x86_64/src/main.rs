@@ -27,6 +27,7 @@ mod task;
 mod tlb;
 mod trace;
 mod tty;
+mod turnstile;
 mod user;
 mod vfs;
 mod vmalloc;

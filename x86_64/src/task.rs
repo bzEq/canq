@@ -140,6 +140,12 @@ struct Thread {
     wake_seq: u64,
     /// Last syscall number entered, for diagnostics.
     last_syscall: u64,
+    /// Intrusive link in the PI turnstile waiter list (task index).
+    pi_next: u16,
+    /// Turnstile this task is blocked on, or null when not waiting.
+    pi_waiting: *mut crate::turnstile::Turnstile,
+    /// FIFO ticket assigned when the task was enqueued on a turnstile.
+    pi_ticket: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +189,9 @@ impl Thread {
         wake_at: 0,
         wake_seq: 0,
         last_syscall: 0,
+        pi_next: TASK_NIL,
+        pi_waiting: ptr::null_mut(),
+        pi_ticket: 0,
     };
 }
 
@@ -638,6 +647,9 @@ pub fn init() {
             wake_at: 0,
             wake_seq: 0,
             last_syscall: 0,
+            pi_next: TASK_NIL,
+            pi_waiting: ptr::null_mut(),
+            pi_ticket: 0,
         });
         IDLE_TASKS[0].store(0, Ordering::Release);
         set_current(0, 0);
@@ -702,6 +714,9 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             wake_at: 0,
             wake_seq: 0,
             last_syscall: 0,
+            pi_next: TASK_NIL,
+            pi_waiting: ptr::null_mut(),
+            pi_ticket: 0,
         });
         IDLE_TASKS[cpu_index].store(cpu_index, Ordering::Release);
         set_current(cpu_index, cpu_index);
@@ -1068,6 +1083,9 @@ unsafe fn spawn_raw(
             wake_at: 0,
             wake_seq: 0,
             last_syscall: 0,
+            pi_next: TASK_NIL,
+            pi_waiting: ptr::null_mut(),
+            pi_ticket: 0,
         });
         init_fpu_state(index);
         if matches!(start, TaskStart::ForkedUser(_)) && pid != 0 {
@@ -1828,12 +1846,6 @@ pub fn current_tid() -> u64 {
     unsafe { normal(index).tid }
 }
 
-/// Effective priority of the running task.
-pub fn current_eprio() -> u8 {
-    let index = current_index();
-    unsafe { normal(index).eprio }
-}
-
 fn task_index_for_tid_locked(tid: u64) -> Option<usize> {
     let tasks = TASKS.get().cast::<Task>();
     for index in 0..MAX_TASKS {
@@ -1844,6 +1856,110 @@ fn task_index_for_tid_locked(tid: u64) -> Option<usize> {
         }
     }
     None
+}
+
+/// Index of the running task.
+pub fn current_task_index() -> usize {
+    current_index()
+}
+
+/// Look up a live normal task by Linux TID.
+pub fn index_for_tid(tid: u64) -> Option<usize> {
+    if tid == 0 {
+        return None;
+    }
+    let _guard = SCHED_LOCK.lock();
+    task_index_for_tid_locked(tid)
+}
+
+/// Linux TID of a live normal task slot.
+pub fn tid_for_index(index: usize) -> Option<u64> {
+    if index >= MAX_TASKS {
+        return None;
+    }
+    match unsafe { &*task(index) } {
+        Task::Normal(t) if t.state != TaskState::Unused => Some(t.tid),
+        _ => None,
+    }
+}
+
+/// Scheduler id of a live normal task slot.
+pub fn id_for_index(index: usize) -> Option<u64> {
+    if index >= MAX_TASKS {
+        return None;
+    }
+    match unsafe { &*task(index) } {
+        Task::Normal(t) if t.state != TaskState::Unused => Some(t.id),
+        _ => None,
+    }
+}
+
+/// Effective priority of a task slot, used by turnstile waiter ordering.
+pub fn effective_priority_index(index: usize) -> u8 {
+    if index >= MAX_TASKS {
+        return 0;
+    }
+    match unsafe { &*task(index) } {
+        Task::Normal(t) if t.state != TaskState::Unused => t.eprio,
+        _ => 0,
+    }
+}
+
+/// Next task in a turnstile waiter list.
+pub fn pi_next(index: usize) -> u16 {
+    if index >= MAX_TASKS {
+        return TASK_NIL;
+    }
+    match unsafe { &*task(index) } {
+        Task::Normal(t) => t.pi_next,
+        _ => TASK_NIL,
+    }
+}
+
+/// Link a task into a turnstile waiter list.
+pub fn set_pi_next(index: usize, next: u16) {
+    assert!(index < MAX_TASKS, "PI waiter index out of range");
+    if let Task::Normal(t) = unsafe { &mut *task(index) } {
+        t.pi_next = next;
+    }
+}
+
+/// Turnstile this task is blocked on.
+pub fn pi_waiting(index: usize) -> *mut crate::turnstile::Turnstile {
+    if index >= MAX_TASKS {
+        return ptr::null_mut();
+    }
+    match unsafe { &*task(index) } {
+        Task::Normal(t) => t.pi_waiting,
+        _ => ptr::null_mut(),
+    }
+}
+
+/// Record the turnstile this task is blocked on.
+pub fn set_pi_waiting(index: usize, turnstile: *mut crate::turnstile::Turnstile) {
+    assert!(index < MAX_TASKS, "PI waiter index out of range");
+    if let Task::Normal(t) = unsafe { &mut *task(index) } {
+        t.pi_waiting = turnstile;
+    }
+}
+
+/// FIFO ticket assigned when this task entered a turnstile.
+pub fn pi_ticket(index: usize) -> u64 {
+    if index >= MAX_TASKS {
+        return 0;
+    }
+    match unsafe { &*task(index) } {
+        Task::Normal(t) => t.pi_ticket,
+        _ => 0,
+    }
+}
+
+/// Assign a FIFO ticket before enqueueing this task on a turnstile.
+pub fn set_pi_ticket(index: usize, ticket: u64) {
+    assert!(index < MAX_TASKS, "PI waiter index out of range");
+    if let Task::Normal(t) = unsafe { &mut *task(index) } {
+        t.pi_ticket = ticket;
+    }
 }
 
 /// Static (base) priority of a live task.  Used by the PI futex code when it
