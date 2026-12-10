@@ -189,6 +189,9 @@ mod tests {
     use super::*;
     use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+    // The mock task table is process-global; serialize tests that mutate it.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     const N: usize = 8;
     static NEXT: [AtomicU8; N] = [
         AtomicU8::new(0xff),
@@ -269,6 +272,7 @@ mod tests {
 
     #[test]
     fn orders_by_priority_then_ticket() {
+        let _guard = TEST_LOCK.lock().unwrap();
         reset_slots();
         let mut t = Turnstile::<TestOps>::new();
         for (handle, prio, ticket) in [(1, 8, 1), (2, 24, 9), (3, 24, 8), (4, 16, 2)] {
@@ -285,6 +289,7 @@ mod tests {
 
     #[test]
     fn remove_and_reset_clear_links() {
+        let _guard = TEST_LOCK.lock().unwrap();
         reset_slots();
         let mut t = Turnstile::<TestOps>::new();
         for handle in 1..=3 {
@@ -304,6 +309,7 @@ mod tests {
 
     #[test]
     fn owner_round_trip() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut t = Turnstile::<TestOps>::new();
         t.set_owner(Some(3));
         assert_eq!(t.owner(), Some(3));
