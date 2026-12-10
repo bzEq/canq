@@ -48,8 +48,12 @@ impl MmLock {
 
     fn lock(&'static self) -> MmLockGuard {
         let flags = unsafe { crate::cpu::interrupt_save_disable() };
-        let cpu = current_cpu();
-        if self.owner.load(Ordering::Acquire) == cpu {
+        // Identify the owner by task index, not by CPU index.  A waiter
+        // enables interrupts and can be preempted while spinning; the
+        // scheduler may then move it to another CPU.  A CPU-index owner
+        // would become stale and leave every CPU spinning forever.
+        let owner = unsafe { crate::percpu::current_task() };
+        if self.owner.load(Ordering::Acquire) == owner {
             self.depth.fetch_add(1, Ordering::Relaxed);
             return MmLockGuard {
                 lock: self,
@@ -63,7 +67,7 @@ impl MmLock {
         crate::cpu::interrupts_enable();
         while self
             .owner
-            .compare_exchange_weak(MM_LOCK_FREE, cpu, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange_weak(MM_LOCK_FREE, owner, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             core::hint::spin_loop();
@@ -755,6 +759,13 @@ pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
 }
 
 pub fn current() -> *mut AddressSpace {
+    // The task's own slot is authoritative.  The per-CPU `current_as` cache
+    // can be stale (it is only a scheduler hint), and using it here made a
+    // user copy or exec operate on another process's address space.
+    let task_aspace = crate::task::current_aspace();
+    if !task_aspace.is_null() {
+        return task_aspace;
+    }
     let pc = unsafe { crate::percpu::current() };
     if pc.is_null() {
         return core::ptr::null_mut();
@@ -767,8 +778,10 @@ pub fn cow_faults() -> u64 {
 }
 
 /// Translate one user page for a kernel write, resolving a COW page first.
-/// Returns the physical address and the offset inside the page.
-unsafe fn user_write_page(address_space: *mut AddressSpace, va: u64) -> Option<(u64, u64)> {
+/// Returns the physical address, the offset inside the page and whether the
+/// mapping is device memory (PCD/PWT), which must be copied through the user
+/// virtual address instead of the RAM-only HHDM.
+unsafe fn user_write_page(address_space: *mut AddressSpace, va: u64) -> Option<(u64, u64, bool)> {
     let page = va & !(PAGE_SIZE - 1);
     let vma = (*address_space).find(va)?;
     if vma.prot & PROT_WRITE == 0 {
@@ -796,7 +809,8 @@ unsafe fn user_write_page(address_space: *mut AddressSpace, va: u64) -> Option<(
         }
         mapping = walk((*address_space).root, page, HHDM_BASE)?;
     }
-    Some((mapping.phys & PTE_ADDR_MASK, va - page))
+    let device = mapping.flags & (PTE_PCD | PTE_PWT) != 0;
+    Some((mapping.phys & PTE_ADDR_MASK, va - page, device))
 }
 
 /// Write bytes to a user address, validating every page before the write.
@@ -811,23 +825,33 @@ pub unsafe fn write_user_bytes(va: u64, bytes: &[u8]) -> bool {
     let mut offset_in = 0usize;
     let mut cur = va;
     while offset_in < bytes.len() {
-        let Some((pa, page_offset)) = user_write_page(address_space, cur) else {
+        let Some((pa, page_offset, device)) = user_write_page(address_space, cur) else {
             return false;
         };
         let n = core::cmp::min(PAGE_SIZE - page_offset, (bytes.len() - offset_in) as u64) as usize;
-        ptr::copy_nonoverlapping(
-            bytes.as_ptr().add(offset_in),
-            (HHDM_BASE + pa + page_offset) as *mut u8,
-            n,
-        );
+        let src = bytes.as_ptr().add(offset_in);
+        if device {
+            // MMIO is not backed by the HHDM.  Copy through the current user
+            // mapping with SMAP temporarily overridden.
+            if crate::cpu::smap_active() {
+                crate::cpu::stac();
+            }
+            ptr::copy_nonoverlapping(src, cur as *mut u8, n);
+            if crate::cpu::smap_active() {
+                crate::cpu::clac();
+            }
+        } else {
+            ptr::copy_nonoverlapping(src, (HHDM_BASE + pa + page_offset) as *mut u8, n);
+        }
         offset_in += n;
         cur = cur.wrapping_add(n as u64);
     }
     true
 }
 
-/// Translate one readable user page.
-unsafe fn user_read_page(address_space: *mut AddressSpace, va: u64) -> Option<(u64, u64)> {
+/// Translate one readable user page.  The boolean marks a PCD/PWT device
+/// mapping that must be copied through the user virtual address.
+unsafe fn user_read_page(address_space: *mut AddressSpace, va: u64) -> Option<(u64, u64, bool)> {
     let page = va & !(PAGE_SIZE - 1);
     let vma = (*address_space).find(va)?;
     if vma.prot & PROT_READ == 0 {
@@ -846,7 +870,8 @@ unsafe fn user_read_page(address_space: *mut AddressSpace, va: u64) -> Option<(u
     if mapping.level != 1 || mapping.flags & PTE_USER == 0 || mapping.flags & PTE_PRESENT == 0 {
         return None;
     }
-    Some((mapping.phys & PTE_ADDR_MASK, va - page))
+    let device = mapping.flags & (PTE_PCD | PTE_PWT) != 0;
+    Some((mapping.phys & PTE_ADDR_MASK, va - page, device))
 }
 
 /// Read bytes from a user address in the current address space.
@@ -861,15 +886,23 @@ pub unsafe fn read_user_bytes(va: u64, bytes: &mut [u8]) -> bool {
     let mut offset_out = 0usize;
     let mut cur = va;
     while offset_out < bytes.len() {
-        let Some((pa, page_offset)) = user_read_page(address_space, cur) else {
+        let Some((pa, page_offset, device)) = user_read_page(address_space, cur) else {
             return false;
         };
         let n = core::cmp::min(PAGE_SIZE - page_offset, (bytes.len() - offset_out) as u64) as usize;
-        ptr::copy_nonoverlapping(
-            (HHDM_BASE + pa + page_offset) as *const u8,
-            bytes.as_mut_ptr().add(offset_out),
-            n,
-        );
+        let dst = bytes.as_mut_ptr().add(offset_out);
+        if device {
+            // See write_user_bytes: device mappings are not in the HHDM.
+            if crate::cpu::smap_active() {
+                crate::cpu::stac();
+            }
+            ptr::copy_nonoverlapping(cur as *const u8, dst, n);
+            if crate::cpu::smap_active() {
+                crate::cpu::clac();
+            }
+        } else {
+            ptr::copy_nonoverlapping((HHDM_BASE + pa + page_offset) as *const u8, dst, n);
+        }
         offset_out += n;
         cur = cur.wrapping_add(n as u64);
     }

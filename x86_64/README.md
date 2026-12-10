@@ -48,17 +48,27 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
 - Address-space serialization: a reentrant `mm` lock covers user copies,
   fork-copy, COW faults, map/unmap/protect and address-space teardown.
   Teardown is deferred out of the scheduler/process locks so waiting for the
-  lock can acknowledge TLB shootdowns.  The concurrent COW fault protocol is
-  modelled in `specs/CowConcurrent.tla`.  APs initialize the SYSCALL MSRs at
-  boot so a task migrated between syscall entry and exit can still return
-  through `sysret`.
+  lock can acknowledge TLB shootdowns.  The lock is owned by a task index,
+  not a CPU index: a waiter enables interrupts while spinning and may be
+  preempted onto another CPU.  User-memory operations resolve the address
+  space from the task slot rather than the per-CPU hint, and exited tasks
+  are only reaped after `on_cpu` clears.  `sys_futex` reads and re-checks the
+  user word outside `FUTEX_LOCK`, and a wake sequence closes the
+  registration/block window.  The concurrent COW, futex and TLB/MM lock
+  protocols are modelled in `specs/CowConcurrent.tla`,
+  `specs/FutexWake.tla` and `specs/MmFutexTlb.tla`.  `make tlc-futex-race`
+  and `make tlc-mm-race` reproduce the old lost-wake and lock-order bugs.
+  PCD/PWT MMIO pages are copied through the user mapping with SMAP
+  temporarily overridden instead of through the RAM-only HHDM.  APs
+  initialize the SYSCALL MSRs at boot so a task migrated between syscall
+  entry and exit can still return through `sysret`.
 - Ring-3 tasks on the scheduler: a parent task on the BSP and its fork-copy
   child on an AP run the same code, trigger COW concurrently, are
   timer-preempted, and exit through the exit syscall.  The kernel verifies
   per-CPU execution, isolated data pages, COW/frame accounting and stack
-  reclamation.  Process and thread tasks remain pinned to their home CPU for
-  the desktop workload: unpinned boot tests pass, but desktop-scale
-  unpinned threads still need the remaining TLB/poll work.
+  reclamation.  Process, thread and fork-copy tasks are unpinned; the full
+  XFCE session, terminal, Thunar, GTK and input checks pass repeatedly on
+  four CPUs.
 - Same-address-space threads: two tasks share one PML4 and `AddressSpace`
   across the BSP and an AP, write one writable data page, and exit without
   COW faults; the kernel verifies one mapping/frame reference and no leaks.
@@ -227,15 +237,13 @@ probes in all-probes mode.
 
 ## Next
 
-- Add evdev input and the remaining POSIX surface, then bring up the
-  XFCE session on `/dev/fb0`; see
-  [`../docs/x86_64-desktop.md`](../docs/x86_64-desktop.md).
+- Extend the unpinned XFCE workload with more applications and longer
+  soak runs; see [`../docs/x86_64-desktop.md`](../docs/x86_64-desktop.md).
 - Grow the x86_64 Linux syscall ABI (user copy, `mmap`/`mprotect`/`munmap`,
   descriptors, `futex`, signals) toward the platform-neutral VFS and desktop
   stack.
-- Wire TLB shootdown into the user `unmap`/`mprotect` paths once those
-  syscalls exist and add a user-visible unmap test.
-- Generic IOAPIC IRQ routing and drivers (keyboard, serial, virtio, ramfb).
+- Add user-visible unmap/mprotect TLB regression tests.
+- Generic IOAPIC IRQ routing and drivers (serial, virtio, ramfb).
 - PERCPU-region mappings and a VMALLOC free path.
 - Move the platform-neutral kernel onto this boot path and extend trace
   probes as core subsystems arrive.

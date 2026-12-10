@@ -1,6 +1,7 @@
 //! CPU helpers shared by the boot path, SMP bring-up and user entry.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[inline]
 pub unsafe fn outb(port: u16, value: u8) {
@@ -165,6 +166,26 @@ pub fn cpu_has_smap() -> bool {
     unsafe { core::arch::x86_64::__cpuid(7).ebx & (1 << 20) != 0 }
 }
 
+static SMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// True once at least one CPU enabled CR4.SMAP at boot.  The machine is
+/// homogeneous, so the flag can guard `stac`/`clac` on every CPU.
+pub fn smap_active() -> bool {
+    SMAP_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Allow supervisor accesses to user pages for the next copy.
+#[inline]
+pub unsafe fn stac() {
+    asm!("stac", options(nomem, nostack, preserves_flags));
+}
+
+/// Revoke the SMAP override set by [`stac`].
+#[inline]
+pub unsafe fn clac() {
+    asm!("clac", options(nomem, nostack, preserves_flags));
+}
+
 pub unsafe fn enable_nx_wp() {
     const EFER_MSR: u32 = 0xc000_0080;
     const EFER_NXE: u64 = 1 << 11;
@@ -209,6 +230,7 @@ pub unsafe fn switch_to_kernel_pml4(root: u64) {
     }
     if cpu_has_smap() {
         cr4 |= 1 << 21;
+        SMAP_ACTIVE.store(true, Ordering::Relaxed);
     }
     write_cr4(cr4);
 }

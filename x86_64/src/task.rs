@@ -109,6 +109,9 @@ struct Thread {
     wait_epoch: u64,
     /// PIT tick at which a blocked wait times out; zero means no deadline.
     wake_at: u64,
+    /// Futex wake generation; bumped by wake_task even when the waiter is
+    /// still Running between registration and block_current.
+    wake_seq: u64,
     /// Last syscall number entered, for diagnostics.
     last_syscall: u64,
 }
@@ -141,6 +144,7 @@ impl Thread {
         blocked: 0,
         wait_epoch: 0,
         wake_at: 0,
+        wake_seq: 0,
         last_syscall: 0,
     };
 }
@@ -522,6 +526,7 @@ pub fn init() {
             blocked: 0,
             wait_epoch: 0,
             wake_at: 0,
+            wake_seq: 0,
             last_syscall: 0,
         });
         IDLE_TASKS[0].store(0, Ordering::Release);
@@ -574,6 +579,7 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             blocked: 0,
             wait_epoch: 0,
             wake_at: 0,
+            wake_seq: 0,
             last_syscall: 0,
         });
         IDLE_TASKS[cpu_index].store(cpu_index, Ordering::Release);
@@ -751,7 +757,7 @@ pub unsafe fn spawn_user_process_on(
         pid,
         0,
         0,
-        true,
+        false,
     )
 }
 
@@ -783,7 +789,7 @@ pub unsafe fn spawn_forked_user_on(
         pid,
         current_fs_base(),
         0,
-        true,
+        false,
     )
 }
 
@@ -819,7 +825,7 @@ pub unsafe fn spawn_thread_user_on(
         tid,
         fs_base,
         clear_child_tid,
-        true,
+        false,
     )
 }
 
@@ -896,6 +902,7 @@ unsafe fn spawn_raw(
             blocked: parent_blocked,
             wait_epoch: 0,
             wake_at: 0,
+            wake_seq: 0,
             last_syscall: 0,
         });
         init_fpu_state(index);
@@ -1167,7 +1174,10 @@ unsafe fn reap_exited_locked(cpu: usize) {
         let Task::Normal(t) = &mut *tasks.add(index) else {
             continue;
         };
-        if t.state == TaskState::Exited && t.cpu == cpu {
+        // Never free a stack that is still current on another CPU.  A task
+        // can be marked Exited before its switch completes; freeing its
+        // stack there unmaps the page the switcher is about to return on.
+        if t.state == TaskState::Exited && t.cpu == cpu && !t.on_cpu {
             assert!(t.stack_top != 0, "exited task without a stack");
             vmalloc::kernel_stack_free(t.stack_top, t.stack_pages);
             if t.owns_root {
@@ -1431,6 +1441,17 @@ pub fn current_fs_base() -> u64 {
     unsafe { normal(index).fs_base }
 }
 
+/// Address space recorded in the running task's thread slot.  This is the
+/// authoritative pointer for user-memory access; the per-CPU `current_as`
+/// cache is only a fallback for contexts without a normal task (idle).
+pub fn current_aspace() -> *mut crate::mm::AddressSpace {
+    let index = current_index();
+    match unsafe { &*task(index) } {
+        Task::Normal(thread) => thread.aspace,
+        Task::Idle(_) => core::ptr::null_mut(),
+    }
+}
+
 /// Update the running task's FS base after arch_prctl.
 /// Set the `CLONE_CHILD_CLEARTID` address of the running task.
 pub fn set_current_clear_child_tid(addr: u64) {
@@ -1480,14 +1501,28 @@ pub fn current_tid() -> u64 {
 
 /// Mark the running task blocked and switch away.  A waker must call
 /// [`wake_task`] to queue it again.
-pub fn block_current() {
+pub fn current_wake_seq() -> u64 {
+    let index = current_index();
+    let _guard = SCHED_LOCK.lock();
+    unsafe { normal(index).wake_seq }
+}
+
+/// Block the current futex waiter unless a wake was recorded after `seq` was
+/// snapshotted.  `wake_task` bumps the sequence even while the waiter is
+/// still Running, closing the registration/block window.
+pub fn block_current_wake_seq(seq: u64) {
     let index = current_index();
     {
         let _guard = SCHED_LOCK.lock();
         unsafe {
             let t = normal_mut(index);
+            if t.wake_seq != seq {
+                return;
+            }
             if t.state == TaskState::Running {
                 t.state = TaskState::Blocked;
+            } else {
+                return;
             }
         }
     }
@@ -1504,15 +1539,21 @@ pub fn wake_task(id: u64) -> bool {
             let Task::Normal(t) = (unsafe { &mut *tasks.add(index) }) else {
                 continue;
             };
-            if t.id == id && t.state == TaskState::Blocked {
-                t.state = TaskState::Ready;
-                if t.wait_epoch != 0 {
-                    t.wait_epoch = 0;
-                    t.wake_at = 0;
-                    WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
+            if t.id == id && t.state != TaskState::Unused {
+                // Record the wake even if the waiter has not reached
+                // block_current yet.  It checks this sequence under the
+                // scheduler lock before sleeping.
+                t.wake_seq = t.wake_seq.wrapping_add(1);
+                if t.state == TaskState::Blocked {
+                    t.state = TaskState::Ready;
+                    if t.wait_epoch != 0 {
+                        t.wait_epoch = 0;
+                        t.wake_at = 0;
+                        WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
+                    }
+                    let runnable = RunnableTask::new(index).expect("woken task is not runnable");
+                    queue_push(runnable);
                 }
-                let runnable = RunnableTask::new(index).expect("woken task is not runnable");
-                queue_push(runnable);
                 found = true;
                 break;
             }

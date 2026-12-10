@@ -4278,6 +4278,20 @@ static FUTEX_WAITERS: crate::sync::SyncUnsafeCell<[FutexWaiter; MAX_FUTEX_WAITER
     crate::sync::SyncUnsafeCell::new([FutexWaiter::EMPTY; MAX_FUTEX_WAITERS]);
 static FUTEX_LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(());
 
+/// Remove the current task's futex entry after the post-registration value
+/// recheck.  The futex table is the only state touched here; in particular
+/// this must not take `MM_LOCK` (see `specs/MmFutexTlb.tla`).
+unsafe fn futex_deregister(task: u64, root: u64, va: u64) {
+    let _guard = FUTEX_LOCK.lock();
+    let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
+    for waiter in waiters.iter_mut() {
+        if waiter.used && waiter.task == task && waiter.root == root && waiter.va == va {
+            waiter.used = false;
+            break;
+        }
+    }
+}
+
 unsafe fn sys_clone(frame: &SyscallFrame) -> i64 {
     let flags = frame.rdi;
     let child_stack = frame.rsi;
@@ -4366,17 +4380,24 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, _uaddr2: u64, v
             } else {
                 FUTEX_BITSET_MATCH_ANY
             };
+
+            // Read the user word before taking FUTEX_LOCK.  Taking MM_LOCK
+            // (inside read_user_bytes) while owning FUTEX_LOCK would let a
+            // TLB shootdown wait for a CPU that spins on FUTEX_LOCK with
+            // interrupts disabled; see specs/MmFutexTlb.tla.
+            let mut bytes = [0u8; 4];
+            if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
+                return -EFAULT;
+            }
+            if u32::from_ne_bytes(bytes) != val as u32 {
+                return -EAGAIN;
+            }
+
             let task = crate::task::current_task_id();
+            let wake_seq = crate::task::current_wake_seq();
             let mut full = false;
             {
                 let _guard = FUTEX_LOCK.lock();
-                let mut bytes = [0u8; 4];
-                if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
-                    return -EFAULT;
-                }
-                if u32::from_ne_bytes(bytes) != val as u32 {
-                    return -EAGAIN;
-                }
                 let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
                 let mut slot = None;
                 for (index, waiter) in waiters.iter().enumerate() {
@@ -4400,7 +4421,20 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, _uaddr2: u64, v
             if full {
                 return -EAGAIN;
             }
-            crate::task::block_current();
+
+            // Re-check after registration without FUTEX_LOCK.  A waker that
+            // races with registration either sees the entry and bumps
+            // wake_seq, or changes the value before this read.  If the value
+            // changed, drop the entry and let userspace retry.
+            if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
+                futex_deregister(task, root, uaddr);
+                return -EFAULT;
+            }
+            if u32::from_ne_bytes(bytes) != val as u32 {
+                futex_deregister(task, root, uaddr);
+                return -EAGAIN;
+            }
+            crate::task::block_current_wake_seq(wake_seq);
             0
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
