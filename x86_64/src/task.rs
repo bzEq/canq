@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 use crate::{apic, cpu, frames, gdt, mm, percpu, vmalloc};
 
-const MAX_TASKS: usize = 128;
+const MAX_TASKS: usize = 256;
 const STACK_PAGES: usize = 64;
 
 /// Fixed-priority buckets.  Higher values run first; equal priorities are
@@ -114,6 +114,11 @@ struct Thread {
     /// Thread id reported by `gettid`; equals `pid` for the main thread.
     tid: u64,
     exit_status: i64,
+    /// `exit_group` asked this thread to terminate.  Running and ready
+    /// threads may still be inside a syscall (and holding kernel locks), so
+    /// they exit at the next return to user mode instead of being marked
+    /// `Exited` under their feet.
+    force_exit: bool,
     fs_base: u64,
     /// `CLONE_CHILD_CLEARTID` address, cleared when the thread exits.
     clear_child_tid: u64,
@@ -160,6 +165,7 @@ impl Thread {
         pid: 0,
         tid: 0,
         exit_status: 0,
+        force_exit: false,
         fs_base: 0,
         clear_child_tid: 0,
         blocked: 0,
@@ -610,6 +616,7 @@ pub fn init() {
             pid: 0,
             tid: 0,
             exit_status: 0,
+            force_exit: false,
             fs_base: 0,
             clear_child_tid: 0,
             blocked: 0,
@@ -669,6 +676,7 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             pid: 0,
             tid: 0,
             exit_status: 0,
+            force_exit: false,
             fs_base: 0,
             clear_child_tid: 0,
             blocked: 0,
@@ -1030,6 +1038,7 @@ unsafe fn spawn_raw(
             pid,
             tid,
             exit_status: 0,
+            force_exit: false,
             fs_base,
             clear_child_tid,
             blocked: parent_blocked,
@@ -1337,6 +1346,12 @@ unsafe fn reap_exited_locked(cpu: usize) {
         // stack there unmaps the page the switcher is about to return on.
         if t.state == TaskState::Exited && t.cpu == cpu && !t.on_cpu {
             assert!(t.stack_top != 0, "exited task without a stack");
+            if crate::mm::release_lock_owner(index) {
+                crate::println!(
+                    "canq-x86: reaped task {index} holding MM_LOCK syscall={}",
+                    t.last_syscall
+                );
+            }
             vmalloc::kernel_stack_free(t.stack_top, t.stack_pages);
             if t.owns_root {
                 crate::page_table::teardown_user(t.root, crate::addr::HHDM_BASE);
@@ -1561,6 +1576,12 @@ pub fn exit_current(status: i64) -> ! {
     unsafe {
         crate::user::pi_task_exit(current_tid() as u32);
     }
+    let last_syscall = unsafe { normal(index).last_syscall };
+    if crate::mm::release_lock_owner(index) {
+        crate::println!(
+            "canq-x86: task {index} exited holding MM_LOCK syscall={last_syscall}"
+        );
+    }
     {
         let _guard = SCHED_LOCK.lock();
         queue_remove(index);
@@ -1574,6 +1595,24 @@ pub fn exit_current(status: i64) -> ! {
 
     crate::println!("canq-x86: task {index} exited with no runnable task");
     cpu::halt()
+}
+
+/// Exit status requested by `exit_group` for the running thread, if any.
+///
+/// Callers must be at a safe point: returning to user mode after the syscall
+/// or interrupt has released every kernel lock it took.
+pub fn exit_requested() -> Option<i64> {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return None;
+    }
+    let index = current_index();
+    if index >= MAX_TASKS {
+        return None;
+    }
+    match unsafe { &*task(index) } {
+        Task::Normal(t) if t.force_exit => Some(t.exit_status),
+        _ => None,
+    }
 }
 
 /// FS base of the running task.
@@ -1829,19 +1868,32 @@ pub fn exit_other_threads(status: i64) {
             if t.pid != pid || t.state == TaskState::Unused {
                 continue;
             }
-            if t.state == TaskState::Ready || t.state == TaskState::Running {
-                queue_remove(index);
-            }
-            if t.state == TaskState::Running {
-                wake_cpus[t.cpu] = true;
-            }
-            if t.wait_epoch != 0 {
-                t.wait_epoch = 0;
-                t.wake_at = 0;
-                WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
-            }
             t.exit_status = status;
-            t.state = TaskState::Exited;
+            match t.state {
+                TaskState::Running | TaskState::Ready => {
+                    // Never change the state of a thread that may be inside
+                    // a syscall: its kernel stack can hold MM_LOCK or another
+                    // lock, and abandoning it would wedge every CPU that
+                    // later needs that lock.  Let it reach the return-to-user
+                    // check, where the syscall's guards are gone.
+                    t.force_exit = true;
+                    if t.state == TaskState::Running {
+                        wake_cpus[t.cpu] = true;
+                    }
+                }
+                TaskState::Blocked => {
+                    // A blocked task is not executing kernel code, so its
+                    // stack has no live spinlock guard.  Reap it directly.
+                    if t.wait_epoch != 0 {
+                        t.wait_epoch = 0;
+                        t.wake_at = 0;
+                        WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
+                    }
+                    t.state = TaskState::Exited;
+                    wake_cpus[t.cpu] = true;
+                }
+                TaskState::Unused | TaskState::Exited => {}
+            }
         }
     }
     let cpu = this_cpu();

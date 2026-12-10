@@ -388,9 +388,25 @@ pub fn path_of(index: u16) -> &'static [u8] {
                 return b"/dev/ptmx";
             }
             if let Some(number) = pty_slave(index) {
-                const SLAVES: [&[u8]; 4] =
-                    [b"/dev/pts/0", b"/dev/pts/1", b"/dev/pts/2", b"/dev/pts/3"];
-                return SLAVES[number.min(3)];
+                const SLAVES: [&[u8]; crate::pty::MAX_PTYS] = [
+                    b"/dev/pts/0",
+                    b"/dev/pts/1",
+                    b"/dev/pts/2",
+                    b"/dev/pts/3",
+                    b"/dev/pts/4",
+                    b"/dev/pts/5",
+                    b"/dev/pts/6",
+                    b"/dev/pts/7",
+                    b"/dev/pts/8",
+                    b"/dev/pts/9",
+                    b"/dev/pts/10",
+                    b"/dev/pts/11",
+                    b"/dev/pts/12",
+                    b"/dev/pts/13",
+                    b"/dev/pts/14",
+                    b"/dev/pts/15",
+                ];
+                return SLAVES[number];
             }
             if let Some(entry) = writable(index) {
                 return entry.path();

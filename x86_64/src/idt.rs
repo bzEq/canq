@@ -338,4 +338,13 @@ pub extern "C" fn interrupt_dispatch(
             crate::cpu::halt();
         }
     }
+
+    // A thread asked to terminate by exit_group exits only when it is about
+    // to return to user mode; at this point the interrupt path holds no
+    // kernel locks and the syscall frame still has to be unwound normally.
+    if cs & 3 != 0 {
+        if let Some(status) = crate::task::exit_requested() {
+            crate::task::exit_current(status);
+        }
+    }
 }

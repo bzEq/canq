@@ -104,6 +104,20 @@ impl Drop for MmLockGuard {
 
 static MM_LOCK: MmLock = MmLock::new();
 
+/// Clear a stale lock left behind by `task`.  A task must never leave an
+/// `MM_LOCK` critical section without dropping its guard; a forced thread
+/// exit used to abandon the guard on the kernel stack, after which every
+/// user copy on every CPU spun forever.  Recover instead of freezing the
+/// machine and report whether anything was released.
+pub fn release_lock_owner(task: usize) -> bool {
+    if MM_LOCK.owner.load(Ordering::Acquire) != task {
+        return false;
+    }
+    MM_LOCK.depth.store(0, Ordering::Relaxed);
+    MM_LOCK.owner.store(MM_LOCK_FREE, Ordering::Release);
+    true
+}
+
 const MAX_DEFERRED: usize = 128;
 
 /// Address spaces that became unreachable while a scheduler or process-table

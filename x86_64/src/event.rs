@@ -2,9 +2,9 @@
 
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
-pub const MAX_EVENTFDS: usize = 16;
-pub const MAX_TIMERFDS: usize = 16;
-pub const MAX_INOTIFY: usize = 8;
+pub const MAX_EVENTFDS: usize = 64;
+pub const MAX_TIMERFDS: usize = 64;
+pub const MAX_INOTIFY: usize = 16;
 pub const MAX_WATCHES: usize = 64;
 
 pub const EAGAIN: i64 = 11;

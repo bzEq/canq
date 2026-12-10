@@ -1390,6 +1390,9 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
     crate::task::poll_wakeups();
     crate::task::clear_current_syscall();
     trace::record(trace::SYSCALL_EXIT, nr, frame.rax, 0);
+    if let Some(status) = crate::task::exit_requested() {
+        crate::task::exit_current(status);
+    }
 }
 
 struct TraceLine {
@@ -5317,7 +5320,12 @@ unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
     // here made multi-threaded desktop apps fail with EAGAIN.
     let mut source = crate::frames::PageSource;
     let Some((child_pid, child)) = crate::proc::fork_child(pid, aspace, &mut source) else {
-        crate::println!("canq-x86: fork_child failed pid={pid}");
+        crate::println!(
+            "canq-x86: fork_child failed pid={pid} procs={:?} frames={:?}",
+            crate::proc::counts(),
+            crate::frames::stats()
+        );
+        crate::proc::dump();
         return -EAGAIN;
     };
 

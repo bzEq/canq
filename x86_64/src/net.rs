@@ -6,8 +6,8 @@
 
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
-pub const MAX_SOCKETS: usize = 128;
-pub const MAX_EPOLL: usize = 64;
+pub const MAX_SOCKETS: usize = 512;
+pub const MAX_EPOLL: usize = 128;
 pub const MAX_EPOLL_ENTRIES: usize = 64;
 pub const BUF_SIZE: usize = 32 * 1024;
 pub const NONE: u16 = 0xffff;

@@ -13,7 +13,7 @@ use crate::mm::AddressSpace;
 use crate::page_table::FrameSource;
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
-pub const MAX_PROCS: usize = 32;
+pub const MAX_PROCS: usize = 256;
 pub const MAX_FDS: usize = 512;
 pub const KERNEL_PID: u64 = 0;
 
@@ -756,6 +756,23 @@ pub fn parent_of(pid: u64) -> u64 {
         }
     }
     0
+}
+
+/// Process-table occupancy split by state.
+pub fn counts() -> (usize, usize, usize) {
+    let _guard = LOCK.lock();
+    let table = procs();
+    let mut live = 0;
+    let mut zombie = 0;
+    let mut free = 0;
+    for slot in 0..MAX_PROCS {
+        match unsafe { (*table.add(slot)).state } {
+            State::Live => live += 1,
+            State::Zombie => zombie += 1,
+            State::Free => free += 1,
+        }
+    }
+    (live, zombie, free)
 }
 
 /// Number of live or zombie process entries (test helper).

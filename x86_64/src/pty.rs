@@ -7,7 +7,7 @@
 use crate::sync::IrqSpinLock;
 use crate::tty::{self, Termios};
 
-pub const MAX_PTYS: usize = 4;
+pub const MAX_PTYS: usize = 16;
 const BUF_SIZE: usize = 4096;
 const EAGAIN: isize = -11;
 const EIO: isize = -5;
