@@ -37,8 +37,9 @@ The first two PI implementations deliberately differed.  The merged design
 keeps the RISC-V turnstile semantics (owner, donation, handoff, `owned` /
 `waiting_on`, Loom model) and the x86 PI semantics (`EOWNERDEAD`,
 `OWNER_DIED`, `WAITERS`, `FUTEX_LOCK_PI2`, PI requeue, robust list, shared
-key).  Because `Task` is an enum, turnstile waiters are generation-tagged
-`TaskRef` handles rather than raw intrusive `Task` pointers.
+key).  Because `Task` is an enum, the merged turnstile interface will use
+generation-tagged `TaskRef` handles rather than raw intrusive `Task`
+pointers; the current x86 binding still uses task-slot indices internally.
 
 ## Better-side choices
 
