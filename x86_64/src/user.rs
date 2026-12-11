@@ -33,6 +33,8 @@ use canq_common::futex::{
     WAKE as FUTEX_WAKE,
     WAKE_BITSET as FUTEX_WAKE_BITSET,
 };
+use canq_common::pi::{PiEntry, PiTable};
+
 use crate::addr::{
     HHDM_BASE, KERNEL_BASE, USER_CODE_BASE, USER_DATA_BASE, USER_REPORT_BASE, USER_STACK_TOP,
 };
@@ -5266,61 +5268,36 @@ fn pi_key_shared(root: u64, va: u64, page: u64, off: u64) -> PiKey {
 /// One futex key plus its turnstile.  The table maps user-visible futexes to
 /// turnstiles; owner and waiter state live in the turnstile itself, not in a
 /// separate waiter pool.
-#[derive(Clone, Copy)]
-struct PiFutex {
-    used: bool,
-    key: PiKey,
-    /// Last user VA used to access the word (owner/current process).
-    va: u64,
-    /// User-visible owner TID, kept in sync with the turnstile owner.
-    owner_tid: u32,
-    /// Waiter reserved by UNLOCK_PI before the user word is written.
-    handoff_tid: u32,
-    turnstile: crate::turnstile::Turnstile,
-}
+type PiTableX = PiTable<crate::turnstile::Turnstile, MAX_PI_FUTEX>;
 
-impl PiFutex {
-    const EMPTY: Self = Self {
-        used: false,
-        key: PiKey::private(0, 0),
-        va: 0,
-        owner_tid: 0,
-        handoff_tid: 0,
-        turnstile: crate::turnstile::Turnstile::new(),
-    };
-}
-
-static PI_FUTEX: crate::sync::SyncUnsafeCell<[PiFutex; MAX_PI_FUTEX]> =
-    crate::sync::SyncUnsafeCell::new([PiFutex::EMPTY; MAX_PI_FUTEX]);
+static PI_FUTEX: crate::sync::SyncUnsafeCell<PiTableX> =
+    crate::sync::SyncUnsafeCell::new(PiTable::new());
 static PI_LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(());
 static PI_TICKET: AtomicU64 = AtomicU64::new(1);
 
 unsafe fn pi_find_key_locked(key: PiKey) -> Option<usize> {
-    let table = &*PI_FUTEX.get();
-    for (index, entry) in table.iter().enumerate() {
-        if entry.used && entry.key == key {
-            return Some(index);
-        }
-    }
-    None
+    (*PI_FUTEX.get()).find(key)
 }
 
 unsafe fn pi_find_locked(root: u64, va: u64) -> Option<usize> {
     pi_find_key_locked(pi_key_private(root, va))
 }
 
-unsafe fn pi_waiter_count(entry: &PiFutex) -> usize {
+unsafe fn pi_waiter_count(entry: &PiEntry<crate::turnstile::Turnstile>) -> usize {
     entry.turnstile.count()
 }
 
-unsafe fn pi_find_waiter_task_locked(entry: &PiFutex, task: u64) -> Option<u16> {
+unsafe fn pi_find_waiter_task_locked(
+    entry: &PiEntry<crate::turnstile::Turnstile>,
+    task: u64,
+) -> Option<u16> {
     let index = crate::task::index_for_tid(task)?;
     entry.turnstile.contains(index).then_some(index as u16)
 }
 
 /// Highest-priority waiter, FIFO on equal priority.  The turnstile holds the
 /// intrusive task list; this wrapper keeps the PI code readable.
-unsafe fn pi_best_waiter(entry: &PiFutex) -> Option<u16> {
+unsafe fn pi_best_waiter(entry: &PiEntry<crate::turnstile::Turnstile>) -> Option<u16> {
     entry.turnstile.best().map(|index| index as u16)
 }
 
@@ -5360,7 +5337,7 @@ unsafe fn pi_recompute_chain_locked(tid: u32) {
         // the pointer before dereferencing it: a stale link must never take
         // down a scheduling path.
         let base = PI_FUTEX.get() as usize;
-        let end = base + core::mem::size_of::<[PiFutex; MAX_PI_FUTEX]>();
+        let end = base + core::mem::size_of::<PiTableX>();
         let ptr = turnstile as usize;
         if ptr < base || ptr >= end {
             break;
@@ -5400,13 +5377,7 @@ unsafe fn pi_recompute(tid: u32) {
 /// exec, so their entries are freed without touching user memory.
 pub unsafe fn pi_forget_root(root: u64) {
     let _guard = PI_LOCK.lock();
-    let table = &mut *PI_FUTEX.get();
-    for entry in table.iter_mut() {
-        if entry.used && !entry.key.const_shared() && entry.key.root() == root {
-            entry.turnstile.reset();
-            *entry = PiFutex::EMPTY;
-        }
-    }
+    (*PI_FUTEX.get()).forget_private_root(root);
 }
 
 pub unsafe fn pi_task_exit(tid: u32) {
@@ -5421,17 +5392,17 @@ pub unsafe fn pi_task_exit(tid: u32) {
 
     {
         let _guard = PI_LOCK.lock();
-        let table = PI_FUTEX.get();
+        let table = &mut *PI_FUTEX.get();
         for index in 0..MAX_PI_FUTEX {
-            if !(*table)[index].used {
+            if !table[index].used {
                 continue;
             }
             let removed = match task_index {
-                Some(task) => (*table)[index].turnstile.remove(task),
+                Some(task) => table[index].turnstile.remove(task),
                 None => false,
             };
             if removed {
-                let owner = (*table)[index].owner_tid;
+                let owner = table[index].owner_tid;
                 if owner != 0 && !owners[..owner_count].contains(&owner) {
                     if owner_count < owners.len() {
                         owners[owner_count] = owner;
@@ -5439,17 +5410,17 @@ pub unsafe fn pi_task_exit(tid: u32) {
                     }
                 }
             }
-            if (*table)[index].owner_tid == tid {
-                let uaddr = (*table)[index].va;
-                let next_index = pi_best_waiter(&(*table)[index]);
+            if table[index].owner_tid == tid {
+                let uaddr = table[index].va;
+                let next_index = pi_best_waiter(&table[index]);
                 if let Some(next_index) = next_index {
                     let next_tid = crate::task::tid_for_index(next_index as usize)
                         .unwrap_or(0) as u32;
                     let next_task = crate::task::id_for_index(next_index as usize).unwrap_or(0);
-                    let _ = (*table)[index].turnstile.remove(next_index as usize);
-                    (*table)[index].owner_tid = next_tid;
-                    (*table)[index].turnstile.set_owner(Some(next_index as usize));
-                    let remaining = pi_waiter_count(&(*table)[index]);
+                    let _ = table[index].turnstile.remove(next_index as usize);
+                    table[index].owner_tid = next_tid;
+                    table[index].turnstile.set_owner(Some(next_index as usize));
+                    let remaining = pi_waiter_count(&table[index]);
                     let new_word = (next_tid & FUTEX_TID_MASK)
                         | FUTEX_OWNER_DIED
                         | if remaining != 0 { FUTEX_WAITERS_BIT } else { 0 };
@@ -5464,14 +5435,14 @@ pub unsafe fn pi_task_exit(tid: u32) {
                         }
                     }
                 } else {
-                    (*table)[index].owner_tid = 0;
-                    (*table)[index].turnstile.set_owner(None);
+                    table[index].owner_tid = 0;
+                    table[index].turnstile.set_owner(None);
                     if handoff_count < handoffs.len() {
                         handoffs[handoff_count] = (uaddr, FUTEX_OWNER_DIED, 0);
                         handoff_count += 1;
                     }
-                    if pi_waiter_count(&(*table)[index]) == 0 {
-                        (*table)[index].used = false;
+                    if pi_waiter_count(&table[index]) == 0 {
+                        table[index].used = false;
                     }
                 }
             }
@@ -5499,20 +5470,20 @@ pub unsafe fn pi_task_exit(tid: u32) {
 
 unsafe fn pi_deregister(key: PiKey, task: u64) -> bool {
     let _guard = PI_LOCK.lock();
-    let table = PI_FUTEX.get();
+    let table = &mut *PI_FUTEX.get();
     let Some(index) = pi_find_key_locked(key) else {
         return false;
     };
-    let owner = (*table)[index].owner_tid;
-    let waiter_index = pi_find_waiter_task_locked(&(*table)[index], task);
+    let owner = table[index].owner_tid;
+    let waiter_index = pi_find_waiter_task_locked(&table[index], task);
     let removed = waiter_index
-        .map(|waiter_index| (*table)[index].turnstile.remove(waiter_index as usize))
+        .map(|waiter_index| table[index].turnstile.remove(waiter_index as usize))
         .unwrap_or(false);
     if removed && owner != 0 {
         pi_recompute_locked(owner);
     }
-    if removed && owner == 0 && pi_waiter_count(&(*table)[index]) == 0 {
-        (*table)[index].used = false;
+    if removed && owner == 0 && pi_waiter_count(&table[index]) == 0 {
+        table[index].used = false;
     }
     removed
 }
@@ -5642,39 +5613,18 @@ unsafe fn futex_lock_pi(
         {
             let _guard = PI_LOCK.lock();
             let table = &mut *PI_FUTEX.get();
-            let index = match pi_find_key_locked(key) {
+            // The user word is authoritative; refresh the table owner in case
+            // a failed dead-owner repair or handoff left it stale.
+            let index = match table.get_or_create(
+                key,
+                uaddr,
+                crate::task::index_for_tid(owner as u64),
+                owner,
+                false,
+            ) {
                 Some(index) => index,
-                None => {
-                    let mut slot = None;
-                    for (index, entry) in table.iter().enumerate() {
-                        if !entry.used {
-                            slot = Some(index);
-                            break;
-                        }
-                    }
-                    let Some(index) = slot else {
-                        return -ENOMEM;
-                    };
-                    table[index] = PiFutex {
-                        used: true,
-                        key,
-                        va: uaddr,
-                        owner_tid: owner,
-                        handoff_tid: 0,
-                        turnstile: crate::turnstile::Turnstile::new(),
-                    };
-                    index
-                }
+                None => return -ENOMEM,
             };
-            let owner_index = crate::task::index_for_tid(owner as u64);
-            if table[index].owner_tid != owner {
-                // The user word is authoritative.  A failed dead-owner
-                // repair or a concurrent handoff may have left the table
-                // owner stale; repair it before donating/registering, then
-                // revalidate the word again below.
-                table[index].owner_tid = owner;
-            }
-            table[index].turnstile.set_owner(owner_index);
             crate::task::set_pi_ticket(task_index, ticket);
             table[index].turnstile.enqueue(task_index);
             pi_recompute_locked(owner);
@@ -7759,20 +7709,9 @@ unsafe fn pi_dead_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu:
 unsafe fn pi_test_insert(key: PiKey) -> usize {
     let _guard = PI_LOCK.lock();
     let table = &mut *PI_FUTEX.get();
-    for (index, entry) in table.iter_mut().enumerate() {
-        if !entry.used {
-            *entry = PiFutex {
-                used: true,
-                key,
-                va: USER_DATA_BASE,
-                owner_tid: 1,
-                handoff_tid: 0,
-                turnstile: crate::turnstile::Turnstile::new(),
-            };
-            return index;
-        }
-    }
-    panic!("PI test table full");
+    table
+        .get_or_create(key, USER_DATA_BASE, None, 1, false)
+        .expect("PI test table full")
 }
 
 /// Two page-table roots mapping one physical data page must produce the same
@@ -7818,7 +7757,7 @@ unsafe fn shared_key_self_test(source: &mut dyn FrameSource, kernel_root: u64) {
             Some(index),
             "shared PI key did not find the other root's entry"
         );
-        table[index] = PiFutex::EMPTY;
+        table.clear(index);
     }
 
     crate::page_table::teardown_user(image_a.root, HHDM_BASE);
@@ -7861,9 +7800,9 @@ unsafe fn pi_root_forget_self_test(source: &mut dyn FrameSource, kernel_root: u6
             Some(index_s),
             "shared entry was removed by root teardown"
         );
-        table[index_a] = PiFutex::EMPTY;
-        table[index_b] = PiFutex::EMPTY;
-        table[index_s] = PiFutex::EMPTY;
+        table.clear(index_a);
+        table.clear(index_b);
+        table.clear(index_s);
     }
 
     crate::page_table::teardown_user(image_a.root, HHDM_BASE);

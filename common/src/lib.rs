@@ -9,5 +9,6 @@
 pub mod frame_alloc;
 pub mod futex;
 pub mod path;
+pub mod pi;
 pub mod priority;
 pub mod turnstile;

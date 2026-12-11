@@ -50,6 +50,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
 | Task lifetime | RISC-V | reference count + generation-tagged slot reuse |
 | Task reaping model | x86 | `TaskReap` + `GroupExit` + `SwitchHandoff` |
 | Turnstile structure | RISC-V | owner/donation/handoff, intrusive waiters, Loom model |
+| PI table engine | both | `common::pi::PiTable` + per-arch `PiQueue` binding |
 | PI semantics | x86 | `EOWNERDEAD`, `WAITERS`, PI2, requeue, robust list, shared key |
 | PI timeout | both | timed PI wait in the turnstile engine (`LOCK_PI2` on x86) |
 | normal futex wake | x86 | immediate block/wake, `WAITERS`, bitsets |
@@ -67,6 +68,12 @@ pointers; the current x86 binding still uses task-slot indices internally.
   private `Key`, waiter ordering and the bounded `Visited` set.
 - `common/src/turnstile.rs`: the architecture-independent turnstile queue
   and PI chain ordering.
+- `common/src/pi.rs`: the bounded PI table used by both kernels (lookup,
+  allocation/eviction, owner lifetime transfer, waiter access, root
+  teardown).  Each kernel supplies only a `PiQueue` binding.
+- `common/src/frame_alloc.rs`: the bitmap physical frame allocator and
+  `PhysFrame`/`FrameError` types.  Each kernel keeps its memory-map setup,
+  stack policy and COW reference counts in `frames.rs`.
 - `common/src/priority.rs`: priority levels and the legacy chain bound.
 - `common/src/path.rs`: lexical path normalization.
 - x86 PI futexes now use turnstiles (`x86_64/src/turnstile.rs` binds the
@@ -111,6 +118,9 @@ pointers; the current x86 binding still uses task-slot indices internally.
 
 ### Phase 3: one turnstile PI engine
 
+- Both kernels now own a `common::pi::PiTable`; only the user-word protocol
+  and the `PiQueue` task binding (raw task pointer vs. task slot) stay per
+  architecture.
 - Run both kernels' PI futexes through `common::turnstile`.
 - Port x86's `EOWNERDEAD`/`WAITERS`/PI2/requeue/robust/shared-key
   semantics onto the shared engine; keep RISC-V's PI timeout.
@@ -151,6 +161,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
 
 ### Phase 6: shared address-space core
 
+- The bitmap physical frame allocator (`common::frame_alloc`) is shared.
 - Move VMA lookup, COW refcount rules, fork-copy and TLB-shootdown
   sequencing into `kernel-core`; parameterize page-table walk/map/unmap/
   protect.

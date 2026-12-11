@@ -267,6 +267,63 @@ impl Turnstile {
         let inner = self.inner.lock_raw();
         inner.waiters.count()
     }
+
+    pub(crate) fn best_waiter(&self) -> Option<*mut Task> {
+        let inner = self.inner.lock_raw();
+        inner.waiters.best()
+    }
+}
+
+impl canq_common::pi::PiQueue for Turnstile {
+    type Handle = *mut Task;
+    const EMPTY: Self = Self::new();
+
+    fn owner(&self) -> Option<*mut Task> {
+        let owner = self.owner_ptr();
+        (!owner.is_null()).then_some(owner)
+    }
+
+    /// Replace the owner and transfer the table's lifetime reference.
+    fn set_owner(&mut self, owner: Option<*mut Task>) {
+        let new = owner.unwrap_or(core::ptr::null_mut());
+        let old = self.owner_ptr();
+        if old == new {
+            return;
+        }
+        if !new.is_null() {
+            sched::task_retain(new);
+        }
+        self.set_owner_ptr(new);
+        if !old.is_null() {
+            sched::task_release(old);
+        }
+    }
+
+    fn count(&self) -> usize {
+        Turnstile::waiter_count(self)
+    }
+
+    fn enqueue(&mut self, handle: *mut Task) {
+        Turnstile::enqueue_waiter(self, handle);
+    }
+
+    fn remove(&mut self, handle: *mut Task) -> bool {
+        Turnstile::remove_waiter(self, handle)
+    }
+
+    fn best(&self) -> Option<*mut Task> {
+        Turnstile::best_waiter(self)
+    }
+
+    fn max_priority(&self) -> u8 {
+        Turnstile::max_waiter_prio(self)
+    }
+
+    fn reset(&mut self) {
+        self.set_owner(None);
+        let mut inner = self.inner.lock_raw();
+        inner.waiters.reset();
+    }
 }
 
 pub struct Mutex<T> {

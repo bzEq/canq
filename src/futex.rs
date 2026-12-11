@@ -9,9 +9,10 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use canq_common::futex::Key;
+use canq_common::pi::{PiQueue, PiTable};
 
 use crate::sched::{self, current_task, Task};
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, Turnstile};
 
 const MAX_WAITERS: usize = 64;
 const EAGAIN: isize = -11;
@@ -404,8 +405,6 @@ pub fn shared_key_self_test() {
 
 // ---- priority-inheritance futexes ------------------------------------------
 
-use crate::sync::Turnstile;
-
 use canq_common::futex::{
     OWNER_DIED as FUTEX_OWNER_DIED, TID_MASK, WAITERS as FUTEX_WAITERS,
 };
@@ -417,56 +416,11 @@ const EDEADLK: isize = -35;
 const EPERM: isize = -1;
 const EOWNERDEAD: isize = -130;
 
-struct PiState {
-    used: bool,
-    key: Key,
-    /// Last virtual address used by the owner (or the creator) to access the
-    /// word.  Shared futexes can be mapped at different VAs in each process.
-    va: usize,
-    owner_tid: u32,
-    turnstile: Turnstile,
-}
+static PI: IrqSpinLock<PiTable<Turnstile, MAX_PI_STATES>> =
+    IrqSpinLock::new(PiTable::new());
 
-impl PiState {
-    const fn new() -> Self {
-        Self {
-            used: false,
-            key: Key::private(0, 0),
-            va: 0,
-            owner_tid: 0,
-            turnstile: Turnstile::new(),
-        }
-    }
-
-    /// Replace the owner and transfer the table's reference.  Called under
-    /// the PI table lock.
-    fn set_owner(&mut self, owner: *mut crate::sched::Task) {
-        let old = self.turnstile.owner_ptr();
-        if old == owner {
-            return;
-        }
-        if !owner.is_null() {
-            crate::sched::task_retain(owner);
-        }
-        self.turnstile.set_owner_ptr(owner);
-        if !old.is_null() {
-            crate::sched::task_release(old);
-        }
-    }
-}
-
-static PI: IrqSpinLock<[PiState; MAX_PI_STATES]> =
-    IrqSpinLock::new([const { PiState::new() }; MAX_PI_STATES]);
-
-fn find_state(table: &[PiState; MAX_PI_STATES], key: Key) -> Option<usize> {
-    let mut i = 0;
-    while i < MAX_PI_STATES {
-        if table[i].used && table[i].key == key {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+fn find_state(table: &PiTable<Turnstile, MAX_PI_STATES>, key: Key) -> Option<usize> {
+    table.find(key)
 }
 
 fn owner_task(
@@ -491,49 +445,17 @@ fn owner_task(
 }
 
 fn get_or_create(
-    table: &mut [PiState; MAX_PI_STATES],
+    table: &mut PiTable<Turnstile, MAX_PI_STATES>,
     key: Key,
     va: usize,
     owner: *mut crate::sched::Task,
     owner_tid: u32,
     update_va: bool,
 ) -> Result<usize, isize> {
-    if let Some(index) = find_state(table, key) {
-        if update_va {
-            table[index].va = va;
-        }
-        table[index].owner_tid = owner_tid;
-        table[index].set_owner(owner);
-        return Ok(index);
-    }
-    let mut index = 0;
-    while index < MAX_PI_STATES && table[index].used {
-        index += 1;
-    }
-    if index == MAX_PI_STATES {
-        index = MAX_PI_STATES;
-        let mut i = 0;
-        while i < MAX_PI_STATES {
-            if table[i].turnstile.waiter_count() == 0 {
-                index = i;
-                break;
-            }
-            i += 1;
-        }
-        if index == MAX_PI_STATES {
-            return Err(ENOMEM);
-        }
-    }
-    table[index].set_owner(core::ptr::null_mut());
-    table[index] = PiState {
-        used: true,
-        key,
-        va,
-        owner_tid,
-        turnstile: Turnstile::new(),
-    };
-    table[index].set_owner(owner);
-    Ok(index)
+    let owner = if owner.is_null() { None } else { Some(owner) };
+    table
+        .get_or_create(key, va as u64, owner, owner_tid, update_va)
+        .ok_or(ENOMEM)
 }
 
 /// Record an uncontended PI owner so task exit can publish OWNER_DIED.
@@ -759,14 +681,14 @@ pub fn unlock_pi(addr: usize, shared: bool) -> isize {
             };
         }
     };
-    table[index].va = addr;
+    table[index].va = addr as u64;
     if table[index].turnstile.waiter_count() == 0 {
         // No waiter to hand off.  Clear the cached owner together with the
         // user word and release the table slot.
         let result = match crate::user::user_cmpxchg_u32(addr, word, 0) {
             Ok(old) if old == word => {
                 table[index].owner_tid = 0;
-                table[index].set_owner(core::ptr::null_mut());
+                table[index].turnstile.set_owner(None);
                 table[index].used = false;
                 0
             }
@@ -787,8 +709,8 @@ pub fn unlock_pi(addr: usize, shared: bool) -> isize {
         return EAGAIN;
     }
     table[index].owner_tid = next_tid;
-    table[index].va = addr;
-    table[index].set_owner(next);
+    table[index].va = addr as u64;
+    table[index].turnstile.set_owner(Some(next));
     let next_pin = crate::sched::task_retain(next);
     if !remaining {
         // Keep the state addressable in case the next owner fast-unlocks.
@@ -848,7 +770,7 @@ pub fn task_exit(task: *mut crate::sched::Task) {
         if table[i].used {
             let removed = table[i].turnstile.remove_waiter(task);
             if removed && table[i].turnstile.waiter_count() == 0 {
-                let addr = table[i].va;
+                let addr = table[i].va as usize;
                 if let Ok(word) = crate::user::copy_u32_from_user(addr) {
                     if word & FUTEX_WAITERS != 0 && word & TID_MASK != 0 {
                         let _ = crate::user::user_cmpxchg_u32(
@@ -871,7 +793,7 @@ pub fn task_exit(task: *mut crate::sched::Task) {
                 }
             }
             if table[i].turnstile.owner_ptr() == task {
-                let addr = table[i].va;
+                let addr = table[i].va as usize;
                 let word = crate::user::copy_u32_from_user(addr).unwrap_or(0);
                 if word & TID_MASK == tid {
                     if let Some(next) = table[i].turnstile.take_highest_waiter() {
@@ -882,7 +804,7 @@ pub fn task_exit(task: *mut crate::sched::Task) {
                             | if remaining { FUTEX_WAITERS } else { 0 };
                         let _ = crate::user::user_cmpxchg_u32(addr, word, newword);
                         table[i].owner_tid = next_tid;
-                        table[i].set_owner(next);
+                        table[i].turnstile.set_owner(Some(next));
                         if !owners[..owner_count].contains(&next)
                             && owner_count < MAX_PI_STATES
                         {
@@ -893,7 +815,7 @@ pub fn task_exit(task: *mut crate::sched::Task) {
                     } else {
                         let _ = crate::user::user_cmpxchg_u32(addr, word, FUTEX_OWNER_DIED);
                         table[i].owner_tid = 0;
-                        table[i].set_owner(core::ptr::null_mut());
+                        table[i].turnstile.set_owner(None);
                         table[i].used = false;
                     }
                 } else if let Some(next) = table[i].turnstile.take_highest_waiter() {
@@ -903,7 +825,7 @@ pub fn task_exit(task: *mut crate::sched::Task) {
                     // its LOCK_PI retry repairs OWNER_DIED in its own mapping.
                     let next_tid = unsafe { (*next).id };
                     table[i].owner_tid = next_tid;
-                    table[i].set_owner(next);
+                    table[i].turnstile.set_owner(Some(next));
                     if !owners[..owner_count].contains(&next)
                         && owner_count < MAX_PI_STATES
                     {
@@ -913,7 +835,7 @@ pub fn task_exit(task: *mut crate::sched::Task) {
                     unsafe { crate::sched::wake_after_handoff(next) };
                 } else {
                     table[i].owner_tid = 0;
-                    table[i].set_owner(core::ptr::null_mut());
+                    table[i].turnstile.set_owner(None);
                     table[i].used = false;
                 }
             }

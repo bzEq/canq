@@ -103,3 +103,40 @@ impl Turnstile {
         self.0.max_priority()
     }
 }
+
+impl canq_common::pi::PiQueue for Turnstile {
+    type Handle = usize;
+    const EMPTY: Self = Self::new();
+
+    fn owner(&self) -> Option<usize> {
+        Turnstile::owner(self)
+    }
+
+    fn set_owner(&mut self, owner: Option<usize>) {
+        Turnstile::set_owner(self, owner);
+    }
+
+    fn count(&self) -> usize {
+        Turnstile::count(self)
+    }
+
+    fn enqueue(&mut self, handle: usize) {
+        Turnstile::enqueue(self, handle);
+    }
+
+    fn remove(&mut self, handle: usize) -> bool {
+        Turnstile::remove(self, handle)
+    }
+
+    fn best(&self) -> Option<usize> {
+        Turnstile::best(self)
+    }
+
+    fn max_priority(&self) -> u8 {
+        Turnstile::max_priority(self)
+    }
+
+    fn reset(&mut self) {
+        Turnstile::reset(self);
+    }
+}
