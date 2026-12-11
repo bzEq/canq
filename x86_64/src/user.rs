@@ -114,6 +114,8 @@ extern "C" {
     static user_timed_wait_code_end: u8;
     static user_timeout_code_start: u8;
     static user_timeout_code_end: u8;
+    static user_pi_timed_code_start: u8;
+    static user_pi_timed_code_end: u8;
     static user_pi_dead_code_start: u8;
     static user_pi_dead_code_end: u8;
     static user_fork_code_start: u8;
@@ -886,6 +888,103 @@ user_timeout_code_end:
 
 fn timeout_code() -> &'static [u8] {
     unsafe { blob(&user_timeout_code_start, &user_timeout_code_end) }
+}
+
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_pi_timed_code_start
+    .global user_pi_timed_code_end
+user_pi_timed_code_start:
+    cmp rdi, 1
+    jne 20f
+
+    // Owner: take the PI mutex, then hold it until the kernel releases us.
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    jne 90f
+    mov dword ptr [0x600004], 1
+    mov ecx, 0x80000000
+10:
+    cmp dword ptr [0x600008], 1
+    je 11f
+    dec ecx
+    jnz 10b
+    jmp 90f
+11:
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 7
+    xor edx, edx
+    syscall
+    test rax, rax
+    jne 90f
+    mov dword ptr [0x600028], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+20:
+    // Waiter: LOCK_PI2 with a 200 ms timeout must expire, then a plain
+    // LOCK_PI must acquire the mutex after the owner unlocks.
+    mov ecx, 0x80000000
+21:
+    cmp dword ptr [0x600004], 1
+    je 22f
+    dec ecx
+    jnz 21b
+    jmp 90f
+22:
+    mov qword ptr [0x600018], 0
+    mov qword ptr [0x600020], 200000000
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 13
+    xor edx, edx
+    mov r10d, 0x600018
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    mov dword ptr [0x60000c], eax
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 6
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    mov dword ptr [0x600010], eax
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 7
+    xor edx, edx
+    syscall
+    mov dword ptr [0x600014], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+90:
+    mov eax, 60
+    mov edi, 1
+    syscall
+91:
+    jmp 91b
+user_pi_timed_code_end:
+    .section .text
+"#
+);
+
+fn pi_timed_code() -> &'static [u8] {
+    unsafe { blob(&user_pi_timed_code_start, &user_pi_timed_code_end) }
 }
 
 global_asm!(
@@ -5175,6 +5274,8 @@ struct PiFutex {
     va: u64,
     /// User-visible owner TID, kept in sync with the turnstile owner.
     owner_tid: u32,
+    /// Waiter reserved by UNLOCK_PI before the user word is written.
+    handoff_tid: u32,
     turnstile: crate::turnstile::Turnstile,
 }
 
@@ -5184,6 +5285,7 @@ impl PiFutex {
         key: PiKey::private(0, 0),
         va: 0,
         owner_tid: 0,
+        handoff_tid: 0,
         turnstile: crate::turnstile::Turnstile::new(),
     };
 }
@@ -5417,7 +5519,13 @@ unsafe fn pi_deregister(key: PiKey, task: u64) -> bool {
 
 /// Linux `FUTEX_LOCK_PI` / `FUTEX_TRYLOCK_PI`.  The user word is accessed
 /// outside PI_LOCK so a TLB shootdown can never wait on a PI-lock holder.
-unsafe fn futex_lock_pi(uaddr: u64, try_only: bool, shared: bool) -> i64 {
+/// `deadline` is an absolute PIT tick for LOCK_PI2; `None` waits forever.
+unsafe fn futex_lock_pi(
+    uaddr: u64,
+    try_only: bool,
+    shared: bool,
+    deadline: Option<u64>,
+) -> i64 {
     let aspace = crate::mm::current();
     if aspace.is_null() || uaddr & 3 != 0 {
         return -EINVAL;
@@ -5523,6 +5631,11 @@ unsafe fn futex_lock_pi(uaddr: u64, try_only: bool, shared: bool) -> i64 {
         if try_only {
             return -EAGAIN;
         }
+        if let Some(deadline) = deadline {
+            if crate::apic::pit_ticks() >= deadline {
+                return -ETIMEDOUT;
+            }
+        }
 
         let seq = crate::task::current_wake_seq();
         let ticket = PI_TICKET.fetch_add(1, Ordering::AcqRel);
@@ -5547,6 +5660,7 @@ unsafe fn futex_lock_pi(uaddr: u64, try_only: bool, shared: bool) -> i64 {
                         key,
                         va: uaddr,
                         owner_tid: owner,
+                        handoff_tid: 0,
                         turnstile: crate::turnstile::Turnstile::new(),
                     };
                     index
@@ -5626,22 +5740,117 @@ unsafe fn futex_lock_pi(uaddr: u64, try_only: bool, shared: bool) -> i64 {
             continue 'retry;
         }
 
-        crate::task::block_current_wake_seq(seq);
+        match deadline {
+            None => crate::task::block_current_wake_seq(seq),
+            Some(deadline) => {
+                let _ = crate::task::block_current_futex(seq, deadline);
+            }
+        }
 
         if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
             pi_deregister(key, task);
             return -EFAULT;
         }
         let after = u32::from_ne_bytes(bytes);
-        pi_deregister(key, task);
         if after & FUTEX_TID_MASK == tid {
+            pi_deregister(key, task);
             return if after & FUTEX_OWNER_DIED != 0 {
                 -EOWNERDEAD
             } else {
                 0
             };
         }
+        if let Some(deadline) = deadline {
+            if crate::apic::pit_ticks() >= deadline {
+                return pi_timeout_abort(key, task_index, tid, uaddr);
+            }
+        }
+        pi_deregister(key, task);
         // Spurious wake, or another waiter was handed the futex.
+    }
+}
+
+/// Wait briefly for a completed handoff to publish our TID.  Returns
+/// `Some(0/-EOWNERDEAD)` once the word names us, or `None` when the caller
+/// should re-check from the top.
+unsafe fn pi_wait_owned(uaddr: u64, tid: u32) -> Option<i64> {
+    for _ in 0..1024 {
+        let mut bytes = [0u8; 4];
+        if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
+            return Some(-EFAULT);
+        }
+        let word = u32::from_ne_bytes(bytes);
+        if word & FUTEX_TID_MASK == tid {
+            return Some(if word & FUTEX_OWNER_DIED != 0 {
+                -EOWNERDEAD
+            } else {
+                0
+            });
+        }
+        crate::task::yield_now();
+    }
+    None
+}
+
+/// A reserved waiter owns the mutex even if the unlocker has not written the
+/// word yet.  Claim it ourselves so the unlocker observes that the handoff
+/// completed instead of assigning the lock to a task that timed out.
+unsafe fn pi_claim_handoff(uaddr: u64, tid: u32) -> i64 {
+    for _ in 0..1024 {
+        let mut bytes = [0u8; 4];
+        if !crate::mm::read_user_bytes(uaddr, &mut bytes) {
+            return -EFAULT;
+        }
+        let word = u32::from_ne_bytes(bytes);
+        if word & FUTEX_TID_MASK == tid {
+            return if word & FUTEX_OWNER_DIED != 0 {
+                -EOWNERDEAD
+            } else {
+                0
+            };
+        }
+        let new_word = tid | (word & FUTEX_WAITERS_BIT);
+        match crate::mm::user_cmpxchg_u32(uaddr, word, new_word) {
+            Ok(old) if old == word => return 0,
+            Ok(_) => continue,
+            Err(_) => return -EFAULT,
+        }
+    }
+    // The unlocker's CAS is in flight; ownership is already ours.
+    0
+}
+
+/// End a timed-out PI wait, returning the syscall result.
+unsafe fn pi_timeout_abort(
+    key: PiKey,
+    task_index: usize,
+    tid: u32,
+    uaddr: u64,
+) -> i64 {
+    {
+        let _guard = PI_LOCK.lock();
+        let table = &mut *PI_FUTEX.get();
+        let Some(index) = pi_find_key_locked(key) else {
+            return -ETIMEDOUT;
+        };
+        if table[index].handoff_tid == tid {
+            table[index].handoff_tid = 0;
+            table[index].owner_tid = tid;
+            let _ = table[index].turnstile.remove(task_index);
+            table[index].turnstile.set_owner(Some(task_index));
+            pi_recompute_locked(tid);
+        } else if table[index].turnstile.remove(task_index) {
+            let owner = table[index].owner_tid;
+            if owner != 0 {
+                pi_recompute_locked(owner);
+            }
+            return -ETIMEDOUT;
+        }
+        // Otherwise UNLOCK_PI already popped us; the word follows.
+    }
+    match pi_wait_owned(uaddr, tid) {
+        Some(result) => result,
+        None => pi_claim_handoff(uaddr, tid),
     }
 }
 
@@ -5683,7 +5892,7 @@ unsafe fn futex_unlock_pi(uaddr: u64, shared: bool) -> i64 {
         let mut remaining = 0usize;
         {
             let _guard = PI_LOCK.lock();
-            let table = &*PI_FUTEX.get();
+            let table = &mut *PI_FUTEX.get();
             if let Some(index) = pi_find_key_locked(key) {
                 let count = pi_waiter_count(&table[index]);
                 if let Some(waiter_index) = pi_best_waiter(&table[index]) {
@@ -5694,6 +5903,10 @@ unsafe fn futex_unlock_pi(uaddr: u64, shared: bool) -> i64 {
                     target_index = Some(waiter_index);
                     remaining = count.saturating_sub(1);
                 }
+                // Reserve the target before the word write.  A timed-out
+                // waiter observes this after taking PI_LOCK and claims the
+                // word instead of returning ETIMEDOUT; see PiTimeout.tla.
+                table[index].handoff_tid = target_tid;
             }
         }
         let new_word = if target_tid != 0 {
@@ -5720,6 +5933,7 @@ unsafe fn futex_unlock_pi(uaddr: u64, shared: bool) -> i64 {
                                 table[index].used = false;
                             }
                         }
+                        table[index].handoff_tid = 0;
                     }
                 }
                 pi_recompute(tid);
@@ -5730,8 +5944,44 @@ unsafe fn futex_unlock_pi(uaddr: u64, shared: bool) -> i64 {
                 }
                 return 0;
             }
-            Ok(_) => continue,
-            Err(_) => return -EFAULT,
+            Ok(current) => {
+                // A reserved waiter may have claimed the word itself while
+                // the unlocker was outside PI_LOCK.  Its TID in the word
+                // completes the handoff; treat it as success.
+                if target_tid != 0 && current & FUTEX_TID_MASK == target_tid {
+                    {
+                        let _guard = PI_LOCK.lock();
+                        let table = &mut *PI_FUTEX.get();
+                        if let Some(index) = pi_find_key_locked(key) {
+                            if let Some(waiter_index) = target_index {
+                                let _ = table[index].turnstile.remove(waiter_index);
+                                table[index].owner_tid = target_tid;
+                                table[index].turnstile.set_owner(Some(waiter_index));
+                            }
+                            table[index].handoff_tid = 0;
+                        }
+                    }
+                    pi_recompute(tid);
+                    pi_recompute(target_tid);
+                    crate::task::wake_task(target_task);
+                    crate::task::preempt_if_higher();
+                    return 0;
+                }
+                let _guard = PI_LOCK.lock();
+                let table = &mut *PI_FUTEX.get();
+                if let Some(index) = pi_find_key_locked(key) {
+                    table[index].handoff_tid = 0;
+                }
+                continue;
+            }
+            Err(_) => {
+                let _guard = PI_LOCK.lock();
+                let table = &mut *PI_FUTEX.get();
+                if let Some(index) = pi_find_key_locked(key) {
+                    table[index].handoff_tid = 0;
+                }
+                return -EFAULT;
+            }
         }
     }
 }
@@ -5863,7 +6113,7 @@ unsafe fn futex_wait_requeue_pi(uaddr: u64, val: u64, timeout: u64, uaddr2: u64)
 
     futex_deregister(task, root, uaddr);
     if let Some(target) = crate::task::take_futex_requeue() {
-        return futex_lock_pi(target, false, false);
+        return futex_lock_pi(target, false, false, None);
     }
     0
 }
@@ -5967,11 +6217,35 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, va
     let cmd = canq_common::futex::cmd(op as u32);
 
     match cmd {
-        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
-            return futex_lock_pi(uaddr, false, !canq_common::futex::private(op as u32))
+        // LOCK_PI ignores its timeout argument (Linux ABI); only LOCK_PI2
+        // interprets it, so callers that leave r10 uninitialized still work.
+        FUTEX_LOCK_PI => {
+            return futex_lock_pi(
+                uaddr,
+                false,
+                !canq_common::futex::private(op as u32),
+                None,
+            )
+        }
+        FUTEX_LOCK_PI2 => {
+            let deadline = match futex_deadline(timeout, false) {
+                Ok(deadline) => deadline,
+                Err(error) => return error,
+            };
+            return futex_lock_pi(
+                uaddr,
+                false,
+                !canq_common::futex::private(op as u32),
+                deadline,
+            );
         }
         FUTEX_TRYLOCK_PI => {
-            return futex_lock_pi(uaddr, true, !canq_common::futex::private(op as u32))
+            return futex_lock_pi(
+                uaddr,
+                true,
+                !canq_common::futex::private(op as u32),
+                None,
+            )
         }
         FUTEX_UNLOCK_PI => {
             return futex_unlock_pi(uaddr, !canq_common::futex::private(op as u32))
@@ -7197,6 +7471,71 @@ unsafe fn robust_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: 
     crate::println!("canq-x86: robust-list self-test ok: word={word:#x}");
 }
 
+/// A timed PI lock: LOCK_PI2 expires while another task owns the mutex,
+/// then a plain LOCK_PI acquires it after the owner unlocks.
+unsafe fn pi_timed_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: usize) {
+    if cpu == 0 {
+        crate::println!("canq-x86: PI timeout self-test skipped (no AP)");
+        return;
+    }
+    let stats_before = crate::frames::stats();
+    let as_ptr = USER_AS.get();
+    let image = build_image(source, kernel_root, pi_timed_code());
+    install_aspace(as_ptr, image.root);
+    USER_EXITS.store(0, Ordering::Release);
+    let exited_before = crate::task::exited();
+    let rsp = USER_STACK_TOP - 16;
+
+    let owner = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        1,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_LOW,
+    );
+    wait_pi_word(image.root, 0x04, 1, "PI timeout owner ready");
+    let ticks_before = crate::apic::pit_ticks();
+    let waiter = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        2,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_HIGH,
+    );
+    wait_pi_word(image.root, 0x0c, -ETIMEDOUT as u32, "PI lock timeout");
+    let elapsed = crate::apic::pit_ticks().wrapping_sub(ticks_before);
+    assert!(
+        elapsed >= 10,
+        "PI lock returned before its 200 ms deadline ({elapsed} ticks)"
+    );
+    pi_data_set(image.root, 0x08, 1);
+    wait_pi_word(image.root, 0x14, 1, "PI timeout waiter done");
+    wait_pi_word(image.root, 0x28, 1, "PI timeout owner done");
+    assert_eq!(
+        pi_data_word(image.root, 0x10) as i32,
+        0,
+        "PI waiter did not acquire the mutex after the timeout"
+    );
+    wait_user_exits(2, exited_before, "PI timeout tasks");
+    for task in [owner, waiter] {
+        assert!(
+            crate::task::effective_priority(task).is_none(),
+            "PI timeout task was not reaped"
+        );
+    }
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "PI timeout test leaked frames"
+    );
+    crate::println!("canq-x86: PI lock timeout self-test ok: {elapsed} ticks");
+}
+
 /// Normal futex timed waits: a waiter with a 1 s deadline is woken after
 /// 50 ms and returns 0; a 300 ms wait on an unchanged word returns
 /// -ETIMEDOUT only after the deadline passes.
@@ -7427,6 +7766,7 @@ unsafe fn pi_test_insert(key: PiKey) -> usize {
                 key,
                 va: USER_DATA_BASE,
                 owner_tid: 1,
+                handoff_tid: 0,
                 turnstile: crate::turnstile::Turnstile::new(),
             };
             return index;
@@ -7700,6 +8040,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     robust_self_test(source, kernel_root, child_cpu);
     requeue_self_test(source, kernel_root, child_cpu);
     timed_wait_self_test(source, kernel_root, child_cpu);
+    pi_timed_self_test(source, kernel_root, child_cpu);
     pi_dead_self_test(source, kernel_root, child_cpu);
     shared_key_self_test(source, kernel_root);
     pi_root_forget_self_test(source, kernel_root);

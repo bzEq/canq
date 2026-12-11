@@ -51,7 +51,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
 | Task reaping model | x86 | `TaskReap` + `GroupExit` + `SwitchHandoff` |
 | Turnstile structure | RISC-V | owner/donation/handoff, intrusive waiters, Loom model |
 | PI semantics | x86 | `EOWNERDEAD`, `WAITERS`, PI2, requeue, robust list, shared key |
-| PI timeout | RISC-V | timed PI wait merged into the turnstile engine |
+| PI timeout | both | timed PI wait in the turnstile engine (`LOCK_PI2` on x86) |
 | normal futex wake | x86 | immediate block/wake, `WAITERS`, bitsets |
 | normal futex timeout/requeue | both | timed waits and `REQUEUE`/`CMP_REQUEUE` |
 | robust list | x86 | set/get + exit walk |
@@ -141,9 +141,13 @@ pointers; the current x86 binding still uses task-slot indices internally.
   a userspace-owned protocol bit, matching Linux; the kernel does not modify
   the word.  x86's kernel-side setting is a desktop compatibility shim and
   is left for the shared engine extraction.
-- x86 `FUTEX_LOCK_PI` still ignores its timeout; only RISC-V has timed PI
-  waits.
-- Gate: `FutexWake`, `MmFutexTlb`; musl pthread/condvar tests.
+- x86 `FUTEX_LOCK_PI2` now takes a relative timeout; `FUTEX_LOCK_PI`
+  ignores the argument as Linux does.  UNLOCK_PI reserves the handoff target
+  under the PI lock before writing the word, so a timeout that races the
+  handoff either claims ownership or leaves the queue safely
+  (`PiTimeout.tla`).
+- Gate: `FutexWake`, `PiTimeout`, `MmFutexTlb`; musl pthread/condvar
+  tests.
 
 ### Phase 6: shared address-space core
 
@@ -191,5 +195,5 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - RISC-V normal futexes support bitset filtering and the shared
   robust-list/`clear_child_tid` wake path.  Normal-futex `WAITERS` remains
   userspace-owned by design; PI `WAITERS` is kernel-managed on both sides.
-- x86 normal futex timed waits are implemented and covered by the futex
-  self-tests and `FutexWake.tla`; x86 PI lock timeouts remain unimplemented.
+- x86 normal futex timed waits and PI `LOCK_PI2` timeouts are implemented
+  and covered by the futex self-tests, `FutexWake.tla` and `PiTimeout.tla`.

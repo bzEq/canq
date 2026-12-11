@@ -32,6 +32,7 @@ tlc:
 	$(TLC) -config specs/CowConcurrent.cfg specs/CowConcurrent.tla
 	$(TLC) -config specs/FutexWake.cfg specs/FutexWake.tla
 	$(TLC) -config specs/FutexPi.cfg specs/FutexPi.tla
+	$(TLC) -config specs/PiTimeout.cfg specs/PiTimeout.tla
 	$(TLC) -config specs/PiChain.cfg specs/PiChain.tla
 	$(TLC) -config specs/GroupExit.cfg specs/GroupExit.tla
 	$(TLC) -config specs/TaskReap.cfg specs/TaskReap.tla
@@ -193,6 +194,17 @@ tlc-futex-race:
 	fi
 	@grep -q "Invariant NoLostWake is violated" target/tlc-futex-bug.log
 	@echo "FutexWake: registration/block lost wake reproduced"
+
+# A timed PI waiter must not leave the queue after UNLOCK_PI reserved it for
+# handoff, or the unlocker hands the mutex to a task that returned ETIMEDOUT.
+tlc-pi-timeout-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/PiTimeoutBug.cfg specs/PiTimeout.tla > target/tlc-pi-timeout-bug.log 2>&1; then \
+		echo "PiTimeoutBug: expected ReservedNotTimedOut violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant ReservedNotTimedOut is violated" target/tlc-pi-timeout-bug.log
+	@echo "PiTimeout: reserved waiter timeout race reproduced"
 
 # sys_futex must not wait for MM_LOCK while holding FUTEX_LOCK: the TLB
 # shootdown then waits for a CPU that spins with interrupts disabled.
