@@ -4756,7 +4756,7 @@ unsafe fn robust_futex_death(tid: u32, addr: usize) {
             | canq_common::futex::OWNER_DIED;
         match user_cmpxchg_u32(addr, word, new_word) {
             Ok(old) if old == word => {
-                let _ = crate::futex::wake(mm, addr, 1);
+                let _ = crate::futex::wake_addr(mm, addr, 1);
                 return;
             }
             Ok(_) => continue,
@@ -4848,10 +4848,12 @@ fn sys_futex(
     val3: usize,
 ) -> isize {
     use canq_common::futex::{
-        CMP_REQUEUE as FUTEX_CMP_REQUEUE, LOCK_PI as FUTEX_LOCK_PI,
+        CMP_REQUEUE as FUTEX_CMP_REQUEUE,
+        CMP_REQUEUE_PI as FUTEX_CMP_REQUEUE_PI, LOCK_PI as FUTEX_LOCK_PI,
         LOCK_PI2 as FUTEX_LOCK_PI2, REQUEUE as FUTEX_REQUEUE,
         TRYLOCK_PI as FUTEX_TRYLOCK_PI,
-        UNLOCK_PI as FUTEX_UNLOCK_PI, WAIT as FUTEX_WAIT, WAIT_BITSET as FUTEX_WAIT_BITSET,
+        UNLOCK_PI as FUTEX_UNLOCK_PI, WAIT as FUTEX_WAIT,
+        WAIT_BITSET as FUTEX_WAIT_BITSET, WAIT_REQUEUE_PI as FUTEX_WAIT_REQUEUE_PI,
         WAKE as FUTEX_WAKE, WAKE_BITSET as FUTEX_WAKE_BITSET,
     };
     let cmd = canq_common::futex::cmd(op as u32);
@@ -4860,27 +4862,22 @@ fn sys_futex(
     if mm.is_null() {
         return EFAULT;
     }
+    let shared = !canq_common::futex::private(op as u32);
+    let key = match crate::futex::key(mm, uaddr, shared) {
+        Ok(key) => key,
+        Err(error) => return error,
+    };
     match cmd {
         FUTEX_WAIT => {
             let timeout_ns = if timeout == 0 {
                 None
             } else {
-                let mut raw = [0u8; 16];
-                if let Err(error) = copy_from_user(timeout, &mut raw) {
-                    return error;
+                match read_timespec(timeout) {
+                    Ok(ns) => Some(ns),
+                    Err(error) => return error,
                 }
-                let sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
-                let nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
-                if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
-                    return EINVAL;
-                }
-                Some(
-                    (sec as u64)
-                        .saturating_mul(1_000_000_000)
-                        .saturating_add(nsec as u64),
-                )
             };
-            crate::futex::wait(uaddr, val as u32, timeout_ns)
+            crate::futex::wait(key, uaddr, val as u32, timeout_ns)
         }
         FUTEX_WAIT_BITSET => {
             let timeout_ns = if timeout == 0 {
@@ -4901,7 +4898,7 @@ fn sys_futex(
                 let now_ns = (crate::trap::rdtime() as u64).saturating_mul(100);
                 Some(deadline_ns.saturating_sub(now_ns))
             };
-            crate::futex::wait(uaddr, val as u32, timeout_ns)
+            crate::futex::wait(key, uaddr, val as u32, timeout_ns)
         }
         FUTEX_LOCK_PI | FUTEX_LOCK_PI2 | FUTEX_TRYLOCK_PI => {
             let timeout_ns = if timeout == 0 {
@@ -4912,11 +4909,17 @@ fn sys_futex(
                     Err(error) => return error,
                 }
             };
-            crate::futex::lock_pi(uaddr, cmd == FUTEX_TRYLOCK_PI, timeout_ns)
+            crate::futex::lock_pi(uaddr, cmd == FUTEX_TRYLOCK_PI, timeout_ns, shared)
         }
-        FUTEX_UNLOCK_PI => crate::futex::unlock_pi(uaddr),
-        FUTEX_WAKE | FUTEX_WAKE_BITSET => crate::futex::wake(mm, uaddr, val) as isize,
-        FUTEX_REQUEUE => crate::futex::requeue(mm, uaddr, uaddr2, val, timeout) as isize,
+        FUTEX_UNLOCK_PI => crate::futex::unlock_pi(uaddr, shared),
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => crate::futex::wake(key, val) as isize,
+        FUTEX_REQUEUE => {
+            let new_key = match crate::futex::key(mm, uaddr2, shared) {
+                Ok(key) => key,
+                Err(error) => return error,
+            };
+            crate::futex::requeue(key, new_key, val, timeout) as isize
+        }
         FUTEX_CMP_REQUEUE => {
             let mut raw = [0u8; 4];
             if let Err(error) = copy_from_user(uaddr, &mut raw) {
@@ -4925,7 +4928,31 @@ fn sys_futex(
             if u32::from_ne_bytes(raw) != val3 as u32 {
                 return EAGAIN;
             }
-            crate::futex::requeue(mm, uaddr, uaddr2, val, timeout) as isize
+            let new_key = match crate::futex::key(mm, uaddr2, shared) {
+                Ok(key) => key,
+                Err(error) => return error,
+            };
+            crate::futex::requeue(key, new_key, val, timeout) as isize
+        }
+        FUTEX_CMP_REQUEUE_PI => {
+            if uaddr2 & 3 != 0 {
+                return EINVAL;
+            }
+            crate::futex::cmp_requeue_pi(key, uaddr2, val3 as u32, timeout, shared)
+        }
+        FUTEX_WAIT_REQUEUE_PI => {
+            if uaddr2 & 3 != 0 {
+                return EINVAL;
+            }
+            let timeout_ns = if timeout == 0 {
+                None
+            } else {
+                match read_timespec(timeout) {
+                    Ok(ns) => Some(ns),
+                    Err(error) => return error,
+                }
+            };
+            crate::futex::wait_requeue_pi(key, uaddr, val as u32, timeout_ns)
         }
         _ => ENOSYS,
     }
@@ -6605,7 +6632,9 @@ pub fn run_tests() {
     let reaped_before = mm::reaped_count();
     let as_ipc = load_image(USER_ELF).expect("user: load ipc image");
     spawn_user_on(1, "user-ipc", as_ipc, MODE_IPC, PRIO_MED);
-    wait_for_user(reaped_before + 1);
+    // The shared-PI phase forks one child, so this phase reaps two address
+    // spaces.  clone()d threads share the parent's mm and do not add one.
+    wait_for_user(reaped_before + 2);
     assert_eq!(
         USER_EXIT_CODE.load(Ordering::Acquire),
         0,

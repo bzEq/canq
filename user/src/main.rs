@@ -170,6 +170,11 @@ static PI_HIGH_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI_MED_SEQ: AtomicU32 = AtomicU32::new(0);
 static PI2_WORD: AtomicU32 = AtomicU32::new(0);
 static PI_DEAD_WORD: AtomicU32 = AtomicU32::new(0);
+static PI_RQ_COND: AtomicU32 = AtomicU32::new(0);
+static PI_RQ_MUTEX: AtomicU32 = AtomicU32::new(0);
+static PI_RQ_STARTED: AtomicU32 = AtomicU32::new(0);
+static PI_RQ_DONE: AtomicU32 = AtomicU32::new(0);
+static PI_RQ_RESULT: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 struct RobustHead {
@@ -2438,6 +2443,20 @@ fn futex_pi(addr: usize, op: usize) -> isize {
     syscall6(98, addr, op, 0, 0, 0, 0)
 }
 
+fn futex_wait_requeue_pi(cond: usize, expected: u32, timeout: usize, pi: usize) -> isize {
+    syscall6(98, cond, 11, expected as usize, timeout, pi, 0)
+}
+
+fn futex_cmp_requeue_pi(
+    cond: usize,
+    nr_wake: usize,
+    nr_requeue: usize,
+    pi: usize,
+    expected: u32,
+) -> isize {
+    syscall6(98, cond, 12, nr_wake, nr_requeue, pi, expected as usize)
+}
+
 fn pi_lock(addr: usize) -> isize {
     futex_pi(addr, 6)
 }
@@ -2460,6 +2479,14 @@ fn pi2_addr() -> usize {
 
 fn pi_dead_addr() -> usize {
     &PI_DEAD_WORD as *const AtomicU32 as usize
+}
+
+fn pi_rq_cond_addr() -> usize {
+    &PI_RQ_COND as *const AtomicU32 as usize
+}
+
+fn pi_rq_mutex_addr() -> usize {
+    &PI_RQ_MUTEX as *const AtomicU32 as usize
 }
 
 extern "C" fn pi_low(_arg: usize) -> ! {
@@ -2544,6 +2571,30 @@ extern "C" fn robust_owner(_arg: usize) -> ! {
     }
     // Exit while the robust entry names this tid.  The exit walk must set
     // OWNER_DIED and clear the tid.
+    exit(0);
+}
+
+extern "C" fn pi_requeue_waiter(_arg: usize) -> ! {
+    PI_RQ_STARTED.store(1, Ordering::Release);
+    let result = futex_wait_requeue_pi(pi_rq_cond_addr(), 0, 0, pi_rq_mutex_addr());
+    if result != 0 {
+        PI_RQ_RESULT.store(1, Ordering::Release);
+        PI_RQ_DONE.store(1, Ordering::Release);
+        exit(0);
+    }
+    let tid = linux_gettid() as u32;
+    if PI_RQ_MUTEX.load(Ordering::Acquire) & 0x3fff_ffff != tid {
+        PI_RQ_RESULT.store(2, Ordering::Release);
+        PI_RQ_DONE.store(1, Ordering::Release);
+        exit(0);
+    }
+    if pi_unlock(pi_rq_mutex_addr()) != 0 {
+        PI_RQ_RESULT.store(3, Ordering::Release);
+        PI_RQ_DONE.store(1, Ordering::Release);
+        exit(0);
+    }
+    PI_RQ_RESULT.store(0, Ordering::Release);
+    PI_RQ_DONE.store(1, Ordering::Release);
     exit(0);
 }
 
@@ -3342,6 +3393,140 @@ fn ipc_test() -> ! {
     if futex_pi(pi2_addr(), 7) != 0 {
         exit(362);
     }
+
+    // FUTEX_WAIT_REQUEUE_PI / FUTEX_CMP_REQUEUE_PI: a waiter on the
+    // condition word must be requeued onto the PI mutex and acquire it.
+    PI_RQ_COND.store(0, Ordering::Release);
+    PI_RQ_MUTEX.store(0, Ordering::Release);
+    PI_RQ_STARTED.store(0, Ordering::Release);
+    PI_RQ_DONE.store(0, Ordering::Release);
+    PI_RQ_RESULT.store(0, Ordering::Release);
+    let rq_stack = mmap(64 * 1024, PROT_READ | PROT_WRITE);
+    if rq_stack <= 0 {
+        exit(377);
+    }
+    let rq_child = clone(
+        pi_requeue_waiter as usize,
+        rq_stack as usize + 64 * 1024,
+        0,
+        1,
+    );
+    if rq_child <= 0 {
+        exit(378);
+    }
+    let mut rq_spins = 0u32;
+    while PI_RQ_STARTED.load(Ordering::Acquire) == 0 {
+        let _ = sleep(1);
+        rq_spins += 1;
+        if rq_spins > 2000 {
+            exit(379);
+        }
+    }
+    let mut requeued = 0;
+    rq_spins = 0;
+    while requeued == 0 {
+        let result = futex_cmp_requeue_pi(
+            pi_rq_cond_addr(),
+            1,
+            1,
+            pi_rq_mutex_addr(),
+            0,
+        );
+        if result < 0 {
+            exit(380);
+        }
+        requeued = result;
+        if requeued == 0 {
+            let _ = sleep(1);
+            rq_spins += 1;
+            if rq_spins > 2000 {
+                exit(381);
+            }
+        }
+    }
+    rq_spins = 0;
+    while PI_RQ_DONE.load(Ordering::Acquire) == 0 {
+        let _ = sleep(1);
+        rq_spins += 1;
+        if rq_spins > 2000 {
+            exit(382);
+        }
+    }
+    if PI_RQ_RESULT.load(Ordering::Acquire) != 0 {
+        exit(383);
+    }
+    if PI_RQ_MUTEX.load(Ordering::Acquire) != 0 {
+        exit(384);
+    }
+    write(b"[user] ipc: pi requeue\n");
+    let _ = munmap(rq_stack as usize, 64 * 1024);
+
+    // Shared PI futex across address spaces: a forked child owns a futex in
+    // a memfd mapping; the parent's TRYLOCK must see that owner even though
+    // its address space differs, and the child's exit must publish
+    // OWNER_DIED through the shared physical page.
+    let rq_shm = syscall3(279, b"canq-pi-shared\0".as_ptr() as usize, 0, 0);
+    if rq_shm < 3 || syscall3(46, rq_shm as usize, PAGE_SIZE, 0) != 0 {
+        exit(385);
+    }
+    let rq_map = mmap_shared(PAGE_SIZE, PROT_READ | PROT_WRITE, rq_shm);
+    if rq_map <= 0 {
+        exit(386);
+    }
+    let rq_map = rq_map as usize;
+    let rq_word = unsafe { &*(rq_map as *const AtomicU32) };
+    let rq_go = unsafe { &*((rq_map + 4) as *const AtomicU32) };
+    let rq_release = unsafe { &*((rq_map + 8) as *const AtomicU32) };
+    rq_word.store(0, Ordering::Release);
+    rq_go.store(0, Ordering::Release);
+    rq_release.store(0, Ordering::Release);
+    let rq_pid = fork();
+    if rq_pid < 0 {
+        exit(387);
+    }
+    if rq_pid == 0 {
+        if futex_pi(rq_map, 6) != 0 {
+            exit(0);
+        }
+        rq_go.store(1, Ordering::Release);
+        let mut spins = 0u32;
+        while rq_release.load(Ordering::Acquire) == 0 && spins < 2000 {
+            let _ = sleep(1);
+            spins += 1;
+        }
+        // Leave the PI mutex owned; exit must publish OWNER_DIED.
+        exit(0);
+    }
+    let mut rq_spins = 0u32;
+    while rq_go.load(Ordering::Acquire) == 0 {
+        let _ = sleep(1);
+        rq_spins += 1;
+        if rq_spins > 2000 {
+            exit(388);
+        }
+    }
+    if futex_pi(rq_map, 8) != -11 {
+        exit(389);
+    }
+    rq_release.store(1, Ordering::Release);
+    if waitpid(rq_pid, core::ptr::null_mut(), 0) != rq_pid {
+        exit(390);
+    }
+    if rq_word.load(Ordering::Acquire) & 0x4000_0000 == 0 {
+        exit(391);
+    }
+    if futex_pi(rq_map, 6) != -130 {
+        exit(392);
+    }
+    if futex_pi(rq_map, 7) != 0 {
+        exit(393);
+    }
+    if rq_word.load(Ordering::Acquire) != 0 {
+        exit(394);
+    }
+    let _ = munmap(rq_map, PAGE_SIZE);
+    let _ = close_fd(rq_shm as isize);
+    write(b"[user] ipc: shared pi\n");
 
     // A PI owner that exits without unlocking must hand the next locker
     // EOWNERDEAD and leave FUTEX_OWNER_DIED set for the cleanup path.

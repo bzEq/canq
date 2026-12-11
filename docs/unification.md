@@ -114,6 +114,10 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - Run both kernels' PI futexes through `common::turnstile`.
 - Port x86's `EOWNERDEAD`/`WAITERS`/PI2/requeue/robust/shared-key
   semantics onto the shared engine; keep RISC-V's PI timeout.
+- RISC-V now keys shared PI/normal futexes by physical page plus offset and
+  implements `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`; the waiter performs the PI
+  lock when it consumes the requeue target, so the PI table lock ordering is
+  unchanged.
 - Gate: `PiDeath`, `PiRequeue`, `RobustList`, `PiPool`, `PiKey`,
   `FutexPi` and the Loom turnstile model; x86 PI probes and RISC-V IPC test.
 
@@ -129,8 +133,8 @@ pointers; the current x86 binding still uses task-slot indices internally.
 ### Phase 5: normal futex parity
 
 - x86 gains RISC-V timed waits.
-- RISC-V gains x86's `WAITERS` bit, bitset filtering, robust-list wake path
-  and shared-key normal futexes.
+- RISC-V has shared-key normal futexes and the robust-list/`clear_child_tid`
+  wake path; the `WAITERS` bit and bitset filtering remain.
 - Gate: `FutexWake`, `MmFutexTlb`; musl pthread/condvar tests.
 
 ### Phase 6: shared address-space core
@@ -173,8 +177,10 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - RISC-V's scheduler conversion is complete (enum `Task`, one global ready
   queue, per-task affinity); generation-tagged `TaskRef` handles and the
   final reference-count wiring remain.
-- RISC-V PI requeue and cross-address-space shared PI keys are not implemented
-  yet; the TLA models `PiRequeue.tla` and `PiKey.tla` already describe the
-  intended protocols.
+- RISC-V shared normal/PI futex keys and PI requeue are implemented and
+  covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
+  test.
+- RISC-V normal futexes still lack the `WAITERS` bit and bitset filtering;
+  the robust-list/`clear_child_tid` wake path is shared-key aware.
 - x86 normal futex timed waits are still rejected; RISC-V already has timed
   waits and `REQUEUE`/`CMP_REQUEUE` (x86 now also has normal requeue).

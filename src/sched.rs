@@ -192,6 +192,8 @@ pub struct TaskData {
     pub tgid: AtomicU32,
     /// User address cleared and futex-woken when this thread exits.
     pub clear_child_tid: AtomicUsize,
+    /// PI mutex VA installed by FUTEX_CMP_REQUEUE_PI, low bit = shared flag.
+    pub futex_requeue: AtomicUsize,
     /// Robust futex list head and its user-supplied length.
     pub robust_list: AtomicUsize,
     pub robust_list_len: AtomicUsize,
@@ -864,6 +866,7 @@ unsafe fn alloc_task_struct(
             exec_path: IrqSpinLock::new(TaskPath::new()),
             tgid: AtomicU32::new(id),
             clear_child_tid: AtomicUsize::new(0),
+            futex_requeue: AtomicUsize::new(0),
             robust_list: AtomicUsize::new(0),
             robust_list_len: AtomicUsize::new(0),
             group_exit: AtomicBool::new(false),
@@ -1524,7 +1527,7 @@ pub fn task_exit_with_status(status: usize) -> ! {
     if ctid != 0 {
         let zero = 0u32.to_ne_bytes();
         let _ = crate::user::copy_to_user(ctid, &zero);
-        unsafe { crate::futex::wake((*cur).mm, ctid, 1) };
+        crate::futex::wake_addr(unsafe { (*cur).mm }, ctid, 1);
     }
     let _flags = irq_save();
     unsafe {

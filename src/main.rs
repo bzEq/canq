@@ -240,6 +240,7 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     paging::init();
     paging::enable();
     paging::self_test();
+    crate::futex::shared_key_self_test();
     crate::trace::boot(crate::trace::BOOT_PAGING, 0, 0);
 
     // The PLIC lives in device MMIO, so it is reachable only after paging.

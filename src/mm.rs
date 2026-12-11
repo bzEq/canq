@@ -3469,6 +3469,17 @@ impl AddressSpace {
         pt.translate(&KernelMem, va)
     }
 
+/// Physical page and offset backing `va` in `mm`.  Shared futex keys use
+/// this identity, so two address spaces mapping the same frame agree even
+/// when the virtual addresses differ.
+pub fn user_page_identity(mm: *mut AddressSpace, va: usize) -> Option<(u64, u64)> {
+    if mm.is_null() {
+        return None;
+    }
+    let (pa, _) = unsafe { (*mm).translate(va)? };
+    Some(((pa & !(PAGE_SIZE - 1)) as u64, (va & (PAGE_SIZE - 1)) as u64))
+}
+
     /// Free every user leaf page and page-table frame, then the root.  The
     /// address space must be inactive and its struct is left zeroed.
     pub unsafe fn destroy(as_: *mut AddressSpace) {
