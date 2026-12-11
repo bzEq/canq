@@ -187,8 +187,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
 ## Remaining gaps
 
 - RISC-V's scheduler conversion is complete (enum `Task`, one global ready
-  queue, per-task affinity); generation-tagged `TaskRef` handles and the
-  final reference-count wiring remain.
+  queue, per-task affinity).  Turnstile owner handles are retained for as
+  long as they are stored, waiter handles are live blocked tasks (RISC-V) or
+  task slots removed from every turnstile on exit under `PI_LOCK` (x86), and
+  the Loom refcount model covers the last-release path.  Generation-tagged
+  `TaskRef` handles remain an optional hardening step, not a lifetime gap.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.
