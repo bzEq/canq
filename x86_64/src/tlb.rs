@@ -11,6 +11,8 @@
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use canq_common::shootdown::ShootdownSlot;
+
 use crate::addr::HHDM_BASE;
 use crate::page_table::{
     kernel_root, remap_4k, unmap_4k, zero_frame, PageTableBuilder, PTE_NX, PTE_PRESENT, PTE_WRITE,
@@ -19,9 +21,7 @@ use crate::sync::IrqSpinLock;
 use crate::{apic, cpu, frames, percpu, task, vmalloc};
 
 static TLB_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
-static SEQ: AtomicU64 = AtomicU64::new(0);
-static VA: AtomicU64 = AtomicU64::new(0);
-static ACK: [AtomicU64; percpu::MAX_CPUS] = [const { AtomicU64::new(0) }; percpu::MAX_CPUS];
+static SLOT: ShootdownSlot<{ percpu::MAX_CPUS }> = ShootdownSlot::new();
 
 fn this_cpu() -> usize {
     let pc = unsafe { percpu::current() };
@@ -40,11 +40,9 @@ pub fn invalidate(va: u64) {
     let _guard = TLB_LOCK.lock();
 
     cpu::invlpg(va);
-    VA.store(va, Ordering::Relaxed);
-    let seq = SEQ.fetch_add(1, Ordering::AcqRel) + 1;
 
     let self_cpu = this_cpu();
-    let mut targets = 0u64;
+    let mut mask = 0usize;
     for cpu in 0..percpu::MAX_CPUS {
         if cpu == self_cpu {
             continue;
@@ -53,46 +51,55 @@ pub fn invalidate(va: u64) {
         if unsafe { (*pc).online } == 0 {
             continue;
         }
-        targets |= 1 << cpu;
+        mask |= 1 << cpu;
+    }
+    if mask == 0 {
+        return;
+    }
+
+    assert!(SLOT.try_claim(), "TLB shootdown slot busy");
+    let gen = SLOT.publish(mask, va as usize, 1, 0);
+
+    for cpu in 0..percpu::MAX_CPUS {
+        if mask & (1 << cpu) == 0 {
+            continue;
+        }
+        let pc = percpu::get(cpu);
         unsafe {
             apic::send_ipi_to((*pc).lapic_id as u8, apic::RESCHEDULE_VECTOR);
         }
     }
 
     let start = cpu::rdtsc();
-    let mut pending = targets;
-    while pending != 0 {
-        for cpu in 0..percpu::MAX_CPUS {
-            let bit = 1u64 << cpu;
-            if pending & bit != 0 && ACK[cpu].load(Ordering::Acquire) >= seq {
-                pending &= !bit;
-            }
-        }
+    while SLOT.pending() != 0 {
         if cpu::rdtsc().wrapping_sub(start) > 10_000_000_000 {
-            panic!("TLB shootdown timeout: va={va:#x} pending={pending:#x}");
+            panic!(
+                "TLB shootdown timeout: va={va:#x} gen={gen} pending={}",
+                SLOT.pending()
+            );
         }
         core::hint::spin_loop();
     }
+    // `complete` asserts the pending count reached zero, so a lost
+    // acknowledgement cannot silently retire a request.
+    SLOT.complete();
 }
 
 /// Handle the shootdown part of a reschedule IPI on this CPU.
 pub fn on_ipi() {
-    let seq = SEQ.load(Ordering::Acquire);
-    if seq == 0 {
-        return;
-    }
     let pc = unsafe { percpu::current() };
     if pc.is_null() {
         return;
     }
     let cpu = unsafe { (*pc).cpu_index as usize };
-    if cpu >= percpu::MAX_CPUS || ACK[cpu].load(Ordering::Acquire) >= seq {
+    if cpu >= percpu::MAX_CPUS {
         return;
     }
-
-    let va = VA.load(Ordering::Relaxed);
-    cpu::invlpg(va);
-    ACK[cpu].store(seq, Ordering::Release);
+    if let Some(request) = SLOT.try_ack(cpu) {
+        debug_assert_eq!(request.pages, 1);
+        cpu::invlpg(request.start as u64);
+        SLOT.ack(cpu, request.gen);
+    }
 }
 
 static TEST_VA: AtomicU64 = AtomicU64::new(0);

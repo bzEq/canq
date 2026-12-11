@@ -32,8 +32,8 @@ extern "C" {
 
 static ROOT: AtomicUsize = AtomicUsize::new(0);
 
-pub use crate::shootdown::MAX_SHOOTDOWN_PAGES;
-use crate::shootdown::ShootdownSlot;
+pub use canq_common::shootdown::MAX_SHOOTDOWN_PAGES;
+use canq_common::shootdown::ShootdownSlot;
 
 /// Number of concurrent shootdown slots.  Multiple harts may have a request
 /// in flight at once; each slot is published with its own seqlock.

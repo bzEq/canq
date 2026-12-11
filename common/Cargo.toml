@@ -6,3 +6,6 @@ license = "GPL-2.0-only"
 
 [lib]
 path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

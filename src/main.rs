@@ -47,7 +47,6 @@ mod refcount;
 mod sbi;
 mod sched;
 mod sem;
-mod shootdown;
 mod signal;
 mod signalfd;
 mod slab;

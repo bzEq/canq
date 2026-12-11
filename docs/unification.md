@@ -82,6 +82,10 @@ pointers; the current x86 binding still uses task-slot indices internally.
   loop walks the source range, asks the architecture to prepare a page,
   installs the child leaf, and releases the extra frame reference if that
   install fails.  Sv39 and x86 keep only their walk/protect/map primitives.
+- `common/src/shootdown.rs`: the shootdown request slot, seqlock
+  publication, per-CPU acknowledgement and completion rule.  RISC-V paging
+  and the x86 TLB path both publish into this slot; each arch keeps its IPI
+  delivery and local `sfence.vma`/`invlpg`.
 - `common/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
   first-fit gap search, coalescing insertion and range removal/splitting.
   Both kernels now store their region type in this table; only the region
@@ -185,9 +189,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - The per-page fork-copy sequence (`common::fork_copy`) is shared: page
   order, child installation and failed-map rollback are common; each arch
   supplies walk/protect/map adapters.
-- Still to move: TLB-shootdown ordering behind a page-table trait.  RISC-V
-  shoots down the parent mask before returning from fork; x86 currently
-  relies on the fault path for stale writable entries.
+- The shootdown request/acknowledgement slot (`common::shootdown`) is
+  shared by RISC-V paging and the x86 TLB path; Loom still compiles the same
+  source.  Remaining architecture policy: RISC-V shoots down the parent's
+  active mask after fork, while x86 fork still relies on the fault path for
+  stale writable entries.
 - Keep Sv39 and 4-level x86 paging primitives in the arch crates; use the
   x86 page-identity hook for shared futex keys.
 - Gate: `CowConcurrent`, `AddressSpaceCopy`, `TlbShootdown`.

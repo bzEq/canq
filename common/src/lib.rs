@@ -13,5 +13,6 @@ pub mod futex;
 pub mod path;
 pub mod pi;
 pub mod priority;
+pub mod shootdown;
 pub mod turnstile;
 pub mod vma;
