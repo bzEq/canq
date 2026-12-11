@@ -130,8 +130,9 @@ struct Thread {
     futex_requeue_pending: bool,
     /// Blocked signal mask (bits 0..63 correspond to signals 1..64).
     blocked: u64,
-    /// Wait generation observed when this task blocked in poll/epoll/wait4.
-    /// Zero for tasks blocked on a futex or otherwise not poll-waiting.
+    /// Wait generation observed when this task blocked in poll/epoll/wait4,
+    /// or the epoch current when a timed futex waiter blocked.
+    /// Zero for untimed futex waits and other non-poll blocking.
     wait_epoch: u64,
     /// PIT tick at which a blocked wait times out; zero means no deadline.
     wake_at: u64,
@@ -1260,6 +1261,56 @@ pub fn block_current_wait(epoch: u64, wake_at: u64) -> bool {
 
     // A waker normally clears these fields.  Clear a leftover registration
     // defensively and make the caller re-check readiness.
+    let mut leftover = false;
+    {
+        let _guard = SCHED_LOCK.lock();
+        let t = unsafe { normal_mut(index) };
+        if t.wait_epoch != 0 {
+            t.wait_epoch = 0;
+            t.wake_at = 0;
+            WAITERS_CPU[cpu].fetch_sub(1, Ordering::Relaxed);
+            leftover = true;
+        }
+    }
+    !leftover
+}
+
+/// Block the running futex waiter until `wake_task` records a wake after
+/// `seq` or the PIT deadline passes.  The wake sequence is checked under the
+/// scheduler lock, so a waker that runs between the futex registration and
+/// this call cannot be lost.
+pub fn block_current_futex(seq: u64, wake_at: u64) -> bool {
+    assert!(
+        INITIALIZED.load(Ordering::Acquire),
+        "scheduler not initialized"
+    );
+    if let Some(status) = exit_requested() {
+        exit_current(status);
+    }
+    let (cpu, index) = {
+        let _guard = SCHED_LOCK.lock();
+        let cpu = this_cpu();
+        let index = CURRENT[cpu].load(Ordering::Acquire);
+        let t = unsafe { normal_mut(index) };
+        if t.state != TaskState::Running || t.wake_seq != seq {
+            return false;
+        }
+        // A nonzero wait_epoch puts the task on the timer sweep; the epoch
+        // itself only matters for poll-style wakeups, which are spurious for
+        // a futex and make the caller re-check the word.
+        t.state = TaskState::Blocked;
+        t.wait_epoch = WAIT_EPOCH.load(Ordering::Acquire);
+        t.wake_at = wake_at;
+        WAITERS_CPU[cpu].fetch_add(1, Ordering::Relaxed);
+        (cpu, index)
+    };
+    yield_now();
+    if let Some(status) = exit_requested() {
+        exit_current(status);
+    }
+
+    // `wake_task` and the timer sweep normally clear these fields.  Clear a
+    // leftover registration defensively before the caller re-checks.
     let mut leftover = false;
     {
         let _guard = SCHED_LOCK.lock();

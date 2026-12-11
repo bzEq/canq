@@ -53,7 +53,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
 | PI semantics | x86 | `EOWNERDEAD`, `WAITERS`, PI2, requeue, robust list, shared key |
 | PI timeout | RISC-V | timed PI wait merged into the turnstile engine |
 | normal futex wake | x86 | immediate block/wake, `WAITERS`, bitsets |
-| normal futex timeout/requeue | RISC-V | timed wait and `REQUEUE`/`CMP_REQUEUE` |
+| normal futex timeout/requeue | both | timed waits and `REQUEUE`/`CMP_REQUEUE` |
 | robust list | x86 | set/get + exit walk |
 | shared futex key | x86 | physical page + offset; private key root+VA |
 | VMA/COW core | RISC-V | shared algorithm, arch paging backend |
@@ -132,9 +132,14 @@ pointers; the current x86 binding still uses task-slot indices internally.
 
 ### Phase 5: normal futex parity
 
-- x86 gains RISC-V timed waits.
+- x86 normal futexes now honour relative (`FUTEX_WAIT`) and absolute
+  (`FUTEX_WAIT_BITSET`) timeouts through the timer sweep; a wake and a
+  deadline race on the futex table entry, so exactly one outcome wins.
+  `FutexWake.tla` models the timeout transition.
 - RISC-V has shared-key normal futexes and the robust-list/`clear_child_tid`
   wake path; the `WAITERS` bit and bitset filtering remain.
+- x86 `FUTEX_LOCK_PI` still ignores its timeout; only RISC-V has timed PI
+  waits.
 - Gate: `FutexWake`, `MmFutexTlb`; musl pthread/condvar tests.
 
 ### Phase 6: shared address-space core
@@ -182,5 +187,5 @@ pointers; the current x86 binding still uses task-slot indices internally.
   test.
 - RISC-V normal futexes still lack the `WAITERS` bit and bitset filtering;
   the robust-list/`clear_child_tid` wake path is shared-key aware.
-- x86 normal futex timed waits are still rejected; RISC-V already has timed
-  waits and `REQUEUE`/`CMP_REQUEUE` (x86 now also has normal requeue).
+- x86 normal futex timed waits are implemented and covered by the futex
+  self-tests and `FutexWake.tla`; x86 PI lock timeouts remain unimplemented.

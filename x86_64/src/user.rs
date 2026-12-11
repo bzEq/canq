@@ -110,6 +110,10 @@ extern "C" {
     static user_robust_code_end: u8;
     static user_requeue_code_start: u8;
     static user_requeue_code_end: u8;
+    static user_timed_wait_code_start: u8;
+    static user_timed_wait_code_end: u8;
+    static user_timeout_code_start: u8;
+    static user_timeout_code_end: u8;
     static user_pi_dead_code_start: u8;
     static user_pi_dead_code_end: u8;
     static user_fork_code_start: u8;
@@ -776,6 +780,112 @@ user_requeue_code_end:
 
 fn requeue_code() -> &'static [u8] {
     unsafe { blob(&user_requeue_code_start, &user_requeue_code_end) }
+}
+
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_timed_wait_code_start
+    .global user_timed_wait_code_end
+user_timed_wait_code_start:
+    cmp rdi, 1
+    jne 20f
+
+    // Waiter: sleep with a 1 second timeout.  The waker below must wake it
+    // first, so the syscall returns 0 rather than -ETIMEDOUT.
+    mov dword ptr [0x600008], 1
+    mov qword ptr [0x600010], 1
+    mov qword ptr [0x600018], 0
+    mov eax, 202
+    mov edi, 0x600000
+    xor esi, esi
+    xor edx, edx
+    mov r10d, 0x600010
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    mov dword ptr [0x600004], eax
+    mov dword ptr [0x600030], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+20:
+    // Waker: wait for the waiter to publish its attempt, sleep for 50 ms so
+    // the waiter is blocked, then wake it.
+    mov ecx, 0x40000000
+21:
+    cmp dword ptr [0x600008], 1
+    je 22f
+    dec ecx
+    jnz 21b
+    jmp 90f
+22:
+    mov qword ptr [0x600020], 0
+    mov qword ptr [0x600028], 50000000
+    mov eax, 35
+    mov edi, 0x600020
+    xor esi, esi
+    syscall
+    mov eax, 202
+    mov edi, 0x600000
+    mov esi, 1
+    mov edx, 1
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, 1
+    jne 90f
+    mov dword ptr [0x60000c], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+90:
+    mov eax, 60
+    mov edi, 1
+    syscall
+91:
+    jmp 91b
+user_timed_wait_code_end:
+    .section .text
+"#
+);
+
+fn timed_wait_code() -> &'static [u8] {
+    unsafe { blob(&user_timed_wait_code_start, &user_timed_wait_code_end) }
+}
+
+global_asm!(
+    r#"
+    .section .rodata
+    .global user_timeout_code_start
+    .global user_timeout_code_end
+user_timeout_code_start:
+    // A 300 ms relative timeout on an unchanged word must expire.
+    mov qword ptr [0x600010], 0
+    mov qword ptr [0x600018], 300000000
+    mov eax, 202
+    mov edi, 0x600000
+    xor esi, esi
+    xor edx, edx
+    mov r10d, 0x600010
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    mov dword ptr [0x600004], eax
+    mov dword ptr [0x600030], 1
+    mov eax, 60
+    xor edi, edi
+    syscall
+user_timeout_code_end:
+    .section .text
+"#
+);
+
+fn timeout_code() -> &'static [u8] {
+    unsafe { blob(&user_timeout_code_start, &user_timeout_code_end) }
 }
 
 global_asm!(
@@ -4947,18 +5057,33 @@ pub unsafe fn futex_task_exit(task: u64) {
     }
 }
 
-/// Remove the current task's futex entry after the post-registration value
-/// recheck.  The futex table is the only state touched here; in particular
-/// this must not take `MM_LOCK` (see `specs/MmFutexTlb.tla`).
-unsafe fn futex_deregister(task: u64, root: u64, va: u64) {
+/// Remove this task's entry for `(root, va)`, reporting whether it was still
+/// present.  A missing entry means a waker claimed the wake first.
+unsafe fn futex_take(task: u64, root: u64, va: u64) -> bool {
     let _guard = FUTEX_LOCK.lock();
     let waiters = unsafe { &mut *FUTEX_WAITERS.get() };
     for waiter in waiters.iter_mut() {
         if waiter.used && waiter.task == task && waiter.root == root && waiter.va == va {
             waiter.used = false;
-            break;
+            return true;
         }
     }
+    false
+}
+
+/// Remove the current task's futex entry after the post-registration value
+/// recheck.  The futex table is the only state touched here; in particular
+/// this must not take `MM_LOCK` (see `specs/MmFutexTlb.tla`).
+unsafe fn futex_deregister(task: u64, root: u64, va: u64) {
+    let _ = futex_take(task, root, va);
+}
+
+unsafe fn futex_registered(task: u64, root: u64, va: u64) -> bool {
+    let _guard = FUTEX_LOCK.lock();
+    let waiters = unsafe { &*FUTEX_WAITERS.get() };
+    waiters
+        .iter()
+        .any(|waiter| waiter.used && waiter.task == task && waiter.root == root && waiter.va == va)
 }
 
 unsafe fn sys_clone(frame: &SyscallFrame) -> i64 {
@@ -5807,6 +5932,32 @@ unsafe fn futex_requeue(
     (wake_count + moved) as i64
 }
 
+/// Convert a futex timeout to a PIT deadline.  `FUTEX_WAIT` takes a relative
+/// timespec and `FUTEX_WAIT_BITSET` an absolute one.  `None` means no limit.
+unsafe fn futex_deadline(timeout: u64, absolute: bool) -> Result<Option<u64>, i64> {
+    if timeout == 0 {
+        return Ok(None);
+    }
+    let mut raw = [0u8; 16];
+    if !crate::mm::read_user_bytes(timeout, &mut raw) {
+        return Err(-EFAULT);
+    }
+    let sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+    let nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return Err(-EINVAL);
+    }
+    let ns = (sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64);
+    let ticks = ns.saturating_add(9_999_999) / 10_000_000;
+    Ok(Some(if absolute {
+        ticks
+    } else {
+        crate::apic::pit_ticks().saturating_add(ticks)
+    }))
+}
+
 unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> i64 {
     let aspace = crate::mm::current();
     if aspace.is_null() || uaddr % 4 != 0 {
@@ -5845,9 +5996,10 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, va
             return futex_wait_requeue_pi(uaddr, val, timeout, uaddr2)
         }
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
-            if timeout != 0 {
-                return -ETIMEDOUT;
-            }
+            let deadline = match futex_deadline(timeout, cmd == FUTEX_WAIT_BITSET) {
+                Ok(deadline) => deadline,
+                Err(error) => return error,
+            };
             let bitset = if cmd == FUTEX_WAIT_BITSET {
                 val3 as u32
             } else {
@@ -5927,8 +6079,46 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, va
                     }
                 }
             }
-            crate::task::block_current_wake_seq(wake_seq);
-            0
+            match deadline {
+                None => {
+                    crate::task::block_current_wake_seq(wake_seq);
+                    0
+                }
+                Some(deadline) => {
+                    // Snapshot the wake sequence before checking the table:
+                    // a waker removes the entry before calling wake_task, so
+                    // either this order sees the removal or the sequence
+                    // check in block_current_futex sees the wake.
+                    let seq = crate::task::current_wake_seq();
+                    if !futex_registered(task, root, uaddr) {
+                        return 0;
+                    }
+                    if crate::apic::pit_ticks() >= deadline {
+                        return if futex_take(task, root, uaddr) {
+                            -ETIMEDOUT
+                        } else {
+                            0
+                        };
+                    }
+                    let _ = crate::task::block_current_futex(seq, deadline);
+                    if !futex_registered(task, root, uaddr) {
+                        return 0;
+                    }
+                    if crate::apic::pit_ticks() >= deadline {
+                        return if futex_take(task, root, uaddr) {
+                            -ETIMEDOUT
+                        } else {
+                            0
+                        };
+                    }
+                    // A poll notification or signal woke the task before the
+                    // deadline.  Drop the entry and return a spurious wake so
+                    // the syscall exit path can deliver the signal and
+                    // userland can re-check its condition.
+                    let _ = futex_take(task, root, uaddr);
+                    0
+                }
+            }
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
             let bitset = if cmd == FUTEX_WAKE_BITSET {
@@ -7007,6 +7197,104 @@ unsafe fn robust_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: 
     crate::println!("canq-x86: robust-list self-test ok: word={word:#x}");
 }
 
+/// Normal futex timed waits: a waiter with a 1 s deadline is woken after
+/// 50 ms and returns 0; a 300 ms wait on an unchanged word returns
+/// -ETIMEDOUT only after the deadline passes.
+unsafe fn timed_wait_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: usize) {
+    if cpu == 0 {
+        crate::println!("canq-x86: futex timeout self-test skipped (no AP)");
+        return;
+    }
+    let stats_before = crate::frames::stats();
+    let as_ptr = USER_AS.get();
+    let rsp = USER_STACK_TOP - 16;
+
+    let image = build_image(source, kernel_root, timed_wait_code());
+    install_aspace(as_ptr, image.root);
+    USER_EXITS.store(0, Ordering::Release);
+    let exited_before = crate::task::exited();
+    let waiter = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        1,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_NORMAL,
+    );
+    wait_pi_word(image.root, 0x08, 1, "futex timed wait attempt");
+    let waker = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        2,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_HIGH,
+    );
+    wait_pi_word(image.root, 0x0c, 1, "futex timed wait waker");
+    wait_pi_word(image.root, 0x30, 1, "futex timed wait result");
+    let result = pi_data_word(image.root, 4) as i32;
+    assert_eq!(
+        result, 0,
+        "timed futex wait was not woken before its 1 s deadline"
+    );
+    wait_user_exits(2, exited_before, "timed futex wait tasks");
+    for task in [waiter, waker] {
+        assert!(
+            crate::task::effective_priority(task).is_none(),
+            "timed futex wait task was not reaped"
+        );
+    }
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "timed futex wait test leaked frames"
+    );
+    crate::println!("canq-x86: futex timed wake self-test ok");
+
+    let stats_before = crate::frames::stats();
+    let image = build_image(source, kernel_root, timeout_code());
+    install_aspace(as_ptr, image.root);
+    USER_EXITS.store(0, Ordering::Release);
+    let exited_before = crate::task::exited();
+    let ticks_before = crate::apic::pit_ticks();
+    let waiter = crate::task::spawn_user_on_prio(
+        cpu,
+        USER_CODE_BASE,
+        rsp,
+        1,
+        image.root,
+        as_ptr,
+        crate::task::PRIO_NORMAL,
+    );
+    wait_pi_word(image.root, 0x30, 1, "futex timeout result");
+    let elapsed = crate::apic::pit_ticks().wrapping_sub(ticks_before);
+    let result = pi_data_word(image.root, 4) as i32;
+    assert_eq!(result, -ETIMEDOUT as i32, "timed futex wait did not expire");
+    assert!(
+        elapsed >= 10,
+        "timed futex wait returned before its 300 ms deadline ({elapsed} ticks)"
+    );
+    assert!(
+        elapsed < 200,
+        "timed futex wait took far longer than its deadline ({elapsed} ticks)"
+    );
+    wait_user_exits(1, exited_before, "futex timeout task");
+    assert!(
+        crate::task::effective_priority(waiter).is_none(),
+        "futex timeout task was not reaped"
+    );
+    (*as_ptr).destroy();
+    assert_eq!(
+        crate::frames::stats(),
+        stats_before,
+        "futex timeout test leaked frames"
+    );
+    crate::println!("canq-x86: futex timeout self-test ok: {elapsed} ticks");
+}
+
 /// A PI condvar wake: WAIT_REQUEUE_PI sleeps on the condition, the signaler
 /// requeues it to the PI mutex, and the waiter returns with the mutex held.
 unsafe fn requeue_self_test(source: &mut dyn FrameSource, kernel_root: u64, cpu: usize) {
@@ -7411,6 +7699,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     pi_many_self_test(source, kernel_root, child_cpu);
     robust_self_test(source, kernel_root, child_cpu);
     requeue_self_test(source, kernel_root, child_cpu);
+    timed_wait_self_test(source, kernel_root, child_cpu);
     pi_dead_self_test(source, kernel_root, child_cpu);
     shared_key_self_test(source, kernel_root);
     pi_root_forget_self_test(source, kernel_root);
