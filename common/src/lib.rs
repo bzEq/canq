@@ -12,3 +12,4 @@ pub mod path;
 pub mod pi;
 pub mod priority;
 pub mod turnstile;
+pub mod vma;
