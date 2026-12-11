@@ -175,6 +175,10 @@ static PI_RQ_MUTEX: AtomicU32 = AtomicU32::new(0);
 static PI_RQ_STARTED: AtomicU32 = AtomicU32::new(0);
 static PI_RQ_DONE: AtomicU32 = AtomicU32::new(0);
 static PI_RQ_RESULT: AtomicU32 = AtomicU32::new(0);
+static FUTEX_BS_WORD: AtomicU32 = AtomicU32::new(0);
+static FUTEX_BS_STARTED: AtomicU32 = AtomicU32::new(0);
+static FUTEX_BS_DONE: AtomicU32 = AtomicU32::new(0);
+static FUTEX_BS_RESULT: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 struct RobustHead {
@@ -1620,6 +1624,14 @@ fn futex_wake(addr: usize, count: usize) -> isize {
     syscall3(98, addr, 1, count)
 }
 
+fn futex_wait_bitset(addr: usize, expected: u32, bitset: u32) -> isize {
+    syscall6(98, addr, 9, expected as usize, 0, 0, bitset as usize)
+}
+
+fn futex_wake_bitset(addr: usize, count: usize, bitset: u32) -> isize {
+    syscall6(98, addr, 10, count, 0, 0, bitset as usize)
+}
+
 extern "C" fn linux_thread_child(_arg: usize) -> ! {
     LT_CHILD_TID.store(linux_gettid() as i32, Ordering::Release);
     LT_CHILD_PID.store(linux_getpid() as i32, Ordering::Release);
@@ -2574,6 +2586,14 @@ extern "C" fn robust_owner(_arg: usize) -> ! {
     exit(0);
 }
 
+extern "C" fn futex_bitset_waiter(_arg: usize) -> ! {
+    FUTEX_BS_STARTED.store(1, Ordering::Release);
+    let result = futex_wait_bitset(FUTEX_BS_WORD.as_ptr() as usize, 0, 0x2);
+    FUTEX_BS_RESULT.store(result as u32, Ordering::Release);
+    FUTEX_BS_DONE.store(1, Ordering::Release);
+    exit(0);
+}
+
 extern "C" fn pi_requeue_waiter(_arg: usize) -> ! {
     PI_RQ_STARTED.store(1, Ordering::Release);
     let result = futex_wait_requeue_pi(pi_rq_cond_addr(), 0, 0, pi_rq_mutex_addr());
@@ -3460,6 +3480,76 @@ fn ipc_test() -> ! {
     }
     write(b"[user] ipc: pi requeue\n");
     let _ = munmap(rq_stack as usize, 64 * 1024);
+
+    // WAIT_BITSET/WAKE_BITSET: a wake with a disjoint bitset must leave the
+    // waiter asleep, and a zero bitset is EINVAL.
+    FUTEX_BS_WORD.store(0, Ordering::Release);
+    FUTEX_BS_STARTED.store(0, Ordering::Release);
+    FUTEX_BS_DONE.store(0, Ordering::Release);
+    FUTEX_BS_RESULT.store(0, Ordering::Release);
+    let bs_stack = mmap(64 * 1024, PROT_READ | PROT_WRITE);
+    if bs_stack <= 0 {
+        exit(395);
+    }
+    let bs_child = clone(
+        futex_bitset_waiter as usize,
+        bs_stack as usize + 64 * 1024,
+        0,
+        1,
+    );
+    if bs_child <= 0 {
+        exit(396);
+    }
+    let mut bs_spins = 0u32;
+    while FUTEX_BS_STARTED.load(Ordering::Acquire) == 0 {
+        let _ = sleep(1);
+        bs_spins += 1;
+        if bs_spins > 2000 {
+            exit(397);
+        }
+    }
+    let _ = sleep(20);
+    let bs_addr = FUTEX_BS_WORD.as_ptr() as usize;
+    if futex_wake_bitset(bs_addr, 1, 0x1) != 0 {
+        exit(398);
+    }
+    if FUTEX_BS_DONE.load(Ordering::Acquire) != 0 {
+        exit(399);
+    }
+    let mut woken = 0;
+    bs_spins = 0;
+    while woken == 0 {
+        woken = futex_wake_bitset(bs_addr, 1, 0x2);
+        if woken < 0 {
+            exit(400);
+        }
+        if woken == 0 {
+            let _ = sleep(1);
+            bs_spins += 1;
+            if bs_spins > 2000 {
+                exit(401);
+            }
+        }
+    }
+    bs_spins = 0;
+    while FUTEX_BS_DONE.load(Ordering::Acquire) == 0 {
+        let _ = sleep(1);
+        bs_spins += 1;
+        if bs_spins > 2000 {
+            exit(402);
+        }
+    }
+    if FUTEX_BS_RESULT.load(Ordering::Acquire) != 0 {
+        exit(403);
+    }
+    if futex_wake_bitset(bs_addr, 1, 0) != -22 {
+        exit(404);
+    }
+    if futex_wait_bitset(bs_addr, 0, 0) != -22 {
+        exit(405);
+    }
+    let _ = munmap(bs_stack as usize, 64 * 1024);
+    write(b"[user] ipc: futex bitset\n");
 
     // Shared PI futex across address spaces: a forked child owns a futex in
     // a memfd mapping; the parent's TRYLOCK must see that owner even though

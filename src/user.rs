@@ -4877,9 +4877,19 @@ fn sys_futex(
                     Err(error) => return error,
                 }
             };
-            crate::futex::wait(key, uaddr, val as u32, timeout_ns)
+            crate::futex::wait(
+                key,
+                uaddr,
+                val as u32,
+                timeout_ns,
+                canq_common::futex::BITSET_MATCH_ANY,
+            )
         }
         FUTEX_WAIT_BITSET => {
+            let bitset = val3 as u32;
+            if bitset == 0 {
+                return EINVAL;
+            }
             let timeout_ns = if timeout == 0 {
                 None
             } else {
@@ -4898,7 +4908,7 @@ fn sys_futex(
                 let now_ns = (crate::trap::rdtime() as u64).saturating_mul(100);
                 Some(deadline_ns.saturating_sub(now_ns))
             };
-            crate::futex::wait(key, uaddr, val as u32, timeout_ns)
+            crate::futex::wait(key, uaddr, val as u32, timeout_ns, bitset)
         }
         FUTEX_LOCK_PI | FUTEX_LOCK_PI2 | FUTEX_TRYLOCK_PI => {
             let timeout_ns = if timeout == 0 {
@@ -4912,7 +4922,16 @@ fn sys_futex(
             crate::futex::lock_pi(uaddr, cmd == FUTEX_TRYLOCK_PI, timeout_ns, shared)
         }
         FUTEX_UNLOCK_PI => crate::futex::unlock_pi(uaddr, shared),
-        FUTEX_WAKE | FUTEX_WAKE_BITSET => crate::futex::wake(key, val) as isize,
+        FUTEX_WAKE => {
+            crate::futex::wake(key, val, canq_common::futex::BITSET_MATCH_ANY) as isize
+        }
+        FUTEX_WAKE_BITSET => {
+            let bitset = val3 as u32;
+            if bitset == 0 {
+                return EINVAL;
+            }
+            crate::futex::wake(key, val, bitset) as isize
+        }
         FUTEX_REQUEUE => {
             let new_key = match crate::futex::key(mm, uaddr2, shared) {
                 Ok(key) => key,

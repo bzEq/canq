@@ -136,8 +136,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
   (`FUTEX_WAIT_BITSET`) timeouts through the timer sweep; a wake and a
   deadline race on the futex table entry, so exactly one outcome wins.
   `FutexWake.tla` models the timeout transition.
-- RISC-V has shared-key normal futexes and the robust-list/`clear_child_tid`
-  wake path; the `WAITERS` bit and bitset filtering remain.
+- RISC-V normal futexes now implement `WAIT_BITSET`/`WAKE_BITSET` filtering;
+  zero bitsets are rejected.  For normal (non-PI) futexes `FUTEX_WAITERS` is
+  a userspace-owned protocol bit, matching Linux; the kernel does not modify
+  the word.  x86's kernel-side setting is a desktop compatibility shim and
+  is left for the shared engine extraction.
 - x86 `FUTEX_LOCK_PI` still ignores its timeout; only RISC-V has timed PI
   waits.
 - Gate: `FutexWake`, `MmFutexTlb`; musl pthread/condvar tests.
@@ -185,7 +188,8 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.
-- RISC-V normal futexes still lack the `WAITERS` bit and bitset filtering;
-  the robust-list/`clear_child_tid` wake path is shared-key aware.
+- RISC-V normal futexes support bitset filtering and the shared
+  robust-list/`clear_child_tid` wake path.  Normal-futex `WAITERS` remains
+  userspace-owned by design; PI `WAITERS` is kernel-managed on both sides.
 - x86 normal futex timed waits are implemented and covered by the futex
   self-tests and `FutexWake.tla`; x86 PI lock timeouts remain unimplemented.

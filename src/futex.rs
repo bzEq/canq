@@ -24,6 +24,8 @@ const EINTR: isize = -4;
 struct Waiter {
     used: bool,
     key: Key,
+    /// WAIT_BITSET/WAKE_BITSET selection mask; MATCH_ANY for plain waits.
+    bitset: u32,
     task: *mut Task,
     woken: AtomicBool,
 }
@@ -31,6 +33,7 @@ struct Waiter {
 const EMPTY: Waiter = Waiter {
     used: false,
     key: Key::private(0, 0),
+    bitset: 0,
     task: core::ptr::null_mut(),
     woken: AtomicBool::new(false),
 };
@@ -115,8 +118,14 @@ fn take_requeue(task: *mut Task) -> Option<(usize, bool)> {
 }
 
 /// Block while `*addr == expected`.  `timeout_ns == None` waits forever.
-pub fn wait(key: Key, addr: usize, expected: u32, timeout_ns: Option<u64>) -> isize {
-    wait_impl(key, addr, expected, timeout_ns, false)
+pub fn wait(
+    key: Key,
+    addr: usize,
+    expected: u32,
+    timeout_ns: Option<u64>,
+    bitset: u32,
+) -> isize {
+    wait_impl(key, addr, expected, timeout_ns, bitset, false)
 }
 
 /// `FUTEX_WAIT_REQUEUE_PI`: sleep on the condition futex, then acquire the
@@ -127,7 +136,14 @@ pub fn wait_requeue_pi(
     expected: u32,
     timeout_ns: Option<u64>,
 ) -> isize {
-    wait_impl(key, addr, expected, timeout_ns, true)
+    wait_impl(
+        key,
+        addr,
+        expected,
+        timeout_ns,
+        canq_common::futex::BITSET_MATCH_ANY,
+        true,
+    )
 }
 
 fn wait_impl(
@@ -135,6 +151,7 @@ fn wait_impl(
     addr: usize,
     expected: u32,
     timeout_ns: Option<u64>,
+    bitset: u32,
     requeue_pi: bool,
 ) -> isize {
     let task = current_task();
@@ -167,6 +184,7 @@ fn wait_impl(
         waiters[slot] = Waiter {
             used: true,
             key,
+            bitset,
             task,
             woken: AtomicBool::new(false),
         };
@@ -266,14 +284,16 @@ pub fn cmp_requeue_pi(
     count as isize
 }
 
-/// Wake up to `max` waiters for `key`.  Returns the number woken.
-pub fn wake(key: Key, max: usize) -> usize {
+/// Wake up to `max` waiters for `key` whose bitset intersects `bitset`.
+/// Returns the number woken.
+pub fn wake(key: Key, max: usize, bitset: u32) -> usize {
     let waiters = WAITERS.lock();
     let mut count = 0;
     let mut i = 0;
     while i < MAX_WAITERS && count < max {
         if waiters[i].used
             && waiters[i].key == key
+            && waiters[i].bitset & bitset != 0
             && !waiters[i].woken.load(Ordering::Acquire)
         {
             waiters[i].woken.store(true, Ordering::Release);
@@ -288,10 +308,11 @@ pub fn wake(key: Key, max: usize) -> usize {
 /// futex as private or shared.  Kernel-initiated wakes (clear_child_tid,
 /// robust-list death) do not know the flag the waiter used.
 pub fn wake_addr(mm: *mut crate::mm::AddressSpace, addr: usize, max: usize) -> usize {
-    let mut n = wake(Key::private(mm as u64, addr as u64), max);
+    let bitset = canq_common::futex::BITSET_MATCH_ANY;
+    let mut n = wake(Key::private(mm as u64, addr as u64), max, bitset);
     if n < max {
         if let Ok(key) = key(mm, addr, true) {
-            n += wake(key, max - n);
+            n += wake(key, max - n, bitset);
         }
     }
     n
