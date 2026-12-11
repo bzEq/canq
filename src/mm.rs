@@ -14,7 +14,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use canq_common::fork_copy::{copy_pages, ForkBackend, Prepare, PreparedPage};
+use canq_common::fork_copy::{copy_page, ForkBackend, Prepare, PreparedPage};
 use canq_common::vma::{Region, VmaError, VmaTable};
 
 use crate::asid_alloc::{AsidAllocator, MAX_WORDS};
@@ -901,6 +901,7 @@ impl AddressSpace {
 
         let dst = AddressSpace::new()?;
         let mut mem = ForkMem::new(budget);
+        let src_l1 = pte_pa(mem.read_pte(self.root, USER_ROOT_INDEX));
         {
             let dst_pt = PageTable::from_root(unsafe { (*dst).root });
             let mut ops = ForkOps {
@@ -908,15 +909,36 @@ impl AddressSpace {
                 child: dst_pt,
                 mem: &mut mem,
             };
-            let mut i = 0;
-            while i < self.vmas.len() {
-                let vma = self.vmas.get(i);
-                if !copy_pages(&mut ops, vma.start(), vma.end()) {
-                    drop(ops);
-                    unsafe { AddressSpace::destroy(dst) };
-                    return None;
+            let mut failed = false;
+            if src_l1 != 0 {
+                let mut i = 0;
+                while i < 512 {
+                    let pte = ops.mem.read_pte(src_l1, i);
+                    if pte & PTE_V != 0 {
+                        assert!(!pte_is_leaf(pte), "2 MiB user huge page");
+                        let src_l0 = pte_pa(pte);
+                        let mut j = 0;
+                        while j < 512 {
+                            let va = USER_BASE + (i << 21) + (j << 12);
+                            if ops.mem.read_pte(src_l0, j) & PTE_V != 0
+                                && !copy_page(&mut ops, va)
+                            {
+                                failed = true;
+                                break;
+                            }
+                            j += 1;
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                    i += 1;
                 }
-                i += 1;
+            }
+            if failed {
+                drop(ops);
+                unsafe { AddressSpace::destroy(dst) };
+                return None;
             }
         }
 

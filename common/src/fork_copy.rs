@@ -45,28 +45,35 @@ pub trait ForkBackend {
     fn release_frame(&mut self, pa: usize);
 }
 
-/// Copy every page in `[start, end)` into the child.
+/// Copy one virtual page into the child.
 ///
 /// Returns false after a fatal parent transition or child-map failure.  A
-/// frame shared by the failed page is released before returning; pages
-/// already installed in the child are left for the caller's address-space
-/// teardown to release.
+/// frame shared by the failed page is released before returning.
+pub fn copy_page<B: ForkBackend>(backend: &mut B, va: usize) -> bool {
+    match backend.prepare_page(va) {
+        Prepare::Skip => true,
+        Prepare::Failed => false,
+        Prepare::Ready(page) => {
+            let pa = page.pa;
+            let shared = page.shared;
+            if !backend.map_child(va, page) {
+                if shared {
+                    backend.release_frame(pa);
+                }
+                false
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Copy every page in `[start, end)` into the child.
 pub fn copy_pages<B: ForkBackend>(backend: &mut B, start: usize, end: usize) -> bool {
     let mut va = start;
     while va < end {
-        match backend.prepare_page(va) {
-            Prepare::Skip => {}
-            Prepare::Failed => return false,
-            Prepare::Ready(page) => {
-                let pa = page.pa;
-                let shared = page.shared;
-                if !backend.map_child(va, page) {
-                    if shared {
-                        backend.release_frame(pa);
-                    }
-                    return false;
-                }
-            }
+        if !copy_page(backend, va) {
+            return false;
         }
         va += FRAME_SIZE;
     }
