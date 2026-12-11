@@ -6568,7 +6568,14 @@ unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
 
 /// `wait4(pid, status, options, rusage)`.
 unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
-    if options & !1 != 0 {
+    // Interactive shells pass WUNTRACED when job control is enabled.  The
+    // kernel does not generate stop/continue events yet, but Linux still
+    // accepts these flags, so report unknown bits rather than rejecting a
+    // valid wait.
+    const WNOHANG: u64 = 1;
+    const WUNTRACED: u64 = 2;
+    const WCONTINUED: u64 = 8;
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
         return -EINVAL;
     }
     let parent = crate::task::current_pid();
@@ -6599,7 +6606,7 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
                 return if ok { pid as i64 } else { -EFAULT };
             }
             crate::proc::WaitOutcome::Running => {
-                if options & 1 != 0 {
+                if options & WNOHANG != 0 {
                     return 0;
                 }
                 if crate::proc::has_pending(parent, crate::task::current_blocked()) {

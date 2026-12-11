@@ -247,11 +247,15 @@ fn execve(path: &[u8], argv: *const u64, envp: *const u64) -> i64 {
 }
 
 fn wait4(pid: i64, status: &mut i32) -> i64 {
+    wait4_options(pid, status, 0)
+}
+
+fn wait4_options(pid: i64, status: &mut i32, options: u64) -> i64 {
     syscall4(
         SYS_WAIT4,
         pid as u64,
         status as *mut i32 as u64,
-        0,
+        options,
         0,
     )
 }
@@ -677,11 +681,15 @@ pub extern "C" fn user_main() -> i32 {
     }
 
     let mut status = 0i32;
-    let reaped = wait4(pid, &mut status);
+    // Interactive shells pass WUNTRACED when job control is enabled.  It used
+    // to be rejected with EINVAL, so the shell printed its prompt before the
+    // foreground child had even run.
+    let reaped = wait4_options(pid, &mut status, 2);
     if reaped != pid || status != 7 << 8 {
         return fail(104, b"canq-user: /hello status mismatch\n");
     }
     write(1, b"canq-user: /hello status 7\n");
+    write(1, b"canq-user: WUNTRACED wait ok\n");
 
     let busybox_fd = openat(b"/bin/busybox\0");
     if busybox_fd >= 0 {

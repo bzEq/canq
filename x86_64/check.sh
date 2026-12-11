@@ -112,6 +112,8 @@ grep -q "canq-user: eventfd and timerfd ok" "$LOG" \
     || fail "eventfd/timerfd test failed"
 grep -q "canq-user: /hello status 7" "$LOG" \
     || fail "VFS /hello exec/wait failed"
+grep -q "canq-user: WUNTRACED wait ok" "$LOG" \
+    || fail "WUNTRACED wait test failed"
 grep -q "canq-user: mmap/brk ok" "$LOG" \
     || fail "anonymous mmap/brk test failed"
 grep -q "canq-user: user fault killed the child" "$LOG" \
