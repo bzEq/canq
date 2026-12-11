@@ -9,7 +9,7 @@
 //! cargo kani
 //! ```
 
-#[path = "../../src/frame_alloc.rs"]
+#[path = "../../common/src/frame_alloc.rs"]
 mod frame_alloc;
 
 #[cfg(kani)]
