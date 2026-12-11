@@ -78,6 +78,10 @@ pointers; the current x86 binding still uses task-slot indices internally.
   concurrent release and the single last-release transition are one atomic
   implementation; each kernel only supplies its physical base and allocator
   lock.
+- `common/src/fork_copy.rs`: the per-page fork-copy sequence.  The shared
+  loop walks the source range, asks the architecture to prepare a page,
+  installs the child leaf, and releases the extra frame reference if that
+  install fails.  Sv39 and x86 keep only their walk/protect/map primitives.
 - `common/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
   first-fit gap search, coalescing insertion and range removal/splitting.
   Both kernels now store their region type in this table; only the region
@@ -178,8 +182,12 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - The COW frame reference table (`common::frame_refs`) is shared: both
   kernels use the same share/release CAS loop and the same exactly-one
   last-release rule.
-- Still to move: fork-copy page sequencing and TLB-shootdown ordering
-  behind a page-table trait.
+- The per-page fork-copy sequence (`common::fork_copy`) is shared: page
+  order, child installation and failed-map rollback are common; each arch
+  supplies walk/protect/map adapters.
+- Still to move: TLB-shootdown ordering behind a page-table trait.  RISC-V
+  shoots down the parent mask before returning from fork; x86 currently
+  relies on the fault path for stale writable entries.
 - Keep Sv39 and 4-level x86 paging primitives in the arch crates; use the
   x86 page-identity hook for shared futex keys.
 - Gate: `CowConcurrent`, `AddressSpaceCopy`, `TlbShootdown`.

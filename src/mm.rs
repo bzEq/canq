@@ -14,6 +14,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use canq_common::fork_copy::{copy_pages, ForkBackend, Prepare, PreparedPage};
 use canq_common::vma::{Region, VmaError, VmaTable};
 
 use crate::asid_alloc::{AsidAllocator, MAX_WORDS};
@@ -466,6 +467,68 @@ impl PageTableMemory for ForkMem {
     }
 }
 
+/// Fork page-copy adapter for Sv39.  The shared loop owns the page order and
+/// rollback rule; this type performs the Sv39 walk, COW transition and child
+/// leaf installation.
+struct ForkOps<'a> {
+    source: &'a AddressSpace,
+    child: PageTable,
+    mem: &'a mut ForkMem,
+}
+
+impl ForkBackend for ForkOps<'_> {
+    type Leaf = u64;
+
+    fn prepare_page(&mut self, va: usize) -> Prepare<u64> {
+        // Serialize the parent-side read, refcount bump and write-back with
+        // COW faults, exactly as the open-coded loop did.
+        let _guard = MM_LOCK.lock();
+        let pt = PageTable::from_root(self.source.root);
+        let (_, _, leaf) = match pt.walk_leaf(&*self.mem, va) {
+            Ok(value) => value,
+            Err(PagingError::NotMapped) => return Prepare::Skip,
+            Err(_) => return Prepare::Failed,
+        };
+        let pa = pte_pa(leaf);
+        if crate::ramfb::is_fb_phys(pa) || crate::tmpfs::is_phys(pa) {
+            return Prepare::Ready(PreparedPage {
+                pa,
+                leaf,
+                shared: false,
+            });
+        }
+        if frames::share_frame(PhysFrame::from_address(pa)).is_err() {
+            return Prepare::Failed;
+        }
+        let child_leaf = if leaf & PTE_W != 0 {
+            // Both sides become read-only; the first store copies the page.
+            let cow = (leaf & !PTE_W) | PTE_COW;
+            if pt.protect(self.mem, va, pte_flags(cow)).is_err() {
+                let _ = frames::free_frame(PhysFrame::from_address(pa));
+                return Prepare::Failed;
+            }
+            cow
+        } else {
+            leaf
+        };
+        Prepare::Ready(PreparedPage {
+            pa,
+            leaf: child_leaf,
+            shared: true,
+        })
+    }
+
+    fn map_child(&mut self, va: usize, page: PreparedPage<u64>) -> bool {
+        self.child
+            .copy_leaf(self.mem, va, page.leaf, page.pa)
+            .is_ok()
+    }
+
+    fn release_frame(&mut self, pa: usize) {
+        let _ = frames::free_frame(PhysFrame::from_address(pa));
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<AddressSpace>() <= crate::slab::MAX_BLOCK);
 const _: () = assert!(core::mem::align_of::<AddressSpace>() <= 64);
 
@@ -838,65 +901,20 @@ impl AddressSpace {
 
         let dst = AddressSpace::new()?;
         let mut mem = ForkMem::new(budget);
-        let src_l1 = pte_pa(mem.read_pte(self.root, USER_ROOT_INDEX));
-        if src_l1 != 0 {
+        {
             let dst_pt = PageTable::from_root(unsafe { (*dst).root });
+            let mut ops = ForkOps {
+                source: self,
+                child: dst_pt,
+                mem: &mut mem,
+            };
             let mut i = 0;
-            while i < 512 {
-                let pte = mem.read_pte(src_l1, i);
-                if pte & PTE_V != 0 {
-                    assert!(!pte_is_leaf(pte), "2 MiB user huge page");
-                    let src_l0 = pte_pa(pte);
-                    let mut j = 0;
-                    while j < 512 {
-                        let va = USER_BASE + (i << 21) + (j << 12);
-                        // Take MM_LOCK for the parent-side transition so a
-                        // concurrent COW fault cannot change the leaf between
-                        // the read, the refcount bump and the write-back.
-                        let leaf;
-                        let child_leaf;
-                        let pa;
-                        let shared;
-                        {
-                            let _guard = MM_LOCK.lock();
-                            leaf = mem.read_pte(src_l0, j);
-                            if leaf & PTE_V == 0 {
-                                j += 1;
-                                continue;
-                            }
-                            assert!(pte_is_leaf(leaf), "non-leaf in L0 table");
-                            pa = pte_pa(leaf);
-                            shared =
-                                crate::ramfb::is_fb_phys(pa) || crate::tmpfs::is_phys(pa);
-                            child_leaf = if shared {
-                                leaf
-                            } else {
-                                if frames::share_frame(PhysFrame::from_address(pa)).is_err() {
-                                    drop(_guard);
-                                    unsafe { AddressSpace::destroy(dst) };
-                                    return None;
-                                }
-                                if leaf & PTE_W != 0 {
-                                    // Both sides become read-only; the first
-                                    // store copies the page.
-                                    let cow = (leaf & !PTE_W) | PTE_COW;
-                                    mem.write_pte(src_l0, j, cow);
-                                    cow
-                                } else {
-                                    leaf
-                                }
-                            };
-                        }
-
-                        if dst_pt.copy_leaf(&mut mem, va, child_leaf, pa).is_err() {
-                            if !shared {
-                                let _ = frames::free_frame(PhysFrame::from_address(pa));
-                            }
-                            unsafe { AddressSpace::destroy(dst) };
-                            return None;
-                        }
-                        j += 1;
-                    }
+            while i < self.vmas.len() {
+                let vma = self.vmas.get(i);
+                if !copy_pages(&mut ops, vma.start(), vma.end()) {
+                    drop(ops);
+                    unsafe { AddressSpace::destroy(dst) };
+                    return None;
                 }
                 i += 1;
             }

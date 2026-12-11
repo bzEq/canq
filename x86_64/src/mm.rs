@@ -8,6 +8,7 @@ use core::cell::Cell;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use canq_common::fork_copy::{copy_pages, ForkBackend, Prepare, PreparedPage};
 use canq_common::vma::{Region, VmaTable};
 
 use crate::percpu;
@@ -225,6 +226,64 @@ impl Region for Vma {
 
     fn same_kind(&self, other: &Self) -> bool {
         self.prot == other.prot
+    }
+}
+
+/// Fork page-copy adapter for 4-level paging.  The caller holds `MM_LOCK`
+/// for the whole copy; this type only performs the x86 walk, protect and
+/// child-map operations in the shared loop's order.
+struct ForkOps<'a, 'b> {
+    source: &'a AddressSpace,
+    child: PageTableBuilder<'b>,
+}
+
+impl ForkBackend for ForkOps<'_, '_> {
+    type Leaf = u64;
+
+    fn prepare_page(&mut self, va: usize) -> Prepare<u64> {
+        let Some(mapping) = (unsafe { walk(self.source.root, va as u64, HHDM_BASE) }) else {
+            return Prepare::Skip;
+        };
+        if mapping.level != 1 {
+            panic!("fork_copy: huge user page");
+        }
+        let pa = mapping.phys & PTE_ADDR_MASK;
+        let flags = mapping.flags;
+        if frames::share_frame(pa).is_err() {
+            // Device or MMIO mapping: not a tracked frame, so share the
+            // physical page unchanged.
+            return Prepare::Ready(PreparedPage {
+                pa: pa as usize,
+                leaf: flags,
+                shared: false,
+            });
+        }
+
+        let child_flags = if flags & PTE_WRITE != 0 {
+            let cow_flags = (flags & !PTE_WRITE) | PTE_COW;
+            if protect_4k(self.source.root, va as u64, HHDM_BASE, cow_flags).is_none() {
+                let _ = frames::free_frame(pa);
+                return Prepare::Failed;
+            }
+            cow_flags
+        } else {
+            flags
+        };
+        Prepare::Ready(PreparedPage {
+            pa: pa as usize,
+            leaf: child_flags,
+            shared: true,
+        })
+    }
+
+    fn map_child(&mut self, va: usize, page: PreparedPage<u64>) -> bool {
+        self.child
+            .map_4k(va as u64, page.pa as u64, page.leaf);
+        true
+    }
+
+    fn release_frame(&mut self, pa: usize) {
+        let _ = frames::free_frame(pa as u64);
     }
 }
 
@@ -625,44 +684,19 @@ impl AddressSpace {
         };
         child.vmas.copy_from(&self.vmas);
 
-        let mut child_pt = PageTableBuilder::from_root(HHDM_BASE, source, child_root, false);
-
-        let mut vma_index = 0;
-        while vma_index < self.vmas.len() {
-            let vma = self.vmas.get(vma_index);
-            let mut va = vma.start;
-            while va < vma.end {
-                if let Some(mapping) = walk(self.root, va, HHDM_BASE) {
-                    if mapping.level != 1 {
-                        panic!("fork_copy: huge user page");
-                    }
-                    let pa = mapping.phys & PTE_ADDR_MASK;
-                    let flags = mapping.flags;
-                    if frames::share_frame(pa).is_err() {
-                        // Device or MMIO mapping: not a tracked frame, so
-                        // share the physical page unchanged.
-                        child_pt.map_4k(va, pa, flags);
-                        va += PAGE_SIZE;
-                        continue;
-                    }
-
-                    let child_flags;
-                    if flags & PTE_WRITE != 0 {
-                        let cow_flags = (flags & !PTE_WRITE) | PTE_COW;
-                        if protect_4k(self.root, va, HHDM_BASE, cow_flags).is_none() {
-                            let _ = frames::free_frame(pa);
-                            return false;
-                        }
-                        child_flags = cow_flags;
-                    } else {
-                        child_flags = flags;
-                    }
-
-                    child_pt.map_4k(va, pa, child_flags);
+        {
+            let mut ops = ForkOps {
+                source: self,
+                child: PageTableBuilder::from_root(HHDM_BASE, source, child_root, false),
+            };
+            let mut vma_index = 0;
+            while vma_index < self.vmas.len() {
+                let vma = self.vmas.get(vma_index);
+                if !copy_pages(&mut ops, vma.start as usize, vma.end as usize) {
+                    return false;
                 }
-                va += PAGE_SIZE;
+                vma_index += 1;
             }
-            vma_index += 1;
         }
 
         true

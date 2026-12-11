@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod fork_copy;
 pub mod frame_alloc;
 pub mod frame_refs;
 pub mod futex;
