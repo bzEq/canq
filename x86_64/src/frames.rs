@@ -5,7 +5,9 @@
 //! reserves the kernel/bootloader/low-memory ranges, and adds per-frame
 //! reference counts for COW.
 
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use canq_common::frame_refs::{FrameRefs, Release};
 
 use crate::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
 use crate::page_table::FrameSource;
@@ -21,7 +23,7 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static ALLOC: IrqSpinLock<FrameAllocator<BITMAP_WORDS>> =
     IrqSpinLock::new(FrameAllocator::new(0, N_FRAMES));
 
-static REFS: [AtomicU16; N_FRAMES] = [const { AtomicU16::new(0) }; N_FRAMES];
+static REFS: FrameRefs<N_FRAMES> = FrameRefs::new(0);
 
 fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & !(align - 1)
@@ -29,11 +31,6 @@ fn align_up(value: u64, align: u64) -> u64 {
 
 fn align_down(value: u64, align: u64) -> u64 {
     value & !(align - 1)
-}
-
-#[inline]
-fn frame_index(frame: PhysFrame) -> usize {
-    frame.address() / FRAME_SIZE
 }
 
 /// Page-table frame source backed by the physical allocator.
@@ -128,60 +125,26 @@ pub fn free_frames() -> usize {
 
 pub fn alloc_frame() -> Option<u64> {
     let frame = ALLOC.lock().alloc()?;
-    REFS[frame_index(frame)].store(1, Ordering::Release);
+    REFS.mark_allocated(frame.address());
     Some(frame.address() as u64)
 }
 
 /// Number of mappings that currently reference `frame`.
 pub fn refs(frame: u64) -> usize {
-    let index = frame as usize / FRAME_SIZE;
-    if index >= N_FRAMES {
-        return 0;
-    }
-    REFS[index].load(Ordering::Acquire) as usize
+    REFS.refs(frame as usize)
 }
 
 /// Add a mapping reference for a shared (COW) page.
 pub fn share_frame(frame: u64) -> Result<(), FrameError> {
-    let index = frame as usize / FRAME_SIZE;
-    if index >= N_FRAMES {
-        return Err(FrameError::Reserved);
-    }
-    let old = REFS[index].fetch_add(1, Ordering::AcqRel);
-    if old == 0 {
-        REFS[index].fetch_sub(1, Ordering::AcqRel);
-        return Err(FrameError::NotAllocated);
-    }
-    Ok(())
+    REFS.share(frame as usize)
 }
 
 /// Drop one reference; the last reference returns the frame to the allocator.
 pub fn free_frame(frame: u64) -> Result<(), FrameError> {
-    let index = frame as usize / FRAME_SIZE;
-    if index >= N_FRAMES {
-        return Err(FrameError::InvalidFrame);
-    }
     let phys = PhysFrame::from_address(frame as usize);
-    loop {
-        let old = REFS[index].load(Ordering::Acquire);
-        if old == 0 {
-            return ALLOC.lock().free(phys);
-        }
-        if old > 1 {
-            if REFS[index]
-                .compare_exchange_weak(old, old - 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(());
-            }
-            continue;
-        }
-        if REFS[index]
-            .compare_exchange_weak(1, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return ALLOC.lock().free(phys);
-        }
+    match REFS.release(frame as usize) {
+        Release::Shared => Ok(()),
+        Release::Last | Release::Untracked => ALLOC.lock().free(phys),
     }
 }
 

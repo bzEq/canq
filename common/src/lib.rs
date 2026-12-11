@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod frame_alloc;
+pub mod frame_refs;
 pub mod futex;
 pub mod path;
 pub mod pi;

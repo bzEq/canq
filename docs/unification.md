@@ -72,8 +72,12 @@ pointers; the current x86 binding still uses task-slot indices internally.
   allocation/eviction, owner lifetime transfer, waiter access, root
   teardown).  Each kernel supplies only a `PiQueue` binding.
 - `common/src/frame_alloc.rs`: the bitmap physical frame allocator and
-  `PhysFrame`/`FrameError` types.  Each kernel keeps its memory-map setup,
-  stack policy and COW reference counts in `frames.rs`.
+  `PhysFrame`/`FrameError` types.  Each kernel keeps its memory-map setup
+  and stack policy in `frames.rs`.
+- `common/src/frame_refs.rs`: the COW frame reference table.  Sharing,
+  concurrent release and the single last-release transition are one atomic
+  implementation; each kernel only supplies its physical base and allocator
+  lock.
 - `common/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
   first-fit gap search, coalescing insertion and range removal/splitting.
   Both kernels now store their region type in this table; only the region
@@ -171,8 +175,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
   first-fit gap search, coalescing insertion and range removal/splitting
   now have one implementation used by both kernels.  Region storage stays
   architecture-specific.
-- Still to move: COW refcount transitions, fork-copy page sequencing and
-  TLB-shootdown ordering behind a page-table trait.
+- The COW frame reference table (`common::frame_refs`) is shared: both
+  kernels use the same share/release CAS loop and the same exactly-one
+  last-release rule.
+- Still to move: fork-copy page sequencing and TLB-shootdown ordering
+  behind a page-table trait.
 - Keep Sv39 and 4-level x86 paging primitives in the arch crates; use the
   x86 page-identity hook for shared futex keys.
 - Gate: `CowConcurrent`, `AddressSpaceCopy`, `TlbShootdown`.

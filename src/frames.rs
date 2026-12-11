@@ -5,7 +5,8 @@
 //! here; the bump allocator in `alloc.rs` still serves small kernel objects.
 
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicU16, Ordering};
+
+use canq_common::frame_refs::{FrameRefs, Release};
 
 use crate::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
 use crate::sync::IrqSpinLock;
@@ -33,37 +34,20 @@ static ALLOC: IrqSpinLock<FrameAllocator<BITMAP_WORDS>> =
 /// Reference count per physical frame.  A frame mapped by more than one
 /// address space (COW fork) is freed only by the last `free_frame`; the
 /// page-table walkers can therefore keep calling `free_frame` without
-/// knowing whether a page is shared.
-static REFS: [AtomicU16; N_FRAMES] = [const { AtomicU16::new(0) }; N_FRAMES];
-
-#[inline]
-fn frame_index(frame: PhysFrame) -> usize {
-    (frame.address() - MEMORY_START) / FRAME_SIZE
-}
+/// knowing whether a page is shared.  The table is relative to the start of
+/// managed RAM.
+static REFS: FrameRefs<N_FRAMES> = FrameRefs::new(MEMORY_START);
 
 /// Number of mappings that currently reference `frame`.
 pub fn refs(frame: PhysFrame) -> usize {
-    let index = frame_index(frame);
-    if index >= N_FRAMES {
-        return 0;
-    }
-    REFS[index].load(Ordering::Acquire) as usize
+    REFS.refs(frame.address())
 }
 
 /// Add a mapping reference for a shared page.  The caller must already own
 /// one reference; `NotAllocated` means the frame is not allocator-owned
 /// (for example a tmpfs page or the framebuffer).
 pub fn share_frame(frame: PhysFrame) -> Result<(), FrameError> {
-    let index = frame_index(frame);
-    if index >= N_FRAMES {
-        return Err(FrameError::Reserved);
-    }
-    let old = REFS[index].fetch_add(1, Ordering::AcqRel);
-    if old == 0 {
-        REFS[index].fetch_sub(1, Ordering::AcqRel);
-        return Err(FrameError::NotAllocated);
-    }
-    Ok(())
+    REFS.share(frame.address())
 }
 
 /// One-time initialization on the boot hart, before any task is created.
@@ -104,44 +88,15 @@ pub fn stats() -> (usize, usize, usize) {
 
 pub fn alloc_frame() -> Option<PhysFrame> {
     let frame = ALLOC.lock().alloc()?;
-    REFS[frame_index(frame)].store(1, Ordering::Release);
+    REFS.mark_allocated(frame.address());
     Some(frame)
 }
 
 /// Drop one reference to `frame`; free it when the last reference goes away.
 pub fn free_frame(frame: PhysFrame) -> Result<(), FrameError> {
-    let index = frame_index(frame);
-    if index >= N_FRAMES {
-        return ALLOC.lock().free(frame);
-    }
-    loop {
-        let old = REFS[index].load(Ordering::Acquire);
-        if old == 0 {
-            // Not allocator-owned, or already freed.  Let the allocator
-            // report Reserved/NotAllocated exactly as before.
-            return ALLOC.lock().free(frame);
-        }
-        if old > 1 {
-            if REFS[index]
-                .compare_exchange_weak(
-                    old,
-                    old - 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return Ok(());
-            }
-            continue;
-        }
-        // old == 1: this is the last mapping; claim it before freeing.
-        if REFS[index]
-            .compare_exchange_weak(1, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return ALLOC.lock().free(frame);
-        }
+    match REFS.release(frame.address()) {
+        Release::Shared => Ok(()),
+        Release::Last | Release::Untracked => ALLOC.lock().free(frame),
     }
 }
 
