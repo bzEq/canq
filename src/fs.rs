@@ -24,6 +24,8 @@ static FUZZ_ITERS: AtomicUsize = AtomicUsize::new(0);
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use canq_common::cpio::Archive;
+
 use crate::sync::IrqSpinLock;
 
 fn be32(base: usize, off: usize) -> Option<u32> {
@@ -355,65 +357,34 @@ fn build_index(table: &mut IndexTable) {
     table.root_first = INDEX_NONE;
     table.root_last = INDEX_NONE;
     let data = archive();
-    let mut off = 0usize;
-    while off + 110 <= data.len() {
-        if &data[off..off + 6] != b"070701" {
+    let mut cursor = Archive::new(data);
+    while let Some(entry) = cursor.next() {
+        if !index_insert(
+            table,
+            data,
+            entry.name,
+            entry.data_offset,
+            entry.data.len(),
+            entry.ino,
+            entry.perm(),
+            false,
+        ) {
             table.full = true;
             break;
         }
-        let ino = match hex8(data, off + 6) {
-            Some(value) => value as u64,
-            None => break,
-        };
-        let mode = match hex8(data, off + 14) {
-            Some(value) => (value & 0o7777) as u32,
-            None => break,
-        };
-        let filesize = match hex8(data, off + 54) {
-            Some(value) => value,
-            None => break,
-        };
-        let namesize = match hex8(data, off + 94) {
-            Some(value) => value,
-            None => break,
-        };
-        let name_start = off + 110;
-        let name_end = match name_start.checked_add(namesize) {
-            Some(value) => value,
-            None => break,
-        };
-        if name_end > data.len() || namesize == 0 {
-            break;
-        }
-        let name = &data[name_start..name_end - 1];
-        let data_start = align4(name_end);
-        let data_end = match data_start.checked_add(filesize) {
-            Some(value) => value,
-            None => break,
-        };
-        if data_end > data.len() {
-            break;
-        }
-        if name != b"TRAILER!!!" {
-            if !index_insert(table, data, name, data_start, filesize, ino, mode, false) {
-                table.full = true;
-                break;
-            }
-            let mut i = 0;
-            while i < name.len() {
-                if name[i] == b'/' {
-                    if !index_insert(table, data, &name[..i], 0, 0, 0, 0o040755, true) {
-                        table.full = true;
-                        break;
-                    }
+        let mut i = 0;
+        while i < entry.name.len() {
+            if entry.name[i] == b'/' {
+                if !index_insert(table, data, &entry.name[..i], 0, 0, 0, 0o040755, true) {
+                    table.full = true;
+                    break;
                 }
-                i += 1;
             }
-            if table.full {
-                break;
-            }
+            i += 1;
         }
-        off = align4(data_end);
+        if table.full {
+            break;
+        }
     }
     if !table.full {
         link_children(table);
@@ -584,27 +555,6 @@ fn index_lookup(path: &[u8]) -> Option<IndexEntry> {
     None
 }
 
-fn hex8(data: &[u8], off: usize) -> Option<usize> {
-    let mut value = 0usize;
-    let mut i = 0;
-    while i < 8 {
-        let b = *data.get(off + i)?;
-        let nibble = match b {
-            b'0'..=b'9' => (b - b'0') as usize,
-            b'a'..=b'f' => (b - b'a' + 10) as usize,
-            b'A'..=b'F' => (b - b'A' + 10) as usize,
-            _ => return None,
-        };
-        value = (value << 4) | nibble;
-        i += 1;
-    }
-    Some(value)
-}
-
-fn align4(value: usize) -> usize {
-    (value + 3) & !3
-}
-
 /// Resolve a path to a file and its newc inode.  The loader uses the inode
 /// to detect the same library reached through two paths (for example the
 /// interpreter and `/lib/libc.so`).
@@ -629,30 +579,11 @@ pub fn lookup_full(path: &[u8]) -> Option<(&'static [u8], u64, u32)> {
 
 fn lookup_full_scan(path: &[u8]) -> Option<(&'static [u8], u64, u32)> {
     let data = archive();
-    let mut off = 0;
-    while off + 110 <= data.len() {
-        if &data[off..off + 6] != b"070701" {
-            return None;
+    let mut cursor = Archive::new(data);
+    while let Some(entry) = cursor.next() {
+        if entry.name == path {
+            return Some((entry.data, entry.ino, 0o100000 | entry.perm()));
         }
-        let ino = hex8(data, off + 6)? as u64;
-        let mode = (hex8(data, off + 14)? & 0o7777) as u32;
-        let filesize = hex8(data, off + 54)?;
-        let namesize = hex8(data, off + 94)?;
-        let name_start = off + 110;
-        let name_end = name_start.checked_add(namesize)?;
-        if name_end > data.len() || namesize == 0 {
-            return None;
-        }
-        let name = &data[name_start..name_end - 1];
-        let data_start = align4(name_end);
-        let data_end = data_start.checked_add(filesize)?;
-        if data_end > data.len() {
-            return None;
-        }
-        if name == path {
-            return Some((&data[data_start..data_end], ino, 0o100000 | mode));
-        }
-        off = align4(data_end);
     }
     None
 }
@@ -685,58 +616,35 @@ fn child_component<'a>(name: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
 }
 
 fn child_seen_before(data: &[u8], dir: &[u8], limit: usize, child: &[u8]) -> bool {
-    let mut off = 0;
-    while off + 110 <= limit {
-        if &data[off..off + 6] != b"070701" {
+    let mut cursor = Archive::new(data);
+    while cursor.offset() < limit {
+        let start = cursor.offset();
+        let Some(entry) = cursor.next() else {
             return false;
+        };
+        if start >= limit {
+            break;
         }
-        let Some(filesize) = hex8(data, off + 54) else {
-            return false;
-        };
-        let Some(namesize) = hex8(data, off + 94) else {
-            return false;
-        };
-        let name_start = off + 110;
-        let Some(name_end) = name_start.checked_add(namesize) else {
-            return false;
-        };
-        if name_end > data.len() || namesize == 0 {
-            return false;
-        }
-        let name = &data[name_start..name_end - 1];
-        if let Some(other) = child_component(name, dir) {
+        if let Some(other) = child_component(entry.name, dir) {
             if other == child {
                 return true;
             }
         }
-        off = align4(align4(name_end).saturating_add(filesize));
     }
     false
 }
 
 fn archive_dir_entry(dir: &[u8], index: usize) -> Option<DirEntry> {
     let data = archive();
+    let mut cursor = Archive::new(data);
     let mut ordinal = 0usize;
-    let mut off = 0usize;
-    while off + 110 <= data.len() {
-        if &data[off..off + 6] != b"070701" {
+    while cursor.offset() < data.len() {
+        let start = cursor.offset();
+        let Some(entry) = cursor.next() else {
             return None;
-        }
-        let ino = hex8(data, off + 6)? as u64;
-        let filesize = hex8(data, off + 54)?;
-        let namesize = hex8(data, off + 94)?;
-        let name_start = off + 110;
-        let name_end = name_start.checked_add(namesize)?;
-        if name_end > data.len() || namesize == 0 {
-            return None;
-        }
-        let name = &data[name_start..name_end - 1];
-        if name == b"TRAILER!!!" {
-            off = align4(align4(name_end).saturating_add(filesize));
-            continue;
-        }
-        if let Some(child) = child_component(name, dir) {
-            if !child_seen_before(data, dir, off, child) {
+        };
+        if let Some(child) = child_component(entry.name, dir) {
+            if !child_seen_before(data, dir, start, child) {
                 if ordinal == index {
                     if child.len() > 64 {
                         return None;
@@ -761,7 +669,7 @@ fn archive_dir_entry(dir: &[u8], index: usize) -> Option<DirEntry> {
                     {
                         (full_mode, full_ino)
                     } else {
-                        (0o040755, 0x4000 + ino)
+                        (0o040755, 0x4000 + entry.ino)
                     };
                     let mut entry = DirEntry {
                         name: [0; 64],
@@ -775,7 +683,6 @@ fn archive_dir_entry(dir: &[u8], index: usize) -> Option<DirEntry> {
                 ordinal += 1;
             }
         }
-        off = align4(align4(name_end).saturating_add(filesize));
     }
     None
 }
@@ -825,32 +732,14 @@ pub fn is_dir(path: &[u8]) -> bool {
 
 fn is_dir_scan(path: &[u8]) -> bool {
     let data = archive();
-    let mut off = 0;
-    while off + 110 <= data.len() {
-        if &data[off..off + 6] != b"070701" {
-            return false;
-        }
-        let filesize = match hex8(data, off + 54) {
-            Some(v) => v,
-            None => return false,
-        };
-        let namesize = match hex8(data, off + 94) {
-            Some(v) => v,
-            None => return false,
-        };
-        let name_start = off + 110;
-        let name_end = match name_start.checked_add(namesize) {
-            Some(v) => v,
-            None => return false,
-        };
-        if name_end > data.len() || namesize == 0 {
-            return false;
-        }
-        let name = &data[name_start..name_end - 1];
-        if name.len() > path.len() && &name[..path.len()] == path && name[path.len()] == b'/' {
+    let mut cursor = Archive::new(data);
+    while let Some(entry) = cursor.next() {
+        if entry.name.len() > path.len()
+            && &entry.name[..path.len()] == path
+            && entry.name[path.len()] == b'/'
+        {
             return true;
         }
-        off = align4(align4(name_end).saturating_add(filesize));
     }
     false
 }
