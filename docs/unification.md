@@ -81,11 +81,16 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - `common/src/fork_copy.rs`: the per-page fork-copy sequence.  The shared
   loop walks the source range, asks the architecture to prepare a page,
   installs the child leaf, and releases the extra frame reference if that
-  install fails.  Sv39 and x86 keep only their walk/protect/map primitives.
+  install fails.  Sv39 walks every present user leaf (including `brk` pages
+  outside the VMA table); x86 iterates VMAs.  Each arch keeps only its
+  walk/protect/map primitives.
 - `common/src/shootdown.rs`: the shootdown request slot, seqlock
   publication, per-CPU acknowledgement and completion rule.  RISC-V paging
   and the x86 TLB path both publish into this slot; each arch keeps its IPI
   delivery and local `sfence.vma`/`invlpg`.
+- `common/src/cpio.rs`: the newc archive cursor.  Header validation,
+  name/data bounds, four-byte alignment and trailer handling are shared by
+  the x86 initramfs lookup and the RISC-V VFS index/scan paths.
 - `common/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
   first-fit gap search, coalescing insertion and range removal/splitting.
   Both kernels now store their region type in this table; only the region
@@ -202,8 +207,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
 
 - Use the root kernel as the feature reference: VFS mounts, signals, IPC,
   PTYs, init and the Linux ABI.
-- Port the x86 syscall dispatcher incrementally; keep the XFCE image and
-  smoke test green after each step.
+- The newc CPIO parser is shared (`common::cpio`); the x86 initramfs and the
+  RISC-V VFS index/scan paths no longer carry separate header parsers.
+- Next: shared path/node lookup and mount policy, then port the remaining
+  x86 syscall groups (signals, IPC objects, fd semantics) incrementally.
+- Keep the XFCE image and smoke test green after each step.
 
 ### Phase 8: drivers and boot
 
