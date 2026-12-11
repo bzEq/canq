@@ -4,8 +4,11 @@
 //! the x86 page tables.  It intentionally handles 4 KiB user mappings only;
 //! VFS, signals, ASIDs and TLB shootdowns arrive with the core kernel port.
 
+use core::cell::Cell;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use canq_common::vma::{Region, VmaTable};
 
 use crate::percpu;
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
@@ -19,6 +22,11 @@ use crate::page_table::{
 };
 
 pub const MAX_VMAS: usize = 2048;
+
+/// Scratch space for range removal, serialized by `MM_LOCK`.  Keeping it out
+/// of the per-call stack avoids a 48 KiB temporary in every unmap.
+static VMA_SCRATCH: IrqSpinLock<[Cell<Vma>; MAX_VMAS]> =
+    IrqSpinLock::new([const { Cell::new(Vma::EMPTY) }; MAX_VMAS]);
 
 /// Serializes page-table and VMA mutation across every address space.
 ///
@@ -192,10 +200,37 @@ impl Vma {
     };
 }
 
+impl Region for Vma {
+    const EMPTY: Self = Self {
+        start: 0,
+        end: 0,
+        prot: 0,
+    };
+
+    fn start(&self) -> usize {
+        self.start as usize
+    }
+
+    fn end(&self) -> usize {
+        self.end as usize
+    }
+
+    fn with_range(&self, start: usize, end: usize) -> Self {
+        Self {
+            start: start as u64,
+            end: end as u64,
+            prot: self.prot,
+        }
+    }
+
+    fn same_kind(&self, other: &Self) -> bool {
+        self.prot == other.prot
+    }
+}
+
 pub struct AddressSpace {
     pub root: u64,
-    pub vmas: [Vma; MAX_VMAS],
-    pub vma_count: usize,
+    vmas: VmaTable<Vma, MAX_VMAS>,
     /// Current program break, or 0 when the image does not use `brk`.
     pub brk: u64,
     /// Bitmask of CPUs that currently have this address space in CR3.
@@ -205,11 +240,14 @@ pub struct AddressSpace {
 impl AddressSpace {
     pub const EMPTY: Self = Self {
         root: 0,
-        vmas: [Vma::EMPTY; MAX_VMAS],
-        vma_count: 0,
+        vmas: VmaTable::new(),
         brk: 0,
         active: AtomicU64::new(0),
     };
+
+    pub fn vma_count(&self) -> usize {
+        self.vmas.len()
+    }
 
     /// CPUs with this address space currently loaded.
     pub fn active_cpus(&self) -> u64 {
@@ -235,27 +273,9 @@ impl AddressSpace {
         let _mm = MM_LOCK.lock();
         assert!(start < end, "empty VMA");
         assert!(end <= USER_TOP + 1, "VMA outside the user half");
-        assert!(self.vma_count < MAX_VMAS, "too many VMAs");
-        for vma in &self.vmas[..self.vma_count] {
-            assert!(
-                end <= vma.start || start >= vma.end,
-                "overlapping VMA {start:#x}..{end:#x} vs {:#x}..{:#x}",
-                vma.start,
-                vma.end
-            );
-        }
-        let mut slot = self.vma_count;
-        for index in 0..self.vma_count {
-            if start < self.vmas[index].start {
-                slot = index;
-                break;
-            }
-        }
-        for index in (slot..self.vma_count).rev() {
-            self.vmas[index + 1] = self.vmas[index];
-        }
-        self.vmas[slot] = Vma { start, end, prot };
-        self.vma_count += 1;
+        self.vmas
+            .insert(Vma { start, end, prot })
+            .unwrap_or_else(|error| panic!("VMA insert failed: {error:?}"));
     }
 
     /// Install the standard 32 MiB heap window and reset the program break.
@@ -274,30 +294,16 @@ impl AddressSpace {
         if size == 0 || size > USER_MMAP_LIMIT - USER_MMAP_BASE {
             return None;
         }
-        if self.vma_count == MAX_VMAS {
+        if self.vmas.len() == MAX_VMAS {
             return None;
         }
-
-        let mut candidate = USER_MMAP_BASE;
-        for vma in &self.vmas[..self.vma_count] {
-            if vma.end <= USER_MMAP_BASE {
-                continue;
-            }
-            if vma.start >= USER_MMAP_LIMIT {
-                break;
-            }
-            if candidate.saturating_add(size) <= vma.start {
-                break;
-            }
-            if candidate < vma.end {
-                candidate = align_up(vma.end, PAGE_SIZE);
-            }
-        }
-        if candidate.checked_add(size)? > USER_MMAP_LIMIT {
-            return None;
-        }
-        self.add_vma(candidate, candidate + size, prot);
-        Some(candidate)
+        let candidate = self.vmas.find_gap(
+            USER_MMAP_BASE as usize,
+            USER_MMAP_LIMIT as usize,
+            size as usize,
+        )?;
+        self.add_vma(candidate as u64, candidate as u64 + size, prot);
+        Some(candidate as u64)
     }
 
     /// Reserve an anonymous mapping in the mmap window.
@@ -422,14 +428,10 @@ impl AddressSpace {
         if start >= end || start % PAGE_SIZE != 0 || end % PAGE_SIZE != 0 {
             return false;
         }
-        let mut covered = false;
-        for vma in &self.vmas[..self.vma_count] {
-            if start < vma.end && end > vma.start {
-                covered = true;
-                break;
-            }
-        }
-        if !covered {
+        if !self
+            .vmas
+            .overlaps_range(start as usize, end as usize)
+        {
             return false;
         }
 
@@ -452,36 +454,10 @@ impl AddressSpace {
             page += PAGE_SIZE;
         }
 
-        let mut rebuilt = [Vma::EMPTY; MAX_VMAS];
-        let mut count = 0usize;
-        for vma in &self.vmas[..self.vma_count] {
-            if vma.end <= start || vma.start >= end {
-                assert!(count < MAX_VMAS, "VMA table overflow while splitting");
-                rebuilt[count] = *vma;
-                count += 1;
-                continue;
-            }
-            if vma.start < start {
-                assert!(count < MAX_VMAS, "VMA table overflow while splitting");
-                rebuilt[count] = Vma {
-                    start: vma.start,
-                    end: start,
-                    prot: vma.prot,
-                };
-                count += 1;
-            }
-            if vma.end > end {
-                assert!(count < MAX_VMAS, "VMA table overflow while splitting");
-                rebuilt[count] = Vma {
-                    start: end,
-                    end: vma.end,
-                    prot: vma.prot,
-                };
-                count += 1;
-            }
-        }
-        self.vmas = rebuilt;
-        self.vma_count = count;
+        let scratch = VMA_SCRATCH.lock();
+        self.vmas
+            .remove_range(start as usize, end as usize, &scratch[..])
+            .expect("VMA table overflow while splitting");
         true
     }
 
@@ -492,8 +468,8 @@ impl AddressSpace {
             return false;
         }
         let mut index = 0usize;
-        while index < self.vma_count {
-            let vma = self.vmas[index];
+        while index < self.vmas.len() {
+            let vma = self.vmas.get(index);
             if vma.end <= start || vma.start >= end {
                 index += 1;
                 continue;
@@ -524,26 +500,52 @@ impl AddressSpace {
             }
 
             if s == vma.start && e == vma.end {
-                self.vmas[index].prot = prot;
+                if vma.prot != prot {
+                    self.vmas.replace(
+                        index,
+                        Vma {
+                            start: vma.start,
+                            end: vma.end,
+                            prot,
+                        },
+                    );
+                }
+                index += 1;
+                continue;
+            }
+            // The overlapping part already has the requested protection;
+            // splitting it would only merge the pieces back together.
+            if vma.prot == prot {
                 index += 1;
                 continue;
             }
 
             let pieces = (vma.start < s) as usize + 1 + (e < vma.end) as usize;
-            let remaining = self.vma_count - 1 + pieces;
+            let remaining = self.vmas.len() - 1 + pieces;
             if remaining > MAX_VMAS {
                 return false;
             }
-            for slot in index..self.vma_count - 1 {
-                self.vmas[slot] = self.vmas[slot + 1];
-            }
-            self.vma_count -= 1;
+            self.vmas.remove_index(index);
             if vma.start < s {
-                self.add_vma(vma.start, s, vma.prot);
+                self.vmas
+                    .insert(Vma {
+                        start: vma.start,
+                        end: s,
+                        prot: vma.prot,
+                    })
+                    .expect("VMA table overflow while splitting");
             }
-            self.add_vma(s, e, prot);
+            self.vmas
+                .insert(Vma { start: s, end: e, prot })
+                .expect("VMA table overflow while splitting");
             if e < vma.end {
-                self.add_vma(e, vma.end, vma.prot);
+                self.vmas
+                    .insert(Vma {
+                        start: e,
+                        end: vma.end,
+                        prot: vma.prot,
+                    })
+                    .expect("VMA table overflow while splitting");
             }
             // The next VMA now sits at `index`; process it on the next loop.
         }
@@ -584,10 +586,8 @@ impl AddressSpace {
         true
     }
 
-    pub fn find(&self, va: u64) -> Option<&Vma> {
-        self.vmas[..self.vma_count]
-            .iter()
-            .find(|vma| va >= vma.start && va < vma.end)
+    pub fn find(&self, va: u64) -> Option<Vma> {
+        self.vmas.find(va as usize)
     }
 
     /// Map a user page into this address space.  The caller owns the VMA.
@@ -619,15 +619,17 @@ impl AddressSpace {
 
         *child = AddressSpace {
             root: child_root,
-            vmas: self.vmas,
-            vma_count: self.vma_count,
+            vmas: VmaTable::new(),
             brk: self.brk,
             active: AtomicU64::new(0),
         };
+        child.vmas.copy_from(&self.vmas);
 
         let mut child_pt = PageTableBuilder::from_root(HHDM_BASE, source, child_root, false);
 
-        for vma in &self.vmas[..self.vma_count] {
+        let mut vma_index = 0;
+        while vma_index < self.vmas.len() {
+            let vma = self.vmas.get(vma_index);
             let mut va = vma.start;
             while va < vma.end {
                 if let Some(mapping) = walk(self.root, va, HHDM_BASE) {
@@ -660,6 +662,7 @@ impl AddressSpace {
                 }
                 va += PAGE_SIZE;
             }
+            vma_index += 1;
         }
 
         true
@@ -727,7 +730,7 @@ impl AddressSpace {
             teardown_user(self.root, HHDM_BASE);
             self.root = 0;
         }
-        self.vma_count = 0;
+        self.vmas.clear();
         self.brk = 0;
     }
 }

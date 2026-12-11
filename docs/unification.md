@@ -74,6 +74,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - `common/src/frame_alloc.rs`: the bitmap physical frame allocator and
   `PhysFrame`/`FrameError` types.  Each kernel keeps its memory-map setup,
   stack policy and COW reference counts in `frames.rs`.
+- `common/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
+  first-fit gap search, coalescing insertion and range removal/splitting.
+  Both kernels now store their region type in this table; only the region
+  representation (page count plus `PteFlags` on RISC-V, byte bounds plus
+  `PROT_*` on x86) remains local.
 - `common/src/priority.rs`: priority levels and the legacy chain bound.
 - `common/src/path.rs`: lexical path normalization.
 - x86 PI futexes now use turnstiles (`x86_64/src/turnstile.rs` binds the
@@ -162,9 +167,12 @@ pointers; the current x86 binding still uses task-slot indices internally.
 ### Phase 6: shared address-space core
 
 - The bitmap physical frame allocator (`common::frame_alloc`) is shared.
-- Move VMA lookup, COW refcount rules, fork-copy and TLB-shootdown
-  sequencing into `kernel-core`; parameterize page-table walk/map/unmap/
-  protect.
+- The sorted VMA table (`common::vma`) is shared: lookup, coverage,
+  first-fit gap search, coalescing insertion and range removal/splitting
+  now have one implementation used by both kernels.  Region storage stays
+  architecture-specific.
+- Still to move: COW refcount transitions, fork-copy page sequencing and
+  TLB-shootdown ordering behind a page-table trait.
 - Keep Sv39 and 4-level x86 paging primitives in the arch crates; use the
   x86 page-identity hook for shared futex keys.
 - Gate: `CowConcurrent`, `AddressSpaceCopy`, `TlbShootdown`.

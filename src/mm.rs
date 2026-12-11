@@ -14,6 +14,8 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use canq_common::vma::{Region, VmaError, VmaTable};
+
 use crate::asid_alloc::{AsidAllocator, MAX_WORDS};
 use crate::cpu::this_cpu;
 use crate::frame_alloc::PhysFrame;
@@ -85,6 +87,30 @@ const VMA_EMPTY: VmRegion = VmRegion {
 impl VmRegion {
     fn end(&self) -> usize {
         self.start + self.pages * PAGE_SIZE
+    }
+}
+
+impl Region for VmRegion {
+    const EMPTY: Self = VMA_EMPTY;
+
+    fn start(&self) -> usize {
+        self.start
+    }
+
+    fn end(&self) -> usize {
+        self.start + self.pages * PAGE_SIZE
+    }
+
+    fn with_range(&self, start: usize, end: usize) -> Self {
+        Self {
+            start,
+            pages: (end - start) / PAGE_SIZE,
+            flags: self.flags,
+        }
+    }
+
+    fn same_kind(&self, other: &Self) -> bool {
+        self.flags == other.flags
     }
 }
 
@@ -382,10 +408,9 @@ pub struct AddressSpace {
     /// Current `brk` break.  Pages up to `ceil(brk)` are mapped RW but are
     /// not registered in the VMA table; `brk` is a separate fixed window.
     brk: Cell<usize>,
-    /// Sorted, non-overlapping VM regions.  Guarded by `MM_LOCK`; `Cell` lets
-    /// the shared `&self` mapping path update the table without an `&mut`.
-    vmas: [Cell<VmRegion>; MAX_VMAS],
-    vma_len: Cell<usize>,
+    /// Sorted, non-overlapping VM regions.  Guarded by `MM_LOCK`; the shared
+    /// table uses `Cell` so the `&self` mapping path can update it.
+    vmas: VmaTable<VmRegion, MAX_VMAS>,
     /// Per-process file descriptors.  Threads sharing the mm share the table.
     /// A store read/write can block on disk, so this is a sleeping lock.
     fds: Mutex<FdTable>,
@@ -616,91 +641,15 @@ impl AddressSpace {
         assert!(region.pages > 0);
         assert!(region.start.is_multiple_of(PAGE_SIZE), "unaligned VMA");
         assert!(region.end() > region.start && region.end() <= USER_LIMIT);
-
-        let len = self.vma_len.get();
-        assert!(len <= MAX_VMAS);
-
-        // Work directly on the VMA table; a full [VmRegion; MAX_VMAS]
-        // scratch list is 12 KiB of kernel stack on every mmap.
-        let mut pos = 0;
-        while pos < len && self.vmas[pos].get().start < region.start {
-            pos += 1;
-        }
-        if pos > 0 && self.vmas[pos - 1].get().end() > region.start {
-            return Err(MmapError::AddressInUse);
-        }
-        if pos < len && region.end() > self.vmas[pos].get().start {
-            return Err(MmapError::AddressInUse);
-        }
-
-        // Extend the previous region, optionally swallowing the next one too.
-        if pos > 0 {
-            let mut prev = self.vmas[pos - 1].get();
-            if prev.end() == region.start && prev.flags == region.flags {
-                prev.pages += region.pages;
-                if pos < len {
-                    let next = self.vmas[pos].get();
-                    if prev.end() == next.start && prev.flags == next.flags {
-                        prev.pages += next.pages;
-                        let mut j = pos;
-                        while j + 1 < len {
-                            self.vmas[j].set(self.vmas[j + 1].get());
-                            j += 1;
-                        }
-                        self.vmas[pos - 1].set(prev);
-                        self.vma_len.set(len - 1);
-                        return Ok(());
-                    }
-                }
-                self.vmas[pos - 1].set(prev);
-                return Ok(());
-            }
-        }
-
-        // Extend the next region backwards.
-        if pos < len {
-            let mut next = self.vmas[pos].get();
-            if region.end() == next.start && next.flags == region.flags {
-                next.start = region.start;
-                next.pages += region.pages;
-                self.vmas[pos].set(next);
-                return Ok(());
-            }
-        }
-
-        if len == MAX_VMAS {
-            return Err(MmapError::NoSpace);
-        }
-        let mut j = len;
-        while j > pos {
-            self.vmas[j].set(self.vmas[j - 1].get());
-            j -= 1;
-        }
-        self.vmas[pos].set(region);
-        self.vma_len.set(len + 1);
-        Ok(())
+        self.vmas.insert(region).map_err(|error| match error {
+            VmaError::AddressInUse => MmapError::AddressInUse,
+            VmaError::NoSpace => MmapError::NoSpace,
+        })
     }
 
     /// Number of regions left after removing `[start, end)`.
     fn vma_remove_len_locked(&self, start: usize, end: usize) -> usize {
-        let len = self.vma_len.get();
-        let mut count = 0;
-        let mut i = 0;
-        while i < len {
-            let region = self.vmas[i].get();
-            if region.end() <= start || region.start >= end {
-                count += 1;
-            } else {
-                if region.start < start {
-                    count += 1;
-                }
-                if region.end() > end {
-                    count += 1;
-                }
-            }
-            i += 1;
-        }
-        count
+        self.vmas.remove_len(start, end)
     }
 
     /// Remove `[start, end)` from every overlapping VMA, splitting boundary
@@ -708,122 +657,29 @@ impl AddressSpace {
     /// the resulting table fits.
     fn vma_remove_range_locked(&self, start: usize, end: usize) -> Result<(), MmapError> {
         assert!(start < end && start.is_multiple_of(PAGE_SIZE) && end.is_multiple_of(PAGE_SIZE));
-        if self.vma_remove_len_locked(start, end) > MAX_VMAS {
-            return Err(MmapError::NoSpace);
-        }
-        let len = self.vma_len.get();
         let scratch = VMA_SCRATCH.lock();
-        let mut n = 0;
-        let mut i = 0;
-        while i < len {
-            let region = self.vmas[i].get();
-            if region.end() <= start || region.start >= end {
-                scratch[n].set(region);
-                n += 1;
-            } else {
-                if region.start < start {
-                    scratch[n].set(VmRegion {
-                        start: region.start,
-                        pages: (start - region.start) / PAGE_SIZE,
-                        flags: region.flags,
-                    });
-                    n += 1;
-                }
-                if region.end() > end {
-                    scratch[n].set(VmRegion {
-                        start: end,
-                        pages: (region.end() - end) / PAGE_SIZE,
-                        flags: region.flags,
-                    });
-                    n += 1;
-                }
-            }
-            i += 1;
-        }
-        if n > MAX_VMAS {
-            return Err(MmapError::NoSpace);
-        }
-        i = 0;
-        while i < n {
-            self.vmas[i].set(scratch[i].get());
-            i += 1;
-        }
-        self.vma_len.set(n);
-        Ok(())
+        self.vmas
+            .remove_range(start, end, &scratch[..])
+            .map(|_| ())
+            .map_err(|error| match error {
+                VmaError::AddressInUse => MmapError::AddressInUse,
+                VmaError::NoSpace => MmapError::NoSpace,
+            })
     }
 
     /// True when every page in `[start, end)` is covered by a VMA.
     fn vma_contains_range_locked(&self, start: usize, end: usize) -> bool {
-        if start >= end {
-            return false;
-        }
-        let len = self.vma_len.get();
-        let mut cursor = start;
-        let mut i = 0;
-        while i < len {
-            let region = self.vmas[i].get();
-            if region.end() <= start {
-                i += 1;
-                continue;
-            }
-            if region.start > cursor {
-                return false;
-            }
-            if region.end() > cursor {
-                cursor = region.end();
-                if cursor >= end {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-        false
+        self.vmas.contains_range(start, end)
     }
 
     fn vma_flags_at_locked(&self, va: usize) -> Option<PteFlags> {
-        let len = self.vma_len.get();
-        let mut i = 0;
-        while i < len {
-            let region = self.vmas[i].get();
-            if va >= region.start && va < region.end() {
-                return Some(region.flags);
-            }
-            if region.start > va {
-                break;
-            }
-            i += 1;
-        }
-        None
+        self.vmas.find(va).map(|region| region.flags)
     }
 
     /// First-fit gap in the runtime mmap window.  The caller holds `MM_LOCK`.
     fn vma_find_gap_locked(&self, pages: usize) -> Option<usize> {
-        let size = pages * PAGE_SIZE;
-        let len = self.vma_len.get();
-        let mut cursor = USER_MMAP_BASE;
-        let mut i = 0;
-        while i < len {
-            let region = self.vmas[i].get();
-            if region.end() <= USER_MMAP_BASE {
-                i += 1;
-                continue;
-            }
-            if region.start >= USER_MMAP_LIMIT {
-                break;
-            }
-            if region.start > cursor && region.start - cursor >= size {
-                return Some(cursor);
-            }
-            if region.end() > cursor {
-                cursor = region.end();
-            }
-            i += 1;
-        }
-        if cursor.checked_add(size).is_some_and(|end| end <= USER_MMAP_LIMIT) {
-            Some(cursor)
-        } else {
-            None
-        }
+        self.vmas
+            .find_gap(USER_MMAP_BASE, USER_MMAP_LIMIT, pages * PAGE_SIZE)
     }
 
     /// Replace the flags of every page in `[start, end)`.  The range must
@@ -854,7 +710,7 @@ impl AddressSpace {
     }
 
     fn vma_check_locked(&self) {
-        let len = self.vma_len.get();
+        let len = self.vmas.len();
         assert!(len <= MAX_VMAS, "VMA table overflow");
         let mut previous_end = 0usize;
         let mut previous_flags = PteFlags::new(0);
@@ -862,7 +718,7 @@ impl AddressSpace {
         let mem = KernelMem;
         let mut i = 0;
         while i < len {
-            let region = self.vmas[i].get();
+            let region = self.vmas.get(i);
             assert!(region.pages > 0, "empty VMA");
             assert!(region.start.is_multiple_of(PAGE_SIZE), "unaligned VMA");
             assert!(region.end() > region.start, "empty VMA range");
@@ -955,14 +811,7 @@ impl AddressSpace {
     }
 
     fn copy_vmas_to(&self, dst: *mut AddressSpace) {
-        let len = self.vma_len.get();
-        assert!(len <= MAX_VMAS);
-        let mut i = 0;
-        while i < len {
-            unsafe { (*dst).vmas[i].set(self.vmas[i].get()) };
-            i += 1;
-        }
-        unsafe { (*dst).vma_len.set(len) };
+        unsafe { (*dst).vmas.copy_from(&self.vmas) };
     }
 
     /// Deep-copy this address space for `fork`/`vfork`.  Plain `fork` only
@@ -1251,11 +1100,11 @@ impl AddressSpace {
         assert_eq!(dst_count, count, "fork_copy: leaf count mismatch");
         assert_eq!(unsafe { (*dst).entry }, self.entry);
         assert_eq!(unsafe { (*dst).stack_top }, self.stack_top);
-        assert_eq!(unsafe { (*dst).vma_len.get() }, self.vma_len.get());
+        assert_eq!(unsafe { (*dst).vmas.len() }, self.vmas.len());
         let mut i = 0;
-        while i < self.vma_len.get() {
-            let a = self.vmas[i].get();
-            let b = unsafe { (*dst).vmas[i].get() };
+        while i < self.vmas.len() {
+            let a = self.vmas.get(i);
+            let b = unsafe { (*dst).vmas.get(i) };
             assert_eq!(a, b, "fork_copy: VMA mismatch");
             i += 1;
         }

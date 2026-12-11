@@ -393,7 +393,7 @@ pub fn dump() {
         let vmas = if p.aspace.is_null() {
             0
         } else {
-            unsafe { (*p.aspace).vma_count }
+            unsafe { (*p.aspace).vma_count() }
         };
         crate::println!(
             "canq-ps: proc pid={} comm={:?} parent={} state={:?} tasks={} fds={} kinds={:#x} vmas={} pending={:#x}",

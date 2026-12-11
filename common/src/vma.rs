@@ -58,11 +58,6 @@ impl<R: Region, const N: usize> VmaTable<R, N> {
         self.entries[index].get()
     }
 
-    #[inline]
-    fn set(&self, index: usize, region: R) {
-        self.entries[index].set(region);
-    }
-
     /// Find the region containing `va`.
     pub fn find(&self, va: usize) -> Option<R> {
         let len = self.len.get();
@@ -78,6 +73,43 @@ impl<R: Region, const N: usize> VmaTable<R, N> {
             i += 1;
         }
         None
+    }
+
+    /// True when any region overlaps `[start, end)`.
+    pub fn overlaps_range(&self, start: usize, end: usize) -> bool {
+        let len = self.len.get();
+        let mut i = 0;
+        while i < len {
+            let region = self.entries[i].get();
+            if region.end() > start && region.start() < end {
+                return true;
+            }
+            if region.start() >= end {
+                break;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Replace one entry in place without changing its address range.
+    pub fn replace(&self, index: usize, region: R) {
+        assert!(index < self.len.get(), "VMA index out of range");
+        self.entries[index].set(region);
+    }
+
+    /// Remove one entry, shifting later entries down.
+    pub fn remove_index(&self, index: usize) -> R {
+        let len = self.len.get();
+        assert!(index < len, "VMA index out of range");
+        let removed = self.entries[index].get();
+        let mut i = index;
+        while i + 1 < len {
+            self.entries[i].set(self.entries[i + 1].get());
+            i += 1;
+        }
+        self.len.set(len - 1);
+        removed
     }
 
     /// True when every page in `[start, end)` is covered by a region.
@@ -273,6 +305,11 @@ impl<R: Region, const N: usize> VmaTable<R, N> {
         Ok(n)
     }
 
+    /// Drop every entry.
+    pub fn clear(&self) {
+        self.len.set(0);
+    }
+
     /// Copy every entry from `src`, replacing this table's contents.
     pub fn copy_from(&self, src: &Self) {
         let len = src.len();
@@ -416,6 +453,19 @@ mod tests {
         assert_eq!(t.find_gap(0x1000, 0x9000, 0x1000), Some(0x3000));
         assert_eq!(t.find_gap(0x1000, 0x9000, 0x7000), None);
         assert_eq!(t.find_gap(0x2000, 0x9000, 0x4000), Some(0x3000));
+    }
+
+    #[test]
+    fn overlaps_and_index_edits() {
+        let t = table(&[r(0x1000, 0x2000, 1), r(0x3000, 0x4000, 2)]);
+        assert!(t.overlaps_range(0x1800, 0x3200));
+        assert!(!t.overlaps_range(0x2000, 0x3000));
+
+        t.replace(0, r(0x1000, 0x2000, 3));
+        assert_eq!(t.get(0).kind, 3);
+        t.remove_index(0);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.get(0), r(0x3000, 0x4000, 2));
     }
 
     #[test]
