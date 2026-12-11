@@ -3,7 +3,7 @@
 //! The kernel and this model use the same slot implementation.  The tests
 //! add the thread orchestration that the real IPI path supplies.
 
-#[path = "../../src/shootdown.rs"]
+#[path = "../../common/src/shootdown.rs"]
 mod kernel_shootdown;
 
 use kernel_shootdown::ShootdownSlot;
