@@ -102,6 +102,8 @@ grep -q "canq-user: fbdev ok" "$LOG" \
     || fail "fbdev ioctl/mmap test failed"
 grep -q "canq-user: tmpfs and devices ok" "$LOG" \
     || fail "tmpfs/device test failed"
+grep -q "canq-user: symlink path ok" "$LOG" \
+    || fail "symlink path resolution failed"
 grep -q "canq-user: clone and futex ok" "$LOG" \
     || fail "clone/futex test failed"
 grep -q "canq-user: signals ok" "$LOG" \

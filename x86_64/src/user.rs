@@ -34,6 +34,7 @@ use canq_common::futex::{
     WAKE_BITSET as FUTEX_WAKE_BITSET,
 };
 use canq_common::pi::{PiEntry, PiTable};
+use canq_common::vfs::ResolveError;
 
 use crate::addr::{
     HHDM_BASE, KERNEL_BASE, USER_CODE_BASE, USER_DATA_BASE, USER_REPORT_BASE, USER_STACK_TOP,
@@ -1632,6 +1633,7 @@ const ERANGE: i64 = 34;
 const ENOTTY: i64 = 25;
 const ENXIO: i64 = 6;
 const ENAMETOOLONG: i64 = 36;
+const ELOOP: i64 = 40;
 const ENOSYS: i64 = 38;
 const ETIMEDOUT: i64 = 110;
 
@@ -2170,6 +2172,28 @@ unsafe fn resolve_path(ptr: u64, buf: &mut [u8; 256]) -> Result<usize, i64> {
     normalize_path(&joined[..used + len], buf)
 }
 
+fn resolve_errno(error: ResolveError) -> i64 {
+    match error {
+        ResolveError::NotFound => -ENOENT,
+        ResolveError::NotDir => -ENOTDIR,
+        ResolveError::Loop => -ELOOP,
+        ResolveError::NameTooLong => -ENAMETOOLONG,
+    }
+}
+
+/// Resolve a user path to a VFS node and its canonical absolute path.
+unsafe fn resolve_node(
+    path_ptr: u64,
+    follow: bool,
+    path: &mut [u8; 256],
+    canon: &mut [u8; 256],
+) -> Result<(u16, usize), i64> {
+    let len = resolve_path(path_ptr, path)?;
+    let (index, canon_len) =
+        crate::vfs::resolve(&path[..len], follow, canon).map_err(resolve_errno)?;
+    Ok((index, canon_len))
+}
+
 /// `sendfile(out, in, offset, count)`: copy a regular file to a console,
 /// writable file or socket.  The offset pointer updates in place when given.
 unsafe fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
@@ -2404,6 +2428,7 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
 
 /// `open/openat(path, flags, mode)`.
 unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 {
+    const O_NOFOLLOW: u64 = 0x2_0000;
     let pid = crate::task::current_pid();
     if pid == 0 {
         return -EBADF;
@@ -2413,30 +2438,45 @@ unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 
         Ok(len) => len,
         Err(error) => return error,
     };
-    let index = if &path[..len] == b"/dev/ptmx" {
+    let follow = flags & O_NOFOLLOW == 0;
+    let mut canon = [0u8; 256];
+    let mut canon_len = 0usize;
+    let mut created = false;
+    let index = match crate::vfs::resolve(&path[..len], follow, &mut canon) {
+        Ok((index, resolved_len)) => {
+            if !follow && crate::vfs::symlink_target(index).is_some() {
+                return -ELOOP;
+            }
+            canon_len = resolved_len;
+            index
+        }
+        Err(ResolveError::NotFound) if flags & O_CREAT != 0 => {
+            created = true;
+            match crate::vfs::create(&path[..len]) {
+                Some(index) => index,
+                None => {
+                    crate::println!(
+                        "canq-x86: open create failed {:?}",
+                        core::str::from_utf8(&path[..len]).unwrap_or("?")
+                    );
+                    return -EACCES;
+                }
+            }
+        }
+        Err(error) => return resolve_errno(error),
+    };
+    let path = if created {
+        &path[..len]
+    } else {
+        &canon[..canon_len]
+    };
+    let index = if path == b"/dev/ptmx" {
         match crate::pty::create_master() {
             Ok(number) => crate::vfs::pty_master_index(number),
             Err(error) => return error as i64,
         }
     } else {
-        match crate::vfs::lookup(&path[..len]) {
-            Some(index) => index,
-            None => {
-                if flags & O_CREAT == 0 {
-                    return -ENOENT;
-                }
-                match crate::vfs::create(&path[..len]) {
-                    Some(index) => index,
-                    None => {
-                        crate::println!(
-                            "canq-x86: open create failed {:?}",
-                            core::str::from_utf8(&path[..len]).unwrap_or("?")
-                        );
-                        return -EACCES;
-                    }
-                }
-            }
-        }
+        index
     };
     let index = if index == crate::vfs::TTY_INDEX {
         let number = crate::proc::ctty(pid);
@@ -2616,12 +2656,11 @@ unsafe fn sys_fstatat(_dirfd: i64, path_ptr: u64, stat_ptr: u64, flags: u64) -> 
         return -EINVAL;
     }
     let mut path = [0u8; 256];
-    let len = match resolve_path(path_ptr, &mut path) {
-        Ok(len) => len,
+    let mut canon = [0u8; 256];
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let (index, _) = match resolve_node(path_ptr, follow, &mut path, &mut canon) {
+        Ok(value) => value,
         Err(error) => return error,
-    };
-    let Some(index) = crate::vfs::lookup(&path[..len]) else {
-        return -ENOENT;
     };
     let stat = fill_stat(index);
     if !crate::mm::write_user_bytes(stat_ptr, &stat) {
@@ -3319,17 +3358,15 @@ unsafe fn sys_getcwd(ptr: u64, size: u64) -> i64 {
 
 unsafe fn sys_chdir(path_ptr: u64) -> i64 {
     let mut path = [0u8; 256];
-    let len = match resolve_path(path_ptr, &mut path) {
-        Ok(len) => len,
+    let mut canon = [0u8; 256];
+    let (index, canon_len) = match resolve_node(path_ptr, true, &mut path, &mut canon) {
+        Ok(value) => value,
         Err(error) => return error,
-    };
-    let Some(index) = crate::vfs::lookup(&path[..len]) else {
-        return -ENOENT;
     };
     if !crate::vfs::is_dir(index) {
         return -ENOTDIR;
     }
-    if crate::proc::setcwd(crate::task::current_pid(), &path[..len]) {
+    if crate::proc::setcwd(crate::task::current_pid(), &canon[..canon_len]) {
         0
     } else {
         -ENAMETOOLONG
@@ -3338,14 +3375,10 @@ unsafe fn sys_chdir(path_ptr: u64) -> i64 {
 
 unsafe fn sys_access(path_ptr: u64) -> i64 {
     let mut path = [0u8; 256];
-    let len = match resolve_path(path_ptr, &mut path) {
-        Ok(len) => len,
-        Err(error) => return error,
-    };
-    if crate::vfs::lookup(&path[..len]).is_some() {
-        0
-    } else {
-        -ENOENT
+    let mut canon = [0u8; 256];
+    match resolve_node(path_ptr, true, &mut path, &mut canon) {
+        Ok(_) => 0,
+        Err(error) => error,
     }
 }
 
@@ -3402,14 +3435,14 @@ unsafe fn sys_prctl(option: u64, arg2: u64, _arg3: u64, _arg4: u64) -> i64 {
     }
 }
 
-unsafe fn sys_statx(_dirfd: i64, path_ptr: u64, _flags: u64, _mask: u64, buf: u64) -> i64 {
+unsafe fn sys_statx(_dirfd: i64, path_ptr: u64, flags: u64, _mask: u64, buf: u64) -> i64 {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     let mut path = [0u8; 256];
-    let len = match resolve_path(path_ptr, &mut path) {
-        Ok(len) => len,
+    let mut canon = [0u8; 256];
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let (index, _) = match resolve_node(path_ptr, follow, &mut path, &mut canon) {
+        Ok(value) => value,
         Err(error) => return error,
-    };
-    let Some(index) = crate::vfs::lookup(&path[..len]) else {
-        return -ENOENT;
     };
     let stat = fill_stat(index);
     let get64 =

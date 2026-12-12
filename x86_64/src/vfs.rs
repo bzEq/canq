@@ -6,6 +6,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use canq_common::vfs::{PathOps, ResolveError};
+
 use crate::initramfs;
 use crate::sync::SyncUnsafeCell;
 
@@ -277,6 +279,43 @@ pub fn lookup(path: &[u8]) -> Option<u16> {
         }
     }
     None
+}
+
+struct ResolveOps;
+
+impl PathOps for ResolveOps {
+    type Node = u16;
+
+    fn lookup_exact(&self, path: &[u8]) -> Option<u16> {
+        lookup(path)
+    }
+
+    fn is_dir(&self, node: u16) -> bool {
+        is_dir(node)
+    }
+
+    fn is_symlink(&self, node: u16) -> bool {
+        symlink_target(node).is_some()
+    }
+
+    fn readlink(&self, node: u16, out: &mut [u8; MAX_PATH]) -> Option<usize> {
+        let target = symlink_target(node)?;
+        if target.len() > out.len() {
+            return None;
+        }
+        out[..target.len()].copy_from_slice(target);
+        Some(target.len())
+    }
+}
+
+/// Resolve an absolute path, following symlinks according to `follow`.
+/// Returns the node index and the canonical path length in `canon`.
+pub fn resolve(
+    path: &[u8],
+    follow: bool,
+    canon: &mut [u8; MAX_PATH],
+) -> Result<(u16, usize), ResolveError> {
+    canq_common::vfs::resolve(&ResolveOps, path, follow, canon)
 }
 
 pub fn is_fb(index: u16) -> bool {

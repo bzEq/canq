@@ -15,6 +15,8 @@
 //! final symlink is returned as-is when `follow == false` for `lstat`,
 //! `readlink` and `O_NOFOLLOW`.
 
+use canq_common::vfs::{PathOps, ResolveError, MAX_PATH};
+
 use crate::devfs;
 use crate::fs;
 use crate::procfs;
@@ -282,85 +284,55 @@ fn copy_path(out: &mut [u8; 64], path: &[u8]) {
     out[..n].copy_from_slice(&path[..n]);
 }
 
+struct ResolveOps;
+
+fn map_resolve_error(error: ResolveError) -> isize {
+    match error {
+        ResolveError::NotFound => ENOENT,
+        ResolveError::NotDir => ENOTDIR,
+        ResolveError::Loop => ELOOP,
+        ResolveError::NameTooLong => ENAMETOOLONG,
+    }
+}
+
+impl PathOps for ResolveOps {
+    type Node = Node;
+
+    fn lookup_exact(&self, path: &[u8]) -> Option<Node> {
+        resolve_exact(path)
+    }
+
+    fn is_dir(&self, node: Node) -> bool {
+        node.is_dir()
+    }
+
+    fn is_symlink(&self, node: Node) -> bool {
+        matches!(
+            node,
+            Node::MemLink { .. } | Node::ProcLink(_) | Node::SysLink(_)
+        )
+    }
+
+    fn readlink(&self, node: Node, out: &mut [u8; MAX_PATH]) -> Option<usize> {
+        let mut target = [0u8; 128];
+        let len = readlink_node(node, &mut target).ok()?;
+        out[..len].copy_from_slice(&target[..len]);
+        Some(len)
+    }
+
+    fn lexical_only(&self, path: &[u8]) -> bool {
+        path == b"/sys" || path.starts_with(b"/sys/")
+    }
+}
+
 /// Resolve `path`, optionally following a final symlink, and report the
 /// canonical path (needed when opening a symlinked directory).
 pub fn resolve_into(path: &[u8], follow: bool, out: &mut [u8; 64]) -> Result<Node, isize> {
-    let mut buf = [0u8; 128];
-    let mut len = normalize(b"", path, &mut buf)?;
-    // The synthetic sysfs tree is lexical; following its fabricated fb0 link
-    // would require the device tree behind it to exist.
-    if buf[..len].starts_with(b"/sys/") || buf[..len] == *b"/sys" {
-        return resolve_exact(&buf[..len]).ok_or(ENOENT);
-    }
-    let mut depth = 0;
-    'restart: loop {
-        let mut i = 1usize;
-        let mut last = Node::Dir(DirKind::Init);
-        while i <= len {
-            let start = i;
-            while i < len && buf[i] != b'/' {
-                i += 1;
-            }
-            let end = i;
-            if end == start {
-                if len <= 1 {
-                    copy_path(out, b"/");
-                    return Ok(Node::Dir(DirKind::Init));
-                }
-                i += 1;
-                continue;
-            }
-            let node = resolve_exact(&buf[..end]).ok_or(ENOENT)?;
-            if matches!(
-                node,
-                Node::MemLink { .. } | Node::ProcLink(_) | Node::SysLink(_)
-            ) {
-                if end == len && !follow {
-                    copy_path(out, &buf[..len]);
-                    return Ok(node);
-                }
-                let mut target = [0u8; 128];
-                let target_len = readlink_node(node, &mut target)?;
-                let mut joined = [0u8; 128];
-                let mut j;
-                if target[0] == b'/' {
-                    joined[..target_len].copy_from_slice(&target[..target_len]);
-                    j = target_len;
-                } else {
-                    let parent_end = if start <= 1 { 0 } else { start - 1 };
-                    joined[..parent_end].copy_from_slice(&buf[..parent_end]);
-                    j = parent_end;
-                    if parent_end > 0 {
-                        joined[j] = b'/';
-                        j += 1;
-                    }
-                    joined[j..j + target_len].copy_from_slice(&target[..target_len]);
-                    j += target_len;
-                }
-                let rest = &buf[end..len];
-                if j + rest.len() >= joined.len() {
-                    return Err(ENAMETOOLONG);
-                }
-                joined[j..j + rest.len()].copy_from_slice(rest);
-                len = normalize(b"", &joined[..j + rest.len()], &mut buf)?;
-                depth += 1;
-                if depth > 8 {
-                    return Err(ELOOP);
-                }
-                continue 'restart;
-            }
-            if end < len && !node.is_dir() {
-                return Err(ENOTDIR);
-            }
-            last = node;
-            if end == len {
-                copy_path(out, &buf[..len]);
-                return Ok(last);
-            }
-            i = end + 1;
-        }
-        return Ok(last);
-    }
+    let mut canon = [0u8; MAX_PATH];
+    let (node, len) =
+        canq_common::vfs::resolve(&ResolveOps, path, follow, &mut canon).map_err(map_resolve_error)?;
+    copy_path(out, &canon[..len]);
+    Ok(node)
 }
 
 pub fn resolve(path: &[u8], follow: bool) -> Result<Node, isize> {

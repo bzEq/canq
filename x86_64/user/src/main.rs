@@ -48,6 +48,7 @@ const SYS_OPENAT: u64 = 257;
 const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
 const SYS_UNLINK: u64 = 87;
+const SYS_SYMLINK: u64 = 88;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const PROT_READ: u64 = 1;
@@ -357,6 +358,28 @@ pub extern "C" fn user_main() -> i32 {
         return fail(120, b"canq-user: tmpfs readback failed\n");
     }
     close(tmp_fd as u64);
+    if syscall3(
+        SYS_SYMLINK,
+        b"canq-test\0".as_ptr() as u64,
+        b"/tmp/canq-link\0".as_ptr() as u64,
+        0,
+    ) != 0
+    {
+        return fail(157, b"canq-user: symlink create failed\n");
+    }
+    let link_fd = openat_flags(b"/tmp/canq-link\0", 0);
+    let mut link_readback = [0u8; 8];
+    if link_fd < 0
+        || read(link_fd as u64, &mut link_readback) != 8
+        || &link_readback != b"tmpfs-ok"
+    {
+        return fail(158, b"canq-user: symlink open failed\n");
+    }
+    close(link_fd as u64);
+    write(1, b"canq-user: symlink path ok\n");
+    if syscall3(SYS_UNLINK, b"/tmp/canq-link\0".as_ptr() as u64, 0, 0) != 0 {
+        return fail(159, b"canq-user: symlink unlink failed\n");
+    }
     if syscall3(SYS_UNLINK, b"/tmp/canq-test\0".as_ptr() as u64, 0, 0) != 0 {
         return fail(121, b"canq-user: tmpfs unlink failed\n");
     }
