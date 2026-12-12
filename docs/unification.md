@@ -286,6 +286,12 @@ pointers; the current x86 binding still uses task-slot indices internally.
   attaches the same 8 MiB disk on repeated boots and requires both the
   kernel counter and a userland counter to advance, proving the data
   survives a reboot.
+- `common::irq` is the shared top-half registry: one handler per source,
+  an enabled flag and a hit counter, with atomics so dispatch takes a single
+  load.  RISC-V uses it for every PLIC source (console RX and virtio-blk),
+  and x86 uses it for IOAPIC-routed keyboard and mouse vectors instead of
+  hard-coded IDT match arms.  Both sides run a registration/dispatch/unregister
+  self-test at boot, and the table has host tests.
 - Keep `arch/riscv64` and `arch/x86_64` boot paths; a single build should
   produce both images from the same core sources.
 

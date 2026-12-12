@@ -296,14 +296,10 @@ pub extern "C" fn interrupt_dispatch(
             trace::record(trace::IRQ_PIT, vector, crate::apic::pit_ticks(), 0);
             crate::apic::pit_tick();
         }
-        34 => {
-            crate::ps2::keyboard_irq();
-            unsafe {
-                crate::apic::eoi();
+        34 | 35 => {
+            if !crate::irq::dispatch(vector as usize) {
+                crate::println!("canq-x86: unhandled IRQ vector={vector}");
             }
-        }
-        35 => {
-            crate::ps2::mouse_irq();
             unsafe {
                 crate::apic::eoi();
             }

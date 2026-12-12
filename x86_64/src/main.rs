@@ -15,6 +15,7 @@ mod gdt;
 mod idt;
 mod initramfs;
 mod ioapic;
+mod irq;
 mod mm;
 mod net;
 mod page_table;
@@ -1423,6 +1424,8 @@ pub extern "C" fn kmain() -> ! {
         ioapic::route_irq(ioapic_base, 12, 35, bsp_lapic_id);
         ps2::init();
     }
+    crate::irq::init();
+    crate::irq::self_test();
     if virt_to_phys(ioapic_base).is_some() {
         panic!("virt_to_phys accepted a VMALLOC ioremap address");
     }

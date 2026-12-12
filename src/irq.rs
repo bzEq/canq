@@ -1,15 +1,18 @@
 //! PLIC interrupt controller and top-half dispatch.
 //!
-//! Each source has a static [`IrqDesc`] holding one top-half handler.  The
-//! handler runs with interrupts disabled in the external-interrupt trap, so
-//! it must acknowledge its device and latch any work for a bottom half; the
-//! async executor (`crate::exec`) is the intended bottom-half consumer.
+//! Each source has one top-half handler in the shared
+//! [`canq_common::irq::Table`].  The handler runs with interrupts disabled
+//! in the external-interrupt trap, so it must acknowledge its device and
+//! latch any work for a bottom half; the async executor (`crate::exec`) is
+//! the intended bottom-half consumer.
 //!
 //! QEMU `virt` wires the PLIC at `0xc000000` with 95 sources and one
 //! S-mode context per hart (`2 * hart + 1`).  Source 10 is UART0 and
 //! source 11 is the goldfish RTC; virtio-mmio sources are 1 through 8.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use canq_common::irq::{Slot, Table};
 
 use crate::cpu::this_cpu;
 use crate::sync::IrqSpinLock;
@@ -27,74 +30,33 @@ const CONTEXT_BASE: usize = 0x20_0000;
 const CONTEXT_STRIDE: usize = 0x1000;
 
 /// A top half receives its PLIC source number.
-pub type IrqHandler = fn(usize);
+pub use canq_common::irq::{Handler as IrqHandler, IrqError};
 
-/// Per-source state.  `handler` is read on every interrupt, so it is a plain
-/// atomic function pointer rather than a lock-protected `Option`.
-pub struct IrqDesc {
-    handler: AtomicUsize,
-    enabled: AtomicBool,
-    hits: AtomicU64,
-}
-
-impl IrqDesc {
-    const fn new() -> Self {
-        Self {
-            handler: AtomicUsize::new(0),
-            enabled: AtomicBool::new(false),
-            hits: AtomicU64::new(0),
-        }
-    }
-
-    pub fn hits(&self) -> u64 {
-        self.hits.load(Ordering::Relaxed)
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
-    }
-}
-
-static DESCS: [IrqDesc; MAX_IRQ] = [const { IrqDesc::new() }; MAX_IRQ];
+static TABLE: Table<MAX_IRQ> = Table::new();
 /// Serializes the read-modify-write of the shared PLIC enable registers.
 static PLIC_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 /// Bit per hart that has completed its local re-arm.
 static LOCAL_READY: AtomicU32 = AtomicU32::new(0);
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum IrqError {
-    InvalidSource,
-    AlreadyRegistered,
-    NotRegistered,
-}
-
-pub fn desc(source: usize) -> Option<&'static IrqDesc> {
-    DESCS.get(source)
+pub fn desc(source: usize) -> Option<&'static Slot> {
+    TABLE.slot(source)
 }
 
 /// Install a top-half handler for `source`.  The source stays disabled until
 /// [`enable`] is called.
 pub fn register(source: usize, handler: IrqHandler) -> Result<(), IrqError> {
-    let d = DESCS.get(source).ok_or(IrqError::InvalidSource)?;
     if source == 0 {
         return Err(IrqError::InvalidSource);
     }
-    d.handler
-        .compare_exchange(0, handler as usize, Ordering::AcqRel, Ordering::Acquire)
-        .map_err(|_| IrqError::AlreadyRegistered)?;
-    Ok(())
+    TABLE.register(source, handler)
 }
 
 pub fn unregister(source: usize) -> Result<(), IrqError> {
-    let d = DESCS.get(source).ok_or(IrqError::InvalidSource)?;
     if source == 0 {
         return Err(IrqError::InvalidSource);
     }
     disable(source);
-    if d.handler.swap(0, Ordering::AcqRel) == 0 {
-        return Err(IrqError::NotRegistered);
-    }
-    Ok(())
+    TABLE.unregister(source)
 }
 
 /// Program the PLIC: every S-mode context uses threshold 0, so a source with
@@ -119,7 +81,7 @@ pub fn init_local() {
         write(context_threshold(hart), 0);
         let context = 2 * hart + 1;
         for source in 1..MAX_IRQ {
-            if !DESCS[source].enabled.load(Ordering::Acquire) {
+            if !TABLE.enabled(source) {
                 continue;
             }
             let offset = ENABLE + ENABLE_STRIDE * context + 4 * (source / 32);
@@ -147,7 +109,7 @@ pub fn enable(source: usize) {
         let bit = 1u32 << (source % 32);
         write(offset, read(offset) | bit);
     }
-    DESCS[source].enabled.store(true, Ordering::Release);
+    let _ = TABLE.set_enabled(source, true);
 }
 
 pub fn disable(source: usize) {
@@ -161,7 +123,7 @@ pub fn disable(source: usize) {
         let bit = 1u32 << (source % 32);
         write(offset, read(offset) & !bit);
     }
-    DESCS[source].enabled.store(false, Ordering::Release);
+    let _ = TABLE.set_enabled(source, false);
 }
 
 fn context_threshold(hart: usize) -> usize {
@@ -208,15 +170,12 @@ pub fn dispatch() {
         complete(hart, source);
         return;
     }
-    let handler = DESCS[source].handler.load(Ordering::Acquire);
-    if handler == 0 {
-        disable(source);
+    if TABLE.dispatch(source) {
+        complete(hart, source);
     } else {
-        DESCS[source].hits.fetch_add(1, Ordering::Relaxed);
-        let handler: IrqHandler = unsafe { core::mem::transmute(handler) };
-        handler(source);
+        disable(source);
+        complete(hart, source);
     }
-    complete(hart, source);
 }
 
 // ---- self-tests ---------------------------------------------------------
