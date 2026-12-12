@@ -49,6 +49,7 @@ extern "C" {
     static isr_table: [u64; ISR_COUNT];
     fn isr_spurious();
     fn isr_ipi();
+    fn isr_virtio();
 }
 
 global_asm!(
@@ -111,6 +112,12 @@ global_asm!(
 isr_ipi:
     push 0
     push 0xfe
+    jmp isr_common
+
+    .global isr_virtio
+isr_virtio:
+    push 0
+    push 0x50
     jmp isr_common
 
 isr_common:
@@ -248,6 +255,13 @@ pub unsafe fn init() {
         0x8e,
     );
     set_gate(
+        idt.add(crate::irq::VIRTIO_VECTOR),
+        isr_virtio as usize as u64,
+        gdt::KERNEL_CS,
+        0,
+        0x8e,
+    );
+    set_gate(
         idt.add(0xff),
         isr_spurious as usize as u64,
         gdt::KERNEL_CS,
@@ -327,6 +341,14 @@ pub extern "C" fn interrupt_dispatch(
             }
             crate::println!("canq-x86: PAGE FAULT va={va:#x} error={error:#x} rip={rip:#x}");
             crate::cpu::halt();
+        }
+        0x50 => {
+            if !crate::irq::dispatch(vector as usize) {
+                crate::println!("canq-x86: unhandled IRQ vector={vector}");
+            }
+            unsafe {
+                crate::apic::eoi();
+            }
         }
         0xfe => {
             let pc = unsafe { crate::percpu::current() };

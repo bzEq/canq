@@ -70,6 +70,8 @@ grep -q "canq-x86: arch devices timer=100Hz block=8MiB inputs=2" "$LOG" \
     || fail "shared device summary not reported"
 grep -Eq "canq-x86: virtio-blk 8 MiB boot-counter=[1-9][0-9]*" "$LOG" \
     || fail "virtio-blk persistence counter failed"
+grep -q "canq-x86: virtio-blk irq ok" "$LOG" \
+    || fail "virtio-blk interrupt completion not observed"
 grep -Eq "canq-user: persist counter=[1-9][0-9]*" "$LOG" \
     || fail "userland /persist round-trip failed"
 grep -Eq "canq-x86: PIT IRQ0 observed [1-9][0-9]* ticks" "$LOG" \

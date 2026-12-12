@@ -277,15 +277,23 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - RISC-V adapters map the interfaces to UART0/PLIC/SBI timer and IPI,
   virtio-blk and virtio-input.  x86 adapters map them to COM1, the PIT,
   LAPIC IPIs, IOAPIC redirection masking, PS/2 input and a transitional
-  `virtio-blk-pci` device (legacy I/O BAR, polled requests).  Both boot
+  `virtio-blk-pci` device (legacy I/O BAR, INTx completion).  Both boot
   paths print a `arch devices` summary through the shared `summarize`
   helper.
+- x86 virtio-blk completes through the device's INTx line: the driver
+  disables INTx on other functions sharing the q35 PIRQ, routes the line as
+  level-triggered/active-low through the IOAPIC, and wakes the blocked
+  request through the shared IRQ table.  Boot-time requests still poll.
 - x86 now owns a real block store.  The virtio-blk driver reserves sector 0
   for a persistent boot counter, and `/persist` keeps small overlay files
   in a one-megabyte region serialized on every mutation.  `check.sh`
   attaches the same 8 MiB disk on repeated boots and requires both the
   kernel counter and a userland counter to advance, proving the data
   survives a reboot.
+- `common::virtio` owns the legacy split-ring layout (descriptor, available
+  and used ring offsets, descriptor writes, index publication) and the
+  virtio-blk request/status encoding.  The RISC-V MMIO and x86 PCI drivers
+  only program their transport and completion source.
 - `common::irq` is the shared top-half registry: one handler per source,
   an enabled flag and a hit counter, with atomics so dispatch takes a single
   load.  RISC-V uses it for every PLIC source (console RX and virtio-blk),

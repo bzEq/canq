@@ -11,6 +11,10 @@ use canq_common::irq::{Handler, IrqError, Table};
 
 pub const VECTORS: usize = 256;
 
+/// External interrupt vector used by virtio-blk.  `idt::init` installs its
+/// gate; the IOAPIC routes the device's INTx line here.
+pub const VIRTIO_VECTOR: usize = 0x50;
+
 static TABLE: Table<VECTORS> = Table::new();
 
 pub fn register(vector: usize, handler: Handler) -> Result<(), IrqError> {

@@ -1426,6 +1426,9 @@ pub extern "C" fn kmain() -> ! {
     }
     crate::irq::init();
     crate::irq::self_test();
+    if virtio_blk::present() && !virtio_blk::enable_irq(ioapic_base, bsp_lapic_id) {
+        crate::println!("canq-x86: virtio-blk irq unavailable; polling");
+    }
     if virt_to_phys(ioapic_base).is_some() {
         panic!("virt_to_phys accepted a VMALLOC ioremap address");
     }

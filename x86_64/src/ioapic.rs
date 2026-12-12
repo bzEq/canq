@@ -56,6 +56,20 @@ pub unsafe fn set_masked(base: u64, irq: u8, masked: bool) {
     write(base, reg, low);
 }
 
+/// Route a PCI INTx line to a fixed vector: level-triggered and active-low.
+///
+/// # Safety
+/// `base` must be the mapped IOAPIC window and `irq` must exist.
+pub unsafe fn route_irq_level(base: u64, irq: u8, vector: u8, dest_lapic: u32) {
+    let reg = IOAPIC_REDTBL + 2 * irq as u32;
+    let high = (dest_lapic & 0xff) << 24;
+    // Fixed delivery, physical destination, active-low, level-triggered.
+    let low = vector as u32 | (1 << 13) | (1 << 15);
+    write(base, reg + 1, high);
+    write(base, reg, (1 << 16) | low);
+    write(base, reg, low);
+}
+
 /// Route an ISA-style edge-triggered IRQ to a fixed vector on one CPU.
 ///
 /// # Safety
