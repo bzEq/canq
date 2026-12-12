@@ -141,7 +141,8 @@ pub fn open_slave(index: usize) -> Result<(), isize> {
             pty.slave_refs = 1;
         }
         if pty.fg_pgrp == 0 {
-            pty.fg_pgrp = crate::task::current_pid() as u32;
+            let pid = crate::task::current_pid();
+            pty.fg_pgrp = crate::proc::pgid(pid).max(pid) as u32;
         }
     }
     crate::task::notify();
@@ -209,15 +210,57 @@ pub fn read_slave(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
 }
 
 pub fn write_master(index: usize, src: &[u8]) -> Result<usize, isize> {
-    with(index, |pty| {
+    use canq_common::signal::{SIGINT, SIGQUIT, SIGTSTP};
+
+    let mut pending = [0u32; 4];
+    let mut npending = 0usize;
+    let mut target = 0u32;
+    let result = with(index, |pty| {
         if pty.slave_refs == 0 {
             return Err(EIO);
         }
-        let n = pty.to_slave.write(src);
-        if n != 0 && pty.termios.lflag & tty::ECHO != 0 {
+        let term = pty.termios;
+        let isig = term.lflag & tty::ISIG != 0;
+        let echo = term.lflag & tty::ECHO != 0;
+        let mut done = 0;
+        while done < src.len() {
+            let byte = src[done];
+            let signal = if isig {
+                if byte == term.c_cc[tty::VINTR] {
+                    Some((SIGINT, b'C'))
+                } else if byte == term.c_cc[tty::VQUIT] {
+                    Some((SIGQUIT, b'\\'))
+                } else if byte == term.c_cc[tty::VSUSP] {
+                    Some((SIGTSTP, b'Z'))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((sig, letter)) = signal {
+                if pty.fg_pgrp != 0 {
+                    target = pty.fg_pgrp;
+                    if npending < pending.len() {
+                        pending[npending] = sig;
+                        npending += 1;
+                    }
+                }
+                if echo {
+                    let _ = pty.to_master.write(b"^");
+                    let _ = pty.to_master.write(&[letter]);
+                    let _ = pty.to_master.write(b"\r\n");
+                }
+                done += 1;
+                continue;
+            }
+            if pty.to_slave.free() == 0 {
+                break;
+            }
+            let _ = pty.to_slave.write(&[byte]);
             // Minimal line-discipline echo: xterm writes keystrokes to the
             // master and expects the terminal to echo them back.
-            for &byte in &src[..n] {
+            if echo {
                 if byte == b'\r' || byte == b'\n' {
                     let _ = pty.to_master.write(b"\r\n");
                 } else if byte == 0x7f || byte == 0x08 {
@@ -226,13 +269,18 @@ pub fn write_master(index: usize, src: &[u8]) -> Result<usize, isize> {
                     let _ = pty.to_master.write(&[byte]);
                 }
             }
+            done += 1;
         }
-        if n == 0 {
+        if done == 0 {
             Err(EAGAIN)
         } else {
-            Ok(n)
+            Ok(done)
         }
-    })
+    });
+    for &sig in &pending[..npending] {
+        crate::proc::signal_pgrp(target as u64, sig as u64);
+    }
+    result
 }
 
 pub fn write_slave(index: usize, src: &[u8]) -> Result<usize, isize> {

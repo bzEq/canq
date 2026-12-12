@@ -238,8 +238,16 @@ pointers; the current x86 binding still uses task-slot indices internally.
   longer turns its own SIGCHLD/SIGCONT notification into `EINTR`.
 - x86 `signalfd4` is implemented on the shared record encoder, integrates
   with poll/epoll readiness, fd duplication/CLOEXEC and close-on-last-ref.
-- Next: port the remaining x86 syscall groups (process groups and terminal
-  job-control signals, then fd semantics) incrementally.
+- x86 process groups and sessions are real: `setpgid`, `getpgid`, `getsid`
+  and `setsid` maintain per-process group/session ids, `kill(-pgid)` and
+  `kill(0)` signal whole groups, and `TIOCSPGRP`/`TIOCGPGRP` drive the PTY
+  foreground group.  A background read from a PTY slave now raises SIGTTIN.
+- The x86 PTY line discipline interprets VINTR/VQUIT/VSUSP under ISIG and
+  signals the foreground process group, echoing `^C`/`^\`/`^Z`.  The user
+  test opens a real `/dev/ptmx` + `/dev/pts/N` pair and checks that Ctrl-C
+  kills the foreground child.  `/dev/pts` is now a resolvable directory.
+- Next: port the remaining x86 fd semantics (shared file offsets,
+  `F_DUPFD`/`F_DUPFD_CLOEXEC`, `pread64`/`pwrite64`, `ftruncate`).
 - Keep the XFCE image and smoke test green after each step.
 
 ### Phase 8: drivers and boot
@@ -278,5 +286,6 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - x86 normal futex timed waits and PI `LOCK_PI2` timeouts are implemented
   and covered by the futex self-tests, `FutexWake.tla` and `PiTimeout.tla`.
 - x86 stop/continue state is per process and covers SIGKILL/SIGCONT plus
-  wait4 events.  Process groups and terminal-generated job-control signals
-  (Ctrl-C/Ctrl-Z on a PTY or the serial console) remain unimplemented.
+  wait4 events.  Process groups, sessions, PTY foreground groups and
+  Ctrl-C/Ctrl-Z signal generation are implemented; TOSTOP background writes
+  and per-thread `tkill`/`tgkill` targeting remain open.

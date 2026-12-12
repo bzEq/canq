@@ -181,6 +181,7 @@ pub fn init(archive: &'static [u8]) {
         "/var/log",
         "/root",
         "/dev",
+        "/dev/pts",
         "/etc",
         "/etc/X11",
         "/etc/X11/xorg.conf.d",

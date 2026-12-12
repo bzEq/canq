@@ -2,6 +2,10 @@
 
 pub const NCCS: usize = 19;
 
+pub const VINTR: usize = 0;
+pub const VQUIT: usize = 1;
+pub const VSUSP: usize = 10;
+
 pub const ICRNL: u32 = 0x100;
 pub const IXON: u32 = 0x400;
 pub const OPOST: u32 = 0x1;

@@ -45,6 +45,10 @@ const SYS_EXIT: u64 = 60;
 const SYS_FUTEX: u64 = 202;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_GETPID: u64 = 39;
+const SYS_SETPGID: u64 = 109;
+const SYS_GETPGID: u64 = 121;
+const SYS_GETSID: u64 = 124;
+const SYS_SETSID: u64 = 112;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
@@ -250,6 +254,17 @@ fn execve(path: &[u8], argv: *const u64, envp: *const u64) -> i64 {
 
 fn wait4(pid: i64, status: &mut i32) -> i64 {
     wait4_options(pid, status, 0)
+}
+
+fn make_pipe() -> Option<(u64, u64)> {
+    let mut pair = [0u8; 8];
+    if syscall3(SYS_PIPE2, pair.as_mut_ptr() as u64, 0, 0) != 0 {
+        return None;
+    }
+    Some((
+        i32::from_ne_bytes(pair[0..4].try_into().unwrap()) as u64,
+        i32::from_ne_bytes(pair[4..8].try_into().unwrap()) as u64,
+    ))
 }
 
 fn wait4_options(pid: i64, status: &mut i32, options: u64) -> i64 {
@@ -591,6 +606,206 @@ pub extern "C" fn user_main() -> i32 {
         return fail(176, b"canq-user: job exit failed\n");
     }
     write(1, b"canq-user: stop/continue ok\n");
+
+    // Process groups: a child moves itself into a new group, the parent
+    // joins it through setpgid, and kill(-pgid) reaches the group.
+    let (group_ready_read, group_ready_write) =
+        match make_pipe() {
+            Some(pair) => pair,
+            None => return fail(180, b"canq-user: group pipe failed\n"),
+        };
+    let (group_release_read, group_release_write) =
+        match make_pipe() {
+            Some(pair) => pair,
+            None => return fail(180, b"canq-user: group pipe failed\n"),
+        };
+    let group_child = fork();
+    if group_child == 0 {
+        close(group_ready_read);
+        close(group_release_write);
+        if syscall3(SYS_SETPGID, 0, 0, 0) != 0 {
+            exit(181);
+        }
+        if write(group_ready_write, b"G") != 1 {
+            exit(182);
+        }
+        close(group_ready_write);
+        let mut release = [0u8; 1];
+        let _ = read(group_release_read, &mut release);
+        exit(24);
+    }
+    close(group_ready_write);
+    close(group_release_read);
+    if group_child < 0 {
+        return fail(183, b"canq-user: group fork failed\n");
+    }
+    let mut group_ready = [0u8; 1];
+    if read(group_ready_read, &mut group_ready) != 1 || group_ready[0] != b'G' {
+        return fail(184, b"canq-user: group report failed\n");
+    }
+    close(group_ready_read);
+    if syscall3(SYS_GETPGID, group_child as u64, 0, 0) != group_child {
+        return fail(240, b"canq-user: getpgid failed\n");
+    }
+    if syscall3(SYS_SETPGID, group_child as u64, group_child as u64, 0) != 0 {
+        return fail(241, b"canq-user: setpgid failed\n");
+    }
+    if syscall3(SYS_KILL, (-(group_child)) as u64, 0, 0) != 0 {
+        return fail(242, b"canq-user: kill pgrp failed\n");
+    }
+    if write(group_release_write, b"x") != 1 {
+        return fail(185, b"canq-user: group release failed\n");
+    }
+    close(group_release_write);
+    let mut group_status = 0i32;
+    if wait4(group_child, &mut group_status) != group_child || group_status != 24 << 8 {
+        return fail(186, b"canq-user: group exit failed\n");
+    }
+
+    // setsid creates a new session whose id equals the new leader pid.
+    let (session_ready_read, session_ready_write) =
+        match make_pipe() {
+            Some(pair) => pair,
+            None => return fail(187, b"canq-user: session pipe failed\n"),
+        };
+    let (session_release_read, session_release_write) =
+        match make_pipe() {
+            Some(pair) => pair,
+            None => return fail(187, b"canq-user: session pipe failed\n"),
+        };
+    let session_child = fork();
+    if session_child == 0 {
+        close(session_ready_read);
+        close(session_release_write);
+        let me = syscall3(SYS_GETPID, 0, 0, 0);
+        if syscall3(SYS_SETSID, 0, 0, 0) != me {
+            exit(188);
+        }
+        if syscall3(SYS_GETPGID, 0, 0, 0) != me
+            || syscall3(SYS_GETSID, 0, 0, 0) != me
+            || write(session_ready_write, b"S") != 1
+        {
+            exit(189);
+        }
+        close(session_ready_write);
+        let mut release = [0u8; 1];
+        let _ = read(session_release_read, &mut release);
+        exit(25);
+    }
+    close(session_ready_write);
+    close(session_release_read);
+    if session_child < 0 {
+        return fail(190, b"canq-user: session fork failed\n");
+    }
+    let mut session_ready = [0u8; 1];
+    if read(session_ready_read, &mut session_ready) != 1
+        || session_ready[0] != b'S'
+        || syscall3(SYS_GETPGID, session_child as u64, 0, 0) != session_child
+        || syscall3(SYS_GETSID, session_child as u64, 0, 0) != session_child
+    {
+        return fail(191, b"canq-user: session failed\n");
+    }
+    close(session_ready_read);
+    if write(session_release_write, b"x") != 1 {
+        return fail(192, b"canq-user: session release failed\n");
+    }
+    close(session_release_write);
+    let mut session_status = 0i32;
+    if wait4(session_child, &mut session_status) != session_child
+        || session_status != 25 << 8
+    {
+        return fail(193, b"canq-user: session exit failed\n");
+    }
+    write(1, b"canq-user: process groups ok\n");
+
+    // PTY line discipline: Ctrl-C on the master must signal the foreground
+    // process group of the slave, not the terminal emulator.
+    const O_RDWR: u64 = 2;
+    const O_NOCTTY: u64 = 0x100;
+    const TIOCGPTN: u64 = 0x8004_5430;
+    const TIOCSPGRP: u64 = 0x5410;
+    let master = openat_flags(b"/dev/ptmx\0", O_RDWR);
+    if master < 3 {
+        return fail(194, b"canq-user: ptmx open failed\n");
+    }
+    let mut pty_number = [0u8; 4];
+    if ioctl(master as u64, TIOCGPTN, pty_number.as_mut_ptr()) != 0 {
+        return fail(195, b"canq-user: TIOCGPTN failed\n");
+    }
+    let pty_number = u32::from_ne_bytes(pty_number) as usize;
+    let mut pty_path = [0u8; 16];
+    pty_path[..9].copy_from_slice(b"/dev/pts/");
+    let mut path_len = 9;
+    if pty_number >= 10 {
+        pty_path[path_len] = b'0' + (pty_number / 10) as u8;
+        path_len += 1;
+    }
+    pty_path[path_len] = b'0' + (pty_number % 10) as u8;
+    pty_path[path_len + 1] = 0;
+    let slave = openat_flags(&pty_path[..path_len + 2], O_RDWR | O_NOCTTY);
+    if slave < 3 {
+        return fail(196, b"canq-user: pts open failed\n");
+    }
+    let (pty_ready_read, pty_ready_write) = match make_pipe() {
+        Some(pair) => pair,
+        None => return fail(197, b"canq-user: pty pipe failed\n"),
+    };
+    let (pty_release_read, pty_release_write) = match make_pipe() {
+        Some(pair) => pair,
+        None => return fail(197, b"canq-user: pty pipe failed\n"),
+    };
+    let pty_child = fork();
+    if pty_child == 0 {
+        close(pty_ready_read);
+        close(pty_release_write);
+        close(master as u64);
+        if syscall3(SYS_SETPGID, 0, 0, 0) != 0 {
+            exit(198);
+        }
+        if write(pty_ready_write, b"P") != 1 {
+            exit(199);
+        }
+        close(pty_ready_write);
+        let mut release = [0u8; 1];
+        let _ = read(pty_release_read, &mut release);
+        loop {
+            let mut byte = [0u8; 1];
+            let _ = read(slave as u64, &mut byte);
+        }
+    }
+    close(pty_ready_write);
+    close(pty_release_read);
+    if pty_child < 0 {
+        return fail(200, b"canq-user: pty fork failed\n");
+    }
+    let mut pty_ready = [0u8; 1];
+    if read(pty_ready_read, &mut pty_ready) != 1 || pty_ready[0] != b'P' {
+        return fail(201, b"canq-user: pty handshake failed\n");
+    }
+    close(pty_ready_read);
+    let mut fg_pgrp = pty_child as u32;
+    if ioctl(
+        slave as u64,
+        TIOCSPGRP,
+        &mut fg_pgrp as *mut u32 as *mut u8,
+    ) != 0
+    {
+        return fail(202, b"canq-user: TIOCSPGRP failed\n");
+    }
+    if write(pty_release_write, b"x") != 1 {
+        return fail(203, b"canq-user: pty release failed\n");
+    }
+    close(pty_release_write);
+    if write(master as u64, b"\x03") != 1 {
+        return fail(204, b"canq-user: pty Ctrl-C failed\n");
+    }
+    let mut pty_status = 0i32;
+    if wait4(pty_child, &mut pty_status) != pty_child || pty_status != 130 << 8 {
+        return fail(205, b"canq-user: pty SIGINT failed\n");
+    }
+    close(master as u64);
+    close(slave as u64);
+    write(1, b"canq-user: pty job control ok\n");
 
     let mut pair = [0i32; 2];
     if syscall4(

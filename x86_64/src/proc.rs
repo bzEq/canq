@@ -96,6 +96,9 @@ enum State {
 struct Process {
     pid: u64,
     parent: u64,
+    /// Process group and session; both equal `pid` for a new leader.
+    pgid: u64,
+    sid: u64,
     state: State,
     tasks: u32,
     status: i64,
@@ -120,6 +123,8 @@ impl Process {
     const EMPTY: Self = Self {
         pid: 0,
         parent: 0,
+        pgid: 0,
+        sid: 0,
         state: State::Free,
         tasks: 0,
         status: 0,
@@ -192,6 +197,8 @@ pub unsafe fn create(parent: u64, root: u64, aspace: *mut AddressSpace) -> Optio
     *procs().add(slot) = Process {
         pid,
         parent,
+        pgid: pid,
+        sid: pid,
         state: State::Live,
         tasks: 1,
         status: 0,
@@ -253,6 +260,8 @@ pub unsafe fn fork_child(
         *procs().add(slot) = Process {
             pid,
             parent,
+            pgid: pid,
+            sid: pid,
             state: State::Live,
             tasks: 1,
             status: 0,
@@ -291,6 +300,8 @@ pub unsafe fn fork_child(
         let mut parent_cwd_len = 1u8;
         let mut parent_comm = [0u8; 16];
         let mut parent_ctty = -1i16;
+        let mut parent_pgid = pid;
+        let mut parent_sid = pid;
         for parent_slot in 0..MAX_PROCS {
             let p = &*table.add(parent_slot);
             if p.state == State::Live && p.pid == parent {
@@ -300,6 +311,8 @@ pub unsafe fn fork_child(
                 parent_cwd_len = p.cwd_len;
                 parent_comm = p.comm;
                 parent_ctty = p.ctty;
+                parent_pgid = p.pgid;
+                parent_sid = p.sid;
                 break;
             }
         }
@@ -313,6 +326,8 @@ pub unsafe fn fork_child(
         let _ = parent_comm;
         p.sigactions = parent_actions;
         p.ctty = parent_ctty;
+        p.pgid = parent_pgid;
+        p.sid = parent_sid;
     }
 
     FORKS.fetch_add(1, Ordering::Relaxed);
@@ -833,32 +848,43 @@ pub fn take_pending(pid: u64, blocked: u64) -> Option<u64> {
     None
 }
 
-/// Whether `pid` has an unblocked signal that still needs delivery.
-pub fn has_pending(pid: u64, blocked: u64) -> bool {
+/// Whether `pid` has an unblocked signal that should interrupt a blocking
+/// syscall.  Ignored/default-ignored signals are discarded at syscall exit
+/// and must not turn a read or poll into `EINTR`; SIGCONT only resumes a
+/// stopped process and is likewise not an interrupt.
+pub fn has_interrupt(pid: u64, blocked: u64) -> bool {
+    use canq_common::signal::{default_action, DefaultAction};
     let _guard = LOCK.lock();
     let table = procs();
     for slot in 0..MAX_PROCS {
         let p = unsafe { &*table.add(slot) };
-        if p.state == State::Live && p.pid == pid {
-            return p.pending & !blocked != 0;
+        if p.state != State::Live || p.pid != pid {
+            continue;
         }
-    }
-    false
-}
-
-/// Whether `pid` has an unblocked signal that should interrupt a wait4.
-///
-/// SIGCHLD reports the event wait4 is already collecting, and SIGCONT only
-/// resumes a stopped child, so neither turns into EINTR.
-pub fn has_wait_interrupt(pid: u64, blocked: u64) -> bool {
-    let ignore = bit(SIGCHLD) | bit(SIGCONT);
-    let _guard = LOCK.lock();
-    let table = procs();
-    for slot in 0..MAX_PROCS {
-        let p = unsafe { &*table.add(slot) };
-        if p.state == State::Live && p.pid == pid {
-            return p.pending & !blocked & !ignore != 0;
+        let pending = p.pending & !blocked & !bit(SIGCONT);
+        let mut sig = 1;
+        while sig <= 64 {
+            if pending & bit(sig) == 0 {
+                sig += 1;
+                continue;
+            }
+            let action = p.sigactions[sig as usize];
+            if action.handler == 1 {
+                sig += 1;
+                continue;
+            }
+            if action.handler == 0 {
+                match default_action(sig) {
+                    DefaultAction::Ignore | DefaultAction::Continue => {
+                        sig += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            return true;
         }
+        return false;
     }
     false
 }
@@ -940,6 +966,155 @@ pub fn parent_of(pid: u64) -> u64 {
         }
     }
     0
+}
+
+/// Process group of `pid`, or 0 when it is not live.
+pub fn pgid(pid: u64) -> u64 {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            return p.pgid;
+        }
+    }
+    0
+}
+
+/// Session of `pid`, or 0 when it is not live.
+pub fn sid(pid: u64) -> u64 {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            return p.sid;
+        }
+    }
+    0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PgrpError {
+    NoProcess,
+    Perm,
+    NoGroup,
+}
+
+/// Implement `setpgid`: the caller may move itself or a direct child into a
+/// process group of the same session.  `pgid == 0` selects `target`.
+pub fn set_pgid(caller: u64, target: u64, pgid: u64) -> Result<(), PgrpError> {
+    let _guard = LOCK.lock();
+    let table = procs();
+    let mut caller_sid = 0u64;
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == caller {
+            caller_sid = p.sid;
+            break;
+        }
+    }
+    if caller_sid == 0 {
+        return Err(PgrpError::NoProcess);
+    }
+    let mut target_slot = None;
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == target {
+            target_slot = Some(slot);
+            break;
+        }
+    }
+    let Some(slot) = target_slot else {
+        return Err(PgrpError::NoProcess);
+    };
+    let target_sid;
+    {
+        let p = unsafe { &*table.add(slot) };
+        if target != caller && p.parent != caller {
+            return Err(PgrpError::Perm);
+        }
+        target_sid = p.sid;
+    }
+    if target_sid != caller_sid {
+        return Err(PgrpError::Perm);
+    }
+    let pgid = if pgid == 0 { target } else { pgid };
+    if pgid == 0 {
+        return Err(PgrpError::NoProcess);
+    }
+    // Setting a process to its own pid creates the group; otherwise the
+    // target group must already exist in this session.
+    if pgid != target {
+        let mut exists = false;
+        for other in 0..MAX_PROCS {
+            let p = unsafe { &*table.add(other) };
+            if p.state == State::Live && p.pgid == pgid && p.sid == target_sid {
+                exists = true;
+                break;
+            }
+        }
+        if !exists {
+            return Err(PgrpError::NoGroup);
+        }
+    }
+    let p = unsafe { &mut *table.add(slot) };
+    p.pgid = pgid;
+    Ok(())
+}
+
+/// `setsid`: become a session and process-group leader, and drop the
+/// controlling terminal.
+pub fn setsid(pid: u64) -> Option<u64> {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &mut *table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            p.pgid = pid;
+            p.sid = pid;
+            p.ctty = -1;
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// Whether any live process belongs to `pgid`.
+pub fn pgrp_exists(pgid: u64) -> bool {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pgid == pgid {
+            return true;
+        }
+    }
+    false
+}
+
+/// Send `sig` to every live process in `pgid`.
+pub fn signal_pgrp(pgid: u64, sig: u64) -> bool {
+    if pgid == 0 {
+        return false;
+    }
+    let mut pids = [0u64; MAX_PROCS];
+    let mut count = 0;
+    {
+        let _guard = LOCK.lock();
+        let table = procs();
+        for slot in 0..MAX_PROCS {
+            let p = unsafe { &*table.add(slot) };
+            if p.state == State::Live && p.pgid == pgid {
+                pids[count] = p.pid;
+                count += 1;
+            }
+        }
+    }
+    for pid in &pids[..count] {
+        signal(*pid, sig);
+    }
+    count != 0
 }
 
 /// Process-table occupancy split by state.

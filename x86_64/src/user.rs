@@ -1813,13 +1813,14 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
                 0
             }
         },
-        SYS_SETSID => {
-            let pid = crate::task::current_pid();
-            crate::proc::set_ctty(pid, -1);
-            pid as i64
-        }
-        SYS_SETPGID => 0,
-        SYS_GETPGID | SYS_GETSID => crate::task::current_pid() as i64,
+        SYS_SETSID => sys_setsid(crate::task::current_pid()),
+        SYS_SETPGID => sys_setpgid(
+            crate::task::current_pid(),
+            frame.rdi as i64,
+            frame.rsi as i64,
+        ),
+        SYS_GETPGID => sys_getpgid(crate::task::current_pid(), frame.rdi as i64),
+        SYS_GETSID => sys_getsid(crate::task::current_pid(), frame.rdi as i64),
         SYS_CLOCK_GETRES => unsafe { sys_clock_getres(frame.rsi) },
         SYS_NANOSLEEP => unsafe { sys_nanosleep(frame.rdi, frame.rsi) },
         SYS_CLOCK_NANOSLEEP => unsafe { sys_nanosleep(frame.rdx, frame.r10) },
@@ -2360,7 +2361,7 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
                 if desc.flags & O_NONBLOCK != 0 {
                     return -EAGAIN;
                 }
-                if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+                if crate::proc::has_interrupt(pid, crate::task::current_blocked()) {
                     return -EINTR;
                 }
                 crate::task::block_current_wait(epoch, 0);
@@ -2383,7 +2384,7 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
                 if desc.flags & O_NONBLOCK != 0 {
                     return -EAGAIN;
                 }
-                if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+                if crate::proc::has_interrupt(pid, crate::task::current_blocked()) {
                     return -EINTR;
                 }
                 crate::task::block_current_wait(epoch, 0);
@@ -2407,7 +2408,7 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
                 if desc.flags & O_NONBLOCK != 0 {
                     return -EAGAIN;
                 }
-                if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+                if crate::proc::has_interrupt(pid, crate::task::current_blocked()) {
                     return -EINTR;
                 }
                 crate::task::block_current_wait(epoch, 0);
@@ -2448,6 +2449,17 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
         return read_pty(number, true, buf, len);
     }
     if let Some(number) = crate::vfs::pty_slave(desc.index) {
+        use canq_common::signal::{bit, SIGTTIN};
+        let fg = crate::pty::fg_pgrp(number) as u64;
+        let pgid = crate::proc::pgid(pid);
+        if fg != 0 && pgid != fg {
+            let ignored = crate::proc::sigaction(pid, SIGTTIN as u64).handler == SIG_IGN
+                || crate::task::current_blocked() & bit(SIGTTIN) != 0;
+            if !ignored {
+                crate::proc::signal_pgrp(pgid, SIGTTIN as u64);
+                return -EINTR;
+            }
+        }
         return read_pty(number, false, buf, len);
     }
     let Some(data) = crate::vfs::data(desc.index) else {
@@ -2535,7 +2547,7 @@ unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 
         const O_NOCTTY: u64 = 0x100;
         if flags & O_NOCTTY == 0 && crate::proc::ctty(pid) < 0 {
             crate::proc::set_ctty(pid, number as i16);
-            crate::pty::set_fg_pgrp(number, pid as u32);
+            crate::pty::set_fg_pgrp(number, crate::proc::pgid(pid).max(pid) as u32);
         }
     }
     if crate::vfs::is_dir(index) {
@@ -2886,7 +2898,7 @@ unsafe fn pty_ioctl(number: usize, master: bool, request: u64, arg: u64) -> i64 
         }
         TIOCSCTTY => {
             let pid = crate::task::current_pid();
-            crate::pty::set_fg_pgrp(number, pid as u32);
+            crate::pty::set_fg_pgrp(number, crate::proc::pgid(pid).max(pid) as u32);
             crate::proc::set_ctty(pid, if master { -1 } else { number as i16 });
             0
         }
@@ -3754,10 +3766,8 @@ unsafe fn socket_read(index: u16, buf: u64, len: u64, flags: u64) -> i64 {
             if flags & O_NONBLOCK != 0 {
                 return -EAGAIN;
             }
-            if crate::proc::has_pending(
-                crate::task::current_pid(),
-                crate::task::current_blocked(),
-            ) {
+            let read_pid = crate::task::current_pid();
+            if crate::proc::has_interrupt(read_pid, crate::task::current_blocked()) {
                 return -EINTR;
             }
             crate::task::block_current_wait(epoch, 0);
@@ -3789,7 +3799,7 @@ unsafe fn socket_write(index: u16, buf: u64, len: u64, flags: u64) -> i64 {
             if flags & O_NONBLOCK != 0 {
                 return if done != 0 { done as i64 } else { -EAGAIN };
             }
-            if crate::proc::has_pending(
+            if crate::proc::has_interrupt(
                 crate::task::current_pid(),
                 crate::task::current_blocked(),
             ) {
@@ -4509,7 +4519,7 @@ unsafe fn poll_wait(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
         if count != 0 {
             return count;
         }
-        if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+        if crate::proc::has_interrupt(pid, crate::task::current_blocked()) {
             return -(EINTR as i32);
         }
         if let Some(deadline) = deadline {
@@ -4549,7 +4559,7 @@ unsafe fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i64 {
             Some(crate::apic::pit_ticks() + (timeout_ms as u64 + 9) / 10)
         };
         loop {
-            if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+            if crate::proc::has_interrupt(pid, crate::task::current_blocked()) {
                 return -EINTR;
             }
             if let Some(deadline) = deadline {
@@ -4621,7 +4631,7 @@ unsafe fn sys_epoll_wait(epfd: u64, events_ptr: u64, maxevents: u64, timeout_ms:
         if ready != 0 {
             return ready as i64;
         }
-        if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+        if crate::proc::has_interrupt(pid, crate::task::current_blocked()) {
             return -EINTR;
         }
         if let Some(deadline) = deadline {
@@ -4725,7 +4735,7 @@ unsafe fn sys_select(
             Some(crate::apic::pit_ticks() + (timeout_ms as u64 + 9) / 10)
         };
         loop {
-            if crate::proc::has_pending(pid, crate::task::current_blocked()) {
+            if crate::proc::has_interrupt(pid, crate::task::current_blocked()) {
                 return -EINTR;
             }
             if let Some(deadline) = deadline {
@@ -5121,13 +5131,27 @@ unsafe fn sys_kill(pid: i64, sig: u64) -> i64 {
     if sig > 64 {
         return -EINVAL;
     }
-    let target = if pid > 0 {
-        pid as u64
-    } else if pid == 0 || pid == -1 {
-        crate::task::current_pid()
-    } else {
-        return -ESRCH;
-    };
+    let caller = crate::task::current_pid();
+    if pid == 0 || pid < 0 {
+        let pgid = if pid == 0 {
+            crate::proc::pgid(caller)
+        } else {
+            (-pid) as u64
+        };
+        if sig == 0 {
+            return if crate::proc::pgrp_exists(pgid) {
+                0
+            } else {
+                -ESRCH
+            };
+        }
+        return if crate::proc::signal_pgrp(pgid, sig) {
+            0
+        } else {
+            -ESRCH
+        };
+    }
+    let target = pid as u64;
     if target == 0 {
         return -EPERM;
     }
@@ -5142,6 +5166,65 @@ unsafe fn sys_kill(pid: i64, sig: u64) -> i64 {
         0
     } else {
         -ESRCH
+    }
+}
+
+fn sys_setpgid(caller: u64, pid: i64, pgid: i64) -> i64 {
+    if pgid < 0 {
+        return -EINVAL;
+    }
+    let target = if pid == 0 {
+        caller
+    } else if pid > 0 {
+        pid as u64
+    } else {
+        return -EINVAL;
+    };
+    match crate::proc::set_pgid(caller, target, pgid as u64) {
+        Ok(()) => 0,
+        Err(crate::proc::PgrpError::NoProcess) => -ESRCH,
+        Err(crate::proc::PgrpError::Perm | crate::proc::PgrpError::NoGroup) => -EPERM,
+    }
+}
+
+fn target_pid(caller: u64, pid: i64) -> Option<u64> {
+    if pid == 0 {
+        Some(caller)
+    } else if pid > 0 {
+        Some(pid as u64)
+    } else {
+        None
+    }
+}
+
+fn sys_getpgid(caller: u64, pid: i64) -> i64 {
+    let Some(target) = target_pid(caller, pid) else {
+        return -EINVAL;
+    };
+    let pgid = crate::proc::pgid(target);
+    if pgid == 0 {
+        -ESRCH
+    } else {
+        pgid as i64
+    }
+}
+
+fn sys_getsid(caller: u64, pid: i64) -> i64 {
+    let Some(target) = target_pid(caller, pid) else {
+        return -EINVAL;
+    };
+    let sid = crate::proc::sid(target);
+    if sid == 0 {
+        -ESRCH
+    } else {
+        sid as i64
+    }
+}
+
+fn sys_setsid(caller: u64) -> i64 {
+    match crate::proc::setsid(caller) {
+        Some(pid) => pid as i64,
+        None => -EPERM,
     }
 }
 
@@ -6783,7 +6866,7 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
                 if options & WNOHANG != 0 {
                     return 0;
                 }
-                if crate::proc::has_wait_interrupt(parent, crate::task::current_blocked()) {
+                if crate::proc::has_interrupt(parent, crate::task::current_blocked()) {
                     return -EINTR;
                 }
                 crate::task::block_current_wait(epoch, 0);
@@ -8380,9 +8463,10 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let has_jq = crate::vfs::lookup(b"/usr/bin/jq").is_some();
     let extra = has_busybox as u64 * 2 + has_dyn_busybox as u64 + has_jq as u64;
     let expected_exits = 3 + extra;
-    // /hello, the fault child and the stop/continue job child.
-    let expected_forks = 3 + extra;
-    let expected_waits = 3 + extra;
+    // /hello, the fault child, the stop/continue job child, and the
+    // process-group, session and PTY job-control children.
+    let expected_forks = 6 + extra;
+    let expected_waits = 6 + extra;
     wait_user_exits(expected_exits, elf_exited_before, "ELF init");
     assert_eq!(
         crate::proc::forks(),

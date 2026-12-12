@@ -116,6 +116,10 @@ grep -q "canq-user: signalfd ok" "$LOG" \
     || fail "signalfd test failed"
 grep -q "canq-user: stop/continue ok" "$LOG" \
     || fail "stop/continue test failed"
+grep -q "canq-user: process groups ok" "$LOG" \
+    || fail "process group/session test failed"
+grep -q "canq-user: pty job control ok" "$LOG" \
+    || fail "PTY job-control test failed"
 grep -q "canq-user: /hello status 7" "$LOG" \
     || fail "VFS /hello exec/wait failed"
 grep -q "canq-user: WUNTRACED wait ok" "$LOG" \
