@@ -1462,6 +1462,7 @@ const SYS_LCHOWN: u64 = 94;
 const SYS_UMASK: u64 = 95;
 const SYS_GETRLIMIT: u64 = 97;
 const SYS_GETRUSAGE: u64 = 98;
+const SYS_SYSINFO: u64 = 99;
 const SYS_SETUID: u64 = 105;
 const SYS_SETGID: u64 = 106;
 const SYS_GETGROUPS: u64 = 115;
@@ -1556,6 +1557,7 @@ const SYS_TKILL: u64 = 200;
 const SYS_TGKILL: u64 = 234;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_EPOLL_PWAIT2: u64 = 441;
 const SYS_SIGNALFD4: u64 = 282;
 const SYS_EVENTFD: u64 = 284;
 const SYS_EVENTFD2: u64 = 290;
@@ -1749,6 +1751,9 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_EPOLL_PWAIT => unsafe {
             sys_epoll_wait(frame.rdi, frame.rsi, frame.rdx, frame.r10 as i32)
         },
+        SYS_EPOLL_PWAIT2 => unsafe {
+            sys_epoll_pwait2(frame.rdi, frame.rsi, frame.rdx, frame.r10)
+        },
         SYS_SIGNALFD4 => unsafe {
             sys_signalfd4(frame.rdi as i64, frame.rsi, frame.rdx, frame.r10)
         },
@@ -1799,6 +1804,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN => 0,
         SYS_GETRLIMIT => unsafe { sys_getrlimit(frame.rdi, frame.rsi) },
         SYS_PRLIMIT64 => unsafe { sys_prlimit64(frame.rdi, frame.rsi, frame.rdx, frame.r10) },
+        SYS_SYSINFO => unsafe { sys_sysinfo(frame.rdi) },
         SYS_GETRUSAGE => unsafe {
             let zero = [0u8; 144];
             if frame.rsi != 0 && !crate::mm::write_user_bytes(frame.rsi, &zero) {
@@ -2320,6 +2326,19 @@ unsafe fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
         return write_pty(number, true, buf, len);
     }
     if let Some(number) = crate::vfs::pty_slave(desc.index) {
+        use canq_common::signal::{bit, SIGTTOU};
+        if crate::pty::termios(number).lflag & crate::tty::TOSTOP != 0 {
+            let fg = crate::pty::fg_pgrp(number) as u64;
+            let pgid = crate::proc::pgid(pid);
+            if fg != 0 && pgid != fg {
+                let ignored = crate::proc::sigaction(pid, SIGTTOU as u64).handler == SIG_IGN
+                    || crate::task::current_blocked() & bit(SIGTTOU) != 0;
+                if !ignored {
+                    crate::proc::signal_pgrp(pgid, SIGTTOU as u64);
+                    return -EINTR;
+                }
+            }
+        }
         return write_pty(number, false, buf, len);
     }
     if !crate::vfs::is_writable(desc.index) {
@@ -4697,6 +4716,36 @@ fn tid() -> u64 {
     crate::task::current_tid()
 }
 
+unsafe fn sys_epoll_pwait2(
+    epfd: u64,
+    events_ptr: u64,
+    maxevents: u64,
+    timeout_ptr: u64,
+) -> i64 {
+    let timeout_ms = if timeout_ptr == 0 {
+        -1
+    } else {
+        let mut raw = [0u8; 16];
+        if !crate::mm::read_user_bytes(timeout_ptr, &mut raw) {
+            return -EFAULT;
+        }
+        let sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+        let nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return -EINVAL;
+        }
+        let ms = sec
+            .saturating_mul(1000)
+            .saturating_add((nsec + 999_999) / 1_000_000);
+        if ms > i32::MAX as i64 {
+            i32::MAX
+        } else {
+            ms as i32
+        }
+    };
+    sys_epoll_wait(epfd, events_ptr, maxevents, timeout_ms)
+}
+
 unsafe fn sys_epoll_wait(epfd: u64, events_ptr: u64, maxevents: u64, timeout_ms: i32) -> i64 {
     let _ = tid();
     let pid = crate::task::current_pid();
@@ -4901,6 +4950,24 @@ unsafe fn sys_gettimeofday(tv: u64, _tz: u64) -> i64 {
     raw[0..8].copy_from_slice(&((ticks / 100) as i64).to_ne_bytes());
     raw[8..16].copy_from_slice(&(((ticks % 100) * 10_000) as i64).to_ne_bytes());
     if !crate::mm::write_user_bytes(tv, &raw) {
+        return -EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_sysinfo(ptr: u64) -> i64 {
+    if ptr == 0 {
+        return -EFAULT;
+    }
+    let mut out = [0u8; 112];
+    let (free, _, _) = crate::frames::stats();
+    let total = crate::frames::N_FRAMES as u64 * crate::page_table::PAGE_SIZE as u64;
+    let freeram = free as u64 * crate::page_table::PAGE_SIZE as u64;
+    out[32..40].copy_from_slice(&total.to_ne_bytes());
+    out[40..48].copy_from_slice(&freeram.to_ne_bytes());
+    out[80..82].copy_from_slice(&(crate::proc::live_count() as u16).to_ne_bytes());
+    out[104..108].copy_from_slice(&(crate::page_table::PAGE_SIZE as u32).to_ne_bytes());
+    if !crate::mm::write_user_bytes(ptr, &out) {
         return -EFAULT;
     }
     0
@@ -8569,10 +8636,11 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let has_jq = crate::vfs::lookup(b"/usr/bin/jq").is_some();
     let extra = has_busybox as u64 * 2 + has_dyn_busybox as u64 + has_jq as u64;
     let expected_exits = 3 + extra;
-    // /hello, the fault child, the stop/continue job child, and the
-    // process-group, session and PTY job-control children.
-    let expected_forks = 6 + extra;
-    let expected_waits = 6 + extra;
+    // /hello, the fault child, the stop/continue job child, the
+    // process-group, session and PTY job-control children, and the TOSTOP
+    // writer.
+    let expected_forks = 7 + extra;
+    let expected_waits = 7 + extra;
     wait_user_exits(expected_exits, elf_exited_before, "ELF init");
     assert_eq!(
         crate::proc::forks(),

@@ -37,6 +37,8 @@ const SYS_TIMERFD_CREATE: u64 = 283;
 const SYS_TIMERFD_SETTIME: u64 = 286;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_PWAIT2: u64 = 441;
+const SYS_SYSINFO: u64 = 99;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_MMAP: u64 = 9;
@@ -729,6 +731,9 @@ pub extern "C" fn user_main() -> i32 {
     // process group of the slave, not the terminal emulator.
     const O_RDWR: u64 = 2;
     const O_NOCTTY: u64 = 0x100;
+    const TCGETS: u64 = 0x5401;
+    const TCSETS: u64 = 0x5402;
+    const TOSTOP: u32 = 0x100;
     const TIOCGPTN: u64 = 0x8004_5430;
     const TIOCSPGRP: u64 = 0x5410;
     let master = openat_flags(b"/dev/ptmx\0", O_RDWR);
@@ -810,6 +815,82 @@ pub extern "C" fn user_main() -> i32 {
     if wait4(pty_child, &mut pty_status) != pty_child || pty_status != 130 << 8 {
         return fail(205, b"canq-user: pty SIGINT failed\n");
     }
+
+    // TOSTOP: a background write to the slave stops the writer with SIGTTOU.
+    let mut term = [0u8; 36];
+    if ioctl(slave as u64, TCGETS, term.as_mut_ptr()) != 0 {
+        return fail(215, b"canq-user: TCGETS failed\n");
+    }
+    let mut lflag = u32::from_ne_bytes(term[12..16].try_into().unwrap()) | TOSTOP;
+    term[12..16].copy_from_slice(&lflag.to_ne_bytes());
+    if ioctl(slave as u64, TCSETS, term.as_mut_ptr()) != 0 {
+        return fail(216, b"canq-user: TOSTOP set failed\n");
+    }
+    let (tou_ready_read, tou_ready_write) = match make_pipe() {
+        Some(pair) => pair,
+        None => return fail(217, b"canq-user: TOSTOP pipe failed\n"),
+    };
+    let (tou_release_read, tou_release_write) = match make_pipe() {
+        Some(pair) => pair,
+        None => return fail(217, b"canq-user: TOSTOP pipe failed\n"),
+    };
+    let tou_child = fork();
+    if tou_child == 0 {
+        close(tou_ready_read);
+        close(tou_release_write);
+        if syscall3(SYS_SETPGID, 0, 0, 0) != 0 {
+            exit(218);
+        }
+        if write(tou_ready_write, b"T") != 1 {
+            exit(219);
+        }
+        close(tou_ready_write);
+        let mut release = [0u8; 1];
+        let _ = read(tou_release_read, &mut release);
+        let _ = write(slave as u64, b"x");
+        exit(26);
+    }
+    close(tou_ready_write);
+    close(tou_release_read);
+    if tou_child < 0 {
+        return fail(220, b"canq-user: TOSTOP fork failed\n");
+    }
+    let mut tou_ready = [0u8; 1];
+    if read(tou_ready_read, &mut tou_ready) != 1 || tou_ready[0] != b'T' {
+        return fail(221, b"canq-user: TOSTOP handshake failed\n");
+    }
+    close(tou_ready_read);
+    let mut parent_pgrp = syscall3(SYS_GETPGID, 0, 0, 0) as u32;
+    if ioctl(
+        slave as u64,
+        TIOCSPGRP,
+        &mut parent_pgrp as *mut u32 as *mut u8,
+    ) != 0
+    {
+        return fail(222, b"canq-user: TOSTOP pgrp failed\n");
+    }
+    if write(tou_release_write, b"x") != 1 {
+        return fail(223, b"canq-user: TOSTOP release failed\n");
+    }
+    close(tou_release_write);
+    let mut tou_status = 0i32;
+    if wait4_options(tou_child, &mut tou_status, 2) != tou_child
+        || tou_status != (((22 << 8) | 0x7f) as i32)
+    {
+        return fail(224, b"canq-user: TOSTOP wait failed\n");
+    }
+    if syscall3(SYS_KILL, tou_child as u64, 18, 0) != 0 {
+        return fail(225, b"canq-user: TOSTOP continue failed\n");
+    }
+    if wait4(tou_child, &mut tou_status) != tou_child || tou_status != 26 << 8 {
+        return fail(226, b"canq-user: TOSTOP exit failed\n");
+    }
+    lflag &= !TOSTOP;
+    term[12..16].copy_from_slice(&lflag.to_ne_bytes());
+    if ioctl(slave as u64, TCSETS, term.as_mut_ptr()) != 0 {
+        return fail(227, b"canq-user: TOSTOP restore failed\n");
+    }
+
     close(master as u64);
     close(slave as u64);
     write(1, b"canq-user: pty job control ok\n");
@@ -1056,7 +1137,48 @@ pub extern "C" fn user_main() -> i32 {
         return fail(156, b"canq-user: timerfd read failed\n");
     }
     close(timer as u64);
+
+    let mut info = [0u8; 112];
+    if syscall3(SYS_SYSINFO, info.as_mut_ptr() as u64, 0, 0) != 0
+        || u64::from_ne_bytes(info[32..40].try_into().unwrap()) == 0
+        || u32::from_ne_bytes(info[104..108].try_into().unwrap()) != 4096
+    {
+        return fail(228, b"canq-user: sysinfo failed\n");
+    }
+    let pwait_event = syscall3(SYS_EVENTFD2, 0, 0, 0);
+    let pwait_epoll = syscall3(SYS_EPOLL_CREATE1, 0, 0, 0);
+    let mut pwait_reg = [0u8; 12];
+    pwait_reg[0..4].copy_from_slice(&1u32.to_ne_bytes());
+    pwait_reg[4..12].copy_from_slice(&0x55u64.to_ne_bytes());
+    let mut pwait_out = [0u8; 12];
+    let mut pwait_timeout = [0u8; 16];
+    if pwait_event < 0
+        || pwait_epoll < 0
+        || write(pwait_event as u64, &1u64.to_ne_bytes()) != 8
+        || syscall4(
+            SYS_EPOLL_CTL,
+            pwait_epoll as u64,
+            1,
+            pwait_event as u64,
+            pwait_reg.as_ptr() as u64,
+        ) != 0
+        || syscall6(
+            SYS_EPOLL_PWAIT2,
+            pwait_epoll as u64,
+            pwait_out.as_mut_ptr() as u64,
+            1,
+            pwait_timeout.as_mut_ptr() as u64,
+            0,
+            0,
+        ) != 1
+        || u64::from_ne_bytes(pwait_out[4..12].try_into().unwrap()) != 0x55
+    {
+        return fail(229, b"canq-user: epoll_pwait2 failed\n");
+    }
+    close(pwait_epoll as u64);
+    close(pwait_event as u64);
     write(1, b"canq-user: eventfd and timerfd ok\n");
+    write(1, b"canq-user: sysinfo and pwait2 ok\n");
 
     let mapping = mmap(3 * 4096, PROT_READ | PROT_WRITE);
     if mapping < 0 {

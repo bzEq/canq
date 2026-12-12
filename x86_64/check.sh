@@ -112,6 +112,8 @@ grep -q "canq-user: sockets and polling ok" "$LOG" \
     || fail "socket/poll test failed"
 grep -q "canq-user: eventfd and timerfd ok" "$LOG" \
     || fail "eventfd/timerfd test failed"
+grep -q "canq-user: sysinfo and pwait2 ok" "$LOG" \
+    || fail "sysinfo/epoll_pwait2 test failed"
 grep -q "canq-user: signalfd ok" "$LOG" \
     || fail "signalfd test failed"
 grep -q "canq-user: stop/continue ok" "$LOG" \

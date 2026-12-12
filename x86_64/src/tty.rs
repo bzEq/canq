@@ -20,6 +20,7 @@ pub const ECHOE: u32 = 0x10;
 pub const ECHOK: u32 = 0x20;
 pub const ECHOCTL: u32 = 0x200;
 pub const IEXTEN: u32 = 0x8000;
+pub const TOSTOP: u32 = 0x100;
 
 #[derive(Clone, Copy)]
 pub struct Termios {
