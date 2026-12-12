@@ -102,6 +102,8 @@ struct Process {
     state: State,
     tasks: u32,
     status: i64,
+    /// Raw terminating signal for wait4, or 0 for a normal exit.
+    term_signal: u64,
     root: u64,
     aspace: *mut AddressSpace,
     fds: [FileDesc; MAX_FDS],
@@ -128,6 +130,7 @@ impl Process {
         state: State::Free,
         tasks: 0,
         status: 0,
+        term_signal: 0,
         root: 0,
         aspace: ptr::null_mut(),
         fds: [FileDesc::EMPTY; MAX_FDS],
@@ -202,6 +205,7 @@ pub unsafe fn create(parent: u64, root: u64, aspace: *mut AddressSpace) -> Optio
         state: State::Live,
         tasks: 1,
         status: 0,
+        term_signal: 0,
         root,
         aspace,
         fds: console_fds(),
@@ -265,6 +269,7 @@ pub unsafe fn fork_child(
             state: State::Live,
             tasks: 1,
             status: 0,
+            term_signal: 0,
             root: 0,
             aspace: ptr::null_mut(),
             fds: console_fds(),
@@ -340,7 +345,11 @@ pub unsafe fn fork_child(
 ///
 /// # Safety
 /// Must be called after the exiting task has switched off its address space.
-pub unsafe fn task_reaped(pid: u64, status: i64) -> Option<*mut AddressSpace> {
+pub unsafe fn task_reaped(
+    pid: u64,
+    status: i64,
+    term_signal: u64,
+) -> Option<*mut AddressSpace> {
     if pid == KERNEL_PID {
         return None;
     }
@@ -361,6 +370,9 @@ pub unsafe fn task_reaped(pid: u64, status: i64) -> Option<*mut AddressSpace> {
                 return None;
             }
             p.status = status;
+            if term_signal != 0 {
+                p.term_signal = term_signal;
+            }
             p.state = State::Zombie;
             LAST_EXIT.store(status as u64, Ordering::Release);
             REAPED.fetch_add(1, Ordering::Relaxed);
@@ -482,6 +494,7 @@ pub enum WaitOutcome {
     Reaped {
         pid: u64,
         status: i64,
+        term_signal: u64,
         aspace: *mut AddressSpace,
     },
     Stopped {
@@ -515,12 +528,14 @@ pub unsafe fn try_wait(parent: u64, want: i64, options: u64) -> WaitOutcome {
         if p.state == State::Zombie {
             let pid = p.pid;
             let status = p.status;
+            let term_signal = p.term_signal;
             let aspace = p.aspace;
             *table.add(slot) = Process::EMPTY;
             WAITS.fetch_add(1, Ordering::Relaxed);
             return WaitOutcome::Reaped {
                 pid,
                 status,
+                term_signal,
                 aspace,
             };
         }

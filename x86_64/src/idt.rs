@@ -142,6 +142,7 @@ isr_common:
     mov rdx, [rbp + 17*8]
     mov rcx, [rbp + 18*8]
     mov r8,  [rbp + 20*8]
+    mov r9, rbp
     call interrupt_dispatch
     mov rsp, rbp
     call task_fpu_restore
@@ -277,6 +278,7 @@ pub extern "C" fn interrupt_dispatch(
     rip: u64,
     cs: u64,
     user_rsp: u64,
+    frame: *mut u64,
 ) {
     match vector {
         32 => {
@@ -284,6 +286,11 @@ pub extern "C" fn interrupt_dispatch(
             crate::apic::timer_tick();
             crate::event::timer_tick();
             crate::task::on_timer();
+            if cs & 3 != 0 {
+                unsafe {
+                    crate::user::deliver_interrupt_pending(frame);
+                }
+            }
         }
         33 => {
             trace::record(trace::IRQ_PIT, vector, crate::apic::pit_ticks(), 0);
@@ -307,6 +314,19 @@ pub extern "C" fn interrupt_dispatch(
                 return;
             }
             if cs & 3 != 0 {
+                use canq_common::signal::SIGSEGV;
+                let code = if error & 1 == 0 { 1 } else { 2 }; // MAPERR/ACCERR
+                let delivered = unsafe {
+                    crate::user::deliver_fault_signal(
+                        frame,
+                        SIGSEGV as u64,
+                        va,
+                        code,
+                    )
+                };
+                if delivered {
+                    return;
+                }
                 crate::user::user_fault(vector, error, va, rip, user_rsp);
             }
             crate::println!("canq-x86: PAGE FAULT va={va:#x} error={error:#x} rip={rip:#x}");

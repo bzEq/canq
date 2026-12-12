@@ -119,6 +119,8 @@ struct Thread {
     /// they exit at the next return to user mode instead of being marked
     /// `Exited` under their feet.
     force_exit: bool,
+    /// Non-zero when a signal terminated this task; wait4 reports it raw.
+    term_signal: u64,
     fs_base: u64,
     /// `CLONE_CHILD_CLEARTID` address, cleared when the thread exits.
     clear_child_tid: u64,
@@ -182,6 +184,7 @@ impl Thread {
         tid: 0,
         exit_status: 0,
         force_exit: false,
+        term_signal: 0,
         fs_base: 0,
         clear_child_tid: 0,
         robust_list: 0,
@@ -641,6 +644,7 @@ pub fn init() {
             tid: 0,
             exit_status: 0,
             force_exit: false,
+            term_signal: 0,
             fs_base: 0,
             clear_child_tid: 0,
             robust_list: 0,
@@ -709,6 +713,7 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             tid: 0,
             exit_status: 0,
             force_exit: false,
+            term_signal: 0,
             fs_base: 0,
             clear_child_tid: 0,
             robust_list: 0,
@@ -1079,6 +1084,7 @@ unsafe fn spawn_raw(
             tid,
             exit_status: 0,
             force_exit: false,
+            term_signal: 0,
             fs_base,
             clear_child_tid,
             robust_list: 0,
@@ -1466,7 +1472,9 @@ unsafe fn reap_exited_locked(cpu: usize) {
                 // teardown itself is deferred until after `SCHED_LOCK` is
                 // dropped: it takes the address-space lock, which may wait
                 // with interrupts enabled.
-                if let Some(aspace) = crate::proc::task_reaped(t.pid, t.exit_status) {
+                if let Some(aspace) =
+                    crate::proc::task_reaped(t.pid, t.exit_status, t.term_signal)
+                {
                     crate::mm::defer_destroy(aspace);
                 }
             }
@@ -1667,6 +1675,15 @@ pub extern "C" fn task_start() -> ! {
 }
 
 /// Mark the current task as exited with `status` and switch away.
+/// Exit because `sig` terminated this task; wait4 reports the raw signal.
+pub fn exit_current_signal(sig: u64) -> ! {
+    let index = current_index();
+    unsafe {
+        normal_mut(index).term_signal = sig;
+    }
+    exit_current(128 + sig as i64)
+}
+
 pub fn exit_current(status: i64) -> ! {
     let index = current_index();
     let clear = unsafe { normal(index).clear_child_tid };

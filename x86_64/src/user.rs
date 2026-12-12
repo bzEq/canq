@@ -5481,19 +5481,171 @@ unsafe fn park_until_continued(pid: u64) {
             return;
         }
         if crate::proc::pending_contains(pid, SIGKILL as u64) {
-            crate::task::exit_current(128 + SIGKILL as i64);
+            crate::task::exit_current_signal(SIGKILL as u64);
         }
         let epoch = crate::task::wait_epoch();
         crate::task::block_current_wait(epoch, 0);
     }
 }
 
-unsafe fn deliver_pending(frame: &mut SyscallFrame) {
+fn context_from_syscall(frame: &SyscallFrame) -> UserContext {
+    UserContext {
+        r15: frame.r15,
+        r14: frame.r14,
+        r13: frame.r13,
+        r12: frame.r12,
+        r11: frame.r11,
+        r10: frame.r10,
+        r9: frame.r9,
+        r8: frame.r8,
+        rbx: frame.rbx,
+        rbp: frame.rbp,
+        rdi: frame.rdi,
+        rsi: frame.rsi,
+        rdx: frame.rdx,
+        rcx: frame.rcx,
+        rax: frame.rax,
+        rip: frame.user_rip,
+        rflags: frame.user_rflags,
+        rsp: frame.user_rsp,
+    }
+}
+
+fn apply_syscall_context(frame: &mut SyscallFrame, ctx: &UserContext) {
+    frame.r15 = ctx.r15;
+    frame.r14 = ctx.r14;
+    frame.r13 = ctx.r13;
+    frame.r12 = ctx.r12;
+    frame.r11 = ctx.r11;
+    frame.r10 = ctx.r10;
+    frame.r9 = ctx.r9;
+    frame.r8 = ctx.r8;
+    frame.rbx = ctx.rbx;
+    frame.rbp = ctx.rbp;
+    frame.rdi = ctx.rdi;
+    frame.rsi = ctx.rsi;
+    frame.rdx = ctx.rdx;
+    frame.rcx = ctx.rcx;
+    frame.rax = ctx.rax;
+    frame.user_rip = ctx.rip;
+    frame.user_rflags = ctx.rflags;
+    frame.user_rsp = ctx.rsp;
+}
+
+/// Build a register snapshot from the ISR stack.  `base` points at the
+/// saved `r15` slot; the iret frame follows the vector/error words.
+unsafe fn context_from_interrupt(base: *mut u64) -> UserContext {
+    let get = |slot: usize| unsafe { *base.add(slot) };
+    UserContext {
+        r15: get(0),
+        r14: get(1),
+        r13: get(2),
+        r12: get(3),
+        r11: get(4),
+        r10: get(5),
+        r9: get(6),
+        r8: get(7),
+        rbx: get(13),
+        rbp: get(8),
+        rdi: get(9),
+        rsi: get(10),
+        rdx: get(11),
+        rcx: get(12),
+        rax: get(14),
+        rip: get(17),
+        rflags: get(19),
+        rsp: get(20),
+    }
+}
+
+unsafe fn apply_interrupt_context(base: *mut u64, ctx: &UserContext) {
+    let put = |slot: usize, value: u64| unsafe {
+        *base.add(slot) = value;
+    };
+    put(0, ctx.r15);
+    put(1, ctx.r14);
+    put(2, ctx.r13);
+    put(3, ctx.r12);
+    put(4, ctx.r11);
+    put(5, ctx.r10);
+    put(6, ctx.r9);
+    put(7, ctx.r8);
+    put(13, ctx.rbx);
+    put(8, ctx.rbp);
+    put(9, ctx.rdi);
+    put(10, ctx.rsi);
+    put(11, ctx.rdx);
+    put(12, ctx.rcx);
+    put(14, ctx.rax);
+    put(17, ctx.rip);
+    put(19, ctx.rflags);
+    put(20, ctx.rsp);
+}
+
+/// Install one signal handler frame below the interrupted user stack.
+unsafe fn setup_signal_frame(
+    ctx: &mut UserContext,
+    sig: u64,
+    action: crate::proc::SigAction,
+    blocked: u64,
+    siginfo: &[u8; 128],
+) {
+    // The x86-64 ABI promises signal handlers leave the 128-byte red
+    // zone below the interrupted RSP intact, so start the frame below it.
+    let stack = ctx.rsp.wrapping_sub(128);
+    let frame_base = (stack.wrapping_sub(560) & !15).wrapping_sub(8);
+    let context = frame_base + 8;
+    let info = context + 424;
+
+    let mut ucontext = [0u8; 424];
+    let m = UC_MCONTEXT as usize;
+    let mut put = |offset: u64, value: u64| {
+        ucontext[m + offset as usize..m + offset as usize + 8]
+            .copy_from_slice(&value.to_ne_bytes());
+    };
+    put(0, ctx.r8);
+    put(8, ctx.r9);
+    put(16, ctx.r10);
+    put(24, ctx.r11);
+    put(32, ctx.r12);
+    put(40, ctx.r13);
+    put(48, ctx.r14);
+    put(56, ctx.r15);
+    put(64, ctx.rdi);
+    put(72, ctx.rsi);
+    put(80, ctx.rbp);
+    put(88, ctx.rbx);
+    put(96, ctx.rdx);
+    put(104, ctx.rax);
+    put(112, ctx.rcx);
+    put(120, ctx.rsp);
+    put(128, ctx.rip);
+    put(136, ctx.rflags);
+    ucontext[UC_SIGMASK as usize..UC_SIGMASK as usize + 8]
+        .copy_from_slice(&(blocked | action.mask | (1u64 << (sig - 1))).to_ne_bytes());
+
+    if !write_frame_u64(frame_base, 0, action.restorer)
+        || !crate::mm::write_user_bytes(context, &ucontext)
+        || !crate::mm::write_user_bytes(info, siginfo)
+    {
+        crate::task::exit_current_signal(sig);
+    }
+
+    ctx.rip = action.handler;
+    ctx.rsp = frame_base;
+    ctx.rdi = sig;
+    ctx.rsi = info;
+    ctx.rdx = context;
+    ctx.rax = 0;
+    crate::task::set_current_blocked(blocked | action.mask | (1u64 << (sig - 1)));
+}
+
+pub unsafe fn deliver_pending_context(ctx: &mut UserContext) -> bool {
     use canq_common::signal::{default_action, DefaultAction, SIGKILL, SIGSTOP};
 
     let pid = crate::task::current_pid();
     if pid == 0 {
-        return;
+        return false;
     }
     for _ in 0..8 {
         if crate::proc::is_stopped(pid) {
@@ -5503,10 +5655,10 @@ unsafe fn deliver_pending(frame: &mut SyscallFrame) {
         let Some(sig) =
             crate::proc::take_pending(pid, crate::task::current_tid(), blocked)
         else {
-            return;
+            return false;
         };
         if sig as u32 == SIGKILL {
-            crate::task::exit_current(128 + SIGKILL as i64);
+            crate::task::exit_current_signal(SIGKILL as u64);
         }
         let action = crate::proc::sigaction(pid, sig);
         // SIGSTOP cannot be caught or ignored; every other stop signal only
@@ -5527,64 +5679,59 @@ unsafe fn deliver_pending(frame: &mut SyscallFrame) {
                     park_until_continued(pid);
                     continue;
                 }
-                DefaultAction::Terminate => crate::task::exit_current(128 + sig as i64),
+                DefaultAction::Terminate => crate::task::exit_current_signal(sig),
             }
         }
-
-        // The x86-64 ABI promises signal handlers leave the 128-byte red
-        // zone below the interrupted RSP intact, so start the frame below it.
-        let stack = frame.user_rsp.wrapping_sub(128);
-        let frame_base = (stack.wrapping_sub(560) & !15).wrapping_sub(8);
-        let context = frame_base + 8;
-        let info = context + 424;
-
-        let mut ucontext = [0u8; 424];
-        let m = UC_MCONTEXT as usize;
-        let mut put = |offset: u64, value: u64| {
-            ucontext[m + offset as usize..m + offset as usize + 8]
-                .copy_from_slice(&value.to_ne_bytes());
-        };
-        put(0, frame.r8);
-        put(8, frame.r9);
-        put(16, frame.r10);
-        put(24, frame.r11);
-        put(32, frame.r12);
-        put(40, frame.r13);
-        put(48, frame.r14);
-        put(56, frame.r15);
-        put(64, frame.rdi);
-        put(72, frame.rsi);
-        put(80, frame.rbp);
-        put(88, frame.rbx);
-        put(96, frame.rdx);
-        put(104, frame.rax);
-        put(112, frame.rcx);
-        put(120, frame.user_rsp);
-        put(128, frame.user_rip);
-        put(136, frame.user_rflags);
-        ucontext[UC_SIGMASK as usize..UC_SIGMASK as usize + 8]
-            .copy_from_slice(&(blocked | action.mask | (1u64 << (sig - 1))).to_ne_bytes());
 
         let mut siginfo = [0u8; 128];
         siginfo[0..4].copy_from_slice(&(sig as i32).to_ne_bytes());
         siginfo[8..12].copy_from_slice(&0i32.to_ne_bytes());
-
-        if !write_frame_u64(frame_base, 0, action.restorer)
-            || !crate::mm::write_user_bytes(context, &ucontext)
-            || !crate::mm::write_user_bytes(info, &siginfo)
-        {
-            crate::task::exit_current(128 + sig as i64);
-        }
-
-        frame.user_rip = action.handler;
-        frame.user_rsp = frame_base;
-        frame.rdi = sig;
-        frame.rsi = info;
-        frame.rdx = context;
-        frame.rax = 0;
-        crate::task::set_current_blocked(blocked | action.mask | (1u64 << (sig - 1)));
-        return;
+        setup_signal_frame(ctx, sig, action, blocked, &siginfo);
+        return true;
     }
+    false
+}
+
+unsafe fn deliver_pending(frame: &mut SyscallFrame) {
+    let mut ctx = context_from_syscall(frame);
+    if deliver_pending_context(&mut ctx) {
+        apply_syscall_context(frame, &ctx);
+    }
+}
+
+/// Deliver pending signals when returning from an interrupt to user mode.
+pub unsafe fn deliver_interrupt_pending(base: *mut u64) {
+    let mut ctx = context_from_interrupt(base);
+    if deliver_pending_context(&mut ctx) {
+        apply_interrupt_context(base, &ctx);
+    }
+}
+
+/// Deliver SIGSEGV/SIGBUS to an installed user handler.  Returns false when
+/// the disposition is default/ignored and the caller should terminate.
+pub unsafe fn deliver_fault_signal(
+    base: *mut u64,
+    sig: u64,
+    addr: u64,
+    code: i32,
+) -> bool {
+    let pid = crate::task::current_pid();
+    if pid == 0 {
+        return false;
+    }
+    let action = crate::proc::sigaction(pid, sig);
+    if action.handler <= SIG_IGN {
+        return false;
+    }
+    let mut siginfo = [0u8; 128];
+    siginfo[0..4].copy_from_slice(&(sig as i32).to_ne_bytes());
+    siginfo[8..12].copy_from_slice(&code.to_ne_bytes());
+    siginfo[16..24].copy_from_slice(&addr.to_ne_bytes());
+    let blocked = crate::task::current_blocked();
+    let mut ctx = context_from_interrupt(base);
+    setup_signal_frame(&mut ctx, sig, action, blocked, &siginfo);
+    apply_interrupt_context(base, &ctx);
+    true
 }
 
 static DESKTOP_MODE: AtomicBool = AtomicBool::new(false);
@@ -7059,11 +7206,16 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
             crate::proc::WaitOutcome::Reaped {
                 pid,
                 status,
+                term_signal,
                 aspace,
             } => {
                 let mut ok = true;
                 if status_ptr != 0 {
-                    let wait_status = (((status as u64) & 0xff) << 8) as u32;
+                    let wait_status = if term_signal != 0 {
+                        term_signal as u32
+                    } else {
+                        (((status as u64) & 0xff) << 8) as u32
+                    };
                     ok = crate::mm::write_user_bytes(status_ptr, &wait_status.to_ne_bytes());
                 }
                 if ok && rusage != 0 {
@@ -7376,7 +7528,13 @@ pub fn user_fault(vector: u64, error: u64, va: u64, rip: u64, user_rsp: u64) -> 
         crate::println!();
     }
     USER_EXITS.fetch_add(1, Ordering::Release);
-    crate::task::exit_current(128 + vector as i64)
+    let sig = match vector {
+        0 | 16 => 8,  // SIGFPE
+        6 => 4,       // SIGILL
+        17 => 7,      // SIGBUS
+        _ => 11,      // SIGSEGV
+    };
+    crate::task::exit_current_signal(sig)
 }
 
 /// Resume a forked user context on a fresh kernel stack.
@@ -8705,9 +8863,10 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     let expected_exits = 3 + extra;
     // /hello, the fault child, the stop/continue job child, the
     // process-group, session and PTY job-control children, the TOSTOP
-    // writer, and the tkill helper process.
-    let expected_forks = 8 + extra;
-    let expected_waits = 8 + extra;
+    // writer, the tkill helper, the spin-signal child and the SIGSEGV
+    // handler child.
+    let expected_forks = 10 + extra;
+    let expected_waits = 10 + extra;
     wait_user_exits(expected_exits, elf_exited_before, "ELF init");
     assert_eq!(
         crate::proc::forks(),

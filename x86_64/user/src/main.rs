@@ -53,6 +53,7 @@ const SYS_WAIT4: u64 = 61;
 const SYS_EXIT: u64 = 60;
 const SYS_FUTEX: u64 = 202;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
 const SYS_GETTID: u64 = 186;
 const SYS_TKILL: u64 = 200;
@@ -109,6 +110,14 @@ extern "C" fn signal_handler(_sig: u64) {
 
 extern "C" fn thread_kill_handler(_sig: u64) {
     exit(27);
+}
+
+extern "C" fn spin_signal_handler(_sig: u64) {
+    exit(28);
+}
+
+extern "C" fn segv_handler(_sig: u64) {
+    exit(29);
 }
 
 /// Entry body for the clone child used by the tkill test.  It must not touch
@@ -615,6 +624,82 @@ pub extern "C" fn user_main() -> i32 {
     }
     write(1, b"canq-user: tkill/tgkill ok\n");
 
+    // A pure user-mode spin must receive signals from the timer interrupt,
+    // not only at syscall exit.
+    let (spin_ready_read, spin_ready_write) = match make_pipe() {
+        Some(pair) => pair,
+        None => return fail(241, b"canq-user: spin pipe failed\n"),
+    };
+    let spin_child = fork();
+    if spin_child == 0 {
+        close(spin_ready_read);
+        let zero_mask = [0u8; 8];
+        let _ = syscall4(
+            SYS_RT_SIGPROCMASK,
+            2,
+            zero_mask.as_ptr() as u64,
+            0,
+            8,
+        );
+        let mut action = [0u8; 32];
+        action[0..8].copy_from_slice(&(spin_signal_handler as usize as u64).to_ne_bytes());
+        action[16..24].copy_from_slice(&(signal_restorer as usize as u64).to_ne_bytes());
+        if syscall4(SYS_RT_SIGACTION, 12, action.as_ptr() as u64, 0, 8) != 0 {
+            exit(242);
+        }
+        if write(spin_ready_write, b"S") != 1 {
+            exit(243);
+        }
+        close(spin_ready_write);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    close(spin_ready_write);
+    if spin_child < 0 {
+        return fail(244, b"canq-user: spin fork failed\n");
+    }
+    let mut spin_ready = [0u8; 1];
+    if read(spin_ready_read, &mut spin_ready) != 1 || spin_ready[0] != b'S' {
+        return fail(245, b"canq-user: spin handshake failed\n");
+    }
+    close(spin_ready_read);
+    let mut delay = [0u8; 16];
+    delay[8..16].copy_from_slice(&20_000_000u64.to_ne_bytes());
+    let _ = syscall3(SYS_NANOSLEEP, delay.as_ptr() as u64, 0, 0);
+    if syscall3(SYS_KILL, spin_child as u64, 12, 0) != 0 {
+        return fail(246, b"canq-user: spin signal failed\n");
+    }
+    let mut spin_status = 0i32;
+    if wait4(spin_child, &mut spin_status) != spin_child || spin_status != 28 << 8 {
+        return fail(247, b"canq-user: spin signal delivery failed\n");
+    }
+    write(1, b"canq-user: timer interrupt signals ok\n");
+
+    // A user page fault with a SIGSEGV handler runs the handler instead of
+    // killing the process.
+    let segv_child = fork();
+    if segv_child == 0 {
+        let mut action = [0u8; 32];
+        action[0..8].copy_from_slice(&(segv_handler as usize as u64).to_ne_bytes());
+        action[16..24].copy_from_slice(&(signal_restorer as usize as u64).to_ne_bytes());
+        if syscall4(SYS_RT_SIGACTION, 11, action.as_ptr() as u64, 0, 8) != 0 {
+            exit(248);
+        }
+        unsafe {
+            core::ptr::write_volatile(0xdead_0000 as *mut u8, 1);
+        }
+        exit(249);
+    }
+    if segv_child < 0 {
+        return fail(250, b"canq-user: segv fork failed\n");
+    }
+    let mut segv_status = 0i32;
+    if wait4(segv_child, &mut segv_status) != segv_child || segv_status != 29 << 8 {
+        return fail(251, b"canq-user: SIGSEGV handler failed\n");
+    }
+    write(1, b"canq-user: SIGSEGV handler ok\n");
+
     // signalfd: SIGUSR2 is blocked, queued, observed through poll, then read
     // as a 128-byte signalfd_siginfo record.
     let sigmask = (1u64 << (12 - 1)).to_ne_bytes();
@@ -920,7 +1005,7 @@ pub extern "C" fn user_main() -> i32 {
         return fail(204, b"canq-user: pty Ctrl-C failed\n");
     }
     let mut pty_status = 0i32;
-    if wait4(pty_child, &mut pty_status) != pty_child || pty_status != 130 << 8 {
+    if wait4(pty_child, &mut pty_status) != pty_child || pty_status != 2 {
         return fail(205, b"canq-user: pty SIGINT failed\n");
     }
 
@@ -1327,7 +1412,7 @@ pub extern "C" fn user_main() -> i32 {
     let mut fault_status = 0i32;
     if fault_pid < 0
         || wait4(fault_pid, &mut fault_status) != fault_pid
-        || fault_status != 142 << 8
+        || fault_status != 11
     {
         return fail(110, b"canq-user: user fault status mismatch\n");
     }
