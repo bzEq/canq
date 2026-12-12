@@ -185,8 +185,31 @@ CANQ_XFCE=1 ./build.sh && python3 input-check.py
 ```
 
 For an interactive demo, `./xfce-demo.sh` boots the same ISO with a VNC
-display on `127.0.0.1:1` (override with `CANQ_DEMO_DISPLAY=gtk` or
+display on `0.0.0.0:1` by default, so another machine on the LAN can
+connect without a password (override with `CANQ_DEMO_DISPLAY=gtk` or
 `CANQ_DEMO_VNC`).
+
+### Guest clang toolchain
+
+`CANQ_XFCE_CLANG=1 ./xfce-demo.sh` adds Alpine's clang/LLVM/lld packages
+from `xfce-clang-packages.txt` and points `/usr/bin/ld` at `ld.lld`; the
+binutils package also provides `ld.bfd` as a fallback.  The pinned musl
+headers and `libc.a` let the guest link programs on its own.  The toolchain
+aliases are pruned before packing because the initramfs writer resolves
+symlinks; the image grows from about 215 MiB to about 630 MiB.
+
+The image ships `/root/pingpong.c`, a pthread mutex/condvar ping-pong.  In
+the guest terminal:
+
+```sh
+cd /root
+clang -pthread pingpong.c -o /tmp/pingpong
+/tmp/pingpong
+```
+
+Both the default `ld.lld` and `clang -fuse-ld=bfd` link and run the sample.
+The guest linker relies on writable overlay files supporting `pwrite64`,
+seeks past EOF, and writable `MAP_SHARED` mappings.
 
 `CANQ_XFCE_DELAY` is measured from the `xfce-smoke: ready` marker, after the
 panel, WM, desktop, GTK window and xfce4-terminal have been launched.

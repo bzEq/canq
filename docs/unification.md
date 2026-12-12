@@ -302,6 +302,16 @@ pointers; the current x86 binding still uses task-slot indices internally.
   self-test at boot, and the table has host tests.
 - `make x86-check` runs the x86 boot/regression smoke, and
   `scripts/gate.sh` now includes it, so a gate run covers both kernels.
+- The optional guest clang image (`CANQ_XFCE_CLANG=1`) exercised Linux ABI
+  gaps that the desktop alone did not: `pwrite64`, `lseek` past EOF,
+  writable `MAP_SHARED` overlay mappings, `execve` argument tables larger
+  than a kernel stack frame, and clearing the FS base on `execve`.  The
+  x86 demo now compiles and runs its pthread ping-pong sample with both
+  `ld.lld` and `ld.bfd`.
+- x86 normal `FUTEX_WAIT` still publishes `FUTEX_WAITERS` for owner-word
+  futexes (robust/PI handoff), but leaves musl's value `2` untouched: it is
+  both the regular-mutex contention marker and the per-waiter protocol word
+  of musl's condvar, and Linux never writes it from the kernel.
 - Keep `arch/riscv64` and `arch/x86_64` boot paths; a single build should
   produce both images from the same core sources.
 

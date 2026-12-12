@@ -24,6 +24,9 @@ BASE_WORK = os.path.join(WORK, "gtk-base")
 XFCE_APK_DIR = os.environ.get(
     "CANQ_XFCE_APKS", os.path.join(ROOT_DIR, "target", "xfce-apks")
 )
+CLANG_APK_DIR = os.environ.get(
+    "CANQ_XFCE_CLANG_APKS", os.path.join(ROOT_DIR, "target", "xfce-clang-apks")
+)
 
 PANEL_XML = r"""<?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-panel" version="1.0">
@@ -111,13 +114,13 @@ def is_elf(path):
         return False
 
 
-def unpack_xfce(sysroot, root):
-    if not os.path.isdir(XFCE_APK_DIR):
-        raise SystemExit(f"XFCE APK cache not found: {XFCE_APK_DIR}")
-    for name in sorted(os.listdir(XFCE_APK_DIR)):
+def unpack_apks(directory, sysroot, root):
+    if not os.path.isdir(directory):
+        raise SystemExit(f"APK cache not found: {directory}")
+    for name in sorted(os.listdir(directory)):
         if not name.endswith(".apk"):
             continue
-        archive = os.path.join(XFCE_APK_DIR, name)
+        archive = os.path.join(directory, name)
         for dest in (sysroot, root):
             run(
                 "tar",
@@ -127,6 +130,108 @@ def unpack_xfce(sysroot, root):
                 dest,
                 stderr=subprocess.DEVNULL,
             )
+
+
+def unpack_clang(sysroot, root):
+    if not os.environ.get("CANQ_XFCE_CLANG"):
+        return
+    unpack_apks(CLANG_APK_DIR, sysroot, root)
+    for dest in (sysroot, root):
+        links = {
+            "usr/bin/cc": "clang",
+            "usr/bin/ld": "ld.lld",
+            "usr/lib/libgcc_s.so": "libgcc_s.so.1",
+            # musl keeps the other libc interfaces in libc itself.
+            "usr/lib/libm.so": "libc.so",
+            "usr/lib/libpthread.so": "libc.so",
+            "usr/lib/libdl.so": "libc.so",
+            "usr/lib/librt.so": "libc.so",
+        }
+        # binutils ships a real /usr/bin/ld (a hardlink to ld.bfd); replace
+        # it so clang uses lld by default.  ld.bfd stays available for
+        # `clang -fuse-ld=bfd`.
+        forced = {"usr/bin/ld"}
+        for name, target in links.items():
+            path = os.path.join(dest, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if os.path.lexists(path) and (name in forced or os.path.islink(path)):
+                os.unlink(path)
+            if not os.path.lexists(path):
+                os.symlink(target, path)
+    sample = os.path.join(root, "root", "pingpong.c")
+    os.makedirs(os.path.dirname(sample), exist_ok=True)
+    with open(sample, "w") as f:
+        f.write(
+            "#include <pthread.h>\n"
+            "#include <stdio.h>\n"
+            "\n"
+            "#define ROUNDS 10\n"
+            "\n"
+            "static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;\n"
+            "static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;\n"
+            "static int turn;\n"
+            "\n"
+            "static void *ping(void *arg) {\n"
+            "    (void)arg;\n"
+            "    for (int i = 0; i < ROUNDS; i++) {\n"
+            "        pthread_mutex_lock(&mutex);\n"
+            "        while (turn != 0) pthread_cond_wait(&cond, &mutex);\n"
+            '        printf("ping %d\\n", i + 1);\n'
+            "        turn = 1;\n"
+            "        pthread_cond_signal(&cond);\n"
+            "        pthread_mutex_unlock(&mutex);\n"
+            "    }\n"
+            "    return NULL;\n"
+            "}\n"
+            "\n"
+            "static void *pong(void *arg) {\n"
+            "    (void)arg;\n"
+            "    for (int i = 0; i < ROUNDS; i++) {\n"
+            "        pthread_mutex_lock(&mutex);\n"
+            "        while (turn != 1) pthread_cond_wait(&cond, &mutex);\n"
+            '        printf("pong %d\\n", i + 1);\n'
+            "        turn = 0;\n"
+            "        pthread_cond_signal(&cond);\n"
+            "        pthread_mutex_unlock(&mutex);\n"
+            "    }\n"
+            "    return NULL;\n"
+            "}\n"
+            "\n"
+            "int main(void) {\n"
+            "    pthread_t a, b;\n"
+            "    if (pthread_create(&a, NULL, ping, NULL) != 0) return 1;\n"
+            "    if (pthread_create(&b, NULL, pong, NULL) != 0) return 1;\n"
+            "    pthread_join(a, NULL);\n"
+            "    pthread_join(b, NULL);\n"
+            '    puts("ping-pong done");\n'
+            "    return 0;\n"
+            "}\n"
+        )
+
+
+def prune_clang(root):
+    """Drop symlink aliases that would duplicate large LLVM libraries.
+
+    The initramfs writer resolves symlinks and stores a full copy under every
+    name, so four aliases of libLLVM alone would add ~700 MiB.
+    """
+    if not os.environ.get("CANQ_XFCE_CLANG"):
+        return
+    lib = os.path.join(root, "usr/lib")
+    llvm = os.path.join(lib, "llvm23/lib")
+    for path in (
+        os.path.join(lib, "libLLVM-23.so"),
+        os.path.join(llvm, "libLLVM.so.23.1"),
+        os.path.join(llvm, "libLLVM-23.so"),
+        os.path.join(lib, "libclang-cpp.so.23.1"),
+        os.path.join(llvm, "libclang-cpp.so"),
+    ):
+        if os.path.islink(path):
+            os.unlink(path)
+
+
+def unpack_xfce(sysroot, root):
+    unpack_apks(XFCE_APK_DIR, sysroot, root)
 
 
 SYSTEM_DBUS_CONF = r"""<!DOCTYPE busconfig PUBLIC
@@ -269,6 +374,7 @@ def main():
     root = gtk.ROOT
 
     unpack_xfce(gtk.APK, root)
+    unpack_clang(gtk.APK, root)
     # The bring-up kernel cannot make libICE authentication succeed yet, and
     # xfwm4 otherwise blocks forever retrying its session-manager handshake.
     # Launch it with session management disabled.
@@ -473,6 +579,7 @@ def main():
     shutil.copyfile(watchdog, os.path.join(root, "etc", "xfce-wm-watchdog.sh"))
     os.chmod(os.path.join(root, "etc", "xfce-wm-watchdog.sh"), 0o755)
 
+    prune_clang(root)
     run(
         sys.executable,
         os.path.join(os.path.dirname(ROOT_DIR), "scripts", "mkinitramfs.py"),
