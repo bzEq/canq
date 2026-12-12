@@ -62,6 +62,28 @@ impl<M: Copy, const N: usize> MountTable<M, N> {
         Self { mounts }
     }
 
+    /// Iterate the mount points whose immediate parent is `parent`.
+    pub fn children<'a>(
+        &'a self,
+        parent: &'a [u8],
+    ) -> impl Iterator<Item = (&'static [u8], M)> + 'a {
+        self.mounts.iter().filter_map(move |mount| {
+            let path = mount.path;
+            if path == parent {
+                return None;
+            }
+            let rest = if parent == b"/" {
+                path.strip_prefix(b"/")?
+            } else {
+                path.strip_prefix(parent)?.strip_prefix(b"/")?
+            };
+            if rest.is_empty() || rest.contains(&b'/') {
+                return None;
+            }
+            Some((rest, mount.value))
+        })
+    }
+
     /// Find the longest mount containing `path`.  Returns the mount value and
     /// the offset of the mount-local remainder (past the separating slash).
     pub fn lookup(&self, path: &[u8]) -> Option<(M, usize)> {
@@ -373,6 +395,11 @@ mod tests {
         assert_eq!(MOUNTS.lookup(b"/dev/shm/x"), Some((4, 9)));
         assert_eq!(MOUNTS.lookup(b"/dev/tty"), Some((3, 5)));
         assert_eq!(MOUNTS.lookup(b"/persist/a"), Some((5, 9)));
+
+        let roots: Vec<&[u8]> = MOUNTS.children(b"/").map(|(name, _)| name).collect();
+        assert_eq!(roots, vec![b"tmp".as_slice(), b"dev", b"persist"]);
+        let dev: Vec<&[u8]> = MOUNTS.children(b"/dev").map(|(name, _)| name).collect();
+        assert_eq!(dev, vec![b"shm".as_slice()]);
     }
 
     #[test]

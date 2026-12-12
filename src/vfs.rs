@@ -90,11 +90,16 @@ fn mem_store(kind: DirKind) -> Option<MemStore> {
     }
 }
 
-static MEM_MOUNTS: MountTable<DirKind, 4> = MountTable::new([
+static MOUNTS: MountTable<DirKind, 9> = MountTable::new([
     Mount::new(b"/tmp", DirKind::Tmp),
-    Mount::new(b"/run", DirKind::Run),
     Mount::new(b"/dev/shm", DirKind::Shm),
+    Mount::new(b"/dev/pts", DirKind::Pts),
+    Mount::new(b"/dev", DirKind::Dev),
+    Mount::new(b"/proc", DirKind::Proc),
     Mount::new(b"/persist", DirKind::Persist),
+    Mount::new(b"/run", DirKind::Run),
+    Mount::new(b"/sys", DirKind::Sys),
+    Mount::new(b"/", DirKind::Init),
 ]);
 
 #[derive(Clone, Copy)]
@@ -212,52 +217,67 @@ fn resolve_exact(path: &[u8]) -> Option<Node> {
     if unix_socket::path_bound(path) {
         return Some(Node::UnixSocket);
     }
-    if let Some((kind, rest)) = MEM_MOUNTS.lookup(path) {
-        if let Some(store) = mem_store(kind) {
-            return resolve_mem(store, kind, &path[rest..]);
+
+    let (kind, rest) = MOUNTS.lookup(path)?;
+    let local = &path[rest..];
+    match kind {
+        DirKind::Init => {
+            if let Some((data, ino, mode)) = fs::lookup_full(local) {
+                return Some(Node::InitFile { data, ino, mode });
+            }
+            if fs::is_dir(local) {
+                return Some(Node::Dir(DirKind::Init));
+            }
+            None
         }
-    }
-    if rel == b"dev" {
-        return Some(Node::Dir(DirKind::Dev));
-    }
-    if rel == b"dev/pts" {
-        return Some(Node::Dir(DirKind::Pts));
-    }
-    if let Some(rest) = rel.strip_prefix(b"dev/") {
-        if let Some(dev) = devfs::lookup(rest) {
-            return Some(Node::Dev(dev));
+        DirKind::Tmp | DirKind::Run | DirKind::Shm | DirKind::Persist => {
+            resolve_mem(mem_store(kind)?, kind, local)
         }
+        DirKind::Dev => {
+            if local.is_empty() {
+                Some(Node::Dir(DirKind::Dev))
+            } else {
+                devfs::lookup(local).map(Node::Dev)
+            }
+        }
+        DirKind::Pts => {
+            if local.is_empty() {
+                return Some(Node::Dir(DirKind::Pts));
+            }
+            let mut number = 0usize;
+            let mut digits = 0usize;
+            for &byte in local {
+                if !byte.is_ascii_digit() {
+                    return None;
+                }
+                number = number.checked_mul(10)?.checked_add((byte - b'0') as usize)?;
+                digits += 1;
+            }
+            if digits != 0 && number < crate::pty::MAX_PTYS {
+                Some(Node::Dev(devfs::Dev::PtySlave(number)))
+            } else {
+                None
+            }
+        }
+        DirKind::Proc => {
+            if local.is_empty() {
+                Some(Node::Dir(DirKind::Proc))
+            } else {
+                resolve_proc(local)
+            }
+        }
+        // Minimal sysfs shape needed by Xorg's fbdev driver: it verifies that
+        // /sys/class/graphics/fb0 exists and readlinks to a non-PCI device.
+        DirKind::Sys => match path {
+            b"/sys" | b"/sys/class" | b"/sys/class/graphics" => Some(Node::Dir(DirKind::Sys)),
+            b"/sys/class/graphics/fb0/device" => Some(Node::Dir(DirKind::Sys)),
+            b"/sys/class/graphics/fb0" => Some(Node::SysLink(SYS_FB_TARGET)),
+            b"/sys/class/graphics/fb0/device/subsystem" => {
+                Some(Node::SysLink(SYS_FB_SUBSYSTEM_TARGET))
+            }
+            _ => None,
+        },
     }
-    if rel == b"proc" {
-        return Some(Node::Dir(DirKind::Proc));
-    }
-    if let Some(rest) = rel.strip_prefix(b"proc/") {
-        return resolve_proc(rest);
-    }
-    // Minimal sysfs shape needed by Xorg's fbdev driver: it verifies that
-    // /sys/class/graphics/fb0 exists and readlinks to a non-PCI device.
-    if rel == b"sys" || rel == b"sys/class" || rel == b"sys/class/graphics" {
-        return Some(Node::Dir(DirKind::Sys));
-    }
-    if rel == b"sys/class/graphics/fb0/device" {
-        return Some(Node::Dir(DirKind::Sys));
-    }
-    if rel == b"sys/class/graphics/fb0" {
-        return Some(Node::SysLink(SYS_FB_TARGET));
-    }
-    if rel == b"sys/class/graphics/fb0/device/subsystem" {
-        return Some(Node::SysLink(SYS_FB_SUBSYSTEM_TARGET));
-    }
-    if unix_socket::path_bound(path) {
-        return Some(Node::UnixSocket);
-    }
-    if let Some((data, ino, mode)) = fs::lookup_full(rel) {
-        return Some(Node::InitFile { data, ino, mode });
-    }
-    if fs::is_dir(rel) {
-        return Some(Node::Dir(DirKind::Init));
-    }
-    None
 }
 
 fn readlink_node(node: Node, out: &mut [u8; 128]) -> Result<usize, isize> {
@@ -461,12 +481,11 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
                 return Some(entry);
             }
             let base = fs::dir_entry_count(path);
-            let mounts: [&[u8]; 5] = [b"tmp", b"dev", b"proc", b"persist", b"run"];
             let slot = index.checked_sub(base)?;
-            let name = *mounts.get(slot)?;
             if path != b"/" && !path.is_empty() {
                 return None;
             }
+            let (name, _) = MOUNTS.children(b"/").nth(slot)?;
             let mut entry = fs::DirEntry {
                 name: [0; 64],
                 name_len: name.len(),
@@ -481,24 +500,15 @@ pub fn dir_entry(path: &[u8], kind: DirKind, index: usize) -> Option<fs::DirEntr
         DirKind::Shm => tmpfs::SHM.dir_entry(path, index),
         DirKind::Persist => tmpfs::PERSIST.dir_entry(path, index),
         DirKind::Dev => {
-            if index == devfs::ENTRIES.len() {
+            if let Some(slot) = index.checked_sub(devfs::ENTRIES.len()) {
+                let (name, _) = MOUNTS.children(b"/dev").nth(slot)?;
                 let mut entry = fs::DirEntry {
                     name: [0; 64],
-                    name_len: 3,
-                    ino: inode_of(b"shm"),
+                    name_len: name.len(),
+                    ino: inode_of(name),
                     mode: 0o040755,
                 };
-                entry.name[..3].copy_from_slice(b"shm");
-                return Some(entry);
-            }
-            if index == devfs::ENTRIES.len() + 1 {
-                let mut entry = fs::DirEntry {
-                    name: [0; 64],
-                    name_len: 3,
-                    ino: inode_of(b"pts"),
-                    mode: 0o040755,
-                };
-                entry.name[..3].copy_from_slice(b"pts");
+                entry.name[..name.len()].copy_from_slice(name);
                 return Some(entry);
             }
             let (name, dev) = devfs::entry(index)?;

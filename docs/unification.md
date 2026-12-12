@@ -224,13 +224,12 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - Directory enumeration is shared: both `getdents64` paths use the same
   `linux_dirent64` record and `d_type` encoding.
 - Node metadata is shared through `NodeStat`; the native `struct stat`
-  layouts stay architecture-specific.  `MountTable` now drives RISC-V's
-  memory-backed mounts (`/tmp`, `/run`, `/dev/shm`, `/persist`) with
-  longest-prefix lookup; the remaining `/dev`, `/proc` and `/sys` dispatch
-  is still explicit.
-- Next: move the remaining RISC-V mounts onto the shared table, then port
-  the remaining x86 syscall groups (signals, IPC objects, fd semantics)
-  incrementally.
+  layouts stay architecture-specific.  `MountTable` drives every RISC-V
+  mount (`/tmp`, `/run`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`,
+  `/persist`, `/sys` and `/`) with longest-prefix lookup; `/dev` and `/`
+  directory listings are generated from the same table.
+- Next: port the remaining x86 syscall groups (signals, IPC objects, fd
+  semantics) incrementally.
 - Keep the XFCE image and smoke test green after each step.
 
 ### Phase 8: drivers and boot
