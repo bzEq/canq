@@ -41,6 +41,21 @@ pub unsafe fn init(base: u64) {
     crate::println!("canq-x86: IOAPIC id={id} version={ver} entries={max_redir} (all masked)");
 }
 
+/// Mask or unmask an already-routed redirection entry.
+///
+/// # Safety
+/// `base` must be the mapped IOAPIC window and `irq` must exist.
+pub unsafe fn set_masked(base: u64, irq: u8, masked: bool) {
+    let reg = IOAPIC_REDTBL + 2 * irq as u32;
+    let mut low = read(base, reg);
+    if masked {
+        low |= 1 << 16;
+    } else {
+        low &= !(1 << 16);
+    }
+    write(base, reg, low);
+}
+
 /// Route an ISA-style edge-triggered IRQ to a fixed vector on one CPU.
 ///
 /// # Safety

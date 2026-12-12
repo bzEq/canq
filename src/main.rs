@@ -21,6 +21,7 @@
 #![allow(dangerous_implicit_autorefs)]
 
 mod alloc;
+mod arch_traits;
 mod asid_alloc;
 mod asm;
 mod child_table;
@@ -291,6 +292,30 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
         crate::println!("canq: no virtio-blk device; /persist is volatile");
     }
     crate::trace::boot(crate::trace::BOOT_DEVICES, inputs as u64, 0);
+    arch_traits::bindings();
+    canq_common::arch::Console::write_bytes(
+        &arch_traits::CONSOLE,
+        b"canq: arch console trait ok\n",
+    );
+    let present = inputs.min(arch_traits::INPUTS.len());
+    let input_refs: [&dyn canq_common::arch::InputDevice; 2] =
+        [&arch_traits::INPUTS[0], &arch_traits::INPUTS[1]];
+    let block: Option<&dyn canq_common::arch::BlockDevice> = if virtio_blk::present() {
+        Some(&arch_traits::BLOCK)
+    } else {
+        None
+    };
+    let summary = canq_common::arch::summarize(
+        &arch_traits::TIMER,
+        block,
+        &input_refs[..present],
+    );
+    crate::println!(
+        "canq: arch devices timer={}Hz block={}MiB inputs={}",
+        summary.timer_hz,
+        summary.block_sectors / 2048,
+        summary.inputs
+    );
 
     // The kernel is fully initialized. OpenSBI only entered us on the
     // boot hart, so start the others through SBI HSM; each one enters

@@ -179,6 +179,11 @@ fn complete(hart: usize, source: usize) {
     );
 }
 
+/// Complete one claimed PLIC source on the current hart.
+pub fn eoi(source: usize) {
+    complete(this_cpu().id as usize, source);
+}
+
 fn read(offset: usize) -> u32 {
     unsafe { core::ptr::read_volatile((PLIC_BASE + offset) as *const u32) }
 }

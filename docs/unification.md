@@ -264,8 +264,17 @@ pointers; the current x86 binding still uses task-slot indices internally.
 
 ### Phase 8: drivers and boot
 
-- Define arch traits for console, timer, IPI, interrupt controller, block
-  and input devices.
+- `common::arch` defines the shared device interfaces: `Console`, `Timer`,
+  `Ipi`, `InterruptController`, `BlockDevice` and `InputDevice`, plus the
+  architecture-neutral `InputEvent` record.  `BlockDevice` owns the
+  byte-granularity read/write helpers (partial-sector read-modify-write),
+  covered by host tests with a mock device.
+- RISC-V adapters map the interfaces to UART0/PLIC/SBI timer and IPI,
+  virtio-blk and virtio-input.  x86 adapters map them to COM1, the PIT,
+  LAPIC IPIs, IOAPIC redirection masking and PS/2 input.  Both boot paths
+  print a `arch devices` summary through the shared `summarize` helper.
+- The x86 boot path already reports `block=none`; a real x86 block backend
+  is still to come.
 - Keep `arch/riscv64` and `arch/x86_64` boot paths; a single build should
   produce both images from the same core sources.
 

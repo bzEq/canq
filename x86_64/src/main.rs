@@ -3,6 +3,7 @@
 
 mod addr;
 mod apic;
+mod arch_traits;
 mod console;
 mod cpu;
 mod elf;
@@ -1416,6 +1417,20 @@ pub extern "C" fn kmain() -> ! {
     }
     stage("pit", start);
     trace::boot(trace::BOOT_DEVICES, ioapic_base, IOAPIC_MMIO_PHYS);
+    arch_traits::bindings(&arch_traits::IoApic::new(ioapic_base));
+    canq_common::arch::Console::write_bytes(
+        &arch_traits::CONSOLE,
+        b"canq-x86: arch console trait ok\n",
+    );
+    let input_refs: [&dyn canq_common::arch::InputDevice; 2] =
+        [&arch_traits::INPUTS[0], &arch_traits::INPUTS[1]];
+    let summary =
+        canq_common::arch::summarize(&arch_traits::TIMER, None, &input_refs);
+    crate::println!(
+        "canq-x86: arch devices timer={}Hz block=none inputs={}",
+        summary.timer_hz,
+        summary.inputs
+    );
 
     // Use a VMALLOC stack with an unmapped guard page for the BSP's syscall
     // and user-interrupt path.

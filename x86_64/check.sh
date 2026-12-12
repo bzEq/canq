@@ -59,6 +59,10 @@ grep -Eq "canq-x86: LAPIC timer observed [1-9][0-9]* ticks" "$LOG" \
     || fail "LAPIC timer did not fire"
 grep -q "canq-x86: IPI acknowledged by 3/3 APs" "$LOG" || fail "APs did not acknowledge IPI"
 grep -q "canq-x86: IOAPIC id=" "$LOG" || fail "IOAPIC not initialized"
+grep -q "canq-x86: arch console trait ok" "$LOG" \
+    || fail "shared console trait not exercised"
+grep -q "canq-x86: arch devices timer=100Hz block=none inputs=2" "$LOG" \
+    || fail "shared device summary not reported"
 grep -Eq "canq-x86: PIT IRQ0 observed [1-9][0-9]* ticks" "$LOG" \
     || fail "PIT IRQ0 did not fire"
 grep -q "canq-x86: vmalloc kernel stack" "$LOG" || fail "VMALLOC kernel stack not allocated"
