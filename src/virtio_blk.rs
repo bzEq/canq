@@ -9,6 +9,8 @@
 
 use core::sync::atomic::{fence, AtomicUsize, Ordering};
 
+use canq_common::virtio;
+
 use crate::irq;
 use crate::sem::Semaphore;
 use crate::sync::{IrqSpinLock, Mutex};
@@ -50,12 +52,6 @@ const QUEUE_SIZE: usize = 8;
 const PAGE_SIZE: usize = 4096;
 const SECTOR_SIZE: usize = 512;
 const MAX_XFER: usize = PAGE_SIZE;
-
-const DESC_F_NEXT: u16 = 1;
-const DESC_F_WRITE: u16 = 2;
-
-const VIRTIO_BLK_T_IN: u32 = 0;
-const VIRTIO_BLK_T_OUT: u32 = 1;
 
 const EIO: isize = -5;
 
@@ -230,20 +226,6 @@ pub fn capacity_sectors() -> u64 {
     }
 }
 
-fn write_desc(queue: *mut u8, index: usize, addr: usize, len: usize, flags: u16) {
-    let desc = unsafe { queue.add(index * 16) };
-    unsafe {
-        (desc as *mut u64).write_volatile(addr as u64);
-        (desc.add(8) as *mut u32).write_volatile(len as u32);
-        (desc.add(12) as *mut u16).write_volatile(flags);
-        (desc.add(14) as *mut u16).write_volatile(if flags & DESC_F_NEXT != 0 {
-            (index + 1) as u16
-        } else {
-            0
-        });
-    }
-}
-
 fn submit(device: Device, write: bool, sector: u64, len: usize) -> Result<(), isize> {
     if len == 0 || len > MAX_XFER || !len.is_multiple_of(SECTOR_SIZE) {
         return Err(EIO);
@@ -257,51 +239,27 @@ fn submit(device: Device, write: bool, sector: u64, len: usize) -> Result<(), is
     let queue = unsafe { core::ptr::addr_of_mut!(QUEUE.0) as *mut u8 };
 
     unsafe {
-        (request as *mut u32).write_volatile(if write {
-            VIRTIO_BLK_T_OUT
-        } else {
-            VIRTIO_BLK_T_IN
-        });
-        (request.add(4) as *mut u32).write_volatile(0);
-        (request.add(8) as *mut u64).write_volatile(sector);
-        request.add(16).write_volatile(0xff);
+        virtio::write_blk_request(request, write, sector);
+        virtio::write_desc(queue, 0, request as u64, 16, virtio::DESC_F_NEXT, 1);
+        virtio::write_desc(
+            queue,
+            1,
+            data as u64,
+            len as u32,
+            virtio::DESC_F_NEXT | if write { 0 } else { virtio::DESC_F_WRITE },
+            2,
+        );
+        virtio::write_desc(queue, 2, request as u64 + 16, 1, virtio::DESC_F_WRITE, 0);
+        virtio::push_available(queue, QUEUE_SIZE, 0);
     }
-    fence(Ordering::SeqCst);
 
-    write_desc(queue, 0, request as usize, 16, DESC_F_NEXT);
-    write_desc(
-        queue,
-        1,
-        data as usize,
-        len,
-        DESC_F_NEXT | if write { 0 } else { DESC_F_WRITE },
-    );
-    write_desc(
-        queue,
-        2,
-        request as usize + 16,
-        1,
-        DESC_F_WRITE,
-    );
-
-    let avail = unsafe { queue.add(QUEUE_SIZE * 16) };
-    let avail_idx = unsafe { (avail.add(2) as *const u16).read_volatile() };
-    unsafe {
-        (avail.add(4 + (avail_idx as usize % QUEUE_SIZE) * 2) as *mut u16)
-            .write_volatile(0);
-    }
-    fence(Ordering::SeqCst);
-    unsafe { (avail.add(2) as *mut u16).write_volatile(avail_idx.wrapping_add(1)) };
-    fence(Ordering::SeqCst);
-
-    let used = unsafe { queue.add(PAGE_SIZE) };
-    let before = unsafe { (used.add(2) as *const u16).read_volatile() };
+    let before = unsafe { virtio::used_index(queue, QUEUE_SIZE, PAGE_SIZE) };
     reg_write32(device.base, REG_QUEUE_NOTIFY, 0);
 
     let deadline = crate::trap::rdtime().saturating_add(20_000_000); // ~2 s
     loop {
         fence(Ordering::SeqCst);
-        let after = unsafe { (used.add(2) as *const u16).read_volatile() };
+        let after = unsafe { virtio::used_index(queue, QUEUE_SIZE, PAGE_SIZE) };
         if after != before {
             break;
         }
@@ -320,7 +278,7 @@ fn submit(device: Device, write: bool, sector: u64, len: usize) -> Result<(), is
     }
     fence(Ordering::SeqCst);
 
-    let status = unsafe { request.add(16).read_volatile() };
+    let status = unsafe { virtio::blk_status(request) };
     if status != 0 {
         return Err(EIO);
     }

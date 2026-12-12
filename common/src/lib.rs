@@ -20,4 +20,5 @@ pub mod shootdown;
 pub mod signal;
 pub mod turnstile;
 pub mod vfs;
+pub mod virtio;
 pub mod vma;
