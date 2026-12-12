@@ -1438,6 +1438,8 @@ const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
 const SYS_FSTAT: u64 = 5;
 const SYS_LSEEK: u64 = 8;
+const SYS_PREAD64: u64 = 17;
+const SYS_FTRUNCATE: u64 = 77;
 const SYS_MREMAP: u64 = 25;
 const SYS_MMAP: u64 = 9;
 const SYS_MPROTECT: u64 = 10;
@@ -1628,6 +1630,7 @@ const E2BIG: i64 = 7;
 const ENOTDIR: i64 = 20;
 const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
+const EMFILE: i64 = 24;
 const EROFS: i64 = 30;
 const ESPIPE: i64 = 29;
 const ERANGE: i64 = 34;
@@ -1663,6 +1666,10 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_FSTAT => unsafe { sys_fstat(frame.rdi, frame.rsi) },
         SYS_NEWFSTATAT => unsafe { sys_fstatat(frame.rdi as i64, frame.rsi, frame.rdx, frame.r10) },
         SYS_LSEEK => unsafe { sys_lseek(frame.rdi, frame.rsi as i64, frame.rdx) },
+        SYS_PREAD64 => unsafe {
+            sys_pread64(frame.rdi, frame.rsi, frame.rdx, frame.r10 as i64)
+        },
+        SYS_FTRUNCATE => unsafe { sys_ftruncate(frame.rdi, frame.rsi as i64) },
         SYS_MMAP => unsafe {
             sys_mmap(
                 frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
@@ -1879,7 +1886,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_FCNTL => sys_fcntl(frame.rdi, frame.rsi, frame.rdx),
         SYS_GETCWD => unsafe { sys_getcwd(frame.rdi, frame.rsi) },
         SYS_CHDIR => unsafe { sys_chdir(frame.rdi) },
-        SYS_FCHDIR => 0,
+        SYS_FCHDIR => unsafe { sys_fchdir(frame.rdi) },
         SYS_ACCESS => unsafe { sys_access(frame.rdi) },
         SYS_CLOCK_GETTIME => unsafe { sys_clock_gettime(frame.rdi, frame.rsi) },
         SYS_GETRANDOM => unsafe { sys_getrandom(frame.rdi, frame.rsi, frame.rdx) },
@@ -2622,6 +2629,75 @@ unsafe fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     next as i64
 }
 
+/// `pread64(fd, buf, len, offset)` reads without moving the file offset.
+unsafe fn sys_pread64(fd: u64, buf: u64, len: u64, offset: i64) -> i64 {
+    if offset < 0 {
+        return -EINVAL;
+    }
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if desc.console || desc.kind != crate::proc::KIND_VFS {
+        return -ESPIPE;
+    }
+    if crate::vfs::input_index(desc.index).is_some()
+        || crate::vfs::pty_master(desc.index).is_some()
+        || crate::vfs::pty_slave(desc.index).is_some()
+    {
+        return -ESPIPE;
+    }
+    if crate::vfs::is_null(desc.index) {
+        return 0;
+    }
+    if crate::vfs::is_zero(desc.index) {
+        let zeros = [0u8; 256];
+        let mut done = 0u64;
+        while done < len {
+            let n = core::cmp::min(zeros.len() as u64, len - done);
+            if !crate::mm::write_user_bytes(buf + done, &zeros[..n as usize]) {
+                return if done != 0 { done as i64 } else { -EFAULT };
+            }
+            done += n;
+        }
+        return done as i64;
+    }
+    let Some(data) = crate::vfs::data(desc.index) else {
+        return -EBADF;
+    };
+    let offset = offset as u64;
+    if offset >= data.len() as u64 {
+        return 0;
+    }
+    let n = core::cmp::min(len, data.len() as u64 - offset) as usize;
+    if !crate::mm::write_user_bytes(buf, &data[offset as usize..offset as usize + n]) {
+        return -EFAULT;
+    }
+    n as i64
+}
+
+/// `ftruncate(fd, len)` resizes a writable VFS file.
+unsafe fn sys_ftruncate(fd: u64, len: i64) -> i64 {
+    if len < 0 {
+        return -EINVAL;
+    }
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if desc.console || desc.kind != crate::proc::KIND_VFS {
+        return -EINVAL;
+    }
+    if !crate::vfs::is_writable(desc.index) {
+        return -EINVAL;
+    }
+    if crate::vfs::set_len(desc.index, len as u64) {
+        0
+    } else {
+        -ENOSPC
+    }
+}
+
 fn put_u32(buf: &mut [u8; 144], offset: usize, value: u32) {
     buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -3308,10 +3384,21 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         return -EBADF;
     };
     match cmd {
-        0 => match crate::proc::fd_dup(pid, fd) {
-            Some(new_fd) => new_fd as i64,
-            None => -EAGAIN,
-        },
+        0 | 1030 => {
+            if arg as usize >= crate::proc::MAX_FDS {
+                return -EINVAL;
+            }
+            match crate::proc::fd_dup_from(pid, fd, arg) {
+                Some(new_fd) => {
+                    if cmd == 1030 {
+                        let flags = desc.flags | O_CLOEXEC;
+                        let _ = crate::proc::fd_set_flags(pid, new_fd, flags);
+                    }
+                    new_fd as i64
+                }
+                None => -EMFILE,
+            }
+        }
         1 => {
             if desc.flags & O_CLOEXEC != 0 {
                 1
@@ -3424,6 +3511,25 @@ unsafe fn sys_chdir(path_ptr: u64) -> i64 {
         return -ENOTDIR;
     }
     if crate::proc::setcwd(crate::task::current_pid(), &canon[..canon_len]) {
+        0
+    } else {
+        -ENAMETOOLONG
+    }
+}
+
+unsafe fn sys_fchdir(fd: u64) -> i64 {
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if desc.console || desc.kind != crate::proc::KIND_VFS || !crate::vfs::is_dir(desc.index) {
+        return -ENOTDIR;
+    }
+    let path = crate::vfs::path_of(desc.index);
+    if path.is_empty() {
+        return -ENOENT;
+    }
+    if crate::proc::setcwd(pid, path) {
         0
     } else {
         -ENAMETOOLONG

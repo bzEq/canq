@@ -120,6 +120,8 @@ grep -q "canq-user: process groups ok" "$LOG" \
     || fail "process group/session test failed"
 grep -q "canq-user: pty job control ok" "$LOG" \
     || fail "PTY job-control test failed"
+grep -q "canq-user: fd semantics ok" "$LOG" \
+    || fail "fd semantics test failed"
 grep -q "canq-user: /hello status 7" "$LOG" \
     || fail "VFS /hello exec/wait failed"
 grep -q "canq-user: WUNTRACED wait ok" "$LOG" \

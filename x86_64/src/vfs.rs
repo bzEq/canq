@@ -548,13 +548,32 @@ pub fn write(index: u16, offset: u64, bytes: &[u8]) -> usize {
 }
 
 pub fn truncate(index: u16) -> bool {
+    set_len(index, 0)
+}
+
+/// Resize a writable file, zero-filling an extension.
+pub fn set_len(index: u16, len: u64) -> bool {
     let Some(entry) = writable(index) else {
         return false;
     };
     if entry.dir {
         return false;
     }
-    entry.len = 0;
+    let old = entry.len as usize;
+    let len = len as usize;
+    if len > entry.cap as usize && !ensure_storage(entry) {
+        return false;
+    }
+    if len > entry.cap as usize {
+        return false;
+    }
+    let start = entry.start as usize;
+    if len > old {
+        pool()[start + old..start + len].fill(0);
+    } else if len < old {
+        pool()[start + len..start + old].fill(0);
+    }
+    entry.len = len as u32;
     true
 }
 

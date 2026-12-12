@@ -246,8 +246,10 @@ pointers; the current x86 binding still uses task-slot indices internally.
   signals the foreground process group, echoing `^C`/`^\`/`^Z`.  The user
   test opens a real `/dev/ptmx` + `/dev/pts/N` pair and checks that Ctrl-C
   kills the foreground child.  `/dev/pts` is now a resolvable directory.
-- Next: port the remaining x86 fd semantics (shared file offsets,
-  `F_DUPFD`/`F_DUPFD_CLOEXEC`, `pread64`/`pwrite64`, `ftruncate`).
+- x86 fd semantics cover `F_DUPFD`/`F_DUPFD_CLOEXEC` with a minimum fd,
+  `pread64` without moving the file offset, `ftruncate` with zero-filled
+  growth on overlay files, and `fchdir` from a directory descriptor.
+- Next: per-thread `tkill`/`tgkill` targeting and TOSTOP background writes.
 - Keep the XFCE image and smoke test green after each step.
 
 ### Phase 8: drivers and boot

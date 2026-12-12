@@ -1260,6 +1260,14 @@ pub fn fd_close(pid: u64, fd: u64) -> bool {
 
 /// Duplicate `oldfd` into the lowest free descriptor.
 pub fn fd_dup(pid: u64, oldfd: u64) -> Option<u64> {
+    fd_dup_from(pid, oldfd, 0)
+}
+
+/// Duplicate `oldfd` into the lowest free descriptor at or above `min_fd`.
+pub fn fd_dup_from(pid: u64, oldfd: u64, min_fd: u64) -> Option<u64> {
+    if min_fd as usize >= MAX_FDS {
+        return None;
+    }
     let _guard = LOCK.lock();
     let slot = find_pid_locked(pid)?;
     let p = unsafe { &mut *procs().add(slot) };
@@ -1267,7 +1275,7 @@ pub fn fd_dup(pid: u64, oldfd: u64) -> Option<u64> {
         return None;
     }
     let desc = p.fds[oldfd as usize];
-    for fd in 0..MAX_FDS {
+    for fd in min_fd as usize..MAX_FDS {
         if !p.fds[fd].used {
             p.fds[fd] = desc;
             return Some(fd as u64);

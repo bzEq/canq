@@ -13,6 +13,13 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
+const SYS_PREAD64: u64 = 17;
+const SYS_LSEEK: u64 = 8;
+const SYS_FTRUNCATE: u64 = 77;
+const SYS_FCNTL: u64 = 72;
+const SYS_CHDIR: u64 = 80;
+const SYS_FCHDIR: u64 = 81;
+const SYS_GETCWD: u64 = 79;
 const SYS_CLOSE: u64 = 3;
 const SYS_POLL: u64 = 7;
 const SYS_IOCTL: u64 = 16;
@@ -806,6 +813,83 @@ pub extern "C" fn user_main() -> i32 {
     close(master as u64);
     close(slave as u64);
     write(1, b"canq-user: pty job control ok\n");
+
+    // fd semantics: F_DUPFD places the copy at or above the requested fd,
+    // pread64 leaves the shared offset alone, ftruncate grows/shrinks an
+    // overlay file, and fchdir switches to a directory descriptor.
+    let motd = openat_flags(b"/motd\0", 0);
+    if motd < 3 {
+        return fail(206, b"canq-user: fd motd open failed\n");
+    }
+    let dup_min = syscall3(SYS_FCNTL, motd as u64, 0, 100);
+    let dup_cloexec = syscall3(SYS_FCNTL, motd as u64, 1030, 100);
+    if dup_min < 100
+        || dup_cloexec < 100
+        || syscall3(SYS_FCNTL, dup_cloexec as u64, 1, 0) != 1
+    {
+        return fail(207, b"canq-user: F_DUPFD failed\n");
+    }
+    close(dup_min as u64);
+    close(dup_cloexec as u64);
+    let mut pread_buf = [0u8; 8];
+    if syscall4(
+        SYS_PREAD64,
+        motd as u64,
+        pread_buf.as_mut_ptr() as u64,
+        8,
+        0,
+    ) != 8
+        || &pread_buf != b"Welcome "
+    {
+        return fail(208, b"canq-user: pread failed\n");
+    }
+    let mut read_buf = [0u8; 8];
+    if read(motd as u64, &mut read_buf) != 8 || &read_buf != b"Welcome " {
+        return fail(209, b"canq-user: pread moved offset\n");
+    }
+    close(motd as u64);
+
+    let trunc = openat_flags(b"/tmp/canq-fd-sem\0", 0x40 | 2 | 0x200);
+    if trunc < 3
+        || write(trunc as u64, b"abcdef") != 6
+        || syscall3(SYS_FTRUNCATE, trunc as u64, 3, 0) != 0
+        || syscall3(SYS_LSEEK, trunc as u64, 0, 2) != 3
+        || syscall3(SYS_FTRUNCATE, trunc as u64, 5, 0) != 0
+        || syscall3(SYS_LSEEK, trunc as u64, 0, 2) != 5
+    {
+        return fail(210, b"canq-user: ftruncate failed\n");
+    }
+    let mut tail = [0xffu8; 2];
+    if syscall4(
+        SYS_PREAD64,
+        trunc as u64,
+        tail.as_mut_ptr() as u64,
+        2,
+        3,
+    ) != 2
+        || tail != [0, 0]
+    {
+        return fail(211, b"canq-user: ftruncate zeros failed\n");
+    }
+    close(trunc as u64);
+    if syscall3(SYS_UNLINK, b"/tmp/canq-fd-sem\0".as_ptr() as u64, 0, 0) != 0 {
+        return fail(212, b"canq-user: ftruncate unlink failed\n");
+    }
+
+    let tmpdir = openat_flags(b"/tmp\0", 0);
+    let mut cwd = [0u8; 32];
+    if tmpdir < 3
+        || syscall3(SYS_FCHDIR, tmpdir as u64, 0, 0) != 0
+        || syscall3(SYS_GETCWD, cwd.as_mut_ptr() as u64, cwd.len() as u64, 0) < 2
+        || &cwd[..4] != b"/tmp"
+    {
+        return fail(213, b"canq-user: fchdir failed\n");
+    }
+    close(tmpdir as u64);
+    if syscall3(SYS_CHDIR, b"/\0".as_ptr() as u64, 0, 0) != 0 {
+        return fail(214, b"canq-user: chdir restore failed\n");
+    }
+    write(1, b"canq-user: fd semantics ok\n");
 
     let mut pair = [0i32; 2];
     if syscall4(
