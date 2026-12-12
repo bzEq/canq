@@ -15,7 +15,9 @@
 //! final symlink is returned as-is when `follow == false` for `lstat`,
 //! `readlink` and `O_NOFOLLOW`.
 
-use canq_common::vfs::{PathOps, ResolveError, MAX_PATH};
+use canq_common::vfs::{
+    Mount, MountTable, NodeStat, PathOps, ResolveError, MAX_PATH,
+};
 
 use crate::devfs;
 use crate::fs;
@@ -78,6 +80,23 @@ impl MemStore {
     }
 }
 
+fn mem_store(kind: DirKind) -> Option<MemStore> {
+    match kind {
+        DirKind::Tmp => Some(MemStore::Tmp),
+        DirKind::Run => Some(MemStore::Run),
+        DirKind::Shm => Some(MemStore::Shm),
+        DirKind::Persist => Some(MemStore::Persist),
+        _ => None,
+    }
+}
+
+static MEM_MOUNTS: MountTable<DirKind, 4> = MountTable::new([
+    Mount::new(b"/tmp", DirKind::Tmp),
+    Mount::new(b"/run", DirKind::Run),
+    Mount::new(b"/dev/shm", DirKind::Shm),
+    Mount::new(b"/persist", DirKind::Persist),
+]);
+
 #[derive(Clone, Copy)]
 pub enum Node {
     InitFile {
@@ -108,13 +127,7 @@ impl Node {
 
 }
 
-#[derive(Clone, Copy)]
-pub struct Stat {
-    pub mode: u32,
-    pub size: usize,
-    pub ino: u64,
-    pub dev: u32,
-}
+pub type Stat = NodeStat;
 
 /// Normalize `path` relative to `base` into an absolute path with no `.` or
 /// `..` components and no duplicate slashes.
@@ -199,23 +212,10 @@ fn resolve_exact(path: &[u8]) -> Option<Node> {
     if unix_socket::path_bound(path) {
         return Some(Node::UnixSocket);
     }
-    if rel == b"tmp" {
-        return Some(Node::Dir(DirKind::Tmp));
-    }
-    if let Some(rest) = rel.strip_prefix(b"tmp/") {
-        return resolve_mem(MemStore::Tmp, DirKind::Tmp, rest);
-    }
-    if rel == b"run" {
-        return Some(Node::Dir(DirKind::Run));
-    }
-    if let Some(rest) = rel.strip_prefix(b"run/") {
-        return resolve_mem(MemStore::Run, DirKind::Run, rest);
-    }
-    if rel == b"dev/shm" {
-        return Some(Node::Dir(DirKind::Shm));
-    }
-    if let Some(rest) = rel.strip_prefix(b"dev/shm/") {
-        return resolve_mem(MemStore::Shm, DirKind::Shm, rest);
+    if let Some((kind, rest)) = MEM_MOUNTS.lookup(path) {
+        if let Some(store) = mem_store(kind) {
+            return resolve_mem(store, kind, &path[rest..]);
+        }
     }
     if rel == b"dev" {
         return Some(Node::Dir(DirKind::Dev));
@@ -247,12 +247,6 @@ fn resolve_exact(path: &[u8]) -> Option<Node> {
     }
     if rel == b"sys/class/graphics/fb0/device/subsystem" {
         return Some(Node::SysLink(SYS_FB_SUBSYSTEM_TARGET));
-    }
-    if rel == b"persist" {
-        return Some(Node::Dir(DirKind::Persist));
-    }
-    if let Some(rest) = rel.strip_prefix(b"persist/") {
-        return resolve_mem(MemStore::Persist, DirKind::Persist, rest);
     }
     if unix_socket::path_bound(path) {
         return Some(Node::UnixSocket);
@@ -348,76 +342,40 @@ pub fn exists(path: &[u8]) -> bool {
     resolve(path, true).is_ok()
 }
 
+fn mem_dev(store: MemStore) -> u64 {
+    match store {
+        MemStore::Tmp => 2,
+        MemStore::Persist => 5,
+        MemStore::Run => 6,
+        MemStore::Shm => 7,
+    }
+}
+
 fn stat_node(node: Node, path: &[u8]) -> Stat {
     match node {
-        Node::InitFile { data, ino, mode } => Stat {
-            mode,
-            size: data.len(),
-            ino,
-            dev: 1,
-        },
-        Node::MemFile { store, index } => Stat {
-            mode: store.store().mode(index),
-            size: store.store().len(index).unwrap_or(0),
-            ino: store.store().inode(index).unwrap_or(0x1000 + index as u64),
-            dev: match store {
-                MemStore::Tmp => 2,
-                MemStore::Persist => 5,
-                MemStore::Run => 6,
-                MemStore::Shm => 7,
-            },
-        },
-        Node::MemLink { store, index } => Stat {
-            mode: 0o120777,
-            size: store.store().len(index).unwrap_or(0),
-            ino: store.store().inode(index).unwrap_or(0x1000 + index as u64),
-            dev: match store {
-                MemStore::Tmp => 2,
-                MemStore::Persist => 5,
-                MemStore::Run => 6,
-                MemStore::Shm => 7,
-            },
-        },
-        Node::UnixSocket => Stat {
-            mode: 0o140777,
-            size: 0,
-            ino: inode_of(path),
-            dev: 2,
-        },
-        Node::Dev(dev) => Stat {
-            mode: devfs::mode(dev),
-            size: 0,
-            ino: devfs::inode(dev),
-            dev: 3,
-        },
-        Node::ProcFile(file) => Stat {
-            mode: 0o100444,
-            size: procfs::len(file),
-            ino: inode_of(path),
-            dev: 4,
-        },
+        Node::InitFile { data, ino, mode } => Stat::new(mode, data.len() as u64, ino, 1),
+        Node::MemFile { store, index } => Stat::new(
+            store.store().mode(index),
+            store.store().len(index).unwrap_or(0) as u64,
+            store.store().inode(index).unwrap_or(0x1000 + index as u64),
+            mem_dev(store),
+        ),
+        Node::MemLink { store, index } => Stat::new(
+            0o120777,
+            store.store().len(index).unwrap_or(0) as u64,
+            store.store().inode(index).unwrap_or(0x1000 + index as u64),
+            mem_dev(store),
+        ),
+        Node::UnixSocket => Stat::new(0o140777, 0, inode_of(path), 2),
+        Node::Dev(dev) => Stat::new(devfs::mode(dev), 0, devfs::inode(dev), 3),
+        Node::ProcFile(file) => Stat::new(0o100444, procfs::len(file) as u64, inode_of(path), 4),
         Node::ProcLink(link) => {
             let mut target = [0u8; 128];
             let size = procfs::readlink(link, &mut target).unwrap_or(0);
-            Stat {
-                mode: 0o120777,
-                size,
-                ino: inode_of(path),
-                dev: 4,
-            }
+            Stat::new(0o120777, size as u64, inode_of(path), 4)
         }
-        Node::SysLink(target) => Stat {
-            mode: 0o120777,
-            size: target.len(),
-            ino: inode_of(path),
-            dev: 8,
-        },
-        Node::Dir(kind) => Stat {
-            mode: 0o040755,
-            size: 4096,
-            ino: inode_of(path),
-            dev: dev_of(kind),
-        },
+        Node::SysLink(target) => Stat::new(0o120777, target.len() as u64, inode_of(path), 8),
+        Node::Dir(kind) => Stat::new(0o040755, 4096, inode_of(path), dev_of(kind) as u64),
     }
 }
 

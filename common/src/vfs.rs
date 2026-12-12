@@ -10,6 +10,92 @@ use crate::path;
 pub const MAX_PATH: usize = 256;
 pub const MAX_SYMLINK_DEPTH: usize = 8;
 
+/// Architecture-independent node metadata.  Each kernel encodes its own
+/// `struct stat` layout from these fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeStat {
+    pub mode: u32,
+    pub size: u64,
+    pub ino: u64,
+    pub dev: u64,
+    pub rdev: u64,
+    pub nlink: u32,
+}
+
+impl NodeStat {
+    pub const fn new(mode: u32, size: u64, ino: u64, dev: u64) -> Self {
+        Self {
+            mode,
+            size,
+            ino,
+            dev,
+            rdev: 0,
+            nlink: 1,
+        }
+    }
+
+    pub const fn blocks(&self) -> u64 {
+        (self.size + 511) / 512
+    }
+}
+
+/// One mount-table entry.  Paths are absolute and have no trailing slash.
+#[derive(Clone, Copy)]
+pub struct Mount<M: Copy> {
+    pub path: &'static [u8],
+    pub value: M,
+}
+
+impl<M: Copy> Mount<M> {
+    pub const fn new(path: &'static [u8], value: M) -> Self {
+        Self { path, value }
+    }
+}
+
+/// Fixed-size mount table with longest-prefix lookup.
+pub struct MountTable<M: Copy, const N: usize> {
+    mounts: [Mount<M>; N],
+}
+
+impl<M: Copy, const N: usize> MountTable<M, N> {
+    pub const fn new(mounts: [Mount<M>; N]) -> Self {
+        Self { mounts }
+    }
+
+    /// Find the longest mount containing `path`.  Returns the mount value and
+    /// the offset of the mount-local remainder (past the separating slash).
+    pub fn lookup(&self, path: &[u8]) -> Option<(M, usize)> {
+        let mut best = None;
+        let mut best_len = 0usize;
+        for mount in &self.mounts {
+            let prefix = mount.path;
+            let matches = if prefix == b"/" {
+                path.first() == Some(&b'/')
+            } else {
+                path == prefix
+                    || (path.len() > prefix.len()
+                        && path.starts_with(prefix)
+                        && path[prefix.len()] == b'/')
+            };
+            if !matches {
+                continue;
+            }
+            let boundary = if prefix == b"/" {
+                1
+            } else if path.len() == prefix.len() {
+                path.len()
+            } else {
+                prefix.len() + 1
+            };
+            if best.is_none() || prefix.len() > best_len {
+                best = Some((mount.value, boundary));
+                best_len = prefix.len();
+            }
+        }
+        best
+    }
+}
+
 pub const DT_UNKNOWN: u8 = 0;
 pub const DT_FIFO: u8 = 1;
 pub const DT_CHR: u8 = 2;
@@ -269,6 +355,36 @@ mod tests {
         check(b"/link/b/file", true, Node::File, b"/a/b/file");
         check(b"/filelink", true, Node::File, b"/a/b/file");
         check(b"/filelink", false, Node::Link(b"/a/b/file"), b"/filelink");
+    }
+
+    #[test]
+    fn mount_table_longest_prefix() {
+        const MOUNTS: MountTable<u8, 5> = MountTable::new([
+            Mount::new(b"/", 1),
+            Mount::new(b"/tmp", 2),
+            Mount::new(b"/dev", 3),
+            Mount::new(b"/dev/shm", 4),
+            Mount::new(b"/persist", 5),
+        ]);
+        assert_eq!(MOUNTS.lookup(b"/"), Some((1, 1)));
+        assert_eq!(MOUNTS.lookup(b"/tmp"), Some((2, 4)));
+        assert_eq!(MOUNTS.lookup(b"/tmp/file"), Some((2, 5)));
+        assert_eq!(MOUNTS.lookup(b"/tmpfoo"), Some((1, 1)));
+        assert_eq!(MOUNTS.lookup(b"/dev/shm/x"), Some((4, 9)));
+        assert_eq!(MOUNTS.lookup(b"/dev/tty"), Some((3, 5)));
+        assert_eq!(MOUNTS.lookup(b"/persist/a"), Some((5, 9)));
+    }
+
+    #[test]
+    fn node_stat_defaults() {
+        let stat = NodeStat::new(0o100644, 513, 7, 2);
+        assert_eq!(stat.mode, 0o100644);
+        assert_eq!(stat.size, 513);
+        assert_eq!(stat.ino, 7);
+        assert_eq!(stat.dev, 2);
+        assert_eq!(stat.rdev, 0);
+        assert_eq!(stat.nlink, 1);
+        assert_eq!(stat.blocks(), 2);
     }
 
     #[test]

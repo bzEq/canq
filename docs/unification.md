@@ -96,9 +96,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
   readlink; the shared resolver handles `.`/`..`, intermediate and final
   symlinks, the depth bound and the canonical path.  The `linux_dirent64`
   record length, `d_type` mapping and field/padding layout are shared by both
-  `getdents64` implementations.  RISC-V uses the resolver for its
-  mount-aware VFS; x86 uses it to follow overlay symlinks in `openat`,
-  `stat`, `access`, `chdir` and `statx`.
+  `getdents64` implementations.  `NodeStat` is the common metadata shape and
+  each arch encodes its native `struct stat`; `MountTable` provides
+  longest-prefix mount lookup.  RISC-V uses the resolver and mount table for
+  its mount-aware VFS; x86 uses the resolver to follow overlay symlinks in
+  `openat`, `stat`, `access`, `chdir` and `statx`.
 - `common/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
   first-fit gap search, coalescing insertion and range removal/splitting.
   Both kernels now store their region type in this table; only the region
@@ -221,7 +223,12 @@ pointers; the current x86 binding still uses task-slot indices internally.
   and the x86 overlay resolver now use the same component/symlink walk.
 - Directory enumeration is shared: both `getdents64` paths use the same
   `linux_dirent64` record and `d_type` encoding.
-- Next: shared node metadata/stat policy and a common mount table, then port
+- Node metadata is shared through `NodeStat`; the native `struct stat`
+  layouts stay architecture-specific.  `MountTable` now drives RISC-V's
+  memory-backed mounts (`/tmp`, `/run`, `/dev/shm`, `/persist`) with
+  longest-prefix lookup; the remaining `/dev`, `/proc` and `/sys` dispatch
+  is still explicit.
+- Next: move the remaining RISC-V mounts onto the shared table, then port
   the remaining x86 syscall groups (signals, IPC objects, fd semantics)
   incrementally.
 - Keep the XFCE image and smoke test green after each step.

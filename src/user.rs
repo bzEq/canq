@@ -3299,16 +3299,16 @@ fn sys_pread64(fd: usize, ptr: usize, len: usize, offset: usize) -> isize {
 
 /// Linux `struct stat` for riscv64 (128 bytes).
 
-fn stat_bytes(mode: u32, size: usize, ino: u64, dev: u64) -> [u8; 128] {
+fn stat_bytes(mode: u32, size: u64, ino: u64, dev: u64) -> [u8; 128] {
     let mut out = [0u8; 128];
     out[0..8].copy_from_slice(&dev.to_ne_bytes());
     out[8..16].copy_from_slice(&ino.to_ne_bytes());
     out[16..20].copy_from_slice(&mode.to_ne_bytes());
     out[20..24].copy_from_slice(&1u32.to_ne_bytes());
-    out[48..56].copy_from_slice(&(size as u64).to_ne_bytes());
+    out[48..56].copy_from_slice(&size.to_ne_bytes());
     let blksize: u32 = 4096;
     out[56..60].copy_from_slice(&blksize.to_ne_bytes());
-    let blocks = ((size as u64) + 511) / 512;
+    let blocks = (size + 511) / 512;
     out[64..72].copy_from_slice(&blocks.to_ne_bytes());
     out
 }
@@ -3333,7 +3333,10 @@ fn sys_fstat(fd: usize, ptr: usize) -> isize {
         Ok(stat) => stat,
         Err(error) => return error,
     };
-    match copy_to_user(ptr, &stat_bytes(stat.mode, stat.size, stat.ino, stat.dev)) {
+    match copy_to_user(
+        ptr,
+        &stat_bytes(stat.mode, stat.size as u64, stat.ino, stat.dev as u64),
+    ) {
         Ok(()) => 0,
         Err(error) => error,
     }
@@ -3357,7 +3360,7 @@ fn sys_fstatat(dirfd: usize, path_ptr: usize, ptr: usize, flags: usize) -> isize
     };
     match copy_to_user(
         ptr,
-        &stat_bytes(stat.mode, stat.size, stat.ino, stat.dev as u64),
+        &stat_bytes(stat.mode, stat.size, stat.ino, stat.dev),
     ) {
         Ok(()) => 0,
         Err(error) => error,

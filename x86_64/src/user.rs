@@ -34,7 +34,7 @@ use canq_common::futex::{
     WAKE_BITSET as FUTEX_WAKE_BITSET,
 };
 use canq_common::pi::{PiEntry, PiTable};
-use canq_common::vfs::{dirent_reclen, encode_dirent, Dirent, ResolveError};
+use canq_common::vfs::{dirent_reclen, encode_dirent, Dirent, NodeStat, ResolveError};
 
 use crate::addr::{
     HHDM_BASE, KERNEL_BASE, USER_CODE_BASE, USER_DATA_BASE, USER_REPORT_BASE, USER_STACK_TOP,
@@ -2580,8 +2580,7 @@ fn put_u64(buf: &mut [u8; 144], offset: usize, value: u64) {
     buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn fill_stat(index: u16) -> [u8; 144] {
-    let mut stat = [0u8; 144];
+fn node_stat(index: u16) -> NodeStat {
     let (mode, size) = if crate::vfs::is_dir(index) {
         (0o040755u32, 0u64)
     } else if crate::vfs::input_index(index).is_some() {
@@ -2604,12 +2603,6 @@ fn fill_stat(index: u16) -> [u8; 144] {
             crate::vfs::data(index).map_or(0, |data| data.len() as u64),
         )
     };
-    put_u64(&mut stat, 0, 0); // st_dev
-    put_u64(&mut stat, 8, index as u64 + 1); // st_ino
-    put_u64(&mut stat, 16, 1); // st_nlink
-    put_u32(&mut stat, 24, mode);
-    put_u32(&mut stat, 28, 0); // st_uid
-    put_u32(&mut stat, 32, 0); // st_gid
     let rdev = if crate::vfs::is_fb(index) {
         29u64 << 8
     } else if crate::vfs::is_null(index) {
@@ -2627,11 +2620,25 @@ fn fill_stat(index: u16) -> [u8; 144] {
     } else {
         0
     };
-    put_u64(&mut stat, 40, rdev); // st_rdev
-    put_u64(&mut stat, 48, size);
-    put_u64(&mut stat, 56, 4096); // st_blksize
-    put_u64(&mut stat, 64, (size + 511) / 512);
+    let mut stat = NodeStat::new(mode, size, index as u64 + 1, 0);
+    stat.rdev = rdev;
     stat
+}
+
+fn fill_stat(index: u16) -> [u8; 144] {
+    let stat = node_stat(index);
+    let mut out = [0u8; 144];
+    put_u64(&mut out, 0, stat.dev);
+    put_u64(&mut out, 8, stat.ino);
+    put_u64(&mut out, 16, stat.nlink as u64);
+    put_u32(&mut out, 24, stat.mode);
+    put_u32(&mut out, 28, 0); // st_uid
+    put_u32(&mut out, 32, 0); // st_gid
+    put_u64(&mut out, 40, stat.rdev);
+    put_u64(&mut out, 48, stat.size);
+    put_u64(&mut out, 56, 4096); // st_blksize
+    put_u64(&mut out, 64, stat.blocks());
+    out
 }
 
 unsafe fn sys_fstat(fd: u64, stat_ptr: u64) -> i64 {

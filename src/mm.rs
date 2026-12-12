@@ -1919,9 +1919,9 @@ impl AddressSpace {
             Some(FdKind::Dir { path, path_len, .. }) => Ok(match crate::vfs::stat(&path[..*path_len], true) {
                 Ok(stat) => FdStat {
                     mode: stat.mode,
-                    size: stat.size,
+                    size: stat.size as usize,
                     ino: stat.ino,
-                    dev: stat.dev as u64,
+                    dev: stat.dev,
                 },
                 Err(_) => FdStat {
                     mode: 0o040755,
