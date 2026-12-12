@@ -9,6 +9,8 @@
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use canq_common::signal::{bit, is_stop_signal, stop_mask, SIGCHLD, SIGCONT, SIGKILL};
+
 use crate::mm::AddressSpace;
 use crate::page_table::FrameSource;
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
@@ -43,6 +45,7 @@ pub const KIND_EPOLL: u8 = 2;
 pub const KIND_EVENTFD: u8 = 3;
 pub const KIND_TIMERFD: u8 = 4;
 pub const KIND_INOTIFY: u8 = 5;
+pub const KIND_SIGNALFD: u8 = 6;
 
 #[derive(Clone, Copy)]
 pub struct FileDesc {
@@ -103,6 +106,12 @@ struct Process {
     cwd_len: u8,
     sigactions: [SigAction; 65],
     pending: u64,
+    /// SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU parked the process.
+    stopped: bool,
+    stop_signal: u64,
+    /// Unconsumed wait4(WUNTRACED) and wait4(WCONTINUED) events.
+    stop_pending: bool,
+    continued_pending: bool,
     comm: [u8; 16],
     ctty: i16,
 }
@@ -121,6 +130,10 @@ impl Process {
         cwd_len: 1,
         sigactions: [SigAction::DEFAULT; 65],
         pending: 0,
+        stopped: false,
+        stop_signal: 0,
+        stop_pending: false,
+        continued_pending: false,
         comm: [0; 16],
         ctty: -1,
     };
@@ -189,6 +202,10 @@ pub unsafe fn create(parent: u64, root: u64, aspace: *mut AddressSpace) -> Optio
         cwd_len: 1,
         sigactions: [SigAction::DEFAULT; 65],
         pending: 0,
+        stopped: false,
+        stop_signal: 0,
+        stop_pending: false,
+        continued_pending: false,
         comm: [0; 16],
         ctty: -1,
     };
@@ -246,6 +263,10 @@ pub unsafe fn fork_child(
             cwd_len: 1,
             sigactions: [SigAction::DEFAULT; 65],
             pending: 0,
+            stopped: false,
+            stop_signal: 0,
+            stop_pending: false,
+            continued_pending: false,
             comm: [0; 16],
             ctty: -1,
         };
@@ -448,19 +469,28 @@ pub enum WaitOutcome {
         status: i64,
         aspace: *mut AddressSpace,
     },
+    Stopped {
+        pid: u64,
+        signal: u64,
+    },
+    Continued {
+        pid: u64,
+    },
     Running,
     NoChild,
 }
 
-/// Try to reap a zombie child of `parent`.  `want` values `<= 0` match any
-/// child; a positive value matches one pid.
-pub unsafe fn try_wait(parent: u64, want: i64) -> WaitOutcome {
+/// Try to reap a zombie child of `parent` or report a stop/continue event.
+/// `want` values `<= 0` match any child; a positive value matches one pid.
+pub unsafe fn try_wait(parent: u64, want: i64, options: u64) -> WaitOutcome {
+    const WUNTRACED: u64 = 2;
+    const WCONTINUED: u64 = 8;
     let _guard = LOCK.lock();
     let table = procs();
     let mut running = false;
 
     for slot in 0..MAX_PROCS {
-        let p = &*table.add(slot);
+        let p = &mut *table.add(slot);
         if p.state == State::Free || p.parent != parent {
             continue;
         }
@@ -478,6 +508,17 @@ pub unsafe fn try_wait(parent: u64, want: i64) -> WaitOutcome {
                 status,
                 aspace,
             };
+        }
+        if options & WUNTRACED != 0 && p.stop_pending {
+            p.stop_pending = false;
+            return WaitOutcome::Stopped {
+                pid: p.pid,
+                signal: p.stop_signal,
+            };
+        }
+        if options & WCONTINUED != 0 && p.continued_pending {
+            p.continued_pending = false;
+            return WaitOutcome::Continued { pid: p.pid };
         }
         running = true;
     }
@@ -636,28 +677,122 @@ pub fn set_sigaction(pid: u64, sig: u64, action: SigAction) -> Option<SigAction>
 }
 
 /// Queue `sig` for `pid`.
+///
+/// SIGCONT resumes a stopped process even when its disposition is SIG_IGN,
+/// clears pending stop signals and generates a wait4(WCONTINUED) event.
+/// SIGKILL wakes a stopped process so its park loop can terminate it.
 pub fn signal(pid: u64, sig: u64) -> bool {
     if sig < 1 || sig > 64 {
         return false;
     }
-    let found = {
+    let mut found = false;
+    let mut resumed = false;
+    let mut kill_wake = false;
+    let mut parent = 0;
+    {
         let _guard = LOCK.lock();
         let table = procs();
-        let mut found = false;
         for slot in 0..MAX_PROCS {
             let p = unsafe { &mut *table.add(slot) };
-            if p.state == State::Live && p.pid == pid {
-                p.pending |= 1u64 << (sig - 1);
-                found = true;
+            if p.state != State::Live || p.pid != pid {
+                continue;
+            }
+            found = true;
+            if is_stop_signal(sig as u32) && p.stopped {
+                // Linux discards stop signals sent to a stopped process;
+                // keeping the bit would re-stop it after SIGCONT.
                 break;
             }
+            p.pending |= bit(sig as u32);
+            if sig as u32 == SIGCONT {
+                p.pending &= !stop_mask();
+                if p.stopped {
+                    p.stopped = false;
+                    p.stop_pending = false;
+                    p.continued_pending = true;
+                    resumed = true;
+                    parent = p.parent;
+                }
+            } else if sig as u32 == SIGKILL && p.stopped {
+                kill_wake = true;
+            }
+            break;
         }
-        found
-    };
+    }
     if found {
+        crate::task::notify();
+        if resumed {
+            if parent != 0 {
+                signal(parent, SIGCHLD as u64);
+            }
+            crate::task::wake_pid(pid);
+        } else if kill_wake {
+            crate::task::wake_pid(pid);
+        }
+    }
+    found
+}
+
+/// Park `pid` on a stopped-signal event.  Returns false when the process is
+/// gone.  The caller blocks its own task until SIGCONT or SIGKILL.
+pub fn stop_process(pid: u64, sig: u64) -> bool {
+    let mut parent = 0;
+    let mut found = false;
+    {
+        let _guard = LOCK.lock();
+        let table = procs();
+        for slot in 0..MAX_PROCS {
+            let p = unsafe { &mut *table.add(slot) };
+            if p.state != State::Live || p.pid != pid {
+                continue;
+            }
+            found = true;
+            if !p.stopped {
+                p.stopped = true;
+                p.stop_signal = sig;
+                p.stop_pending = true;
+                p.continued_pending = false;
+                parent = p.parent;
+            }
+            break;
+        }
+    }
+    if found {
+        if parent != 0 {
+            signal(parent, SIGCHLD as u64);
+        }
         crate::task::notify();
     }
     found
+}
+
+/// Whether `pid` is parked on a stop signal.
+pub fn is_stopped(pid: u64) -> bool {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            return p.stopped;
+        }
+    }
+    false
+}
+
+/// Whether `sig` is pending for `pid` without consuming it.
+pub fn pending_contains(pid: u64, sig: u64) -> bool {
+    if sig < 1 || sig > 64 {
+        return false;
+    }
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            return p.pending & bit(sig as u32) != 0;
+        }
+    }
+    false
 }
 
 /// Reset caught signal dispositions for an exec.  Linux preserves ignored
@@ -709,6 +844,55 @@ pub fn has_pending(pid: u64, blocked: u64) -> bool {
         }
     }
     false
+}
+
+/// Whether `pid` has an unblocked signal that should interrupt a wait4.
+///
+/// SIGCHLD reports the event wait4 is already collecting, and SIGCONT only
+/// resumes a stopped child, so neither turns into EINTR.
+pub fn has_wait_interrupt(pid: u64, blocked: u64) -> bool {
+    let ignore = bit(SIGCHLD) | bit(SIGCONT);
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            return p.pending & !blocked & !ignore != 0;
+        }
+    }
+    false
+}
+
+/// Consume the lowest pending signal selected by `mask` (signalfd).
+pub fn take_pending_mask(pid: u64, mask: u64) -> Option<u64> {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &mut *table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            let ready = p.pending & mask;
+            if ready == 0 {
+                return None;
+            }
+            let sig = ready.trailing_zeros() as u64 + 1;
+            p.pending &= !(1u64 << (sig - 1));
+            return Some(sig);
+        }
+    }
+    None
+}
+
+/// Pending mask for `pid`, without consuming anything.
+pub fn pending_mask(pid: u64) -> u64 {
+    let _guard = LOCK.lock();
+    let table = procs();
+    for slot in 0..MAX_PROCS {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live && p.pid == pid {
+            return p.pending;
+        }
+    }
+    0
 }
 
 /// Copy the current working directory of `pid` into `out`.
@@ -980,6 +1164,7 @@ fn descriptor_release(desc: FileDesc) {
         KIND_EPOLL => crate::net::epoll_close(desc.index),
         KIND_EVENTFD => crate::event::eventfd_close(desc.index),
         KIND_TIMERFD => crate::event::timerfd_close(desc.index),
+        KIND_SIGNALFD => crate::event::signalfd_close(desc.index),
         KIND_INOTIFY => crate::event::inotify_close(desc.index),
         _ => {}
     }

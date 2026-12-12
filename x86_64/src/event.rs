@@ -1,9 +1,12 @@
-//! Event file descriptors: `eventfd` and `timerfd`.
+//! Event file descriptors: `eventfd`, `timerfd`, `signalfd` and `inotify`.
+
+use canq_common::signal::{encode_signalfd_siginfo, signalfd_mask, SIGNALFD_SIGINFO_SIZE};
 
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
 pub const MAX_EVENTFDS: usize = 64;
 pub const MAX_TIMERFDS: usize = 64;
+pub const MAX_SIGNALFDS: usize = 16;
 pub const MAX_INOTIFY: usize = 16;
 pub const MAX_WATCHES: usize = 64;
 
@@ -12,6 +15,20 @@ pub const EINVAL: i64 = 22;
 pub const EBADF: i64 = 9;
 
 const EFD_SEMAPHORE: u32 = 1;
+
+#[derive(Clone, Copy)]
+struct SignalFd {
+    used: bool,
+    /// Signals delivered through this descriptor.
+    mask: u64,
+}
+
+impl SignalFd {
+    const EMPTY: Self = Self {
+        used: false,
+        mask: 0,
+    };
+}
 
 #[derive(Clone, Copy)]
 struct Inotify {
@@ -83,6 +100,8 @@ static EVENTFDS: SyncUnsafeCell<[EventFd; MAX_EVENTFDS]> =
     SyncUnsafeCell::new([EventFd::EMPTY; MAX_EVENTFDS]);
 static TIMERFDS: SyncUnsafeCell<[TimerFd; MAX_TIMERFDS]> =
     SyncUnsafeCell::new([TimerFd::EMPTY; MAX_TIMERFDS]);
+static SIGNALFDS: SyncUnsafeCell<[SignalFd; MAX_SIGNALFDS]> =
+    SyncUnsafeCell::new([SignalFd::EMPTY; MAX_SIGNALFDS]);
 static INOTIFYS: SyncUnsafeCell<[Inotify; MAX_INOTIFY]> =
     SyncUnsafeCell::new([Inotify::EMPTY; MAX_INOTIFY]);
 static LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
@@ -93,6 +112,10 @@ fn eventfds() -> &'static mut [EventFd; MAX_EVENTFDS] {
 
 fn timerfds() -> &'static mut [TimerFd; MAX_TIMERFDS] {
     unsafe { &mut *TIMERFDS.get() }
+}
+
+fn signalfds() -> &'static mut [SignalFd; MAX_SIGNALFDS] {
+    unsafe { &mut *SIGNALFDS.get() }
 }
 
 fn inotifys() -> &'static mut [Inotify; MAX_INOTIFY] {
@@ -289,6 +312,73 @@ pub fn timer_tick() {
     }
     if due {
         crate::task::notify();
+    }
+}
+
+pub fn signalfd_create(mask: u64) -> i64 {
+    let _guard = LOCK.lock();
+    for (index, slot) in signalfds().iter_mut().enumerate() {
+        if !slot.used {
+            *slot = SignalFd {
+                used: true,
+                mask: signalfd_mask(mask),
+            };
+            return index as i64;
+        }
+    }
+    -24 // EMFILE
+}
+
+pub fn signalfd_set_mask(index: u16, mask: u64) -> i64 {
+    let _guard = LOCK.lock();
+    let table = signalfds();
+    if index as usize >= MAX_SIGNALFDS || !table[index as usize].used {
+        return -EBADF;
+    }
+    table[index as usize].mask = signalfd_mask(mask);
+    0
+}
+
+pub fn signalfd_read(index: u16, pid: u64, out: &mut [u8; SIGNALFD_SIGINFO_SIZE]) -> i64 {
+    let mask = {
+        let _guard = LOCK.lock();
+        let table = signalfds();
+        if index as usize >= MAX_SIGNALFDS || !table[index as usize].used {
+            return -EBADF;
+        }
+        table[index as usize].mask
+    };
+    match crate::proc::take_pending_mask(pid, mask) {
+        Some(sig) => {
+            *out = encode_signalfd_siginfo(sig as u32, 0, 0);
+            SIGNALFD_SIGINFO_SIZE as i64
+        }
+        None => -EAGAIN,
+    }
+}
+
+pub fn signalfd_events(index: u16, pid: u64, requested: u32) -> u32 {
+    const POLLIN: u32 = 1;
+    let mask = {
+        let _guard = LOCK.lock();
+        let table = signalfds();
+        if index as usize >= MAX_SIGNALFDS || !table[index as usize].used {
+            return 0;
+        }
+        table[index as usize].mask
+    };
+    if requested & POLLIN != 0 && crate::proc::pending_mask(pid) & mask != 0 {
+        POLLIN
+    } else {
+        0
+    }
+}
+
+pub fn signalfd_close(index: u16) {
+    let _guard = LOCK.lock();
+    let table = signalfds();
+    if let Some(slot) = table.get_mut(index as usize) {
+        *slot = SignalFd::EMPTY;
     }
 }
 

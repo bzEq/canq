@@ -24,6 +24,7 @@ const SYS_BIND: u64 = 49;
 const SYS_LISTEN: u64 = 50;
 const SYS_SOCKETPAIR: u64 = 53;
 const SYS_EPOLL_CREATE1: u64 = 291;
+const SYS_SIGNALFD4: u64 = 282;
 const SYS_EVENTFD2: u64 = 290;
 const SYS_TIMERFD_CREATE: u64 = 283;
 const SYS_TIMERFD_SETTIME: u64 = 286;
@@ -481,6 +482,115 @@ pub extern "C" fn user_main() -> i32 {
         return fail(133, b"canq-user: signal delivery failed\n");
     }
     write(1, b"canq-user: signals ok\n");
+
+    // signalfd: SIGUSR2 is blocked, queued, observed through poll, then read
+    // as a 128-byte signalfd_siginfo record.
+    let sigmask = (1u64 << (12 - 1)).to_ne_bytes();
+    if syscall4(SYS_RT_SIGPROCMASK, 0, sigmask.as_ptr() as u64, 0, 8) != 0 {
+        return fail(160, b"canq-user: signalfd mask failed\n");
+    }
+    let sfd = syscall4(
+        SYS_SIGNALFD4,
+        (-1i64) as u64,
+        sigmask.as_ptr() as u64,
+        8,
+        0x800,
+    );
+    if sfd < 3 {
+        return fail(161, b"canq-user: signalfd create failed\n");
+    }
+    let own_pid = syscall3(SYS_GETPID, 0, 0, 0);
+    if syscall3(SYS_KILL, own_pid as u64, 12, 0) != 0 {
+        return fail(162, b"canq-user: signalfd raise failed\n");
+    }
+    let mut sfd_ready = [0u8; 8];
+    sfd_ready[0..4].copy_from_slice(&(sfd as i32).to_ne_bytes());
+    sfd_ready[4..6].copy_from_slice(&1u16.to_ne_bytes());
+    if syscall3(SYS_POLL, sfd_ready.as_mut_ptr() as u64, 1, 1000) != 1
+        || sfd_ready[6] & 1 == 0
+    {
+        return fail(163, b"canq-user: signalfd poll failed\n");
+    }
+    let mut sinfo = [0u8; 128];
+    if read(sfd as u64, &mut sinfo) != 128
+        || u32::from_ne_bytes(sinfo[0..4].try_into().unwrap()) != 12
+        || i32::from_ne_bytes(sinfo[8..12].try_into().unwrap()) != 0
+    {
+        return fail(164, b"canq-user: signalfd read failed\n");
+    }
+    let mut again = [0u8; 128];
+    if read(sfd as u64, &mut again) != -11 {
+        return fail(165, b"canq-user: signalfd EAGAIN failed\n");
+    }
+    close(sfd as u64);
+    if syscall4(SYS_RT_SIGPROCMASK, 1, sigmask.as_ptr() as u64, 0, 8) != 0 {
+        return fail(166, b"canq-user: signalfd unblock failed\n");
+    }
+    // SIGKILL and SIGSTOP must stay out of the blocked mask.
+    let stopmask = (1u64 << (19 - 1)).to_ne_bytes();
+    let mut current = [0u8; 8];
+    if syscall4(
+        SYS_RT_SIGPROCMASK,
+        0,
+        stopmask.as_ptr() as u64,
+        current.as_mut_ptr() as u64,
+        8,
+    ) != 0
+    {
+        return fail(167, b"canq-user: stop mask failed\n");
+    }
+    if syscall4(SYS_RT_SIGPROCMASK, 2, 0, current.as_mut_ptr() as u64, 8) != 0
+        || u64::from_ne_bytes(current) & (1u64 << (19 - 1)) != 0
+    {
+        return fail(168, b"canq-user: stop mask leaked\n");
+    }
+    write(1, b"canq-user: signalfd ok\n");
+
+    // Job control: a child stops itself, the parent observes WUNTRACED,
+    // resumes it with SIGCONT (WCONTINUED) and only then lets it exit.
+    let mut pipe = [0u8; 8];
+    if syscall3(SYS_PIPE2, pipe.as_mut_ptr() as u64, 0, 0) != 0 {
+        return fail(169, b"canq-user: job pipe failed\n");
+    }
+    let pipe_read = i32::from_ne_bytes(pipe[0..4].try_into().unwrap());
+    let pipe_write = i32::from_ne_bytes(pipe[4..8].try_into().unwrap());
+    let job = fork();
+    if job == 0 {
+        close(pipe_write as u64);
+        let me = syscall3(SYS_GETPID, 0, 0, 0);
+        if syscall3(SYS_KILL, me as u64, 19, 0) != 0 {
+            exit(170);
+        }
+        let mut byte = [0u8; 1];
+        let _ = read(pipe_read as u64, &mut byte);
+        exit(23);
+    }
+    close(pipe_read as u64);
+    if job < 0 {
+        return fail(171, b"canq-user: job fork failed\n");
+    }
+    let mut stopped = 0i32;
+    if wait4_options(job, &mut stopped, 2) != job
+        || stopped != (((19 << 8) | 0x7f) as i32)
+    {
+        return fail(172, b"canq-user: WUNTRACED event failed\n");
+    }
+    if syscall3(SYS_KILL, job as u64, 18, 0) != 0 {
+        return fail(173, b"canq-user: SIGCONT failed\n");
+    }
+    let mut continued = 0i32;
+    if wait4_options(job, &mut continued, 8) != job || continued != 0xffff {
+        return fail(174, b"canq-user: WCONTINUED event failed\n");
+    }
+    if write(pipe_write as u64, b"x") != 1 {
+        return fail(175, b"canq-user: job release failed\n");
+    }
+    close(pipe_write as u64);
+    let mut job_status = 0i32;
+    if wait4(job, &mut job_status) != job || job_status != 23 << 8 {
+        return fail(176, b"canq-user: job exit failed\n");
+    }
+    write(1, b"canq-user: stop/continue ok\n");
 
     let mut pair = [0i32; 2];
     if syscall4(

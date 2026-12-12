@@ -228,8 +228,18 @@ pointers; the current x86 binding still uses task-slot indices internally.
   mount (`/tmp`, `/run`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`,
   `/persist`, `/sys` and `/`) with longest-prefix lookup; `/dev` and `/`
   directory listings are generated from the same table.
-- Next: port the remaining x86 syscall groups (signals, IPC objects, fd
-  semantics) incrementally.
+- Signal policy is shared (`common::signal`): numbering, default
+  dispositions, the unblockable SIGKILL/SIGSTOP mask, wait4 stop/continue
+  status words and the 128-byte `signalfd_siginfo` encoding.  Both kernels
+  sanitize `rt_sigprocmask` through the same helper.
+- x86 now generates stop/continue events: SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU
+  park the process, SIGCONT resumes it, SIGKILL still terminates a stopped
+  process, and `wait4` reports `WUNTRACED`/`WCONTINUED` statuses.  wait4 no
+  longer turns its own SIGCHLD/SIGCONT notification into `EINTR`.
+- x86 `signalfd4` is implemented on the shared record encoder, integrates
+  with poll/epoll readiness, fd duplication/CLOEXEC and close-on-last-ref.
+- Next: port the remaining x86 syscall groups (process groups and terminal
+  job-control signals, then fd semantics) incrementally.
 - Keep the XFCE image and smoke test green after each step.
 
 ### Phase 8: drivers and boot
@@ -267,3 +277,6 @@ pointers; the current x86 binding still uses task-slot indices internally.
   userspace-owned by design; PI `WAITERS` is kernel-managed on both sides.
 - x86 normal futex timed waits and PI `LOCK_PI2` timeouts are implemented
   and covered by the futex self-tests, `FutexWake.tla` and `PiTimeout.tla`.
+- x86 stop/continue state is per process and covers SIGKILL/SIGCONT plus
+  wait4 events.  Process groups and terminal-generated job-control signals
+  (Ctrl-C/Ctrl-Z on a PTY or the serial console) remain unimplemented.

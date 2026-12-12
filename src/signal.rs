@@ -3,6 +3,10 @@
 use core::mem::size_of;
 use core::sync::atomic::Ordering;
 
+use canq_common::signal::{
+    default_action as policy_action, sanitize_block_mask, DefaultAction,
+};
+
 use crate::cpu;
 use crate::sched::{self, current_task, Task, TASK_STOPPED};
 use crate::trap::TrapFrame;
@@ -285,10 +289,11 @@ fn setup_frame(frame: &mut TrapFrame, t: *mut Task, sig: u32, act: SigAction) ->
 }
 
 fn default_action(sig: u32) -> u8 {
-    match sig {
-        SIGCHLD | SIGCONT => 0, // ignore / continue
-        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => 2,
-        _ => 1, // terminate
+    match policy_action(sig) {
+        DefaultAction::Ignore => 0,
+        DefaultAction::Continue => 3,
+        DefaultAction::Stop => 2,
+        DefaultAction::Terminate => 1,
     }
 }
 
@@ -371,11 +376,8 @@ pub fn deliver_pending(frame: &mut TrapFrame) {
             continue;
         }
         match default_action(sig) {
-            0 => {
-                if sig == SIGCONT {
-                    continue_task(t);
-                }
-            }
+            0 => {}
+            3 => continue_task(t),
             2 => {
                 stop(t, sig);
                 return;
@@ -417,7 +419,6 @@ pub fn rt_sigreturn(frame: &mut TrapFrame) -> isize {
 }
 
 pub fn set_mask(t: *mut Task, how: usize, set: u32) -> Result<(), isize> {
-    let keep = bit(SIGKILL) | bit(SIGSTOP);
     unsafe {
         let old = (*t).blocked.load(Ordering::Acquire);
         let new = match how {
@@ -425,8 +426,10 @@ pub fn set_mask(t: *mut Task, how: usize, set: u32) -> Result<(), isize> {
             1 => old & !set,
             2 => set,
             _ => return Err(EINVAL),
-        } & !keep;
-        (*t).blocked.store(new, Ordering::Release);
+        };
+        (*t)
+            .blocked
+            .store(sanitize_block_mask(new as u64) as u32, Ordering::Release);
     }
     Ok(())
 }

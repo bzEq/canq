@@ -2,12 +2,15 @@
 
 use core::sync::atomic::Ordering;
 
+use canq_common::signal::{encode_signalfd_siginfo, signalfd_mask, SIGNALFD_SIGINFO_SIZE};
+
 use crate::sched::current_task;
 use crate::sync::IrqSpinLock;
 
 const MAX_SIGNALFDS: usize = 16;
 const EBADF: isize = -9;
 const EAGAIN: isize = -11;
+const EINVAL: isize = -22;
 
 #[derive(Clone, Copy)]
 struct SignalFd {
@@ -34,7 +37,7 @@ pub fn create(mask: u32, _flags: u32) -> Option<usize> {
         if !table[i].used {
             table[i] = SignalFd {
                 used: true,
-                mask: mask & !((1 << (crate::signal::SIGKILL - 1)) | (1 << (crate::signal::SIGSTOP - 1))),
+                mask: signalfd_mask(mask as u64) as u32,
                 nonblock: false,
                 refs: 1,
             };
@@ -102,8 +105,8 @@ fn pending_signal(index: usize) -> Option<u32> {
 }
 
 pub fn read(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
-    if dst.len() < 128 {
-        return Ok(0);
+    if dst.len() < SIGNALFD_SIGINFO_SIZE {
+        return Err(EINVAL);
     }
     let sig = pending_signal(index).ok_or(EAGAIN)?;
     let task = current_task();
@@ -112,13 +115,10 @@ pub fn read(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
             .pending
             .fetch_and(!(1u32 << (sig - 1)), Ordering::AcqRel);
     }
-    dst[..128].fill(0);
-    dst[0..4].copy_from_slice(&sig.to_ne_bytes());
-    // ssi_code == SI_USER, ssi_pid == 0, ssi_uid == 0.
-    dst[8..12].copy_from_slice(&0i32.to_ne_bytes());
-    dst[12..16].copy_from_slice(&0u32.to_ne_bytes());
-    dst[16..20].copy_from_slice(&0u32.to_ne_bytes());
-    Ok(128)
+    // SI_USER with an unknown sender; the shared encoder also fixes the
+    // architecture-independent 128-byte field layout.
+    dst[..SIGNALFD_SIGINFO_SIZE].copy_from_slice(&encode_signalfd_siginfo(sig, 0, 0));
+    Ok(SIGNALFD_SIGINFO_SIZE)
 }
 
 pub fn poll(index: usize) -> (bool, bool) {

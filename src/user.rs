@@ -7,6 +7,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use canq_common::signal::{stopped_status, WAIT_CONTINUED};
 use canq_common::vfs::{dirent_reclen, dirent_type, encode_dirent, Dirent};
 
 use crate::console;
@@ -5381,7 +5382,7 @@ fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool)
             if linux_status && state == TASK_STOPPED && options & WUNTRACED != 0 {
                 if unsafe { (*child).stop_pending.swap(false, Ordering::AcqRel) } {
                     let sig = unsafe { (*child).stop_signal.load(Ordering::Acquire) };
-                    let status = (sig << 8) | 0x7f;
+                    let status = stopped_status(sig);
                     if status_ptr != 0 {
                         if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
                             return error;
@@ -5394,7 +5395,7 @@ fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool)
                 && options & WCONTINUED != 0
                 && unsafe { (*child).continued_pending.swap(false, Ordering::AcqRel) }
             {
-                let status = 0xffffu32;
+                let status = WAIT_CONTINUED;
                 if status_ptr != 0 {
                     if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
                         return error;

@@ -2119,6 +2119,29 @@ pub fn wake_task(id: u64) -> bool {
     found
 }
 
+/// Wake every blocked task belonging to `pid` (SIGCONT / SIGKILL).
+pub fn wake_pid(pid: u64) -> usize {
+    let mut ids = [0u64; MAX_TASKS];
+    let mut count = 0;
+    {
+        let _guard = SCHED_LOCK.lock();
+        let tasks = TASKS.get().cast::<Task>();
+        for index in 0..MAX_TASKS {
+            let Task::Normal(t) = (unsafe { &*tasks.add(index) }) else {
+                continue;
+            };
+            if t.pid == pid && t.state == TaskState::Blocked {
+                ids[count] = t.id;
+                count += 1;
+            }
+        }
+    }
+    for id in &ids[..count] {
+        wake_task(*id);
+    }
+    count
+}
+
 /// Ask every other task of the running process to exit.
 ///
 /// No sibling is marked `Exited` here.  A Running or Ready thread may still

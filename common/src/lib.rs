@@ -15,6 +15,7 @@ pub mod path;
 pub mod pi;
 pub mod priority;
 pub mod shootdown;
+pub mod signal;
 pub mod turnstile;
 pub mod vfs;
 pub mod vma;
