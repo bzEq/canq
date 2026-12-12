@@ -130,6 +130,9 @@ struct Thread {
     futex_requeue_pending: bool,
     /// Blocked signal mask (bits 0..63 correspond to signals 1..64).
     blocked: u64,
+    /// Thread-directed pending signals (tkill/tgkill).  Process-directed
+    /// signals stay in the process table.
+    pending: u64,
     /// Wait generation observed when this task blocked in poll/epoll/wait4,
     /// or the epoch current when a timed futex waiter blocked.
     /// Zero for untimed futex waits and other non-poll blocking.
@@ -186,6 +189,7 @@ impl Thread {
         futex_requeue: 0,
         futex_requeue_pending: false,
         blocked: 0,
+        pending: 0,
         wait_epoch: 0,
         wake_at: 0,
         wake_seq: 0,
@@ -644,6 +648,7 @@ pub fn init() {
             futex_requeue: 0,
             futex_requeue_pending: false,
             blocked: 0,
+            pending: 0,
             wait_epoch: 0,
             wake_at: 0,
             wake_seq: 0,
@@ -711,6 +716,7 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             futex_requeue: 0,
             futex_requeue_pending: false,
             blocked: 0,
+            pending: 0,
             wait_epoch: 0,
             wake_at: 0,
             wake_seq: 0,
@@ -1080,6 +1086,7 @@ unsafe fn spawn_raw(
             futex_requeue: 0,
             futex_requeue_pending: false,
             blocked: parent_blocked,
+            pending: 0,
             wait_epoch: 0,
             wake_at: 0,
             wake_seq: 0,
@@ -1869,6 +1876,125 @@ pub fn set_current_blocked(mask: u64) {
     let index = current_index();
     unsafe {
         normal_mut(index).blocked = mask & !((1u64 << 8) | (1u64 << 18));
+    }
+}
+
+/// Pending thread-directed signals for `tid`.
+pub fn thread_pending(tid: u64) -> u64 {
+    let _guard = SCHED_LOCK.lock();
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        let Task::Normal(t) = (unsafe { &*tasks.add(index) }) else {
+            continue;
+        };
+        if t.tid == tid && t.state != TaskState::Unused && t.state != TaskState::Exited {
+            return t.pending;
+        }
+    }
+    0
+}
+
+/// Consume the lowest pending unblocked thread-directed signal for `tid`.
+pub fn take_thread_pending(tid: u64, blocked: u64) -> Option<u64> {
+    let _guard = SCHED_LOCK.lock();
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        let Task::Normal(t) = (unsafe { &mut *tasks.add(index) }) else {
+            continue;
+        };
+        if t.tid != tid || t.state == TaskState::Unused || t.state == TaskState::Exited {
+            continue;
+        }
+        let ready = t.pending & !blocked;
+        if ready == 0 {
+            return None;
+        }
+        let sig = ready.trailing_zeros() + 1;
+        t.pending &= !(1u64 << (sig - 1));
+        return Some(sig as u64);
+    }
+    None
+}
+
+/// Consume the lowest thread-directed signal selected by `mask`.
+pub fn take_thread_pending_mask(tid: u64, mask: u64) -> Option<u64> {
+    let _guard = SCHED_LOCK.lock();
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        let Task::Normal(t) = (unsafe { &mut *tasks.add(index) }) else {
+            continue;
+        };
+        if t.tid != tid || t.state == TaskState::Unused || t.state == TaskState::Exited {
+            continue;
+        }
+        let ready = t.pending & mask;
+        if ready == 0 {
+            return None;
+        }
+        let sig = ready.trailing_zeros() + 1;
+        t.pending &= !(1u64 << (sig - 1));
+        return Some(sig as u64);
+    }
+    None
+}
+
+/// Queue a thread-directed signal and wake the target if it sleeps.
+pub fn queue_thread_signal(tid: u64, sig: u64) -> bool {
+    if sig == 0 || sig > 64 {
+        return false;
+    }
+    let mut found = false;
+    {
+        let _guard = SCHED_LOCK.lock();
+        let tasks = TASKS.get().cast::<Task>();
+        for index in 0..MAX_TASKS {
+            let Task::Normal(t) = (unsafe { &mut *tasks.add(index) }) else {
+                continue;
+            };
+            if t.tid != tid || t.state == TaskState::Unused || t.state == TaskState::Exited {
+                continue;
+            }
+            t.pending |= 1u64 << (sig - 1);
+            found = true;
+            if t.state == TaskState::Blocked {
+                // Match wake_task's sequencing so futex waiters leave their
+                // wait and deliver the signal at syscall exit.
+                t.wake_seq = t.wake_seq.wrapping_add(1);
+                t.state = TaskState::Ready;
+                if t.wait_epoch != 0 {
+                    t.wait_epoch = 0;
+                    t.wake_at = 0;
+                    WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
+                }
+                let runnable = RunnableTask::new(index).expect("woken task is not runnable");
+                queue_push(runnable);
+            }
+            break;
+        }
+    }
+    found
+}
+
+/// Thread-group id owning `tid`.
+pub fn pid_for_tid(tid: u64) -> Option<u64> {
+    let _guard = SCHED_LOCK.lock();
+    let tasks = TASKS.get().cast::<Task>();
+    for index in 0..MAX_TASKS {
+        let Task::Normal(t) = (unsafe { &*tasks.add(index) }) else {
+            continue;
+        };
+        if t.tid == tid && t.state != TaskState::Unused && t.state != TaskState::Exited {
+            return Some(t.pid);
+        }
+    }
+    None
+}
+
+/// Discard thread-directed pending signals after a successful exec.
+pub fn clear_current_pending() {
+    let index = current_index();
+    unsafe {
+        normal_mut(index).pending = 0;
     }
 }
 

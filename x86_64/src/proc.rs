@@ -829,8 +829,12 @@ pub fn reset_sigactions(pid: u64) {
     }
 }
 
-/// Take the lowest pending, unblocked signal for `pid`.
-pub fn take_pending(pid: u64, blocked: u64) -> Option<u64> {
+/// Take the lowest pending, unblocked signal for `tid`, preferring signals
+/// directed at that thread over process-directed ones.
+pub fn take_pending(pid: u64, tid: u64, blocked: u64) -> Option<u64> {
+    if let Some(sig) = crate::task::take_thread_pending(tid, blocked) {
+        return Some(sig);
+    }
     let _guard = LOCK.lock();
     let table = procs();
     for slot in 0..MAX_PROCS {
@@ -852,8 +856,9 @@ pub fn take_pending(pid: u64, blocked: u64) -> Option<u64> {
 /// syscall.  Ignored/default-ignored signals are discarded at syscall exit
 /// and must not turn a read or poll into `EINTR`; SIGCONT only resumes a
 /// stopped process and is likewise not an interrupt.
-pub fn has_interrupt(pid: u64, blocked: u64) -> bool {
+pub fn has_interrupt(pid: u64, tid: u64, blocked: u64) -> bool {
     use canq_common::signal::{default_action, DefaultAction};
+    let thread_pending = crate::task::thread_pending(tid);
     let _guard = LOCK.lock();
     let table = procs();
     for slot in 0..MAX_PROCS {
@@ -861,7 +866,7 @@ pub fn has_interrupt(pid: u64, blocked: u64) -> bool {
         if p.state != State::Live || p.pid != pid {
             continue;
         }
-        let pending = p.pending & !blocked & !bit(SIGCONT);
+        let pending = (p.pending | thread_pending) & !blocked & !bit(SIGCONT);
         let mut sig = 1;
         while sig <= 64 {
             if pending & bit(sig) == 0 {
@@ -890,7 +895,10 @@ pub fn has_interrupt(pid: u64, blocked: u64) -> bool {
 }
 
 /// Consume the lowest pending signal selected by `mask` (signalfd).
-pub fn take_pending_mask(pid: u64, mask: u64) -> Option<u64> {
+pub fn take_pending_mask(pid: u64, tid: u64, mask: u64) -> Option<u64> {
+    if let Some(sig) = crate::task::take_thread_pending_mask(tid, mask) {
+        return Some(sig);
+    }
     let _guard = LOCK.lock();
     let table = procs();
     for slot in 0..MAX_PROCS {
@@ -908,17 +916,18 @@ pub fn take_pending_mask(pid: u64, mask: u64) -> Option<u64> {
     None
 }
 
-/// Pending mask for `pid`, without consuming anything.
-pub fn pending_mask(pid: u64) -> u64 {
+/// Pending mask for `tid` (thread plus process directed), without consuming.
+pub fn pending_mask(pid: u64, tid: u64) -> u64 {
+    let thread_pending = crate::task::thread_pending(tid);
     let _guard = LOCK.lock();
     let table = procs();
     for slot in 0..MAX_PROCS {
         let p = unsafe { &*table.add(slot) };
         if p.state == State::Live && p.pid == pid {
-            return p.pending;
+            return p.pending | thread_pending;
         }
     }
-    0
+    thread_pending
 }
 
 /// Copy the current working directory of `pid` into `out`.

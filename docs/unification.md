@@ -253,7 +253,13 @@ pointers; the current x86 binding still uses task-slot indices internally.
   growth on overlay files, and `fchdir` from a directory descriptor.
 - x86 also reports `sysinfo` memory/frame data and accepts the
   `epoll_pwait2` timespec timeout form.
-- Next: per-thread `tkill`/`tgkill` targeting.
+- x86 pending signals are split by target: process-directed signals stay in
+  the process table while `tkill`/`tgkill` queue on the named task.  Fatal,
+  stop and continue dispositions still act on the whole thread group.  The
+  user test signals a helper thread in another process and verifies the
+  handler runs there.
+- Phase 7's syscall/signal/process gaps are closed; next is Phase 8
+  (architecture traits for drivers and boot).
 - Keep the XFCE image and smoke test green after each step.
 
 ### Phase 8: drivers and boot
@@ -293,6 +299,5 @@ pointers; the current x86 binding still uses task-slot indices internally.
   and covered by the futex self-tests, `FutexWake.tla` and `PiTimeout.tla`.
 - x86 stop/continue state is per process and covers SIGKILL/SIGCONT plus
   wait4 events.  Process groups, sessions, PTY foreground groups,
-  Ctrl-C/Ctrl-Z signal generation and TOSTOP background writes are
-  implemented; per-thread `tkill`/`tgkill` targeting remains open because
-  x86 signal state is process-wide.
+  Ctrl-C/Ctrl-Z signal generation, TOSTOP background writes and
+  thread-directed `tkill`/`tgkill` are implemented.

@@ -339,7 +339,12 @@ pub fn signalfd_set_mask(index: u16, mask: u64) -> i64 {
     0
 }
 
-pub fn signalfd_read(index: u16, pid: u64, out: &mut [u8; SIGNALFD_SIGINFO_SIZE]) -> i64 {
+pub fn signalfd_read(
+    index: u16,
+    pid: u64,
+    tid: u64,
+    out: &mut [u8; SIGNALFD_SIGINFO_SIZE],
+) -> i64 {
     let mask = {
         let _guard = LOCK.lock();
         let table = signalfds();
@@ -348,7 +353,7 @@ pub fn signalfd_read(index: u16, pid: u64, out: &mut [u8; SIGNALFD_SIGINFO_SIZE]
         }
         table[index as usize].mask
     };
-    match crate::proc::take_pending_mask(pid, mask) {
+    match crate::proc::take_pending_mask(pid, tid, mask) {
         Some(sig) => {
             *out = encode_signalfd_siginfo(sig as u32, 0, 0);
             SIGNALFD_SIGINFO_SIZE as i64
@@ -357,7 +362,7 @@ pub fn signalfd_read(index: u16, pid: u64, out: &mut [u8; SIGNALFD_SIGINFO_SIZE]
     }
 }
 
-pub fn signalfd_events(index: u16, pid: u64, requested: u32) -> u32 {
+pub fn signalfd_events(index: u16, pid: u64, tid: u64, requested: u32) -> u32 {
     const POLLIN: u32 = 1;
     let mask = {
         let _guard = LOCK.lock();
@@ -367,7 +372,7 @@ pub fn signalfd_events(index: u16, pid: u64, requested: u32) -> u32 {
         }
         table[index as usize].mask
     };
-    if requested & POLLIN != 0 && crate::proc::pending_mask(pid) & mask != 0 {
+    if requested & POLLIN != 0 && crate::proc::pending_mask(pid, tid) & mask != 0 {
         POLLIN
     } else {
         0

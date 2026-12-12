@@ -108,6 +108,8 @@ grep -q "canq-user: clone and futex ok" "$LOG" \
     || fail "clone/futex test failed"
 grep -q "canq-user: signals ok" "$LOG" \
     || fail "signal test failed"
+grep -q "canq-user: tkill/tgkill ok" "$LOG" \
+    || fail "tkill/tgkill targeting test failed"
 grep -q "canq-user: sockets and polling ok" "$LOG" \
     || fail "socket/poll test failed"
 grep -q "canq-user: eventfd and timerfd ok" "$LOG" \

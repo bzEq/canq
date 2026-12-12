@@ -54,6 +54,9 @@ const SYS_EXIT: u64 = 60;
 const SYS_FUTEX: u64 = 202;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_GETPID: u64 = 39;
+const SYS_GETTID: u64 = 186;
+const SYS_TKILL: u64 = 200;
+const SYS_TGKILL: u64 = 234;
 const SYS_SETPGID: u64 = 109;
 const SYS_GETPGID: u64 = 121;
 const SYS_GETSID: u64 = 124;
@@ -71,6 +74,7 @@ const MAP_PRIVATE_ANON: u64 = 0x22;
 
 static THREAD_WORD: AtomicU32 = AtomicU32::new(0);
 static SIGNAL_SEEN: AtomicU32 = AtomicU32::new(0);
+static TKILL_PIPE: AtomicU32 = AtomicU32::new(0);
 
 global_asm!(
     r#"
@@ -101,6 +105,31 @@ signal_restorer:
 
 extern "C" fn signal_handler(_sig: u64) {
     SIGNAL_SEEN.store(1, Ordering::SeqCst);
+}
+
+extern "C" fn thread_kill_handler(_sig: u64) {
+    exit(27);
+}
+
+/// Entry body for the clone child used by the tkill test.  It must not touch
+/// the parent's pre-clone stack frame: the clone child starts on a fresh
+/// stack, so the function establishes its own frame first.
+extern "C" fn tkill_thread_body() -> ! {
+    let zero_mask = [0u8; 8];
+    let _ = syscall4(
+        SYS_RT_SIGPROCMASK,
+        2,
+        zero_mask.as_ptr() as u64,
+        0,
+        8,
+    );
+    let fd = TKILL_PIPE.load(Ordering::SeqCst) as u64;
+    let tid = syscall3(SYS_GETTID, 0, 0, 0) as u32;
+    let _ = write(fd, &tid.to_ne_bytes());
+    let _ = close(fd);
+    loop {
+        let _ = syscall3(SYS_GETTID, 0, 0, 0);
+    }
 }
 
 extern "C" {
@@ -506,6 +535,85 @@ pub extern "C" fn user_main() -> i32 {
         return fail(133, b"canq-user: signal delivery failed\n");
     }
     write(1, b"canq-user: signals ok\n");
+
+    // tkill/tgkill target the named thread, not the calling process.
+    let (kill_ready_read, kill_ready_write) = match make_pipe() {
+        Some(pair) => pair,
+        None => return fail(230, b"canq-user: tkill pipe failed\n"),
+    };
+    let kill_child = fork();
+    if kill_child == 0 {
+        close(kill_ready_read);
+        let zero_mask = [0u8; 8];
+        if syscall4(
+            SYS_RT_SIGPROCMASK,
+            2,
+            zero_mask.as_ptr() as u64,
+            0,
+            8,
+        ) != 0
+        {
+            exit(235);
+        }
+        let mut action = [0u8; 32];
+        action[0..8].copy_from_slice(&(thread_kill_handler as usize as u64).to_ne_bytes());
+        action[16..24].copy_from_slice(&(signal_restorer as usize as u64).to_ne_bytes());
+        if syscall4(
+            SYS_RT_SIGACTION,
+            10,
+            action.as_ptr() as u64,
+            0,
+            8,
+        ) != 0
+        {
+            exit(231);
+        }
+        let stack = mmap(64 * 1024, PROT_READ | PROT_WRITE);
+        if stack <= 0 {
+            exit(232);
+        }
+        let flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000;
+        TKILL_PIPE.store(kill_ready_write as u32, Ordering::SeqCst);
+        let thread = syscall5(
+            SYS_CLONE,
+            flags,
+            stack as u64 + 64 * 1024,
+            0,
+            0,
+            0,
+        );
+        if thread == 0 {
+            tkill_thread_body();
+        }
+        if thread < 0 {
+            exit(234);
+        }
+        loop {
+            let _ = syscall3(SYS_GETTID, 0, 0, 0);
+        }
+    }
+    close(kill_ready_write);
+    if kill_child < 0 {
+        return fail(235, b"canq-user: tkill fork failed\n");
+    }
+    let mut kill_tid = [0u8; 4];
+    if read(kill_ready_read, &mut kill_tid) != 4 {
+        return fail(236, b"canq-user: tkill tid failed\n");
+    }
+    close(kill_ready_read);
+    let kill_tid = u32::from_ne_bytes(kill_tid) as u64;
+    let parent_pid = syscall3(SYS_GETPID, 0, 0, 0) as u64;
+    if syscall3(SYS_TGKILL, parent_pid, kill_tid, 0) != -3 {
+        return fail(237, b"canq-user: tgkill check failed\n");
+    }
+    if syscall3(SYS_TKILL, kill_tid, 10, 0) != 0 {
+        return fail(238, b"canq-user: tkill failed\n");
+    }
+    let mut kill_status = 0i32;
+    if wait4(kill_child, &mut kill_status) != kill_child || kill_status != 27 << 8 {
+        return fail(239, b"canq-user: tkill delivery failed\n");
+    }
+    write(1, b"canq-user: tkill/tgkill ok\n");
 
     // signalfd: SIGUSR2 is blocked, queued, observed through poll, then read
     // as a 128-byte signalfd_siginfo record.
