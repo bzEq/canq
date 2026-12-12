@@ -7,6 +7,8 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use canq_common::vfs::{dirent_reclen, dirent_type, encode_dirent, Dirent};
+
 use crate::console;
 use crate::cpu::{CPUS, MAX_CPUS};
 use crate::frames;
@@ -3391,7 +3393,7 @@ fn sys_getdents64(fd: usize, ptr: usize, count: usize) -> isize {
             Ok(None) => break,
             Err(error) => return error,
         };
-        let reclen = (19 + entry.name_len + 1 + 7) & !7;
+        let reclen = dirent_reclen(entry.name_len);
         if written + reclen > count {
             let _ = unsafe { (*as_).rewind_dir_entry(fd) };
             if written == 0 {
@@ -3400,18 +3402,17 @@ fn sys_getdents64(fd: usize, ptr: usize, count: usize) -> isize {
             break;
         }
         let mut raw = [0u8; 128];
-        raw[0..8].copy_from_slice(&entry.ino.to_ne_bytes());
-        raw[8..16].copy_from_slice(&0i64.to_ne_bytes());
-        raw[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
-        let file_type = match entry.mode & 0o170000 {
-            0o040000 => 4,
-            0o120000 => 10,
-            0o020000 | 0o060000 => 2,
-            _ => 8,
-        };
-        raw[18] = file_type;
-        raw[19..19 + entry.name_len].copy_from_slice(&entry.name[..entry.name_len]);
-        raw[19 + entry.name_len] = 0;
+        let encoded = encode_dirent(
+            &mut raw,
+            &Dirent {
+                ino: entry.ino,
+                off: 0,
+                file_type: dirent_type(entry.mode),
+                name: &entry.name[..entry.name_len],
+            },
+        )
+        .expect("dirent does not fit its scratch buffer");
+        debug_assert_eq!(encoded, reclen);
         let dst = match ptr.checked_add(written) {
             Some(dst) => dst,
             None => return EFAULT,

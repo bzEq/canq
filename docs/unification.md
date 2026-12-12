@@ -91,11 +91,14 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - `common/src/cpio.rs`: the newc archive cursor.  Header validation,
   name/data bounds, four-byte alignment and trailer handling are shared by
   the x86 initramfs lookup and the RISC-V VFS index/scan paths.
-- `common/src/vfs.rs`: the path-component walk.  Filesystems provide exact
-  lookup, directory/symlink predicates and readlink; the shared resolver
-  handles `.`/`..`, intermediate and final symlinks, the depth bound and the
-  canonical path.  RISC-V uses it for its mount-aware VFS; x86 uses it to
-  follow overlay symlinks in `openat`, `stat`, `access`, `chdir` and `statx`.
+- `common/src/vfs.rs`: the path-component walk and directory-entry encoding.
+  Filesystems provide exact lookup, directory/symlink predicates and
+  readlink; the shared resolver handles `.`/`..`, intermediate and final
+  symlinks, the depth bound and the canonical path.  The `linux_dirent64`
+  record length, `d_type` mapping and field/padding layout are shared by both
+  `getdents64` implementations.  RISC-V uses the resolver for its
+  mount-aware VFS; x86 uses it to follow overlay symlinks in `openat`,
+  `stat`, `access`, `chdir` and `statx`.
 - `common/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
   first-fit gap search, coalescing insertion and range removal/splitting.
   Both kernels now store their region type in this table; only the region
@@ -216,9 +219,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
   RISC-V VFS index/scan paths no longer carry separate header parsers.
 - Path resolution is shared (`common::vfs`); RISC-V's mount-aware resolver
   and the x86 overlay resolver now use the same component/symlink walk.
-- Next: shared node metadata/directory enumeration and mount policy, then
-  port the remaining x86 syscall groups (signals, IPC objects, fd
-  semantics) incrementally.
+- Directory enumeration is shared: both `getdents64` paths use the same
+  `linux_dirent64` record and `d_type` encoding.
+- Next: shared node metadata/stat policy and a common mount table, then port
+  the remaining x86 syscall groups (signals, IPC objects, fd semantics)
+  incrementally.
 - Keep the XFCE image and smoke test green after each step.
 
 ### Phase 8: drivers and boot

@@ -10,6 +10,60 @@ use crate::path;
 pub const MAX_PATH: usize = 256;
 pub const MAX_SYMLINK_DEPTH: usize = 8;
 
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_BLK: u8 = 6;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
+
+/// Linux `linux_dirent64` record length, including the trailing NUL and
+/// 8-byte alignment.
+pub fn dirent_reclen(name_len: usize) -> usize {
+    (19 + name_len + 1 + 7) & !7
+}
+
+/// Map a POSIX file-type/mode word to a `d_type` value.
+pub fn dirent_type(mode: u32) -> u8 {
+    match mode & 0o170000 {
+        0o040000 => DT_DIR,
+        0o120000 => DT_LNK,
+        0o020000 => DT_CHR,
+        0o060000 => DT_BLK,
+        0o010000 => DT_FIFO,
+        0o140000 => DT_SOCK,
+        0o100000 => DT_REG,
+        _ => DT_UNKNOWN,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Dirent<'a> {
+    pub ino: u64,
+    pub off: i64,
+    pub file_type: u8,
+    pub name: &'a [u8],
+}
+
+/// Encode one `linux_dirent64` record into `dst`, zeroing the padding.
+/// Returns the record length, or `None` when the destination is too small.
+pub fn encode_dirent(dst: &mut [u8], entry: &Dirent<'_>) -> Option<usize> {
+    let reclen = dirent_reclen(entry.name.len());
+    if dst.len() < reclen {
+        return None;
+    }
+    dst[..reclen].fill(0);
+    dst[0..8].copy_from_slice(&entry.ino.to_ne_bytes());
+    dst[8..16].copy_from_slice(&entry.off.to_ne_bytes());
+    dst[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+    dst[18] = entry.file_type;
+    dst[19..19 + entry.name.len()].copy_from_slice(entry.name);
+    // dst[19 + name.len()] is the NUL; the rest is alignment padding.
+    Some(reclen)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ResolveError {
     NotFound,
@@ -215,6 +269,48 @@ mod tests {
         check(b"/link/b/file", true, Node::File, b"/a/b/file");
         check(b"/filelink", true, Node::File, b"/a/b/file");
         check(b"/filelink", false, Node::Link(b"/a/b/file"), b"/filelink");
+    }
+
+    #[test]
+    fn dirent_encoding() {
+        assert_eq!(dirent_reclen(0), 24);
+        assert_eq!(dirent_reclen(3), 24);
+        assert_eq!(dirent_reclen(12), 32);
+        assert_eq!(dirent_type(0o040755), DT_DIR);
+        assert_eq!(dirent_type(0o120777), DT_LNK);
+        assert_eq!(dirent_type(0o100644), DT_REG);
+        assert_eq!(dirent_type(0o020600), DT_CHR);
+
+        let mut raw = [0xaau8; 64];
+        let reclen = encode_dirent(
+            &mut raw,
+            &Dirent {
+                ino: 7,
+                off: 9,
+                file_type: DT_REG,
+                name: b"abc",
+            },
+        )
+        .unwrap();
+        assert_eq!(reclen, 24);
+        assert_eq!(u64::from_ne_bytes(raw[0..8].try_into().unwrap()), 7);
+        assert_eq!(i64::from_ne_bytes(raw[8..16].try_into().unwrap()), 9);
+        assert_eq!(u16::from_ne_bytes(raw[16..18].try_into().unwrap()), 24);
+        assert_eq!(raw[18], DT_REG);
+        assert_eq!(&raw[19..22], b"abc");
+        assert_eq!(&raw[22..24], &[0, 0]);
+
+        let mut short = [0u8; 8];
+        assert!(encode_dirent(
+            &mut short,
+            &Dirent {
+                ino: 1,
+                off: 0,
+                file_type: DT_DIR,
+                name: b"x",
+            }
+        )
+        .is_none());
     }
 
     #[test]

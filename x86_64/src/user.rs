@@ -34,7 +34,7 @@ use canq_common::futex::{
     WAKE_BITSET as FUTEX_WAKE_BITSET,
 };
 use canq_common::pi::{PiEntry, PiTable};
-use canq_common::vfs::ResolveError;
+use canq_common::vfs::{dirent_reclen, encode_dirent, Dirent, ResolveError};
 
 use crate::addr::{
     HHDM_BASE, KERNEL_BASE, USER_CODE_BASE, USER_DATA_BASE, USER_REPORT_BASE, USER_STACK_TOP,
@@ -4887,18 +4887,21 @@ unsafe fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
         let Some(entry) = crate::vfs::child(desc.index, cursor) else {
             break;
         };
-        let name_len = entry.name.len();
-        let reclen = (19 + name_len + 1 + 7) & !7;
+        let reclen = dirent_reclen(entry.name.len());
         if used + reclen > count as usize || used + reclen > out.len() {
             break;
         }
-        out[used..used + 8].copy_from_slice(&entry.ino.to_le_bytes());
-        out[used + 8..used + 16].copy_from_slice(&((cursor + 1) as i64).to_le_bytes());
-        out[used + 16..used + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-        out[used + 18] = entry.kind;
-        out[used + 19..used + 19 + name_len].copy_from_slice(entry.name);
-        out[used + 19 + name_len] = 0;
-        used += reclen;
+        let encoded = encode_dirent(
+            &mut out[used..],
+            &Dirent {
+                ino: entry.ino,
+                off: (cursor + 1) as i64,
+                file_type: entry.kind,
+                name: entry.name,
+            },
+        )
+        .expect("dirent does not fit the output buffer");
+        used += encoded;
         cursor += 1;
     }
     if used == 0 {
