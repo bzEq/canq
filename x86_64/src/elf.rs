@@ -86,7 +86,7 @@ const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
 
-pub const MAX_STRING_ARGS: usize = 32;
+pub const MAX_STRING_ARGS: usize = 64;
 pub const MAX_STRING_LEN: usize = 512;
 
 /// Fixed-size argument/environment table read from the old user stack.
@@ -108,27 +108,31 @@ impl StringTable {
         &self.data[index][..self.len[index] as usize]
     }
 
-    /// Read a NULL-terminated vector of string pointers from user memory.
+    pub fn reset(&mut self) {
+        self.count = 0;
+    }
+
+    /// Read a NULL-terminated vector of string pointers into this table.
     ///
     /// # Safety
     /// The pointers are validated through the current address space; invalid
     /// memory yields an error instead of being dereferenced.
-    pub unsafe fn read(ptrs: u64) -> Result<Self, &'static str> {
-        let mut table = Self::EMPTY;
+    pub unsafe fn read_into(&mut self, ptrs: u64) -> Result<(), &'static str> {
+        self.count = 0;
         if ptrs == 0 {
-            return Ok(table);
+            return Ok(());
         }
         loop {
-            if table.count == MAX_STRING_ARGS {
+            if self.count == MAX_STRING_ARGS {
                 return Err("too many arguments");
             }
             let mut raw = [0u8; 8];
-            if !crate::mm::read_user_bytes(ptrs + (table.count * 8) as u64, &mut raw) {
+            if !crate::mm::read_user_bytes(ptrs + (self.count * 8) as u64, &mut raw) {
                 return Err("bad argument vector");
             }
             let ptr = u64::from_ne_bytes(raw);
             if ptr == 0 {
-                return Ok(table);
+                return Ok(());
             }
 
             let mut len = 0usize;
@@ -138,17 +142,28 @@ impl StringTable {
                     return Err("bad argument string");
                 }
                 if byte[0] == 0 {
-                    table.len[table.count] = len as u8;
-                    table.count += 1;
+                    self.len[self.count] = len as u8;
+                    self.count += 1;
                     break;
                 }
-                table.data[table.count][len] = byte[0];
+                self.data[self.count][len] = byte[0];
                 len += 1;
             }
             if len == MAX_STRING_LEN {
                 return Err("argument too long");
             }
         }
+    }
+
+    /// Read a NULL-terminated vector of string pointers from user memory.
+    ///
+    /// # Safety
+    /// The pointers are validated through the current address space; invalid
+    /// memory yields an error instead of being dereferenced.
+    pub unsafe fn read(ptrs: u64) -> Result<Self, &'static str> {
+        let mut table = Self::EMPTY;
+        table.read_into(ptrs)?;
+        Ok(table)
     }
 }
 

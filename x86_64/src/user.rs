@@ -1439,6 +1439,8 @@ const SYS_CLOSE: u64 = 3;
 const SYS_FSTAT: u64 = 5;
 const SYS_LSEEK: u64 = 8;
 const SYS_PREAD64: u64 = 17;
+const SYS_MSYNC: u64 = 26;
+const SYS_PWRITE64: u64 = 18;
 const SYS_FTRUNCATE: u64 = 77;
 const SYS_MREMAP: u64 = 25;
 const SYS_MMAP: u64 = 9;
@@ -1581,6 +1583,7 @@ const SYS_PIPE2: u64 = 293;
 const SYS_FUTEX: u64 = 202;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_SIGALTSTACK: u64 = 131;
 const SYS_OPENAT: u64 = 257;
 const SYS_UNLINKAT: u64 = 263;
 const SYS_DUP3: u64 = 292;
@@ -1593,6 +1596,7 @@ const SYS_CANQ_TRACE: u64 = 4099;
 
 const CLONE_VM: u64 = 0x0000_0100;
 const CLONE_SIGHAND: u64 = 0x0000_0800;
+const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_SETTLS: u64 = 0x0008_0000;
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -1671,6 +1675,9 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_PREAD64 => unsafe {
             sys_pread64(frame.rdi, frame.rsi, frame.rdx, frame.r10 as i64)
         },
+        SYS_PWRITE64 => unsafe {
+            sys_pwrite64(frame.rdi, frame.rsi, frame.rdx, frame.r10 as i64)
+        },
         SYS_FTRUNCATE => unsafe { sys_ftruncate(frame.rdi, frame.rsi as i64) },
         SYS_MMAP => unsafe {
             sys_mmap(
@@ -1682,7 +1689,8 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_READV => unsafe { sys_readv(frame.rdi, frame.rsi, frame.rdx) },
         SYS_MUNMAP => unsafe { sys_munmap(frame.rdi, frame.rsi) },
         SYS_MREMAP => unsafe { sys_mremap(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8) },
-        SYS_FSYNC | SYS_FDATASYNC | SYS_FADVISE64 | SYS_FLOCK => 0,
+        SYS_FSYNC | SYS_FDATASYNC | SYS_FADVISE64 | SYS_FLOCK | SYS_MSYNC => 0,
+        SYS_SIGALTSTACK => unsafe { sys_sigaltstack(frame.rdi, frame.rsi) },
         SYS_PIDFD_OPEN | SYS_CLONE3 | SYS_OPENAT2 => -ENOSYS,
         SYS_BRK => unsafe { sys_brk(frame.rdi) },
         SYS_GETDENTS64 => unsafe { sys_getdents64(frame.rdi, frame.rsi, frame.rdx) },
@@ -2645,8 +2653,10 @@ unsafe fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
         2 => data.len() as i64,
         _ => return -EINVAL,
     };
+    // POSIX allows seeking past EOF on regular files; a following write
+    // extends the file.  Only negative offsets are invalid here.
     let next = match base.checked_add(offset) {
-        Some(next) if next >= 0 && next as usize <= data.len() => next as u64,
+        Some(next) if next >= 0 => next as u64,
         _ => return -EINVAL,
     };
     crate::proc::fd_set_offset(pid, fd, next);
@@ -2698,6 +2708,54 @@ unsafe fn sys_pread64(fd: u64, buf: u64, len: u64, offset: i64) -> i64 {
         return -EFAULT;
     }
     n as i64
+}
+
+/// `pwrite64(fd, buf, len, offset)` without moving the file offset.
+unsafe fn sys_pwrite64(fd: u64, buf: u64, len: u64, offset: i64) -> i64 {
+    if offset < 0 {
+        return -EINVAL;
+    }
+    let pid = crate::task::current_pid();
+    let Some(desc) = crate::proc::fd_get(pid, fd) else {
+        return -EBADF;
+    };
+    if desc.console || desc.kind != crate::proc::KIND_VFS {
+        return -ESPIPE;
+    }
+    if !crate::vfs::is_writable(desc.index) {
+        return -EROFS;
+    }
+    let mut chunk = [0u8; 256];
+    let mut done = 0u64;
+    while done < len {
+        let n = core::cmp::min(chunk.len() as u64, len - done) as usize;
+        if !crate::mm::read_user_bytes(buf + done, &mut chunk[..n]) {
+            return if done != 0 { done as i64 } else { -EFAULT };
+        }
+        let written = crate::vfs::write(desc.index, offset as u64 + done, &chunk[..n]);
+        done += written as u64;
+        if written != n {
+            break;
+        }
+    }
+    if done != len {
+        crate::println!("canq-x86: pwrite short {done}/{len}");
+    }
+    done as i64
+}
+
+/// `sigaltstack(ss, old_ss)`.  Alternate signal stacks are not delivered
+/// yet; report the disabled state instead of failing the musl probe.
+unsafe fn sys_sigaltstack(_ss: u64, old_ss: u64) -> i64 {
+    if old_ss != 0 {
+        let mut stack = [0u8; 24];
+        // stack_t.ss_flags = SS_DISABLE on the x86_64 layout.
+        stack[8..12].copy_from_slice(&2u32.to_ne_bytes());
+        if !crate::mm::write_user_bytes(old_ss, &stack) {
+            return -EFAULT;
+        }
+    }
+    0
 }
 
 /// `ftruncate(fd, len)` resizes a writable VFS file.
@@ -5041,6 +5099,22 @@ unsafe fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: 
             None => -ENOMEM,
         };
     }
+    const MAP_SHARED_FLAG: u64 = 1;
+    if flags & MAP_SHARED_FLAG != 0
+        && prot & PROT_WRITE as u64 != 0
+        && crate::vfs::is_writable(desc.index)
+    {
+        if fixed {
+            return -EINVAL;
+        }
+        let Some(phys) = crate::vfs::backing_phys(desc.index, offset) else {
+            return -EINVAL;
+        };
+        return match (*aspace).mmap_phys(len, prot as u32, phys) {
+            Some(va) => va as i64,
+            None => -ENOMEM,
+        };
+    }
     let Some(data) = crate::vfs::data(desc.index) else {
         return -ENODEV;
     };
@@ -5816,8 +5890,15 @@ unsafe fn sys_clone(frame: &SyscallFrame) -> i64 {
         return -EINVAL;
     }
     if flags & CLONE_THREAD == 0 {
-        if flags & !0x11 == 0 {
+        // musl's posix_spawn uses clone(CLONE_VM|CLONE_VFORK|SIGCHLD).
+        // The child immediately execs, so a plain address-space fork
+        // provides the required semantics without a vfork fast path.
+        let base = flags & !0x11;
+        if base == 0 {
             return sys_fork(frame);
+        }
+        if base == CLONE_VM | CLONE_VFORK && child_stack != 0 {
+            return fork_common(frame, child_stack);
         }
         return -EINVAL;
     }
@@ -6901,9 +6982,12 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, va
                 return -EAGAIN;
             }
             // Publish contention so the owner's userspace fast-path unlock
-            // enters FUTEX_WAKE instead of silently returning.
+            // enters FUTEX_WAKE instead of silently returning.  Do not touch
+            // musl's value 2: it is the regular-mutex contention marker and
+            // the per-waiter protocol word of its condvar, and Linux never
+            // modifies those from FUTEX_WAIT.
             let expected = val as u32;
-            if expected & FUTEX_WAITERS_BIT == 0 {
+            if expected != 2 && expected & FUTEX_WAITERS_BIT == 0 {
                 match crate::mm::user_cmpxchg_u32(
                     uaddr,
                     expected,
@@ -7149,6 +7233,13 @@ pub unsafe fn clear_child_tid(addr: u64) {
 }
 
 unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
+    fork_common(frame, 0)
+}
+
+/// Fork the current process.  A non-zero `child_rsp` makes the child return
+/// on the stack supplied to `clone`, matching the kernel side of musl's
+/// `__clone` wrapper (used by `posix_spawn`).
+unsafe fn fork_common(frame: &SyscallFrame, child_rsp: u64) -> i64 {
     let pid = crate::task::current_pid();
     if pid == 0 {
         return -EAGAIN;
@@ -7177,7 +7268,10 @@ unsafe fn sys_fork(frame: &SyscallFrame) -> i64 {
     // The parent's writable pages are now read-only COW entries.
     cpu::write_cr3((*aspace).root);
 
-    let context = frame.fork_context();
+    let mut context = frame.fork_context();
+    if child_rsp != 0 {
+        context.rsp = child_rsp;
+    }
     crate::task::save_current_fpu();
     crate::task::spawn_forked_user_on(this_cpu(), context, (*child).root, child, child_pid);
     child_pid as i64
@@ -7268,6 +7362,18 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
 
 /// `execve(path, argv, envp)`: until a VFS exists, resolve the path against
 /// the embedded image registry.
+struct ExecArgs {
+    argv: crate::elf::StringTable,
+    envp: crate::elf::StringTable,
+}
+
+// Exec arguments can exceed a kernel stack frame (clang's link command has
+// dozens of entries), so keep the parse buffers off the syscall stack.
+static EXEC_ARGS: crate::sync::IrqSpinLock<ExecArgs> = crate::sync::IrqSpinLock::new(ExecArgs {
+    argv: crate::elf::StringTable::EMPTY,
+    envp: crate::elf::StringTable::EMPTY,
+});
+
 unsafe fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, frame: &mut SyscallFrame) -> i64 {
     let mut path = [0u8; 256];
     let len = match resolve_path(path_ptr, &mut path) {
@@ -7275,14 +7381,25 @@ unsafe fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, frame: &mut Sy
         Err(error) => return error,
     };
     let path = &path[..len];
-    let argv = match crate::elf::StringTable::read(argv_ptr) {
-        Ok(table) => table,
-        Err(_) => return -EFAULT,
-    };
-    let envp = match crate::elf::StringTable::read(envp_ptr) {
-        Ok(table) => table,
-        Err(_) => return -E2BIG,
-    };
+    let mut args = EXEC_ARGS.lock();
+    args.argv.reset();
+    args.envp.reset();
+    if let Err(error) = args.argv.read_into(argv_ptr) {
+        crate::println!(
+            "canq-x86: execve argv fault pid={} ptr={argv_ptr:#x} error={error}",
+            crate::task::current_pid()
+        );
+        return -EFAULT;
+    }
+    if let Err(error) = args.envp.read_into(envp_ptr) {
+        crate::println!(
+            "canq-x86: execve envp fault pid={} ptr={envp_ptr:#x} error={error}",
+            crate::task::current_pid()
+        );
+        return -E2BIG;
+    }
+    let argv = &args.argv;
+    let envp = &args.envp;
 
     if let Some(index) = crate::vfs::lookup(path) {
         if crate::vfs::is_dir(index) {
@@ -7291,7 +7408,7 @@ unsafe fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, frame: &mut Sy
         let Some(data) = crate::vfs::data(index) else {
             return -ENOENT;
         };
-        let rc = sys_exec_elf(data, path, &argv, &envp, frame);
+        let rc = sys_exec_elf(data, path, argv, envp, frame);
         if rc < 0 {
             crate::println!(
                 "canq-x86: exec {:?} failed rc={rc} size={}",
@@ -7362,6 +7479,11 @@ unsafe fn sys_exec_elf(
     crate::proc::close_cloexec(pid);
     crate::proc::reset_sigactions(pid);
     crate::task::clear_current_pending();
+    // Linux clears the thread pointer on exec; the new image initializes
+    // its own TLS.  Leaving the old clang TLS address live makes musl's
+    // startup touch an address that the new address space does not map.
+    crate::task::set_current_fs_base(0);
+    cpu::write_fs_base(0);
     pi_forget_root(old_root);
     crate::page_table::teardown_user(old_root, HHDM_BASE);
 
@@ -7402,6 +7524,8 @@ unsafe fn sys_exec_image(image_id: u64, arg: u64, frame: &mut SyscallFrame) -> i
     crate::proc::note_exec(pid, new_root);
     crate::proc::reset_sigactions(pid);
     crate::task::clear_current_pending();
+    crate::task::set_current_fs_base(0);
+    cpu::write_fs_base(0);
     pi_forget_root(old_root);
     crate::page_table::teardown_user(old_root, HHDM_BASE);
 

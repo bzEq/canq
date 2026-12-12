@@ -79,7 +79,10 @@ impl Writable {
 static FILES: SyncUnsafeCell<[File; MAX_FILES]> = SyncUnsafeCell::new([File::EMPTY; MAX_FILES]);
 static WRITABLE: SyncUnsafeCell<[Writable; MAX_WRITABLE]> =
     SyncUnsafeCell::new([Writable::EMPTY; MAX_WRITABLE]);
-static POOL: SyncUnsafeCell<[u8; POOL_SIZE]> = SyncUnsafeCell::new([0; POOL_SIZE]);
+#[repr(align(4096))]
+struct Pool([u8; POOL_SIZE]);
+
+static POOL: SyncUnsafeCell<Pool> = SyncUnsafeCell::new(Pool([0; POOL_SIZE]));
 static POOL_NEXT: AtomicUsize = AtomicUsize::new(0);
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -92,7 +95,7 @@ fn writables() -> &'static mut [Writable; MAX_WRITABLE] {
 }
 
 fn pool() -> &'static mut [u8] {
-    unsafe { &mut *POOL.get() }
+    unsafe { &mut (*POOL.get()).0 }
 }
 
 fn ensure_storage(entry: &mut Writable) -> bool {
@@ -567,6 +570,16 @@ pub fn write(index: u16, offset: u64, bytes: &[u8]) -> usize {
         crate::persist::save();
     }
     written
+}
+
+/// Physical address backing `offset` in a writable overlay file.
+pub fn backing_phys(index: u16, offset: u64) -> Option<u64> {
+    let entry = writable(index)?;
+    if entry.dir || offset > entry.len as u64 {
+        return None;
+    }
+    let addr = pool().as_ptr() as u64 + entry.start as u64 + offset;
+    crate::virt_to_phys(addr)
 }
 
 pub fn truncate(index: u16) -> bool {
