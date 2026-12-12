@@ -12,8 +12,13 @@ vnc=${CANQ_DEMO_VNC:-127.0.0.1:1}
 
 CANQ_XFCE=1 ./build.sh
 
+DISK=target/x86-demo-persist.img
+[ -f "$DISK" ] || truncate -s 8M "$DISK"
+
 qemu=(qemu-system-x86_64 -machine q35 -m 2G -smp 4
-      -cdrom target/canq-x86-xfce.iso -boot d -no-reboot)
+      -cdrom target/canq-x86-xfce.iso -boot d -no-reboot
+      -drive "file=$DISK,if=none,id=persist,format=raw"
+      -device virtio-blk-pci,drive=persist)
 if [ -z "${CANQ_NO_KVM:-}" ] && [ -r /dev/kvm ]; then
     qemu+=(-enable-kvm -cpu host)
 fi

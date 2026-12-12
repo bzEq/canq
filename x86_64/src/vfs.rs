@@ -23,7 +23,7 @@ pub const TTY_INDEX: u16 = 0xfe05;
 pub const PTY_MASTER_BASE: u16 = 0xfd00;
 pub const PTY_SLAVE_BASE: u16 = 0xfd10;
 const WRITABLE_BASE: u16 = 0x8000;
-const MAX_WRITABLE: usize = 4096;
+pub(crate) const MAX_WRITABLE: usize = 4096;
 const FILE_CAP: usize = 128 * 1024;
 const POOL_SIZE: usize = 64 * 1024 * 1024;
 const MAX_PATH: usize = 256;
@@ -492,6 +492,9 @@ fn create_entry(path: &[u8], dir: bool) -> Option<u16> {
         entry.path[..path.len()].copy_from_slice(path);
         entry.path_len = path.len() as u16;
         table[slot] = entry;
+        if crate::persist::owns(path) {
+            crate::persist::save();
+        }
         return Some(WRITABLE_BASE + slot as u16);
     }
     None
@@ -500,6 +503,19 @@ fn create_entry(path: &[u8], dir: bool) -> Option<u16> {
 /// Create a regular file in the overlay.  The parent must be a directory.
 pub fn create(path: &[u8]) -> Option<u16> {
     create_entry(path, false)
+}
+
+/// Live overlay entry by slot, used by the persistent store writer.
+pub(crate) fn overlay_entry(slot: usize) -> Option<(&'static [u8], bool, u16)> {
+    if slot >= MAX_WRITABLE {
+        return None;
+    }
+    let table = writables();
+    if !table[slot].used {
+        return None;
+    }
+    let entry = &table[slot];
+    Some((entry.path(), entry.dir, WRITABLE_BASE + slot as u16))
 }
 
 pub fn create_dir(path: &[u8]) -> Option<u16> {
@@ -529,22 +545,28 @@ pub fn symlink_target(index: u16) -> Option<&'static [u8]> {
 
 /// Write bytes into a writable file at `offset`, growing it when needed.
 pub fn write(index: u16, offset: u64, bytes: &[u8]) -> usize {
-    let Some(entry) = writable(index) else {
-        return 0;
+    let (written, persistent) = {
+        let Some(entry) = writable(index) else {
+            return 0;
+        };
+        if entry.dir || !ensure_storage(entry) {
+            return 0;
+        }
+        let offset = offset as usize;
+        let cap = entry.cap as usize;
+        if offset >= cap {
+            return 0;
+        }
+        let n = core::cmp::min(bytes.len(), cap - offset);
+        let start = entry.start as usize;
+        pool()[start + offset..start + offset + n].copy_from_slice(&bytes[..n]);
+        entry.len = entry.len.max((offset + n) as u32);
+        (n, crate::persist::owns(entry.path()))
     };
-    if entry.dir || !ensure_storage(entry) {
-        return 0;
+    if persistent && written != 0 {
+        crate::persist::save();
     }
-    let offset = offset as usize;
-    let cap = entry.cap as usize;
-    if offset >= cap {
-        return 0;
-    }
-    let n = core::cmp::min(bytes.len(), cap - offset);
-    let start = entry.start as usize;
-    pool()[start + offset..start + offset + n].copy_from_slice(&bytes[..n]);
-    entry.len = entry.len.max((offset + n) as u32);
-    n
+    written
 }
 
 pub fn truncate(index: u16) -> bool {
@@ -553,27 +575,33 @@ pub fn truncate(index: u16) -> bool {
 
 /// Resize a writable file, zero-filling an extension.
 pub fn set_len(index: u16, len: u64) -> bool {
-    let Some(entry) = writable(index) else {
-        return false;
+    let persistent = {
+        let Some(entry) = writable(index) else {
+            return false;
+        };
+        if entry.dir {
+            return false;
+        }
+        let old = entry.len as usize;
+        let len = len as usize;
+        if len > entry.cap as usize && !ensure_storage(entry) {
+            return false;
+        }
+        if len > entry.cap as usize {
+            return false;
+        }
+        let start = entry.start as usize;
+        if len > old {
+            pool()[start + old..start + len].fill(0);
+        } else if len < old {
+            pool()[start + len..start + old].fill(0);
+        }
+        entry.len = len as u32;
+        crate::persist::owns(entry.path())
     };
-    if entry.dir {
-        return false;
+    if persistent {
+        crate::persist::save();
     }
-    let old = entry.len as usize;
-    let len = len as usize;
-    if len > entry.cap as usize && !ensure_storage(entry) {
-        return false;
-    }
-    if len > entry.cap as usize {
-        return false;
-    }
-    let start = entry.start as usize;
-    if len > old {
-        pool()[start + old..start + len].fill(0);
-    } else if len < old {
-        pool()[start + len..start + old].fill(0);
-    }
-    entry.len = len as u32;
     true
 }
 
@@ -594,7 +622,11 @@ pub fn unlink(path: &[u8]) -> bool {
                     }
                 }
             }
+            let persistent = crate::persist::owns(table[slot].path());
             table[slot] = Writable::EMPTY;
+            if persistent {
+                crate::persist::save();
+            }
             return true;
         }
     }
@@ -623,6 +655,9 @@ pub fn rename_path(old: &[u8], new: &[u8]) -> bool {
         }
         table[slot].path[..new.len()].copy_from_slice(new);
         table[slot].path_len = new.len() as u16;
+        if crate::persist::owns(old) || crate::persist::owns(new) {
+            crate::persist::save();
+        }
         return true;
     }
     let Some(index) = lookup(old) else {

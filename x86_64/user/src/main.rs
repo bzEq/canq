@@ -247,7 +247,11 @@ fn brk(addr: u64) -> i64 {
     syscall3(SYS_BRK, addr, 0, 0)
 }
 
-fn write_u64(mut value: u64) -> i64 {
+fn write_u64(value: u64) -> i64 {
+    write_fd_u64(1, value)
+}
+
+fn write_fd_u64(fd: u64, mut value: u64) -> i64 {
     let mut buffer = [0u8; 20];
     let mut index = buffer.len();
     if value == 0 {
@@ -259,7 +263,7 @@ fn write_u64(mut value: u64) -> i64 {
         buffer[index] = b'0' + (value % 10) as u8;
         value /= 10;
     }
-    write(1, &buffer[index..])
+    write(fd, &buffer[index..])
 }
 
 fn write(fd: u64, bytes: &[u8]) -> i64 {
@@ -455,6 +459,63 @@ pub extern "C" fn user_main() -> i32 {
     if syscall3(SYS_RMDIR, b"/tmp/canq-dir\0".as_ptr() as u64, 0, 0) != 0 {
         return fail(124, b"canq-user: rmdir failed\n");
     }
+
+    // /persist is backed by the virtio-blk disk.  The counter must survive a
+    // reboot, which `check.sh` verifies by booting the same disk repeatedly.
+    let _ = syscall3(
+        SYS_MKDIR,
+        b"/persist/keep\0".as_ptr() as u64,
+        0o755,
+        0,
+    );
+    let mut persist_count = 0u64;
+    let persist_fd = openat(b"/persist/keep/boots\0");
+    if persist_fd >= 0 {
+        let mut digits = [0u8; 24];
+        let n = read(persist_fd as u64, &mut digits);
+        close(persist_fd as u64);
+        if n < 0 {
+            return fail(215, b"canq-user: persist read failed\n");
+        }
+        for &digit in &digits[..n as usize] {
+            if digit.is_ascii_digit() {
+                persist_count = persist_count
+                    .saturating_mul(10)
+                    .saturating_add((digit - b'0') as u64);
+            }
+        }
+    }
+    let persist_fd = openat_flags(b"/persist/keep/boots\0", 0x40 | 1 | 0x200);
+    if persist_fd < 3 {
+        return fail(216, b"canq-user: persist create failed\n");
+    }
+    let next_count = persist_count + 1;
+    if write_fd_u64(persist_fd as u64, next_count) <= 0 {
+        return fail(217, b"canq-user: persist write failed\n");
+    }
+    close(persist_fd as u64);
+
+    let persist_fd = openat(b"/persist/keep/boots\0");
+    if persist_fd < 3 {
+        return fail(218, b"canq-user: persist reopen failed\n");
+    }
+    let mut digits = [0u8; 24];
+    let n = read(persist_fd as u64, &mut digits);
+    close(persist_fd as u64);
+    let mut readback = 0u64;
+    for &digit in &digits[..n.max(0) as usize] {
+        if digit.is_ascii_digit() {
+            readback = readback
+                .saturating_mul(10)
+                .saturating_add((digit - b'0') as u64);
+        }
+    }
+    if n <= 0 || readback != next_count {
+        return fail(219, b"canq-user: persist readback failed\n");
+    }
+    write(1, b"canq-user: persist counter=");
+    write_u64(next_count);
+    write(1, b"\n");
 
     let null_fd = openat_flags(b"/dev/null\0", 1);
     if null_fd < 0 || write(null_fd as u64, b"null") != 4 {

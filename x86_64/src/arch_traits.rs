@@ -1,7 +1,8 @@
 //! x86_64 adapters for the shared device traits in `canq_common::arch`.
 
 use canq_common::arch::{
-    Console, InputDevice, InputEvent, InterruptController, Ipi, Timer,
+    BlockDevice, BlockError, Console, InputDevice, InputEvent, InterruptController, Ipi, Timer,
+    SECTOR_SIZE,
 };
 
 pub struct SerialConsole;
@@ -104,16 +105,45 @@ impl InputDevice for Ps2Input {
     }
 }
 
+pub struct VirtioBlock;
+
+impl BlockDevice for VirtioBlock {
+    fn capacity_sectors(&self) -> u64 {
+        crate::virtio_blk::capacity_sectors()
+    }
+
+    fn read_sector(&self, sector: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        if buf.len() != SECTOR_SIZE {
+            return Err(BlockError::InvalidBuffer);
+        }
+        if !crate::virtio_blk::present() {
+            return Err(BlockError::NotReady);
+        }
+        crate::virtio_blk::read_sector(sector, buf).map_err(|_| BlockError::Io)
+    }
+
+    fn write_sector(&self, sector: u64, buf: &[u8]) -> Result<(), BlockError> {
+        if buf.len() != SECTOR_SIZE {
+            return Err(BlockError::InvalidBuffer);
+        }
+        if !crate::virtio_blk::present() {
+            return Err(BlockError::NotReady);
+        }
+        crate::virtio_blk::write_sector(sector, buf).map_err(|_| BlockError::Io)
+    }
+}
+
 /// Force the trait-object coercions used by the shared boot plumbing.
-pub fn bindings(irq: &dyn InterruptController) {
+pub fn bindings(irq: &dyn InterruptController, block: Option<&dyn BlockDevice>) {
     let _: &dyn Console = &CONSOLE;
     let _: &dyn Timer = &TIMER;
     let _: &dyn Ipi = &IPI;
     let _: &dyn InputDevice = &INPUTS[0];
-    let _ = irq;
+    let _ = (irq, block);
 }
 
 pub static CONSOLE: SerialConsole = SerialConsole;
 pub static TIMER: PitTimer = PitTimer;
 pub static IPI: ApicIpi = ApicIpi;
+pub static BLOCK: VirtioBlock = VirtioBlock;
 pub static INPUTS: [Ps2Input; 2] = [Ps2Input::new(0), Ps2Input::new(1)];

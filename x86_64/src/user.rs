@@ -8536,6 +8536,7 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     if let Some(archive) = crate::initramfs() {
         crate::vfs::init(archive);
         crate::println!("canq-x86: vfs ready: {} files", crate::vfs::count());
+        crate::persist::load();
     }
 
     let stats_before = crate::frames::stats();

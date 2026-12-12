@@ -258,6 +258,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
   stop and continue dispositions still act on the whole thread group.  The
   user test signals a helper thread in another process and verifies the
   handler runs there.
+- x86 delivers pending signals at syscall exit and from the 100 Hz LAPIC
+  timer ISR, so a CPU-bound task with interrupts enabled runs its handler
+  without another syscall.  User page faults now post SIGSEGV through the
+  same signal frame path, and `wait4` reports the raw terminating signal
+  instead of `128 + sig`, matching Linux.
 - Phase 7's syscall/signal/process gaps are closed; next is Phase 8
   (architecture traits for drivers and boot).
 - Keep the XFCE image and smoke test green after each step.
@@ -271,10 +276,16 @@ pointers; the current x86 binding still uses task-slot indices internally.
   covered by host tests with a mock device.
 - RISC-V adapters map the interfaces to UART0/PLIC/SBI timer and IPI,
   virtio-blk and virtio-input.  x86 adapters map them to COM1, the PIT,
-  LAPIC IPIs, IOAPIC redirection masking and PS/2 input.  Both boot paths
-  print a `arch devices` summary through the shared `summarize` helper.
-- The x86 boot path already reports `block=none`; a real x86 block backend
-  is still to come.
+  LAPIC IPIs, IOAPIC redirection masking, PS/2 input and a transitional
+  `virtio-blk-pci` device (legacy I/O BAR, polled requests).  Both boot
+  paths print a `arch devices` summary through the shared `summarize`
+  helper.
+- x86 now owns a real block store.  The virtio-blk driver reserves sector 0
+  for a persistent boot counter, and `/persist` keeps small overlay files
+  in a one-megabyte region serialized on every mutation.  `check.sh`
+  attaches the same 8 MiB disk on repeated boots and requires both the
+  kernel counter and a userland counter to advance, proving the data
+  survives a reboot.
 - Keep `arch/riscv64` and `arch/x86_64` boot paths; a single build should
   produce both images from the same core sources.
 

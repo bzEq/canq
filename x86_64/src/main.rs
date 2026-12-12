@@ -19,6 +19,7 @@ mod mm;
 mod net;
 mod page_table;
 mod percpu;
+mod persist;
 mod proc;
 mod ps2;
 mod pty;
@@ -31,6 +32,7 @@ mod tty;
 mod turnstile;
 mod user;
 mod vfs;
+mod virtio_blk;
 mod vmalloc;
 
 use core::arch::global_asm;
@@ -1383,6 +1385,23 @@ pub extern "C" fn kmain() -> ! {
     }
     stage("ipi", start);
 
+    let block_present = virtio_blk::init();
+    if block_present {
+        match virtio_blk::bump_boot_counter() {
+            Some(counter) => crate::println!(
+                "canq-x86: virtio-blk {} MiB boot-counter={}",
+                virtio_blk::capacity_sectors() / 2048,
+                counter
+            ),
+            None => crate::println!(
+                "canq-x86: virtio-blk {} MiB boot-counter=unavailable",
+                virtio_blk::capacity_sectors() / 2048
+            ),
+        }
+    } else {
+        crate::println!("canq-x86: no virtio-blk device");
+    }
+
     let ioapic_base = unsafe { vmalloc::ioremap(&mut page_source, IOAPIC_MMIO_PHYS, PAGE_SIZE) };
     crate::println!("canq-x86: IOAPIC ioremap {IOAPIC_MMIO_PHYS:#x} -> {ioapic_base:#x}");
     check_mapping(
@@ -1417,20 +1436,33 @@ pub extern "C" fn kmain() -> ! {
     }
     stage("pit", start);
     trace::boot(trace::BOOT_DEVICES, ioapic_base, IOAPIC_MMIO_PHYS);
-    arch_traits::bindings(&arch_traits::IoApic::new(ioapic_base));
+    let block: Option<&dyn canq_common::arch::BlockDevice> = if virtio_blk::present() {
+        Some(&arch_traits::BLOCK)
+    } else {
+        None
+    };
+    arch_traits::bindings(&arch_traits::IoApic::new(ioapic_base), block);
     canq_common::arch::Console::write_bytes(
         &arch_traits::CONSOLE,
         b"canq-x86: arch console trait ok\n",
     );
     let input_refs: [&dyn canq_common::arch::InputDevice; 2] =
         [&arch_traits::INPUTS[0], &arch_traits::INPUTS[1]];
-    let summary =
-        canq_common::arch::summarize(&arch_traits::TIMER, None, &input_refs);
-    crate::println!(
-        "canq-x86: arch devices timer={}Hz block=none inputs={}",
-        summary.timer_hz,
-        summary.inputs
-    );
+    let summary = canq_common::arch::summarize(&arch_traits::TIMER, block, &input_refs);
+    if summary.block_sectors == 0 {
+        crate::println!(
+            "canq-x86: arch devices timer={}Hz block=none inputs={}",
+            summary.timer_hz,
+            summary.inputs
+        );
+    } else {
+        crate::println!(
+            "canq-x86: arch devices timer={}Hz block={}MiB inputs={}",
+            summary.timer_hz,
+            summary.block_sectors / 2048,
+            summary.inputs
+        );
+    }
 
     // Use a VMALLOC stack with an unmapped guard page for the BSP's syscall
     // and user-interrupt path.

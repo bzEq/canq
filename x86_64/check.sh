@@ -16,11 +16,16 @@ fail() {
 mkdir -p target
 ./build.sh > target/x86-smoke-build.log 2>&1
 
+DISK=target/x86-smoke-disk.img
+[ -f "$DISK" ] || truncate -s 8M "$DISK"
+
 QEMU=(
     -machine q35 -m 2G -smp 4
     -cdrom target/canq-x86.iso -boot d
     -serial "file:$LOG" -display none
     -no-reboot -no-shutdown
+    -drive "file=$DISK,if=none,id=persist,format=raw"
+    -device virtio-blk-pci,drive=persist
 )
 
 if [ -z "${CANQ_NO_KVM:-}" ] && [ -r /dev/kvm ]; then
@@ -61,8 +66,12 @@ grep -q "canq-x86: IPI acknowledged by 3/3 APs" "$LOG" || fail "APs did not ackn
 grep -q "canq-x86: IOAPIC id=" "$LOG" || fail "IOAPIC not initialized"
 grep -q "canq-x86: arch console trait ok" "$LOG" \
     || fail "shared console trait not exercised"
-grep -q "canq-x86: arch devices timer=100Hz block=none inputs=2" "$LOG" \
+grep -q "canq-x86: arch devices timer=100Hz block=8MiB inputs=2" "$LOG" \
     || fail "shared device summary not reported"
+grep -Eq "canq-x86: virtio-blk 8 MiB boot-counter=[1-9][0-9]*" "$LOG" \
+    || fail "virtio-blk persistence counter failed"
+grep -Eq "canq-user: persist counter=[1-9][0-9]*" "$LOG" \
+    || fail "userland /persist round-trip failed"
 grep -Eq "canq-x86: PIT IRQ0 observed [1-9][0-9]* ticks" "$LOG" \
     || fail "PIT IRQ0 did not fire"
 grep -q "canq-x86: vmalloc kernel stack" "$LOG" || fail "VMALLOC kernel stack not allocated"
@@ -114,6 +123,10 @@ grep -q "canq-user: signals ok" "$LOG" \
     || fail "signal test failed"
 grep -q "canq-user: tkill/tgkill ok" "$LOG" \
     || fail "tkill/tgkill targeting test failed"
+grep -q "canq-user: timer interrupt signals ok" "$LOG" \
+    || fail "timer-interrupt signal delivery failed"
+grep -q "canq-user: SIGSEGV handler ok" "$LOG" \
+    || fail "SIGSEGV handler delivery failed"
 grep -q "canq-user: sockets and polling ok" "$LOG" \
     || fail "socket/poll test failed"
 grep -q "canq-user: eventfd and timerfd ok" "$LOG" \
