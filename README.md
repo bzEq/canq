@@ -1100,9 +1100,9 @@ paths are backed by six layers:
   `make fuzz-replay` reruns one seed.  Failures are logged with a replay
   script under `fuzz-out/`.  See [`docs/fuzzing.md`](docs/fuzzing.md).
 
-`make gate` runs the fixed merge gate: QEMU/heap checks, TLC
-safety/liveness/witnesses, the race witness, exact-source and mirror Loom
-models, Kani, and runtime trace validation.  `make verify` adds ten repeated
+`make gate` runs the fixed merge gate: RISC-V and x86_64 QEMU boot/regression
+smoke tests, heap checks, TLC safety/liveness/witnesses, the race witness,
+exact-source and mirror Loom models, Kani, and runtime trace validation.  `make verify` adds ten repeated
 QEMU boots.  The kernel self-test also performs 32 randomized
 copy/verify/isolation rounds, eight concurrent timer sleepers, nested-lock
 priority restoration, a two-hop H -> A -> B donation chain, `waitpid` status

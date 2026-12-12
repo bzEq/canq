@@ -292,6 +292,8 @@ pointers; the current x86 binding still uses task-slot indices internally.
   and x86 uses it for IOAPIC-routed keyboard and mouse vectors instead of
   hard-coded IDT match arms.  Both sides run a registration/dispatch/unregister
   self-test at boot, and the table has host tests.
+- `make x86-check` runs the x86 boot/regression smoke, and
+  `scripts/gate.sh` now includes it, so a gate run covers both kernels.
 - Keep `arch/riscv64` and `arch/x86_64` boot paths; a single build should
   produce both images from the same core sources.
 

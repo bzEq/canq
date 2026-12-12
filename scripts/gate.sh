@@ -17,6 +17,7 @@ run() {
 }
 
 run make check
+run make x86-check
 run make tlc
 run make race
 run make loom
