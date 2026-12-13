@@ -11,16 +11,61 @@
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use canq_common::shootdown::ShootdownSlot;
+use canq_common::shootdown::{ShootdownSlot, MAX_SHOOTDOWN_PAGES};
 
 use crate::addr::HHDM_BASE;
 use crate::page_table::{
     kernel_root, remap_4k, unmap_4k, zero_frame, PageTableBuilder, PTE_NX, PTE_PRESENT, PTE_WRITE,
 };
-use crate::sync::IrqSpinLock;
 use crate::{apic, cpu, frames, percpu, task, vmalloc};
 
-static TLB_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+/// A TLB requester must be able to acknowledge another CPU's shootdown while
+/// it waits for the single request slot.  Keeping IRQs disabled while
+/// spinning can deadlock two CPUs that shoot each other down.
+struct TlbLock {
+    locked: AtomicBool,
+}
+
+impl TlbLock {
+    const fn new() -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+        }
+    }
+
+    fn lock(&self) -> TlbLockGuard<'_> {
+        let flags = unsafe { cpu::interrupt_save_disable() };
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            cpu::interrupts_enable();
+            core::hint::spin_loop();
+            cpu::interrupts_disable();
+        }
+        TlbLockGuard {
+            lock: self,
+            flags,
+        }
+    }
+}
+
+struct TlbLockGuard<'a> {
+    lock: &'a TlbLock,
+    flags: u64,
+}
+
+impl Drop for TlbLockGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+        unsafe {
+            cpu::interrupt_restore(self.flags);
+        }
+    }
+}
+
+static TLB_LOCK: TlbLock = TlbLock::new();
 static SLOT: ShootdownSlot<{ percpu::MAX_CPUS }> = ShootdownSlot::new();
 
 fn this_cpu() -> usize {
@@ -37,9 +82,28 @@ fn this_cpu() -> usize {
 /// The caller must already have updated the page table.  Only one requester
 /// may run at a time; handlers never block on `TLB_LOCK`.
 pub fn invalidate(va: u64) {
+    invalidate_pages(va, 1);
+}
+
+/// Invalidate a page range on this CPU and every other online CPU.
+pub fn invalidate_range(va: u64, pages: usize) {
+    let mut done = 0;
+    while done < pages {
+        let batch = core::cmp::min(pages - done, MAX_SHOOTDOWN_PAGES);
+        invalidate_pages(va + done as u64 * 4096, batch);
+        done += batch;
+    }
+}
+
+fn invalidate_pages(va: u64, pages: usize) {
+    assert!(pages > 0 && pages <= MAX_SHOOTDOWN_PAGES);
     let _guard = TLB_LOCK.lock();
 
-    cpu::invlpg(va);
+    let mut i = 0;
+    while i < pages {
+        cpu::invlpg(va + i as u64 * 4096);
+        i += 1;
+    }
 
     let self_cpu = this_cpu();
     let mut mask = 0usize;
@@ -58,7 +122,7 @@ pub fn invalidate(va: u64) {
     }
 
     assert!(SLOT.try_claim(), "TLB shootdown slot busy");
-    let gen = SLOT.publish(mask, va as usize, 1, 0);
+    let gen = SLOT.publish(mask, va as usize, pages, 0);
 
     for cpu in 0..percpu::MAX_CPUS {
         if mask & (1 << cpu) == 0 {
@@ -96,8 +160,12 @@ pub fn on_ipi() {
         return;
     }
     if let Some(request) = SLOT.try_ack(cpu) {
-        debug_assert_eq!(request.pages, 1);
-        cpu::invlpg(request.start as u64);
+        debug_assert!(request.pages > 0 && request.pages <= MAX_SHOOTDOWN_PAGES);
+        let mut i = 0;
+        while i < request.pages {
+            cpu::invlpg(request.start as u64 + i as u64 * 4096);
+            i += 1;
+        }
         SLOT.ack(cpu, request.gen);
     }
 }

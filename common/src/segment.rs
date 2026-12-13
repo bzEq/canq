@@ -33,6 +33,7 @@ struct PageMeta {
 struct SegmentHeader {
     next: *mut SegmentHeader,
     free_pages: usize,
+    virtual_segment: bool,
     pages: [PageMeta; SEGMENT_PAGES],
 }
 
@@ -43,6 +44,19 @@ pub trait SegmentSource {
     fn alloc_segment(&mut self) -> Option<*mut u8>;
     /// Release a segment returned by [`SegmentSource::alloc_segment`].
     fn free_segment(&mut self, base: *mut u8);
+
+    /// Allocate a virtually contiguous 2 MiB segment when physical
+    /// allocation has failed because of fragmentation.  The default reports
+    /// virtual segments unsupported.
+    fn alloc_virtual_segment(&mut self) -> Option<*mut u8> {
+        None
+    }
+
+    /// Release a segment returned by [`SegmentSource::alloc_virtual_segment`].
+    fn free_virtual_segment(&mut self, base: *mut u8) {
+        let _ = base;
+        panic!("segment source cannot free a virtual segment");
+    }
 
     /// Allocate a contiguous virtual range of `size` bytes at `align`, with
     /// one writable header page directly below the returned data pointer.
@@ -64,6 +78,8 @@ pub trait SegmentSource {
 pub struct SegmentStats {
     /// Segments currently owning at least one live chunk.
     pub segments: usize,
+    /// Of those, segments backed by a virtual mapping.
+    pub virtual_segments: usize,
     /// Free 64 KiB data pages across those segments.
     pub free_pages: usize,
     /// Live chunks backed by a virtual mapping.
@@ -107,6 +123,9 @@ impl<S> SegmentAllocator<S> {
         let mut segment = self.segments;
         while !segment.is_null() {
             stats.segments += 1;
+            if unsafe { (*segment).virtual_segment } {
+                stats.virtual_segments += 1;
+            }
             stats.free_pages += unsafe { (*segment).free_pages };
             segment = unsafe { (*segment).next };
         }
@@ -116,7 +135,10 @@ impl<S> SegmentAllocator<S> {
 
 impl<S: SegmentSource> SegmentAllocator<S> {
     fn new_segment(&mut self) -> Option<*mut SegmentHeader> {
-        let base = self.source.alloc_segment()?;
+        let (base, virtual_segment) = match self.source.alloc_segment() {
+            Some(base) => (base, false),
+            None => (self.source.alloc_virtual_segment()?, true),
+        };
         assert!(
             base as usize % SEGMENT_SIZE == 0,
             "segment source returned an unaligned segment"
@@ -125,6 +147,7 @@ impl<S: SegmentSource> SegmentAllocator<S> {
         unsafe {
             (*header).next = self.segments;
             (*header).free_pages = DATA_PAGES;
+            (*header).virtual_segment = virtual_segment;
             let mut slot = 0;
             while slot < SEGMENT_PAGES {
                 let page = &mut (*header).pages[slot];
@@ -290,7 +313,11 @@ impl<S: SegmentSource> Backend for SegmentAllocator<S> {
             } else {
                 unsafe { (*prev).next = next };
             }
-            self.source.free_segment(segment as *mut u8);
+            if unsafe { (*segment).virtual_segment } {
+                self.source.free_virtual_segment(segment as *mut u8);
+            } else {
+                self.source.free_segment(segment as *mut u8);
+            }
         }
     }
 }
@@ -336,6 +363,58 @@ mod tests {
         );
         a.free_chunk(chunk.header);
         assert_eq!(a.source.frees, 1);
+    }
+
+    #[test]
+    fn fragmented_physical_source_falls_back_to_virtual_segment() {
+        struct VirtualSegments {
+            data: Vec<u8>,
+            base: usize,
+            virtual_frees: usize,
+        }
+
+        impl VirtualSegments {
+            fn new() -> Self {
+                let mut data = vec![0; SEGMENT_SIZE + SEGMENT_SIZE];
+                let raw = data.as_mut_ptr() as usize;
+                let base = (raw + SEGMENT_SIZE - 1) & !(SEGMENT_SIZE - 1);
+                Self {
+                    data,
+                    base,
+                    virtual_frees: 0,
+                }
+            }
+        }
+
+        impl SegmentSource for VirtualSegments {
+            fn alloc_segment(&mut self) -> Option<*mut u8> {
+                None
+            }
+
+            fn free_segment(&mut self, _base: *mut u8) {
+                panic!("physical segment must not be freed");
+            }
+
+            fn alloc_virtual_segment(&mut self) -> Option<*mut u8> {
+                let _ = &self.data;
+                Some(self.base as *mut u8)
+            }
+
+            fn free_virtual_segment(&mut self, base: *mut u8) {
+                assert_eq!(base as usize, self.base);
+                self.virtual_frees += 1;
+            }
+        }
+
+        let mut a = SegmentAllocator::new(VirtualSegments::new());
+        let chunk = a.alloc_chunk(PAGE_SIZE, 64).expect("virtual segment chunk");
+        assert_eq!(a.stats().segments, 1);
+        assert_eq!(a.stats().virtual_segments, 1);
+        assert_eq!(chunk.data as usize, a.source.base + PAGE_SIZE);
+        a.free_chunk(chunk.header);
+        assert_eq!(a.stats().segments, 0);
+        assert_eq!(a.stats().virtual_segments, 0);
+        assert_eq!(a.source.virtual_frees, 1);
     }
 
     #[test]

@@ -15,6 +15,9 @@ mod frame_alloc;
 #[path = "../../common/src/buddy.rs"]
 mod buddy;
 
+#[path = "../../common/src/va.rs"]
+mod va;
+
 #[cfg(kani)]
 mod proofs {
     use super::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
@@ -496,6 +499,45 @@ mod child_table_proofs {
             None => assert_eq!(occupied, u64::MAX),
         }
         assert_eq!(first_free_slot(occupied).is_some(), occupied != u64::MAX);
+    }
+}
+
+#[cfg(kani)]
+mod va_proofs {
+    use super::va::VaSpace;
+
+    const BASE: usize = 0x1000_0000;
+    const END: usize = BASE + 64 * 4096;
+    type Small = VaSpace<BASE, END, 8>;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn allocation_stays_in_window() {
+        let mut space = Small::new();
+        let pages: usize = kani::any();
+        let align: usize = kani::any();
+        kani::assume(pages >= 1 && pages <= 16);
+        kani::assume(matches!(align, 4096 | 8192 | 16384 | 65536));
+        if let Some(start) = space.alloc(pages, align) {
+            assert!(start >= BASE);
+            assert!(start % align == 0);
+            assert!(start + pages * 4096 <= END);
+            assert!(space.free(start, pages));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prefix_keeps_data_aligned() {
+        let mut space = Small::new();
+        let pages: usize = kani::any();
+        kani::assume(pages >= 1 && pages <= 8);
+        if let Some(header) = space.alloc_prefix(pages, 65536) {
+            let data = header + 4096;
+            assert_eq!(data % 65536, 0);
+            assert!(header >= BASE);
+            assert!(space.free(header, pages + 1));
+        }
     }
 }
 

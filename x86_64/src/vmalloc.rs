@@ -1,78 +1,85 @@
 //! VMALLOC allocator: `ioremap`, guard-page kernel stacks and large kernel
 //! heap chunks.
 //!
-//! The first 1 MiB of VMALLOC is reserved for early fixed MMIO mappings
-//! (LAPIC/IOAPIC bring-up), so the bump allocator starts above it.  Virtual
-//! addresses are never reused; a mapping that is freed can leave stale TLB
-//! entries behind harmlessly because no later mapping uses that address.
+//! The first 1 MiB is reserved for early fixed MMIO mappings, so recoverable
+//! allocations start above it.  Freed ranges are quarantined until a
+//! scheduler/idle reclaim pass has invalidated their TLB entries; physical
+//! frames are released when the range is unmapped.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use canq_common::va::{VaRange, VaSpace};
 
 use crate::addr::{HHDM_BASE, VMALLOC_BASE, VMALLOC_END};
 use crate::page_table::{
     zero_frame, FrameSource, PageTableBuilder, PAGE_SIZE, PTE_GLOBAL, PTE_NX, PTE_PCD, PTE_PRESENT,
     PTE_PWT, PTE_WRITE,
 };
+use crate::sync::IrqSpinLock;
 
 const VMALLOC_FIRST_FREE: u64 = VMALLOC_BASE + 0x10_0000;
+const VMALLOC_RANGES: usize = 512;
+const PENDING_RANGES: usize = 512;
+const RECLAIM_BATCH: usize = 16;
 
-static VMALLOC_NEXT: AtomicU64 = AtomicU64::new(VMALLOC_FIRST_FREE);
+const VMALLOC_START_USIZE: usize = VMALLOC_BASE as usize;
+const VMALLOC_END_USIZE: usize = VMALLOC_END as usize;
+type Space = VaSpace<VMALLOC_START_USIZE, VMALLOC_END_USIZE, VMALLOC_RANGES>;
 
-fn align_up(value: u64, align: u64) -> u64 {
-    (value + align - 1) & !(align - 1)
+struct State {
+    space: Space,
+    pending: [VaRange; PENDING_RANGES],
+    pending_len: usize,
 }
+
+impl State {
+    const fn new() -> Self {
+        Self {
+            space: Space::new_at(VMALLOC_FIRST_FREE as usize),
+            pending: [VaRange::EMPTY; PENDING_RANGES],
+            pending_len: 0,
+        }
+    }
+
+    fn defer(&mut self, range: VaRange) {
+        if self.pending_len < self.pending.len() {
+            self.pending[self.pending_len] = range;
+            self.pending_len += 1;
+        }
+    }
+
+    fn take(&mut self, out: &mut [VaRange]) -> usize {
+        let n = core::cmp::min(self.pending_len, out.len());
+        let mut i = 0;
+        while i < n {
+            out[i] = self.pending[i];
+            i += 1;
+        }
+        let mut j = n;
+        while j < self.pending_len {
+            self.pending[j - n] = self.pending[j];
+            j += 1;
+        }
+        self.pending_len -= n;
+        n
+    }
+}
+
+static STATE: IrqSpinLock<State> = IrqSpinLock::new(State::new());
+static RECLAIM_ENABLED: AtomicBool = AtomicBool::new(false);
 
 fn alloc_pages(pages: usize) -> u64 {
     assert!(pages > 0, "zero-page VMALLOC allocation");
-    let size = (pages as u64) * PAGE_SIZE;
-    let mut start = VMALLOC_NEXT.load(Ordering::Acquire);
-    loop {
-        let end = start
-            .checked_add(size)
-            .unwrap_or_else(|| panic!("VMALLOC address overflow"));
-        if end > VMALLOC_END {
-            panic!("VMALLOC exhausted");
-        }
-        match VMALLOC_NEXT.compare_exchange_weak(
-            start,
-            end,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return start,
-            Err(observed) => start = observed,
-        }
-    }
-}
-
-/// Reserve a page-aligned virtual range whose data pointer is aligned to
-/// `align`.  The range starts one page before the returned data pointer so a
-/// chunk header can live directly below it.
-fn alloc_data_pages(pages: usize, align: u64) -> Option<u64> {
-    assert!(pages > 0, "zero-page VMALLOC allocation");
-    assert!(align.is_power_of_two() && align >= PAGE_SIZE);
-    let size = (pages as u64).checked_mul(PAGE_SIZE)?;
-    let mut next = VMALLOC_NEXT.load(Ordering::Acquire);
-    loop {
-        let data = next.checked_add(PAGE_SIZE)?.checked_add(align - 1)? & !(align - 1);
-        let end = data.checked_add(size)?;
-        if end > VMALLOC_END {
-            return None;
-        }
-        match VMALLOC_NEXT.compare_exchange_weak(
-            next,
-            end,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return Some(data),
-            Err(observed) => next = observed,
-        }
-    }
+    let mut state = STATE.lock();
+    state
+        .space
+        .alloc(pages, PAGE_SIZE as usize)
+        .unwrap_or_else(|| panic!("VMALLOC exhausted"))
+        as u64
 }
 
 /// Reserve `pages` contiguous, currently unmapped, page-aligned VMALLOC
-/// virtual addresses.  The bump allocator never reuses them.
+/// virtual addresses.
 pub fn alloc_va(pages: usize) -> u64 {
     alloc_pages(pages)
 }
@@ -97,8 +104,9 @@ pub unsafe fn alloc_large(
     }
     let pages = (size + PAGE_SIZE as usize - 1) / PAGE_SIZE as usize;
     let align = align.max(PAGE_SIZE as usize);
-    let data = alloc_data_pages(pages, align as u64)?;
-    let header = data - PAGE_SIZE;
+    let mut state = STATE.lock();
+    let header = state.space.alloc_prefix(pages, align)? as u64;
+    let data = header + PAGE_SIZE;
     let root = crate::page_table::kernel_root();
     let mut pt = PageTableBuilder::from_root(HHDM_BASE, source, root, false);
     let total = pages + 1;
@@ -109,6 +117,7 @@ pub unsafe fn alloc_large(
             Some(phys) => phys,
             None => {
                 rollback(header, root, mapped as u64);
+                state.space.free(header as usize, total);
                 return None;
             }
         };
@@ -131,20 +140,102 @@ unsafe fn rollback(header: u64, root: u64, pages: u64) {
     }
 }
 
+fn prune_range(header: u64, pages: usize) {
+    let mut region = header & !(0x20_0000 - 1);
+    let end = header + pages as u64 * PAGE_SIZE;
+    while region < end {
+        if let Some(frame) = unsafe {
+            crate::page_table::prune_empty_pt(
+                crate::page_table::kernel_root(),
+                region,
+                HHDM_BASE,
+            )
+        } {
+            crate::frames::free_frame(frame).expect("free empty VMALLOC page table");
+        }
+        region += 0x20_0000;
+    }
+}
+
+fn defer_range(start: u64, pages: usize) {
+    let mut state = STATE.lock();
+    state.defer(VaRange {
+        start: start as usize,
+        pages,
+    });
+}
+
 /// Unmap and free a range returned by [`alloc_large`].
 ///
 /// # Safety
 /// The range must have been allocated with the same `size`, and no CPU may
-/// access it afterwards.  Page-table frames are retained, as elsewhere in
-/// the VMALLOC bring-up code.
+/// access it afterwards.
 pub unsafe fn free_large(data: *mut u8, size: usize) {
     if size == 0 {
         return;
     }
     let pages = (size + PAGE_SIZE as usize - 1) / PAGE_SIZE as usize;
     let header = data as u64 - PAGE_SIZE;
-    let root = crate::page_table::kernel_root();
-    rollback(header, root, (pages + 1) as u64);
+    let total = pages + 1;
+    rollback(header, crate::page_table::kernel_root(), total as u64);
+    prune_range(header, total);
+    defer_range(header, total);
+}
+
+/// Flush quarantined VMALLOC ranges and return their virtual addresses to the
+/// free list.  Called from idle/scheduler context.
+pub fn reclaim_delayed() {
+    if !RECLAIM_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    loop {
+        let mut batch = [VaRange::EMPTY; RECLAIM_BATCH];
+        let n = {
+            let mut state = STATE.lock();
+            state.take(&mut batch)
+        };
+        if n == 0 {
+            break;
+        }
+        let mut i = 0;
+        while i < n {
+            crate::tlb::invalidate_range(batch[i].start as u64, batch[i].pages);
+            i += 1;
+        }
+        let mut state = STATE.lock();
+        i = 0;
+        while i < n {
+            state.space.free(batch[i].start, batch[i].pages);
+            i += 1;
+        }
+    }
+}
+
+/// Allow deferred flushing after boot self-tests have finished.
+pub fn enable_reclaim() {
+    RECLAIM_ENABLED.store(true, Ordering::Release);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmallocStats {
+    pub total_bytes: usize,
+    pub free_bytes: usize,
+    pub used_bytes: usize,
+    pub pending_ranges: usize,
+    pub lost_pages: usize,
+}
+
+pub fn stats() -> VmallocStats {
+    let state = STATE.lock();
+    let free_pages = state.space.free_pages();
+    let total_pages = ((VMALLOC_END - VMALLOC_BASE) / PAGE_SIZE) as usize;
+    VmallocStats {
+        total_bytes: (VMALLOC_END - VMALLOC_BASE) as usize,
+        free_bytes: free_pages * PAGE_SIZE as usize,
+        used_bytes: (total_pages - free_pages) * PAGE_SIZE as usize,
+        pending_ranges: state.pending_len,
+        lost_pages: state.space.lost_pages(),
+    }
 }
 
 /// Map device pages with UC attributes and return the VMALLOC address.
@@ -233,4 +324,5 @@ pub unsafe fn kernel_stack_free(top: u64, pages: usize) {
             crate::frames::free_frame(frame).expect("free empty stack page table");
         }
     }
+    defer_range(guard, pages + 1);
 }

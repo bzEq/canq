@@ -381,6 +381,13 @@ pub fn set_verify_fork_copy(enabled: bool) {
     VERIFY_FORK_COPY.store(enabled, Ordering::Release);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub vm_bytes: usize,
+    pub rss_bytes: usize,
+    pub page_table_bytes: usize,
+}
+
 pub struct AddressSpace {
     root: usize,
     asid: u16,
@@ -577,7 +584,7 @@ impl AddressSpace {
     /// Allocate a root table, copy the kernel's root entries into it, and
     /// leave the user window empty.  Must run after `paging::init()`.
     pub fn new() -> Option<*mut AddressSpace> {
-        let root_frame = frames::alloc_frame()?;
+        let root_frame = slab_kernel::alloc_frame_pressure()?;
         let root = root_frame.address();
         unsafe {
             core::ptr::write_bytes(root as *mut u8, 0, PAGE_SIZE);
@@ -698,6 +705,83 @@ impl AddressSpace {
 
     pub fn refs(&self) -> usize {
         self.refs.get()
+    }
+
+    /// Count present user leaves in one range.  Used by procfs, where the
+    /// scan is much cheaper than maintaining a second counter on every PTE
+    /// update path (fork, COW, mmap, brk and mprotect).
+    fn count_present(pt: &PageTable, mem: &KernelMem, start: usize, end: usize) -> usize {
+        let mut rss = 0;
+        let mut va = start;
+        while va < end {
+            if pt.translate(mem, va).is_some() {
+                rss += 1;
+            }
+            va += PAGE_SIZE;
+        }
+        rss
+    }
+
+    /// Snapshot `VmSize`, `VmRSS` and page-table usage.
+    pub fn memory_stats(&self) -> MemoryStats {
+        let _guard = MM_LOCK.lock();
+        let pt = PageTable::from_root(self.root);
+        let mem = KernelMem;
+        let mut vm_pages = 0;
+        let mut rss_pages = 0;
+
+        let regions = self.vmas.len();
+        let mut i = 0;
+        while i < regions {
+            let region = self.vmas.get(i);
+            vm_pages += region.pages;
+            rss_pages += Self::count_present(&pt, &mem, region.start, region.end());
+            i += 1;
+        }
+
+        let brk = self.brk.get();
+        if brk > USER_HEAP_BASE {
+            let span = brk - USER_HEAP_BASE;
+            let pages = (span + PAGE_SIZE - 1) / PAGE_SIZE;
+            vm_pages += pages;
+            rss_pages += Self::count_present(
+                &pt,
+                &mem,
+                USER_HEAP_BASE,
+                USER_HEAP_BASE + pages * PAGE_SIZE,
+            );
+        }
+
+        MemoryStats {
+            vm_bytes: vm_pages * PAGE_SIZE,
+            rss_bytes: rss_pages * PAGE_SIZE,
+            page_table_bytes: self.page_table_bytes_locked(&mem),
+        }
+    }
+
+    fn page_table_bytes_locked(&self, mem: &KernelMem) -> usize {
+        // Root table plus the user L1 table and every present L0 table.
+        let mut tables = 1;
+        let root_entry = mem.read_pte(self.root, USER_ROOT_INDEX);
+        if root_entry & PTE_V != 0 && !pte_is_leaf(root_entry) {
+            let l1 = pte_pa(root_entry);
+            tables += 1;
+            let mut index = 0;
+            while index < 512 {
+                let entry = mem.read_pte(l1, index);
+                if entry & PTE_V != 0 && !pte_is_leaf(entry) {
+                    tables += 1;
+                }
+                index += 1;
+            }
+        }
+        tables * PAGE_SIZE
+    }
+
+    /// Page-table bytes without walking user leaves.
+    pub fn page_table_bytes(&self) -> usize {
+        let _guard = MM_LOCK.lock();
+        self.page_table_bytes_locked(&KernelMem)
     }
 
     /// Insert a region into the sorted VMA table.  The caller holds
@@ -1022,7 +1106,7 @@ impl AddressSpace {
             } else {
                 cow = true;
                 old_pa = pte_pa(pte);
-                let frame = match frames::alloc_frame() {
+                let frame = match slab_kernel::alloc_frame_pressure() {
                     Some(frame) => frame,
                     None => return false,
                 };
@@ -2298,7 +2382,7 @@ impl AddressSpace {
                 break;
             }
 
-            let frame = match frames::alloc_frame() {
+            let frame = match slab_kernel::alloc_frame_pressure() {
                 Some(frame) => frame,
                 None => {
                     error = Some(MmapError::NoSpace);
@@ -2517,7 +2601,7 @@ impl AddressSpace {
         let mut mapped = 0;
         while mapped < pages {
             let va = start + mapped * PAGE_SIZE;
-            let frame = match frames::alloc_frame() {
+            let frame = match slab_kernel::alloc_frame_pressure() {
                 Some(frame) => frame,
                 None => {
                     drop(_guard);
@@ -2620,7 +2704,7 @@ impl AddressSpace {
 
         let mut mapped = 0;
         while mapped < pages {
-            let frame = match frames::alloc_frame() {
+            let frame = match slab_kernel::alloc_frame_pressure() {
                 Some(frame) => frame,
                 None => {
                     self.rollback_lazy(addr, mapped);
@@ -2770,7 +2854,7 @@ impl AddressSpace {
                 }
             }
             if !done {
-                let frame = match frames::alloc_frame() {
+                let frame = match slab_kernel::alloc_frame_pressure() {
                     Some(frame) => frame,
                     None => {
                         self.rollback_brk(start, va);
@@ -3062,7 +3146,7 @@ impl AddressSpace {
             // PROT_NONE -> accessible: allocate and map every page.
             let mut mapped = 0;
             while mapped < pages {
-                let frame = match frames::alloc_frame() {
+                let frame = match slab_kernel::alloc_frame_pressure() {
                     Some(frame) => frame,
                     None => {
                         self.rollback_lazy(addr, mapped);

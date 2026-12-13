@@ -359,7 +359,7 @@ unsafe fn load_segments(
         let end = (vend + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let mut va = start;
         while va < end {
-            let frame = frames::alloc_frame().ok_or("out of frames")?;
+            let frame = crate::slab_kernel::alloc_frame_pressure().ok_or("out of frames")?;
             let pa = frame.address();
             core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
 
@@ -407,7 +407,7 @@ unsafe fn load_segments(
 ///   li a7, 139
 ///   ecall
 unsafe fn map_vdso(as_: *mut AddressSpace) -> Result<(), &'static str> {
-    let frame = frames::alloc_frame().ok_or("out of frames for vdso")?;
+    let frame = crate::slab_kernel::alloc_frame_pressure().ok_or("out of frames for vdso")?;
     let pa = frame.address();
     core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
     let code = [0x93u8, 0x08, 0xb0, 0x08, 0x73, 0x00, 0x00, 0x00];
@@ -438,7 +438,7 @@ unsafe fn map_stack(as_: *mut AddressSpace) -> Result<(), &'static str> {
         if (*as_).translate(va).is_some() {
             return Err("stack overlaps image");
         }
-        let frame = frames::alloc_frame().ok_or("out of frames")?;
+        let frame = crate::slab_kernel::alloc_frame_pressure().ok_or("out of frames")?;
         let pa = frame.address();
         core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
         if (*as_).map(va, pa, PteFlags::user_rw()).is_err() {

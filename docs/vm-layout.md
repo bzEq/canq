@@ -133,10 +133,11 @@ uses this sub-layout:
   appropriate), NX, global and supervisor-only.
 - `vmalloc` mappings are RW NX, global and supervisor-only.  Kernel stacks
   are allocated here with a guard page below the stack; the stack pointer
-  stays in the kernel half.  The kernel slab also maps fallback chunks that
-  do not fit one 2 MiB segment here, with a metadata page directly below the
-  chunk data; those physical frames are freed on `trim`, while the virtual
-  range and page-table frames remain bump-allocated.
+  stays in the kernel half.  The kernel slab also maps fallback chunks and
+  virtual segments that do not fit physical 2 MiB segments here, with a
+  metadata page directly below the chunk data.  Freed virtual ranges are
+  quarantined until a scheduler/idle TLB flush and then returned to the
+  coalescing VA free list; empty VMALLOC page tables are pruned.
 - VMALLOC addresses are not linearly convertible to physical addresses.
   `virt_to_phys` returns `None` for them; callers that need the physical
   address of a vmalloc page must walk the page table.

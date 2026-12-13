@@ -621,6 +621,27 @@ pub fn with_user_task<R>(id: u32, f: impl FnOnce(&Task) -> R) -> Option<R> {
     None
 }
 
+/// Page-table bytes across live thread-group leaders.  Shared mm objects
+/// are counted once because only the leader is visited.
+pub fn total_page_table_bytes() -> usize {
+    let tasks = TASKS.lock();
+    let mut total = 0;
+    let mut i = 0;
+    while i < MAX_TASKS {
+        if let Some(t) = tasks[i] {
+            let task = unsafe { &*t };
+            if !task.mm.is_null()
+                && task.state.load(Ordering::Acquire) != TASK_DEAD
+                && task.tgid.load(Ordering::Acquire) == task.id
+            {
+                total += unsafe { (*task.mm).page_table_bytes() };
+            }
+        }
+        i += 1;
+    }
+    total
+}
+
 /// Snapshot live user pids for procfs directory listings.
 pub fn user_pids(out: &mut [u32]) -> usize {
     let tasks = TASKS.lock();
@@ -1568,6 +1589,8 @@ pub fn idle_loop() -> ! {
     crate::cpu::enable_irqs();
     loop {
         yield_now();
+        crate::vmalloc::reclaim_delayed();
+        crate::slab_kernel::reclaim_if_low();
         crate::cpu::wfi();
     }
 }

@@ -1357,6 +1357,10 @@ pub extern "C" fn kmain() -> ! {
         "large chunk allocator self-test failed"
     );
     assert!(
+        slab_kernel::virtual_segment_self_test(),
+        "virtual segment self-test failed"
+    );
+    assert!(
         slab_kernel::alloc_self_test(),
         "Box/Vec allocator self-test failed"
     );
@@ -1368,6 +1372,15 @@ pub extern "C" fn kmain() -> ! {
         segments.virtual_chunks,
         segments.virtual_bytes,
         segments.virtual_mapped_bytes
+    );
+    let vmalloc = vmalloc::stats();
+    crate::println!(
+        "canq-x86: vmalloc total={} used={} free={} pending={} lost={}",
+        vmalloc.total_bytes,
+        vmalloc.used_bytes,
+        vmalloc.free_bytes,
+        vmalloc.pending_ranges,
+        vmalloc.lost_pages
     );
 
     let lapic_id = unsafe { apic::init_bsp() };
@@ -1575,6 +1588,7 @@ pub extern "C" fn kmain() -> ! {
     unsafe {
         fb::init(&mut page_source);
     }
+    vmalloc::enable_reclaim();
     stage("user setup", start);
     unsafe {
         user::run(&mut page_source, root);

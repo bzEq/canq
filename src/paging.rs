@@ -9,8 +9,8 @@ use crate::cpu::{irq_restore, irq_save, irqs_enabled, this_cpu, CPUS, MAX_CPUS};
 use crate::frames;
 use crate::sbi;
 use crate::paging_core::{
-    is_canonical, pte_pa, PageTable, PageTableMemory, PagingError, PteFlags, PAGE_SIZE, PTE_R,
-    PTE_V, PTE_W, PTE_X,
+    is_canonical, pte_is_leaf, pte_pa, vpn, PageTable, PageTableMemory, PagingError, PteFlags,
+    PAGE_SIZE, PTE_R, PTE_V, PTE_W, PTE_X,
 };
 
 const UART_BASE: usize = 0x1000_0000;
@@ -374,6 +374,48 @@ pub fn unmap_page_local(va: usize) -> Result<usize, PagingError> {
     let old = pt.unmap(&mut mem, va)?;
     flush_page(va);
     Ok(pte_pa(old))
+}
+
+/// Flush a kernel range on every online hart.  Split into the shootdown
+/// window so a large VMALLOC chunk does not exceed the IPI payload bound.
+pub fn flush_kernel_range(start: usize, pages: usize) {
+    assert!(irqs_enabled(), "kernel range flush requires IRQs enabled");
+    let mut done = 0;
+    while done < pages {
+        let batch = core::cmp::min(pages - done, MAX_SHOOTDOWN_PAGES);
+        shootdown_range(start + done * PAGE_SIZE, batch, 0, online_mask());
+        done += batch;
+    }
+}
+
+/// Free the empty level-0 table covering `va`.  The shared VMALLOC top-level
+/// table is never removed; only per-2 MiB leaf tables are reclaimed.
+pub fn prune_empty_page_table(va: usize) {
+    let root = ROOT.load(Ordering::Acquire);
+    if root == 0 {
+        return;
+    }
+    let mut mem = KernelMem;
+    let e2 = mem.read_pte(root, vpn(va, 2));
+    if e2 & PTE_V == 0 || pte_is_leaf(e2) {
+        return;
+    }
+    let l1 = pte_pa(e2);
+    let e1 = mem.read_pte(l1, vpn(va, 1));
+    if e1 & PTE_V == 0 || pte_is_leaf(e1) {
+        return;
+    }
+    let l0 = pte_pa(e1);
+    let mut i = 0;
+    while i < 512 {
+        if mem.read_pte(l0, i) != 0 {
+            return;
+        }
+        i += 1;
+    }
+    mem.write_pte(l1, vpn(va, 1), 0);
+    flush_page(va);
+    let _ = crate::frames::free_frame(crate::frame_alloc::PhysFrame::from_address(l0));
 }
 
 pub(crate) fn online_mask() -> usize {

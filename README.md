@@ -1377,10 +1377,13 @@ specs/
   frames to the buddy allocator, while destroyed address spaces and dead
   Task structs are recycled.  Chunks larger than one segment use a 1 GiB
   bump-allocated VMALLOC window; freeing returns the physical frames, but
-  the virtual range and its page-table frames are not reused.  `try_alloc`
-  and the `GlobalAlloc` adapter report exhaustion by returning null, so
-  `Vec::try_reserve` can fail cleanly; infallible `Box`/`Vec` growth still
-  panics through `alloc_error_handler`.  A zombie Task
+  virtual ranges are reclaimed after a deferred TLB flush, and empty VMALLOC
+  page tables are pruned.  `try_alloc` and the `GlobalAlloc` adapter report
+  exhaustion by returning null, so `Vec::try_reserve` can fail cleanly;
+  infallible `Box`/`Vec` growth still panics through `alloc_error_handler`.
+  User page allocation retries after trimming cached chunks and returns
+  `ENOMEM` when the retry fails.  There is no OOM killer or hard per-process
+  limit yet.  A zombie Task
   remains allocated while its parent's child table or the orphan list holds
   a reference, and
   `wait`/the reaper release it; repeated spawn/exit reuses the slab blocks.

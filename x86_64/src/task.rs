@@ -2388,6 +2388,8 @@ pub fn idle() -> ! {
 
     loop {
         yield_now();
+        crate::vmalloc::reclaim_delayed();
+        crate::slab_kernel::reclaim_if_low();
         let cpu = this_cpu();
         let bit = 1u64 << cpu;
         IDLE_CPUS.fetch_or(bit, Ordering::AcqRel);

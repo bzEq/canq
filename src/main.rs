@@ -295,9 +295,14 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
         "large chunk allocator self-test failed"
     );
     assert!(
+        crate::slab_kernel::virtual_segment_self_test(),
+        "virtual segment self-test failed"
+    );
+    assert!(
         crate::slab_kernel::alloc_self_test(),
         "Box/Vec allocator self-test failed"
     );
+    crate::vmalloc::enable_reclaim();
 
     if ramfb::init() {
         crate::println!("canq: ramfb {}x{} XRGB8888", ramfb::WIDTH, ramfb::HEIGHT);
@@ -525,6 +530,10 @@ extern "C" fn test_main(_arg: usize) {
     while !HOG_DONE.load(Ordering::Acquire) {
         yield_now();
     }
+    assert!(
+        crate::vmalloc::lifecycle_self_test(),
+        "VMALLOC lifecycle self-test failed"
+    );
 
     let value = *SHARED.lock();
     let blocked = SHARED.blocked_count();

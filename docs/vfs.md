@@ -50,6 +50,7 @@ Generated files:
 - `/proc/<pid>/task` listing every thread in the group, with
   `/proc/<pid>/task/<tid>` mirroring the same files.
 
+`/proc/<pid>/status` reports `VmSize`, `VmRSS` and `VmPTE`.
 `/proc/<pid>/stat` includes the trailing fields BusyBox's fast parser expects
 (`rss_rlim` through `exit_signal`) even though most are zero.  `status` reports
 the live thread count for the group.  `cmdline` is the last `execve` path

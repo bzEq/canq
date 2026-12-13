@@ -382,6 +382,7 @@ struct TaskSnap {
     name: [u8; 16],
     path_len: usize,
     path: [u8; 64],
+    memory: crate::mm::MemoryStats,
 }
 
 fn snapshot(pid: u32) -> Option<TaskSnap> {
@@ -402,6 +403,7 @@ fn snapshot(pid: u32) -> Option<TaskSnap> {
             name,
             path_len: path.get().len(),
             path: [0; 64],
+            memory: unsafe { (*t.mm).memory_stats() },
         };
         out.path[..out.path_len].copy_from_slice(path.get());
         let parent = t.parent.load(Ordering::Acquire);
@@ -462,8 +464,17 @@ fn generate(file: File, out: &mut Buf) {
             out.num(slab_kb);
             out.push(b" kB\nSReclaimable:   0 kB\nSUnreclaim:     ");
             out.num(slab_kb);
+            let vmalloc = crate::vmalloc::stats();
+            out.push(b" kB\nVmallocTotal:   ");
+            out.num((vmalloc.total_bytes / 1024) as u64);
             out.push(b" kB\nVmallocUsed:    ");
-            out.num((crate::slab_kernel::segment_stats().virtual_mapped_bytes / 1024) as u64);
+            out.num((vmalloc.used_bytes / 1024) as u64);
+            out.push(b" kB\nVmallocFree:    ");
+            out.num((vmalloc.free_bytes / 1024) as u64);
+            out.push(b" kB\nVmallocPending: ");
+            out.num(vmalloc.pending_ranges as u64);
+            out.push(b" ranges\nPageTables:     ");
+            out.num((sched::total_page_table_bytes() / 1024) as u64);
             out.push(b" kB\n");
         }
         File::SlabInfo => {
@@ -502,6 +513,8 @@ fn generate(file: File, out: &mut Buf) {
             out.num(segments.segments as u64);
             out.push(b" free_pages=");
             out.num(segments.free_pages as u64);
+            out.push(b" virtual_segments=");
+            out.num(segments.virtual_segments as u64);
             out.push(b" virtual_chunks=");
             out.num(segments.virtual_chunks as u64);
             out.push(b" virtual_bytes=");
@@ -587,7 +600,13 @@ fn generate(file: File, out: &mut Buf) {
                 out.num(snap.ppid as u64);
                 out.push(b"\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t");
                 out.num(sched::tgid_thread_count(snap.tgid) as u64);
-                out.push(b"\n");
+                out.push(b"\nVmSize:\t");
+                out.num((snap.memory.vm_bytes / 1024) as u64);
+                out.push(b" kB\nVmRSS:\t");
+                out.num((snap.memory.rss_bytes / 1024) as u64);
+                out.push(b" kB\nVmPTE:\t");
+                out.num((snap.memory.page_table_bytes / 1024) as u64);
+                out.push(b" kB\n");
             }
         }
         File::PidComm(pid) => {

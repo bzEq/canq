@@ -7,9 +7,11 @@
 //! scheduler's deferred-free grace period.  The same slab backs the kernel's
 //! `alloc` crate global allocator for Box/Vec users.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::sync::IrqSpinLock;
 use canq_common::segment::{SegmentAllocator, SegmentSource};
-use canq_common::slab::Slab;
+use canq_common::slab::{Backend, Slab};
 use core::alloc::{GlobalAlloc, Layout};
 
 /// Each class chunk is one 64 KiB data page from a 2 MiB segment.
@@ -26,6 +28,19 @@ impl SegmentSource for Segments {
         crate::frames::free_segment(base);
     }
 
+    fn alloc_virtual_segment(&mut self) -> Option<*mut u8> {
+        crate::vmalloc::alloc(
+            canq_common::segment::SEGMENT_SIZE,
+            canq_common::segment::SEGMENT_SIZE,
+        )
+    }
+
+    fn free_virtual_segment(&mut self, base: *mut u8) {
+        unsafe {
+            crate::vmalloc::free(base, canq_common::segment::SEGMENT_SIZE);
+        }
+    }
+
     fn alloc_large(&mut self, size: usize, align: usize) -> Option<*mut u8> {
         crate::vmalloc::alloc(size, align)
     }
@@ -37,6 +52,12 @@ impl SegmentSource for Segments {
 
 static SLAB: IrqSpinLock<Slab<SegmentAllocator<Segments>>> =
     IrqSpinLock::new(Slab::new(SegmentAllocator::new(Segments), CHUNK_SIZE));
+static FAIL_NEXT_ALLOC: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: make the next fallible/global allocation return null.
+pub fn inject_alloc_failure() {
+    FAIL_NEXT_ALLOC.store(true, Ordering::Release);
+}
 
 pub fn alloc(size: usize, align: usize) -> *mut u8 {
     SLAB.lock().alloc(size, align)
@@ -44,6 +65,9 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
 
 /// Fallible kernel allocation for callers that can return `ENOMEM`.
 pub fn try_alloc(size: usize, align: usize) -> Option<*mut u8> {
+    if FAIL_NEXT_ALLOC.swap(false, Ordering::AcqRel) {
+        return None;
+    }
     SLAB.lock().try_alloc(size, align)
 }
 
@@ -52,9 +76,33 @@ pub fn free(p: *mut u8, size: usize, align: usize) {
     SLAB.lock().free(p, size, align);
 }
 
+/// Free cached fallback chunks when physical memory is low.
+pub const LOW_WATERMARK_PAGES: usize = 16 * 1024;
+
 /// Return cached fallback blocks to the frame allocator.
 pub fn trim() {
     SLAB.lock().trim();
+}
+
+/// Allocate a frame, trimming cached slab chunks once before giving up.
+/// Used by user-memory paths that can return `ENOMEM`.
+pub fn alloc_frame_pressure() -> Option<crate::frame_alloc::PhysFrame> {
+    match crate::frames::alloc_frame() {
+        Some(frame) => Some(frame),
+        None => {
+            trim();
+            crate::frames::alloc_frame()
+        }
+    }
+}
+
+/// Reclaim slab caches when free frames fall below the low watermark.
+pub fn reclaim_if_low() -> bool {
+    if crate::frames::stats().0 >= LOW_WATERMARK_PAGES {
+        return false;
+    }
+    trim();
+    true
 }
 
 /// GlobalAlloc adapter used by `extern crate alloc` (Box/Vec/String).
@@ -238,6 +286,47 @@ pub fn page_self_test() -> bool {
     ok
 }
 
+/// Exercise the virtual-segment fallback through the real vmalloc path.
+pub fn virtual_segment_self_test() -> bool {
+    struct VirtualOnly;
+
+    impl SegmentSource for VirtualOnly {
+        fn alloc_segment(&mut self) -> Option<*mut u8> {
+            None
+        }
+
+        fn free_segment(&mut self, _base: *mut u8) {
+            panic!("virtual-only source must not free a physical segment");
+        }
+
+        fn alloc_virtual_segment(&mut self) -> Option<*mut u8> {
+            crate::vmalloc::alloc(
+                canq_common::segment::SEGMENT_SIZE,
+                canq_common::segment::SEGMENT_SIZE,
+            )
+        }
+
+        fn free_virtual_segment(&mut self, base: *mut u8) {
+            unsafe { crate::vmalloc::free(base, canq_common::segment::SEGMENT_SIZE) }
+        }
+    }
+
+    let mut a = SegmentAllocator::new(VirtualOnly);
+    let chunk = a
+        .alloc_chunk(canq_common::segment::PAGE_SIZE, 64)
+        .expect("virtual segment");
+    assert_eq!(a.stats().virtual_segments, 1);
+    unsafe { chunk.data.write(0x5a) };
+    a.free_chunk(chunk.header);
+    let stats = a.stats();
+    let ok = stats.segments == 0 && stats.virtual_segments == 0;
+    crate::println!(
+        "[slab] virtual segment self-test: {}",
+        if ok { "ok" } else { "FAIL" }
+    );
+    ok
+}
+
 /// Exercise the alloc crate through the slab: Box, Vec growth and drop must
 /// return every block to its class.
 pub fn alloc_self_test() -> bool {
@@ -245,6 +334,9 @@ pub fn alloc_self_test() -> bool {
     use alloc::vec::Vec;
 
     let before = stats();
+    inject_alloc_failure();
+    let mut probe: Vec<u8> = Vec::new();
+    let oom_ok = probe.try_reserve(64).is_err();
     let value = Box::new(0x1234_5678_9abc_def0u64);
     let mut v = Vec::new();
     for i in 0..4096u32 {
@@ -253,7 +345,11 @@ pub fn alloc_self_test() -> bool {
     let mut big = Vec::with_capacity(200 * 1024);
     big.push(1u8);
     let big_ok = big.capacity() >= 200 * 1024 && big[0] == 1;
-    let ok = *value == 0x1234_5678_9abc_def0u64 && v.len() == 4096 && v[1234] == 1234 && big_ok;
+    let ok = oom_ok
+        && *value == 0x1234_5678_9abc_def0u64
+        && v.len() == 4096
+        && v[1234] == 1234
+        && big_ok;
     drop(big);
     drop(v);
     drop(value);
@@ -269,9 +365,10 @@ pub fn alloc_self_test() -> bool {
         i += 1;
     }
     crate::println!(
-        "[slab] Box/Vec self-test: {} (in_use clean={})",
+        "[slab] Box/Vec self-test: {} (in_use clean={} oom={})",
         if ok { "ok" } else { "FAIL" },
-        clean
+        clean,
+        oom_ok
     );
     ok && clean
 }
