@@ -2,7 +2,7 @@
 //!
 //! Reserves OpenSBI, the kernel image (which also contains the bump heap and
 //! the boot stacks), then manages the remaining RAM.  Task stacks come from
-//! here; the bump allocator in `alloc.rs` still serves small kernel objects.
+//! here; the bump allocator in `heap.rs` still serves small kernel objects.
 
 use core::ptr::addr_of;
 

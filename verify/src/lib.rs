@@ -496,7 +496,7 @@ mod child_table_proofs {
     }
 }
 
-#[path = "../../src/slab.rs"]
+#[path = "../../common/src/slab.rs"]
 mod slab;
 
 #[cfg(kani)]

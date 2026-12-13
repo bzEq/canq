@@ -18,6 +18,7 @@ pub mod pi;
 pub mod priority;
 pub mod shootdown;
 pub mod signal;
+pub mod slab;
 pub mod turnstile;
 pub mod vfs;
 pub mod virtio;

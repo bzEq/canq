@@ -1,5 +1,8 @@
 #![no_std]
 #![no_main]
+#![feature(alloc_error_handler)]
+
+extern crate alloc;
 
 mod addr;
 mod apic;
@@ -12,6 +15,7 @@ mod fb;
 mod frame_alloc;
 mod frames;
 mod gdt;
+mod heap;
 mod idt;
 mod initramfs;
 mod ioapic;
@@ -24,6 +28,7 @@ mod persist;
 mod proc;
 mod ps2;
 mod pty;
+mod slab_kernel;
 mod smp;
 mod sync;
 mod task;
@@ -900,6 +905,19 @@ fn layout_self_test() {
     assert_eq!(KERNEL_BASE.wrapping_add(KERNEL_IMAGE_SIZE), 0);
 }
 
+#[global_allocator]
+static GLOBAL_ALLOCATOR: crate::slab_kernel::KernelAllocator =
+    crate::slab_kernel::KernelAllocator;
+
+#[alloc_error_handler]
+fn alloc_error(layout: core::alloc::Layout) -> ! {
+    panic!(
+        "kernel allocation failed: size={} align={}",
+        layout.size(),
+        layout.align()
+    );
+}
+
 #[no_mangle]
 pub extern "C" fn kmain() -> ! {
     console::init();
@@ -1326,6 +1344,11 @@ pub extern "C" fn kmain() -> ! {
     }
     task::self_test();
     task::priority_self_test();
+    assert!(slab_kernel::self_test(), "slab allocator self-test failed");
+    assert!(
+        slab_kernel::alloc_self_test(),
+        "Box/Vec allocator self-test failed"
+    );
 
     let lapic_id = unsafe { apic::init_bsp() };
     if lapic_id as u32 != bsp_lapic_id {

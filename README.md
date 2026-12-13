@@ -352,10 +352,12 @@ GTK3 window path.
 - Task stacks (8 contiguous frames) and per-process address spaces come from
   the frame allocator.  `finish_task_switch()` drops a dead task's mm
   reference and frees its kernel stack; the last reference destroys the page
-  tables and user pages.  Kernel objects use a size-class slab allocator
-  (`slab.rs`/`slab_kernel.rs`) backed by the boot heap in `alloc.rs`;
-  destroyed address spaces return to the slab.  Task structs use the same
-  slab and are recycled: the live reference is dropped in
+  tables and user pages.  Kernel objects use the shared size-class slab
+  allocator (`common/src/slab.rs`, bound in `slab_kernel.rs`) backed by the
+  boot heap in `heap.rs`; destroyed address spaces return to the slab.
+  The same slab is the `alloc` crate global allocator, so kernel code can
+  use `Box`, `Vec` and `String`.  Task structs use the same slab and are
+  recycled: the live reference is dropped in
   `finish_task_switch`, parent/orphan links keep a zombie alive until
   `wait`/the reaper releases it, and the final drop defers the block until
   every online CPU has passed a scheduling point.
@@ -1224,9 +1226,8 @@ src/
   virtio_input.rs IRQ-driven legacy virtio-mmio keyboard/tablet and evdev queues
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
   sbi.rs          TIME / IPI / HSM
-  alloc.rs        bump backing allocator for the slab and large objects
-  slab.rs         size-class slab core (Kani-checked, arch independent)
-  slab_kernel.rs  kernel slab binding and self-test
+  heap.rs         bump backing allocator for the slab and large objects
+  slab_kernel.rs  kernel slab binding, GlobalAlloc and self-tests
   asid_alloc.rs   16-bit ASID bitmap allocator (arch independent)
   frame_alloc.rs  bitmap physical frame allocator (arch independent)
   frames.rs       RAM layout, reservations, task stacks

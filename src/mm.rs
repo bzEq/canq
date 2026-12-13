@@ -529,7 +529,7 @@ impl ForkBackend for ForkOps<'_> {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<AddressSpace>() <= crate::slab::MAX_BLOCK);
+const _: () = assert!(core::mem::size_of::<AddressSpace>() <= canq_common::slab::MAX_BLOCK);
 const _: () = assert!(core::mem::align_of::<AddressSpace>() <= 64);
 
 /// Clear a freshly allocated address-space object in place.  A struct literal

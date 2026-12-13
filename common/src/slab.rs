@@ -53,6 +53,10 @@ pub struct Slab<B: Backend> {
     bins: [Bin; CLASSES],
 }
 
+// Free-list pointers are ordinary kernel heap addresses; a Slab may move
+// between CPUs, but the owning lock serializes every access.
+unsafe impl<B: Backend + Send> Send for Slab<B> {}
+
 impl<B: Backend> Slab<B> {
     pub const fn new(backend: B, chunk_size: usize) -> Self {
         Self {
@@ -170,5 +174,71 @@ impl<B: Backend> Slab<B> {
             i += 1;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(align(4096))]
+    struct Bump {
+        data: [u8; 256 * 1024],
+        used: usize,
+    }
+
+    impl Backend for Bump {
+        fn alloc_chunk(&mut self, size: usize, align: usize) -> *mut u8 {
+            let base = self.data.as_mut_ptr() as usize;
+            let start = (base + self.used + align - 1) & !(align - 1);
+            let end = start + size;
+            assert!(end <= base + self.data.len());
+            self.used = end - base;
+            start as *mut u8
+        }
+    }
+
+    fn slab() -> Slab<Bump> {
+        Slab::new(
+            Bump {
+                data: [0; 256 * 1024],
+                used: 0,
+            },
+            1024,
+        )
+    }
+
+    #[test]
+    fn classes_cover_power_of_two_blocks() {
+        assert_eq!(Slab::<Bump>::class_for(1, 8), Some(0));
+        assert_eq!(Slab::<Bump>::class_for(32, 8), Some(0));
+        assert_eq!(Slab::<Bump>::class_for(33, 8), Some(1));
+        assert_eq!(Slab::<Bump>::class_for(MAX_BLOCK, 8), Some(CLASSES - 1));
+        assert_eq!(Slab::<Bump>::class_for(MAX_BLOCK + 1, 8), None);
+        assert_eq!(Slab::<Bump>::class_for(64, 128), None);
+    }
+
+    #[test]
+    fn alloc_write_free_reuses_block() {
+        let mut s = slab();
+        let class = Slab::<Bump>::class_for(100, 8).unwrap();
+        let p = s.alloc(100, 8);
+        assert!(!p.is_null());
+        unsafe { p.write(0x5a) };
+        assert_eq!(s.stats()[class].in_use, 1);
+        s.free(p, 100, 8);
+        assert_eq!(s.stats()[class].in_use, 0);
+        let q = s.alloc(100, 8);
+        assert_eq!(p, q);
+        s.free(q, 100, 8);
+    }
+
+    #[test]
+    fn large_fallback_bypasses_bins() {
+        let mut s = slab();
+        let p = s.alloc(MAX_BLOCK + 1, 8);
+        assert!(!p.is_null());
+        s.free(p, MAX_BLOCK + 1, 8);
+        assert_eq!(s.stats().iter().map(|b| b.in_use).sum::<usize>(), 0);
     }
 }

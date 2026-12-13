@@ -781,7 +781,7 @@ pub fn pgrp_tasks(pgid: u32, out: &mut [*mut Task]) -> usize {
     n
 }
 
-const _: () = assert!(core::mem::size_of::<Task>() <= crate::slab::MAX_BLOCK);
+const _: () = assert!(core::mem::size_of::<Task>() <= canq_common::slab::MAX_BLOCK);
 const _: () = assert!(core::mem::align_of::<Task>() <= 64);
 
 /// Roll back a task that was allocated but never activated.  The task table

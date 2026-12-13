@@ -16,11 +16,14 @@
 
 #![no_std]
 #![no_main]
+#![feature(alloc_error_handler)]
 // `Task` is an enum that derefs to `TaskData`; raw kernel task pointers are
 // validated by the scheduler, so field access through them is intentional.
 #![allow(dangerous_implicit_autorefs)]
 
-mod alloc;
+extern crate alloc;
+
+mod heap;
 mod arch_traits;
 mod asid_alloc;
 mod asm;
@@ -50,7 +53,6 @@ mod sched;
 mod sem;
 mod signal;
 mod signalfd;
-mod slab;
 mod slab_kernel;
 mod sync;
 mod timer;
@@ -184,6 +186,19 @@ static SHOOT2_DONE: AtomicUsize = AtomicUsize::new(0);
 static SHOOT2_READY: AtomicUsize = AtomicUsize::new(0);
 static TOUCH_MASK: AtomicUsize = AtomicUsize::new(0);
 
+#[global_allocator]
+static GLOBAL_ALLOCATOR: crate::slab_kernel::KernelAllocator =
+    crate::slab_kernel::KernelAllocator;
+
+#[alloc_error_handler]
+fn alloc_error(layout: core::alloc::Layout) -> ! {
+    panic!(
+        "kernel allocation failed: size={} align={}",
+        layout.size(),
+        layout.align()
+    );
+}
+
 #[no_mangle]
 pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     console::init();
@@ -264,6 +279,10 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     assert!(
         crate::slab_kernel::self_test(),
         "slab allocator self-test failed"
+    );
+    assert!(
+        crate::slab_kernel::alloc_self_test(),
+        "Box/Vec allocator self-test failed"
     );
 
     if ramfb::init() {
