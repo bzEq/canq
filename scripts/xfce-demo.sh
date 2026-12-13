@@ -10,6 +10,12 @@ initrd="$work/initramfs.cpio"
 display=${CANQ_DEMO_DISPLAY:-vnc}
 vnc=${CANQ_DEMO_VNC:-127.0.0.1:1}
 
+if [ "${CANQ_XFCE_CLANG:-}" = 1 ]; then
+    clang_apks=${CANQ_XFCE_CLANG_APKS:-/tmp/opencode/clang-apks}
+    scripts/fetch-clang.sh "$clang_apks"
+    export CANQ_XFCE_CLANG_APKS="$clang_apks"
+fi
+
 cargo build --release
 if [ ! -f "$initrd" ] \
     || [ "$PWD/scripts/xfce-demo-rcS.sh" -nt "$initrd" ] \

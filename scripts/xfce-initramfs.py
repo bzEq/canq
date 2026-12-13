@@ -22,6 +22,7 @@ INITRAMFS = os.environ.get(
 )
 BASE_WORK = os.path.join(WORK, "gtk-base")
 XFCE_APK_DIR = os.environ.get("CANQ_XFCE_APKS", "/tmp/opencode/xfce-apks")
+CLANG_APK_DIR = os.environ.get("CANQ_XFCE_CLANG_APKS", "/tmp/opencode/clang-apks")
 
 PANEL_XML = r"""<?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-panel" version="1.0">
@@ -100,6 +101,132 @@ def is_elf(path):
             return f.read(4) == b"\x7fELF"
     except OSError:
         return False
+
+
+def unpack_clang(root):
+    """Add the guest clang/lld toolchain and the pthread sample.
+
+    The package set is scripts/fetch-clang.sh's riscv64 cache.  BusyBox is
+    skipped so the desktop shell and its applet links stay untouched.
+    """
+    if not os.environ.get("CANQ_XFCE_CLANG"):
+        return
+    if not os.path.isdir(CLANG_APK_DIR):
+        raise SystemExit(f"clang APK cache not found: {CLANG_APK_DIR}")
+    for name in sorted(os.listdir(CLANG_APK_DIR)):
+        if not name.endswith(".apk") or name.startswith("busybox-"):
+            continue
+        run(
+            "tar",
+            "xzf",
+            os.path.join(CLANG_APK_DIR, name),
+            "-C",
+            root,
+            stderr=subprocess.DEVNULL,
+        )
+    # Symlinks live under /usr/lib, so this target is relative to it.
+    resource = "llvm23/lib/clang/23"
+    builtins = (
+        f"{resource}/lib/riscv64-alpine-linux-musl/"
+        "libclang_rt.builtins-riscv64.a"
+    )
+    crtbegin = (
+        f"{resource}/lib/riscv64-alpine-linux-musl/clang_rt.crtbegin-riscv64.o"
+    )
+    crtend = f"{resource}/lib/riscv64-alpine-linux-musl/clang_rt.crtend-riscv64.o"
+    links = {
+        "usr/bin/ld": "ld.lld",
+        "usr/bin/cc": "clang",
+        "usr/lib/libgcc_s.so": "libgcc_s.so.1",
+        "usr/lib/libgcc.a": builtins,
+        "usr/lib/libm.so": "libc.so",
+        "usr/lib/libpthread.so": "libc.so",
+        "usr/lib/libdl.so": "libc.so",
+        "usr/lib/librt.so": "libc.so",
+        "usr/lib/crtbegin.o": crtbegin,
+        "usr/lib/crtbeginS.o": crtbegin,
+        "usr/lib/crtend.o": crtend,
+        "usr/lib/crtendS.o": crtend,
+    }
+    for name, target in links.items():
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.lexists(path) and (name == "usr/bin/ld" or os.path.islink(path)):
+            os.unlink(path)
+        if not os.path.lexists(path):
+            os.symlink(target, path)
+    # The shell's PATH only contains /bin, and the initramfs writer drops
+    # symlinks that point outside the root, so install real copies.
+    for name, source in (
+        ("clang", "usr/bin/clang"),
+        ("ld", "usr/bin/ld.lld"),
+        ("ld.lld", "usr/bin/ld.lld"),
+    ):
+        dest = os.path.join(root, "bin", name)
+        shutil.copyfile(os.path.join(root, source), dest)
+        os.chmod(dest, 0o755)
+    # The initramfs writer resolves symlinks into full copies.  Drop the
+    # aliases that would duplicate the large LLVM libraries or resource dir.
+    for rel in (
+        "usr/lib/libclang-cpp.so.23.1",
+        "usr/lib/libLLVM-23.so",
+        "usr/lib/llvm23/lib/libclang-cpp.so",
+        "usr/lib/llvm23/lib/libLLVM-23.so",
+        "usr/lib/llvm23/lib/libLLVM.so.23.1",
+    ):
+        path = os.path.join(root, rel)
+        if os.path.islink(path):
+            os.unlink(path)
+    # Keep only the runtimes a normal link needs; the sanitizer archives
+    # are large and the demo does not use them.
+    target_lib = os.path.join(
+        root, "usr/lib/llvm23/lib/clang/23/lib/riscv64-alpine-linux-musl"
+    )
+    keep = {
+        "libclang_rt.builtins-riscv64.a",
+        "clang_rt.crtbegin-riscv64.o",
+        "clang_rt.crtend-riscv64.o",
+    }
+    if os.path.isdir(target_lib):
+        for name in os.listdir(target_lib):
+            if name not in keep:
+                os.unlink(os.path.join(target_lib, name))
+    # The driver's default resource dir is /usr/lib/clang/23, but the
+    # initramfs writer does not expand directory symlinks; materialize it.
+    src = os.path.join(root, "usr/lib/llvm23/lib/clang/23")
+    dst = os.path.join(root, "usr/lib/clang/23")
+    if os.path.islink(dst):
+        os.unlink(dst)
+    if not os.path.exists(dst):
+        shutil.copytree(src, dst, symlinks=False)
+    # The driver spawns -cc1 with hundreds of -target-feature arguments,
+    # which exceeds the kernel's exec argument limit.  Run cc1 in-process.
+    cfg = os.path.join(root, "etc/clang23/riscv64-alpine-linux-musl.cfg")
+    if os.path.exists(cfg):
+        with open(cfg) as f:
+            options = f.read()
+        if "-fintegrated-cc1" not in options:
+            with open(cfg, "a") as f:
+                f.write("-fintegrated-cc1\n")
+    sample_dir = os.path.join(root, "root")
+    os.makedirs(sample_dir, exist_ok=True)
+    shutil.copyfile(
+        os.path.join(ROOT_DIR, "scripts", "pingpong.c"),
+        os.path.join(sample_dir, "pingpong.c"),
+    )
+    fallback = os.path.join(sample_dir, "build-pingpong.sh")
+    with open(fallback, "w") as f:
+        # The kernel's exec argv limit is 64 entries and the clang driver's
+        # integrated compile avoids spawning -cc1 with hundreds of feature
+        # flags.  A separate link-only driver invocation is below the limit.
+        f.write(
+            "#!/bin/sh\n"
+            "set -e\n"
+            "clang -fintegrated-cc1 -c /root/pingpong.c -o /tmp/pingpong.o\n"
+            "clang -pthread /tmp/pingpong.o -o /tmp/pingpong\n"
+            "exec /tmp/pingpong\n"
+        )
+    os.chmod(fallback, 0o755)
 
 
 def unpack_xfce(sysroot, root):
@@ -422,6 +549,8 @@ def main():
     watchdog = os.path.join(ROOT_DIR, "scripts", "xfce-wm-watchdog.sh")
     shutil.copyfile(watchdog, os.path.join(root, "etc", "xfce-wm-watchdog.sh"))
     os.chmod(os.path.join(root, "etc", "xfce-wm-watchdog.sh"), 0o755)
+
+    unpack_clang(root)
 
     run(
         sys.executable,

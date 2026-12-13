@@ -312,6 +312,28 @@ The framebuffer is 3 MiB (1024x768x4) and is mapped into the kernel's BSS;
 user mappings point at those physical pages, so `munmap`/address-space
 destruction deliberately do not return them to the frame allocator.
 
+### Guest clang and the pthread sample
+
+`CANQ_XFCE_CLANG=1 scripts/xfce-demo.sh` also unpacks the riscv64
+clang/lld cache from `scripts/fetch-clang.sh` and ships `/root/pingpong.c`
+plus `/root/build-pingpong.sh`.  The kernel's exec argv limit is 64
+entries, while the clang driver's `-cc1` child carries hundreds of
+`-target-feature` flags, so a one-step
+`clang -pthread pingpong.c -o /tmp/pingpong` fails with
+`Argument list too long`.  The helper uses the two-step form, which stays
+below the limit:
+
+```sh
+clang -fintegrated-cc1 -c /root/pingpong.c -o /tmp/pingpong.o
+clang -pthread /tmp/pingpong.o -o /tmp/pingpong
+/tmp/pingpong
+```
+
+The kernel manages 2 GiB of RAM, so keep `CANQ_MEM` at 2G; use
+`CANQ_DEMO_VNC=0.0.0.0:2` to expose the demo on the LAN.  The clang package
+cache defaults to `/tmp/opencode/clang-apks`; override it with
+`CANQ_XFCE_CLANG_APKS`.
+
 ## Next milestones
 
 | Version | Goal | Gate |

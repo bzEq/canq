@@ -10,6 +10,9 @@ mkdir -p "$dest"
 
 packages=(
     clang23-23.1.6-r0.apk
+    # The 23.1.6 mirror snapshot is gone; the resource headers are
+    # compatible within LLVM 23.
+    clang23-headers-23.1.7-r0.apk
     clang23-libs-23.1.6-r0.apk
     llvm23-libs-23.1.6-r0.apk
     libstdc++-15.2.0-r9.apk
