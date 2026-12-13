@@ -397,10 +397,10 @@ pub fn recv(index: u16, out: &mut [u8]) -> i64 {
 
 /// Readiness mask for `poll`/`epoll`.
 pub fn events(index: u16, requested: u32) -> u32 {
-    const POLLIN: u32 = 1;
-    const POLLOUT: u32 = 4;
-    const POLLERR: u32 = 8;
-    const POLLHUP: u32 = 0x10;
+    const POLLIN: u32 = canq_common::poll::POLLIN as u32;
+    const POLLOUT: u32 = canq_common::poll::POLLOUT as u32;
+    const POLLERR: u32 = canq_common::poll::POLLERR as u32;
+    const POLLHUP: u32 = canq_common::poll::POLLHUP as u32;
     let _guard = LOCK.lock();
     let Some(sock) = get(index) else {
         return POLLERR;

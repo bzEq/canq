@@ -112,6 +112,19 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - `common/src/cpio.rs`: the newc archive cursor.  Header validation,
   name/data bounds, four-byte alignment and trailer handling are shared by
   the x86 initramfs lookup and the RISC-V VFS index/scan paths.
+- `common/src/syscall.rs`: the shared Linux syscall vocabulary.  Error
+  numbers, open flags, `AT_*`, `F_*`/`FD_CLOEXEC`, `O_*`, close-range flags
+  and `lseek` whence values live in one place.  Validation helpers cover
+  access modes, `dup3` flags, close-range bounds and seek-offset arithmetic;
+  native syscall numbers remain per architecture because the RISC-V generic
+  ABI and the x86_64 legacy ABI disagree.
+- `common/src/fd.rs`: descriptor-slot policy.  Both kernels implement the
+  `Slot` trait for their payload and use the same lowest-free search,
+  install, duplicate, replace and close rules.  Locking and object release
+  stay with the kernel that owns the descriptor payload.
+- `common/src/poll.rs`: `pollfd` layout, `POLL*` bits, `fd_set` encoding and
+  the translation between `select` interest sets and `poll` readiness.
+  RISC-V `pselect6`/`ppoll` and x86 `select`/`poll` now share this ABI code.
 - `common/src/vfs.rs`: the path-component walk and directory-entry encoding.
   Filesystems provide exact lookup, directory/symlink predicates and
   readlink; the shared resolver handles `.`/`..`, intermediate and final
@@ -416,6 +429,28 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - Keep `arch/riscv64` and `arch/x86_64` boot paths; a single build should
   produce both images from the same core sources.
 
+### Phase 9: syscall/VFS/fd policy
+
+- `common::syscall` owns the Linux syscall ABI vocabulary that is identical
+  on both ports: errno values, open flags, `AT_*`, `F_*`, `O_*`, close-range
+  flags, `lseek` whence decoding and the small validation helpers used by
+  `fcntl`, `dup3`, `close_range` and `lseek`.
+- `common::fd` owns descriptor-slot policy.  RISC-V `FdKind` and x86
+  `FileDesc` still hold architecture-specific payloads and object release
+  rules, but the lowest-free search, install, duplicate, replace and close
+  operations are shared.
+- `common::poll` owns the `pollfd` layout, poll event bits, `fd_set`
+  encoding and the `select`/`poll` readiness translation.  The readiness
+  probes themselves (`AddressSpace::poll_fd` on RISC-V, `ready_mask` on x86)
+  remain architecture-specific because the object set differs.
+- `common::vfs::ResolveError::errno` now supplies the one path-resolution
+  error mapping; the open/mount/object models are still separate.
+- Remaining work is the syscall handler layer itself: RISC-V has the full
+  Linux VFS/process feature set, while x86 has the desktop subset.  The next
+  extraction should move common handler bodies (read/write/seek/stat/open
+  validation) onto shared VFS object traits rather than copying the x86
+  overlay special cases into `common`.
+
 ## Invariants for the migration
 
 1. No phase lands without the existing RISC-V `make check` and the x86
@@ -440,9 +475,10 @@ pointers; the current x86 binding still uses task-slot indices internally.
   remaining split is inside each architecture's implementation: x86
   associates runqueue slots with its `Process` table, RISC-V keeps a separate
   task table and looks up the process by `tgid`; context switch, trap entry
-  and boot firmware handoff stay per architecture.  Trap/syscall frames and
-  the boot phase sequence are now shared contracts, so the next unification
-  step is the syscall/VFS policy layer.
+  and boot firmware handoff stay per architecture.  Trap/syscall frames, the
+  boot phase sequence and the syscall/VFS/fd ABI vocabulary are now shared
+  contracts; the next step is the syscall handler bodies and a common VFS
+  object trait.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

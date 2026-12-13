@@ -175,8 +175,8 @@ pub fn eventfd_write(index: u16, value: u64) -> i64 {
 }
 
 pub fn eventfd_events(index: u16, requested: u32) -> u32 {
-    const POLLIN: u32 = 1;
-    const POLLOUT: u32 = 4;
+    const POLLIN: u32 = canq_common::poll::POLLIN as u32;
+    const POLLOUT: u32 = canq_common::poll::POLLOUT as u32;
     let _guard = LOCK.lock();
     let Some(slot) = eventfds().get(index as usize) else {
         return 0;
@@ -274,7 +274,7 @@ pub fn timerfd_read(index: u16) -> i64 {
 }
 
 pub fn timerfd_events(index: u16, requested: u32) -> u32 {
-    const POLLIN: u32 = 1;
+    const POLLIN: u32 = canq_common::poll::POLLIN as u32;
     let _guard = LOCK.lock();
     let Some(slot) = timerfds().get(index as usize) else {
         return 0;
@@ -363,7 +363,7 @@ pub fn signalfd_read(
 }
 
 pub fn signalfd_events(index: u16, pid: u64, tid: u64, requested: u32) -> u32 {
-    const POLLIN: u32 = 1;
+    const POLLIN: u32 = canq_common::poll::POLLIN as u32;
     let mask = {
         let _guard = LOCK.lock();
         let table = signalfds();

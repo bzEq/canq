@@ -81,6 +81,14 @@ impl FileDesc {
     };
 }
 
+impl canq_common::fd::Slot for FileDesc {
+    const EMPTY: Self = Self::EMPTY;
+
+    fn is_free(&self) -> bool {
+        !self.used
+    }
+}
+
 fn console_fds() -> [FileDesc; MAX_FDS] {
     let mut fds = [FileDesc::EMPTY; MAX_FDS];
     fds[0] = FileDesc::CONSOLE;
@@ -1182,20 +1190,15 @@ pub fn fd_alloc(pid: u64, index: u16) -> Option<u64> {
     let _guard = LOCK.lock();
     let slot = find_pid_locked(pid)?;
     let p = unsafe { &mut *procs().add(slot) };
-    for fd in 3..MAX_FDS {
-        if !p.fds[fd].used {
-            p.fds[fd] = FileDesc {
-                used: true,
-                console: false,
-                kind: KIND_VFS,
-                index,
-                offset: 0,
-                flags: 0,
-            };
-            return Some(fd as u64);
-        }
-    }
-    None
+    let desc = FileDesc {
+        used: true,
+        console: false,
+        kind: KIND_VFS,
+        index,
+        offset: 0,
+        flags: 0,
+    };
+    canq_common::fd::install(&mut p.fds, 3, desc).map(|fd| fd as u64)
 }
 
 /// Allocate a descriptor for a socket or epoll id.
@@ -1203,20 +1206,15 @@ pub fn fd_alloc_kind(pid: u64, index: u16, kind: u8) -> Option<u64> {
     let _guard = LOCK.lock();
     let slot = find_pid_locked(pid)?;
     let p = unsafe { &mut *procs().add(slot) };
-    for fd in 3..MAX_FDS {
-        if !p.fds[fd].used {
-            p.fds[fd] = FileDesc {
-                used: true,
-                console: false,
-                kind,
-                index,
-                offset: 0,
-                flags: 0,
-            };
-            return Some(fd as u64);
-        }
-    }
-    None
+    let desc = FileDesc {
+        used: true,
+        console: false,
+        kind,
+        index,
+        offset: 0,
+        flags: 0,
+    };
+    canq_common::fd::install(&mut p.fds, 3, desc).map(|fd| fd as u64)
 }
 
 /// Count open descriptors referring to `index` of `kind` in live processes.
@@ -1262,8 +1260,7 @@ pub fn fd_close(pid: u64, fd: u64) -> bool {
     if fd as usize >= MAX_FDS || !p.fds[fd as usize].used {
         return false;
     }
-    p.fds[fd as usize] = FileDesc::EMPTY;
-    true
+    canq_common::fd::close(&mut p.fds, fd as usize).is_some()
 }
 
 /// Duplicate `oldfd` into the lowest free descriptor.
@@ -1279,17 +1276,8 @@ pub fn fd_dup_from(pid: u64, oldfd: u64, min_fd: u64) -> Option<u64> {
     let _guard = LOCK.lock();
     let slot = find_pid_locked(pid)?;
     let p = unsafe { &mut *procs().add(slot) };
-    if oldfd as usize >= MAX_FDS || !p.fds[oldfd as usize].used {
-        return None;
-    }
-    let desc = p.fds[oldfd as usize];
-    for fd in min_fd as usize..MAX_FDS {
-        if !p.fds[fd].used {
-            p.fds[fd] = desc;
-            return Some(fd as u64);
-        }
-    }
-    None
+    canq_common::fd::duplicate(&mut p.fds, oldfd as usize, min_fd as usize)
+        .map(|fd| fd as u64)
 }
 
 /// Duplicate `oldfd` onto `newfd`, closing it first when necessary.
@@ -1305,11 +1293,13 @@ pub fn fd_dup2(pid: u64, oldfd: u64, newfd: u64) -> bool {
         return false;
     };
     let p = unsafe { &mut *procs().add(slot) };
-    if oldfd as usize >= MAX_FDS || !p.fds[oldfd as usize].used {
+    let Some(desc) = p.fds.get(oldfd as usize).copied() else {
+        return false;
+    };
+    if !desc.used {
         return false;
     }
-    p.fds[newfd as usize] = p.fds[oldfd as usize];
-    true
+    canq_common::fd::install_at(&mut p.fds, newfd as usize, desc).is_some()
 }
 
 /// Release one descriptor and its underlying object when this was the last
@@ -1324,8 +1314,9 @@ pub fn fd_release(pid: u64, fd: u64) -> bool {
         if fd as usize >= MAX_FDS || !p.fds[fd as usize].used {
             return false;
         }
-        let desc = p.fds[fd as usize];
-        p.fds[fd as usize] = FileDesc::EMPTY;
+        let Some(desc) = canq_common::fd::close(&mut p.fds, fd as usize) else {
+            return false;
+        };
         desc
     };
     crate::net::epoll_forget(pid, fd as i32);

@@ -7,6 +7,10 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use canq_common::poll::{
+    except_ready, read_ready, select_events, write_ready, FdSet, PollFd, FD_SETSIZE, FD_SET_WORDS,
+    POLLNVAL,
+};
 use canq_common::process::{wait_status, WaitOptions};
 use canq_common::signal::{stopped_status, WAIT_CONTINUED};
 use canq_common::vfs::{dirent_reclen, dirent_type, encode_dirent, Dirent};
@@ -232,25 +236,26 @@ const WNOHANG: usize = 1;
 const WUNTRACED: usize = 2;
 const WCONTINUED: usize = 8;
 
-const ECHILD: isize = -10;
-const EAGAIN: isize = -11;
-const EINTR: isize = -4;
-const EFAULT: isize = -14;
-const EINVAL: isize = -22;
-const ESRCH: isize = -3;
-const ENOMEM: isize = -12;
-const ENOEXEC: isize = -8;
-const ENOSYS: isize = -38;
-const ENOENT: isize = -2;
-const ENAMETOOLONG: isize = -36;
-const E2BIG: isize = -7;
-const EBADF: isize = -9;
-const ENOTTY: isize = -25;
-const ERANGE: isize = -34;
-const EAFNOSUPPORT: isize = -97;
-const EMSGSIZE: isize = -90;
-const EOPNOTSUPP: isize = -95;
-const EEXIST: isize = -17;
+const ECHILD: isize = -(canq_common::syscall::ECHILD as isize);
+const EAGAIN: isize = -(canq_common::syscall::EAGAIN as isize);
+const EINTR: isize = -(canq_common::syscall::EINTR as isize);
+const EFAULT: isize = -(canq_common::syscall::EFAULT as isize);
+const EINVAL: isize = -(canq_common::syscall::EINVAL as isize);
+const ESRCH: isize = -(canq_common::syscall::ESRCH as isize);
+const ENOMEM: isize = -(canq_common::syscall::ENOMEM as isize);
+const ENOEXEC: isize = -(canq_common::syscall::ENOEXEC as isize);
+const ENOSYS: isize = -(canq_common::syscall::ENOSYS as isize);
+const ENOENT: isize = -(canq_common::syscall::ENOENT as isize);
+const ENAMETOOLONG: isize = -(canq_common::syscall::ENAMETOOLONG as isize);
+const E2BIG: isize = -(canq_common::syscall::E2BIG as isize);
+const EBADF: isize = -(canq_common::syscall::EBADF as isize);
+const ENOTTY: isize = -(canq_common::syscall::ENOTTY as isize);
+const ERANGE: isize = -(canq_common::syscall::ERANGE as isize);
+const EAFNOSUPPORT: isize = -(canq_common::syscall::EAFNOSUPPORT as isize);
+const EMSGSIZE: isize = -(canq_common::syscall::EMSGSIZE as isize);
+const EOPNOTSUPP: isize = -(canq_common::syscall::EOPNOTSUPP as isize);
+const EEXIST: isize = -(canq_common::syscall::EEXIST as isize);
+const ENOTDIR: isize = -(canq_common::syscall::ENOTDIR as isize);
 
 const MAX_USER_WRITE: usize = 16 * 1024;
 const MAX_USER_READ: usize = 16384;
@@ -1639,7 +1644,7 @@ fn linux_ecall(
         LINUX_FSTAT => sys_fstat(a0, a1),
         LINUX_FTRUNCATE => sys_ftruncate(a0, a1),
         LINUX_DUP => sys_dup(a0),
-        LINUX_DUP3 => sys_dup3(a0, a1),
+        LINUX_DUP3 => sys_dup3(a0, a1, a2),
         LINUX_CLONE => sys_linux_clone(frame, a0, a1, a2, a3, a4),
         LINUX_RISCV_HWPROBE | LINUX_RISCV_FLUSH_ICACHE => 0,
         LINUX_NEWFSTATAT => sys_fstatat(a0, a1, a2, a3),
@@ -2007,20 +2012,19 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     }
 }
 
-const O_CLOEXEC: usize = 0x0008_0000;
-const O_LARGEFILE: usize = 0x0000_8000;
-const O_NONBLOCK: usize = 0x0000_0800;
-const O_NOCTTY: usize = 0x0000_0100;
-const O_CREAT: usize = 0x0000_0040;
-const O_EXCL: usize = 0x0000_0080;
-const O_TRUNC: usize = 0x0000_0200;
-const O_APPEND: usize = 0x0000_0400;
-const O_DIRECTORY: usize = 0x0001_0000;
-const O_NOFOLLOW: usize = 0x0002_0000;
-const O_PATH: usize = 0x0020_0000;
+const O_CLOEXEC: usize = canq_common::syscall::O_CLOEXEC as usize;
+const O_LARGEFILE: usize = canq_common::syscall::O_LARGEFILE as usize;
+const O_NONBLOCK: usize = canq_common::syscall::O_NONBLOCK as usize;
+const O_NOCTTY: usize = canq_common::syscall::O_NOCTTY as usize;
+const O_CREAT: usize = canq_common::syscall::O_CREAT as usize;
+const O_EXCL: usize = canq_common::syscall::O_EXCL as usize;
+const O_TRUNC: usize = canq_common::syscall::O_TRUNC as usize;
+const O_APPEND: usize = canq_common::syscall::O_APPEND as usize;
+const O_DIRECTORY: usize = canq_common::syscall::O_DIRECTORY as usize;
+const O_NOFOLLOW: usize = canq_common::syscall::O_NOFOLLOW as usize;
+const O_PATH: usize = canq_common::syscall::O_PATH as usize;
 
-const AT_FDCWD: usize = (-100isize) as usize;
-const ENOTDIR: isize = -20;
+const AT_FDCWD: usize = canq_common::syscall::AT_FDCWD as usize;
 
 fn normalize_path(base: &[u8], path: &[u8], out: &mut [u8; 128]) -> Result<usize, isize> {
     crate::vfs::normalize(base, path, out)
@@ -3260,7 +3264,9 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> isiz
         | O_NOFOLLOW
         | O_PATH
         | 0x3;
-    if flags & !ALLOWED != 0 || flags & 0x3 == 0x3 {
+    if flags & !ALLOWED != 0
+        || canq_common::syscall::access_mode(flags as u32).is_none()
+    {
         return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
@@ -3440,7 +3446,7 @@ fn sys_fstat(fd: usize, ptr: usize) -> isize {
 }
 
 fn sys_fstatat(dirfd: usize, path_ptr: usize, ptr: usize, flags: usize) -> isize {
-    const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+    const AT_SYMLINK_NOFOLLOW: usize = canq_common::syscall::AT_SYMLINK_NOFOLLOW as usize;
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EFAULT;
@@ -3963,52 +3969,55 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
 }
 
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
+    use canq_common::syscall::{FcntlCmd, O_NONBLOCK};
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EBADF;
     }
-    match cmd {
-        0 => match unsafe { (*as_).dup_fd(fd, arg) } {
-            Ok(new_fd) => new_fd as isize,
-            Err(error) => error,
-        },
-        1030 => match unsafe { (*as_).dup_fd(fd, arg) } {
-            Ok(new_fd) => {
-                let _ = unsafe { (*as_).set_fd_cloexec(new_fd, true) };
-                new_fd as isize
+    let command = FcntlCmd::decode(cmd as u32);
+    match command {
+        FcntlCmd::DupFd | FcntlCmd::DupFdCloexec => {
+            match unsafe { (*as_).dup_fd(fd, arg) } {
+                Ok(new_fd) => {
+                    if matches!(command, FcntlCmd::DupFdCloexec) {
+                        let _ = unsafe { (*as_).set_fd_cloexec(new_fd, true) };
+                    }
+                    new_fd as isize
+                }
+                Err(error) => error,
             }
+        }
+        FcntlCmd::GetFd => match unsafe { (*as_).fd_cloexec(fd) } {
+            Ok(cloexec) => canq_common::syscall::fcntl_getfd(cloexec) as isize,
             Err(error) => error,
         },
-        1 => match unsafe { (*as_).fd_cloexec(fd) } {
-            Ok(cloexec) => cloexec as isize,
-            Err(error) => error,
-        },
-        2 => match unsafe { (*as_).set_fd_cloexec(fd, arg & 1 != 0) } {
+        FcntlCmd::SetFd => match unsafe {
+            (*as_).set_fd_cloexec(fd, canq_common::syscall::fcntl_setfd(arg as u32))
+        } {
             Ok(()) => 0,
             Err(error) => error,
         },
-        3 => {
+        FcntlCmd::GetFl => {
             if unsafe { (*as_).stat_fd(fd) }.is_err() {
                 return EBADF;
             }
-            let mut flags = 2usize; // O_RDWR
-            if unsafe { (*as_).is_nonblock(fd) } {
-                flags |= 0x800;
-            }
-            flags as isize
+            canq_common::syscall::fcntl_getfl(unsafe { (*as_).is_nonblock(fd) }) as isize
         }
-        4 => match unsafe { (*as_).set_nonblock(fd, arg & 0x800 != 0) } {
-            Ok(()) => 0,
-            Err(error) => error,
-        },
-        1033 => match unsafe { (*as_).mem_fd(fd) } {
+        FcntlCmd::SetFl => {
+            let flags = canq_common::syscall::fcntl_setfl(0, arg as u32);
+            match unsafe { (*as_).set_nonblock(fd, flags & O_NONBLOCK != 0) } {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        FcntlCmd::AddSeals => match unsafe { (*as_).mem_fd(fd) } {
             Some((store, index)) => match store.store().add_seals(index, arg as u32) {
                 Ok(_) => 0,
                 Err(error) => error,
             },
             None => EINVAL,
         },
-        1034 => match unsafe { (*as_).mem_fd(fd) } {
+        FcntlCmd::GetSeals => match unsafe { (*as_).mem_fd(fd) } {
             Some((store, index)) => match store.store().get_seals(index) {
                 Ok(seals) => seals as isize,
                 Err(error) => error,
@@ -4030,13 +4039,23 @@ fn sys_dup(fd: usize) -> isize {
     }
 }
 
-fn sys_dup3(old: usize, new: usize) -> isize {
+fn sys_dup3(old: usize, new: usize, flags: usize) -> isize {
+    if !canq_common::syscall::dup3_flags_valid(old as u64, new as u64, flags as u32) {
+        return EINVAL;
+    }
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EBADF;
     }
     match unsafe { (*as_).dup_fd_at(old, new) } {
-        Ok(fd) => fd as isize,
+        Ok(fd) => {
+            if flags & O_CLOEXEC != 0 {
+                if let Err(error) = unsafe { (*as_).set_fd_cloexec(fd, true) } {
+                    return error;
+                }
+            }
+            fd as isize
+        }
         Err(error) => error,
     }
 }
@@ -4606,18 +4625,20 @@ fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> isize {
             if let Err(error) = copy_from_user(fds_ptr + i * 8, &mut raw) {
                 return Err(error);
             }
-            let fd = i32::from_ne_bytes(raw[0..4].try_into().unwrap()) as isize;
-            let events = u16::from_ne_bytes(raw[4..6].try_into().unwrap());
-            let revents = if fd >= 0 {
-                unsafe { (*as_).poll_fd(fd as usize, events) }
+            let entry = PollFd::from_ne_bytes(raw);
+            let revents = if entry.fd >= 0 {
+                unsafe { (*as_).poll_fd(entry.fd as usize, entry.events) }
             } else {
                 0
             };
             if revents != 0 {
                 ready += 1;
             }
-            raw[6..8].copy_from_slice(&revents.to_ne_bytes());
-            if let Err(error) = copy_to_user(fds_ptr + i * 8, &raw) {
+            let entry = PollFd {
+                revents,
+                ..entry
+            };
+            if let Err(error) = copy_to_user(fds_ptr + i * 8, &entry.to_ne_bytes()) {
                 return Err(error);
             }
             i += 1;
@@ -4662,29 +4683,29 @@ fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> isize {
     }
 }
 
-fn read_fd_set(ptr: usize, words: usize, out: &mut [u64; 16]) -> Result<(), isize> {
+fn read_fd_set(ptr: usize, words: usize, out: &mut FdSet) -> Result<(), isize> {
     if ptr == 0 || words == 0 {
         return Ok(());
     }
-    let mut raw = [0u8; 16 * 8];
-    copy_from_user(ptr, &mut raw[..words * 8])?;
-    let mut i = 0;
-    while i < words {
-        out[i] = u64::from_ne_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
-        i += 1;
+    if words > FD_SET_WORDS {
+        return Err(EINVAL);
     }
+    let mut raw = [0u8; FD_SET_WORDS * 8];
+    copy_from_user(ptr, &mut raw[..words * 8])?;
+    *out = FdSet::from_ne_bytes(&raw[..words * 8]).ok_or(EINVAL)?;
     Ok(())
 }
 
-fn write_fd_set(ptr: usize, words: usize, set: &[u64; 16]) -> Result<(), isize> {
+fn write_fd_set(ptr: usize, words: usize, set: &FdSet) -> Result<(), isize> {
     if ptr == 0 || words == 0 {
         return Ok(());
     }
-    let mut raw = [0u8; 16 * 8];
-    let mut i = 0;
-    while i < words {
-        raw[i * 8..i * 8 + 8].copy_from_slice(&set[i].to_ne_bytes());
-        i += 1;
+    if words > FD_SET_WORDS {
+        return Err(EINVAL);
+    }
+    let mut raw = [0u8; FD_SET_WORDS * 8];
+    if !set.write_ne_bytes(&mut raw[..words * 8]) {
+        return Err(EINVAL);
     }
     copy_to_user(ptr, &raw[..words * 8])
 }
@@ -4697,13 +4718,7 @@ fn sys_pselect6(
     timeout_ptr: usize,
     _sigmask: usize,
 ) -> isize {
-    const POLLIN: u16 = 0x1;
-    const POLLPRI: u16 = 0x2;
-    const POLLOUT: u16 = 0x4;
-    const POLLERR: u16 = 0x8;
-    const POLLHUP: u16 = 0x10;
-    const POLLNVAL: u16 = 0x20;
-    if nfds > 1024 {
+    if nfds > FD_SETSIZE {
         return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
@@ -4711,9 +4726,9 @@ fn sys_pselect6(
         return EFAULT;
     }
     let words = (nfds + 63) / 64;
-    let mut read_set = [0u64; 16];
-    let mut write_set = [0u64; 16];
-    let mut except_set = [0u64; 16];
+    let mut read_set = FdSet::new();
+    let mut write_set = FdSet::new();
+    let mut except_set = FdSet::new();
     if let Err(error) = read_fd_set(read_ptr, words, &mut read_set) {
         return error;
     }
@@ -4734,40 +4749,32 @@ fn sys_pselect6(
     };
     let start = crate::trap::rdtime().saturating_mul(100);
     let scan = || -> Result<usize, isize> {
-        let mut read_out = [0u64; 16];
-        let mut write_out = [0u64; 16];
-        let mut except_out = [0u64; 16];
+        let mut read_out = FdSet::new();
+        let mut write_out = FdSet::new();
+        let mut except_out = FdSet::new();
         let mut ready = 0usize;
         let mut fd = 0;
         while fd < nfds {
-            let word = fd / 64;
-            let bit = 1u64 << (fd % 64);
-            let mut events = 0u16;
-            if read_set[word] & bit != 0 {
-                events |= POLLIN;
-            }
-            if write_set[word] & bit != 0 {
-                events |= POLLOUT;
-            }
-            if except_set[word] & bit != 0 {
-                events |= POLLPRI;
-            }
-            if events != 0 {
+            let read = read_set.contains(fd);
+            let write = write_set.contains(fd);
+            let except = except_set.contains(fd);
+            if read || write || except {
+                let events = select_events(read, write, except);
                 let revents = unsafe { (*as_).poll_fd(fd, events) };
                 if revents & POLLNVAL != 0 {
                     return Err(EBADF);
                 }
                 let mut counted = false;
-                if revents & (POLLIN | POLLHUP | POLLERR) != 0 && events & POLLIN != 0 {
-                    read_out[word] |= bit;
+                if read && read_ready(revents) {
+                    read_out.insert(fd);
                     counted = true;
                 }
-                if revents & (POLLOUT | POLLERR) != 0 && events & POLLOUT != 0 {
-                    write_out[word] |= bit;
+                if write && write_ready(revents) {
+                    write_out.insert(fd);
                     counted = true;
                 }
-                if revents & POLLPRI != 0 && events & POLLPRI != 0 {
-                    except_out[word] |= bit;
+                if except && except_ready(revents) {
+                    except_out.insert(fd);
                     counted = true;
                 }
                 if counted {

@@ -319,10 +319,10 @@ pub fn write_slave(index: usize, src: &[u8]) -> Result<usize, isize> {
 }
 
 pub fn poll_master(index: usize, events: u16) -> u16 {
-    const POLLIN: u16 = 0x1;
-    const POLLOUT: u16 = 0x4;
-    const POLLERR: u16 = 0x8;
-    const POLLHUP: u16 = 0x10;
+    const POLLIN: u16 = canq_common::poll::POLLIN;
+    const POLLOUT: u16 = canq_common::poll::POLLOUT;
+    const POLLERR: u16 = canq_common::poll::POLLERR;
+    const POLLHUP: u16 = canq_common::poll::POLLHUP;
     let table = PTYS.lock();
     let Some(pty) = table.get(index) else {
         return POLLERR;
@@ -344,10 +344,10 @@ pub fn poll_master(index: usize, events: u16) -> u16 {
 }
 
 pub fn poll_slave(index: usize, events: u16) -> u16 {
-    const POLLIN: u16 = 0x1;
-    const POLLOUT: u16 = 0x4;
-    const POLLERR: u16 = 0x8;
-    const POLLHUP: u16 = 0x10;
+    const POLLIN: u16 = canq_common::poll::POLLIN;
+    const POLLOUT: u16 = canq_common::poll::POLLOUT;
+    const POLLERR: u16 = canq_common::poll::POLLERR;
+    const POLLHUP: u16 = canq_common::poll::POLLHUP;
     let table = PTYS.lock();
     let Some(pty) = table.get(index) else {
         return POLLERR;

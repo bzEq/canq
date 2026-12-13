@@ -743,10 +743,10 @@ pub fn shutdown(index: usize, how: usize) -> Result<(), isize> {
 }
 
 pub fn poll(index: usize, events: u16) -> u16 {
-    const POLLIN: u16 = 0x1;
-    const POLLOUT: u16 = 0x4;
-    const POLLERR: u16 = 0x8;
-    const POLLHUP: u16 = 0x10;
+    const POLLIN: u16 = canq_common::poll::POLLIN;
+    const POLLOUT: u16 = canq_common::poll::POLLOUT;
+    const POLLERR: u16 = canq_common::poll::POLLERR;
+    const POLLHUP: u16 = canq_common::poll::POLLHUP;
     let table = SOCKETS.lock();
     if index >= MAX_SOCKETS || !table[index].used {
         return POLLERR;

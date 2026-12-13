@@ -34,6 +34,9 @@ use canq_common::futex::{
     WAKE_BITSET as FUTEX_WAKE_BITSET,
 };
 use canq_common::pi::{PiEntry, PiTable};
+use canq_common::poll::{
+    except_ready, read_ready, select_events, write_ready, FdSet, PollFd, FD_SET_WORDS,
+};
 use canq_common::vfs::{dirent_reclen, encode_dirent, Dirent, NodeStat, ResolveError};
 
 use crate::addr::{
@@ -1659,45 +1662,45 @@ const EOWNERDEAD: i64 = 130;
 const MAX_PI_FUTEX: usize = 512;
 const EDEADLK: i64 = 35;
 
-const AT_FDCWD: i64 = -100;
-const O_WRONLY: u64 = 1;
-const O_RDWR: u64 = 2;
-const O_CREAT: u64 = 0x40;
-const O_EXCL: u64 = 0x80;
-const O_TRUNC: u64 = 0x200;
-const O_DIRECTORY: u64 = 0x1_0000;
-const O_NONBLOCK: u64 = 0x800;
-const O_CLOEXEC: u64 = 0x8_0000;
+const AT_FDCWD: i64 = canq_common::syscall::AT_FDCWD as i64;
+const O_WRONLY: u64 = canq_common::syscall::O_WRONLY as u64;
+const O_RDWR: u64 = canq_common::syscall::O_RDWR as u64;
+const O_CREAT: u64 = canq_common::syscall::O_CREAT as u64;
+const O_EXCL: u64 = canq_common::syscall::O_EXCL as u64;
+const O_TRUNC: u64 = canq_common::syscall::O_TRUNC as u64;
+const O_DIRECTORY: u64 = canq_common::syscall::O_DIRECTORY as u64;
+const O_NONBLOCK: u64 = canq_common::syscall::O_NONBLOCK as u64;
+const O_CLOEXEC: u64 = canq_common::syscall::O_CLOEXEC as u64;
 
-const ENOENT: i64 = 2;
-const EPERM: i64 = 1;
-const EINTR: i64 = 4;
-const ESRCH: i64 = 3;
-const EACCES: i64 = 13;
-const EEXIST: i64 = 17;
-const ENOSPC: i64 = 28;
-const EBADF: i64 = 9;
-const ECHILD: i64 = 10;
-const EAGAIN: i64 = 11;
-const EAFNOSUPPORT: i64 = 97;
-const ENOMEM: i64 = 12;
-const ENODEV: i64 = 19;
-const EFAULT: i64 = 14;
-const ENOEXEC: i64 = 8;
-const E2BIG: i64 = 7;
-const ENOTDIR: i64 = 20;
-const EISDIR: i64 = 21;
-const EINVAL: i64 = 22;
-const EMFILE: i64 = 24;
-const EROFS: i64 = 30;
-const ESPIPE: i64 = 29;
-const ERANGE: i64 = 34;
-const ENOTTY: i64 = 25;
-const ENXIO: i64 = 6;
-const ENAMETOOLONG: i64 = 36;
-const ELOOP: i64 = 40;
-const ENOSYS: i64 = 38;
-const ETIMEDOUT: i64 = 110;
+const ENOENT: i64 = canq_common::syscall::ENOENT as i64;
+const EPERM: i64 = canq_common::syscall::EPERM as i64;
+const EINTR: i64 = canq_common::syscall::EINTR as i64;
+const ESRCH: i64 = canq_common::syscall::ESRCH as i64;
+const EACCES: i64 = canq_common::syscall::EACCES as i64;
+const EEXIST: i64 = canq_common::syscall::EEXIST as i64;
+const ENOSPC: i64 = canq_common::syscall::ENOSPC as i64;
+const EBADF: i64 = canq_common::syscall::EBADF as i64;
+const ECHILD: i64 = canq_common::syscall::ECHILD as i64;
+const EAGAIN: i64 = canq_common::syscall::EAGAIN as i64;
+const EAFNOSUPPORT: i64 = canq_common::syscall::EAFNOSUPPORT as i64;
+const ENOMEM: i64 = canq_common::syscall::ENOMEM as i64;
+const ENODEV: i64 = canq_common::syscall::ENODEV as i64;
+const EFAULT: i64 = canq_common::syscall::EFAULT as i64;
+const ENOEXEC: i64 = canq_common::syscall::ENOEXEC as i64;
+const E2BIG: i64 = canq_common::syscall::E2BIG as i64;
+const ENOTDIR: i64 = canq_common::syscall::ENOTDIR as i64;
+const EISDIR: i64 = canq_common::syscall::EISDIR as i64;
+const EINVAL: i64 = canq_common::syscall::EINVAL as i64;
+const EMFILE: i64 = canq_common::syscall::EMFILE as i64;
+const EROFS: i64 = canq_common::syscall::EROFS as i64;
+const ESPIPE: i64 = canq_common::syscall::ESPIPE as i64;
+const ERANGE: i64 = canq_common::syscall::ERANGE as i64;
+const ENOTTY: i64 = canq_common::syscall::ENOTTY as i64;
+const ENXIO: i64 = canq_common::syscall::ENXIO as i64;
+const ENAMETOOLONG: i64 = canq_common::syscall::ENAMETOOLONG as i64;
+const ELOOP: i64 = canq_common::syscall::ELOOP as i64;
+const ENOSYS: i64 = canq_common::syscall::ENOSYS as i64;
+const ETIMEDOUT: i64 = canq_common::syscall::ETIMEDOUT as i64;
 
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
@@ -1920,15 +1923,16 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             }
         }
         SYS_DUP3 => {
-            if frame.rdx & !0x8_0000 != 0 {
+            let flags = frame.rdx as u32;
+            if !canq_common::syscall::dup3_flags_valid(frame.rdi, frame.rsi, flags) {
                 -EINVAL
             } else {
                 let pid = crate::task::current_pid();
-                if frame.rdi != frame.rsi && crate::proc::fd_get(pid, frame.rdi).is_some() {
+                if crate::proc::fd_get(pid, frame.rdi).is_some() {
                     crate::proc::fd_release(pid, frame.rsi);
                 }
                 if crate::proc::fd_dup2(pid, frame.rdi, frame.rsi) {
-                    if frame.rdx & O_CLOEXEC != 0 {
+                    if flags & O_CLOEXEC as u32 != 0 {
                         crate::proc::fd_set_flags(pid, frame.rsi, O_CLOEXEC);
                     }
                     frame.rsi as i64
@@ -2254,12 +2258,7 @@ unsafe fn resolve_path(ptr: u64, buf: &mut [u8; 256]) -> Result<usize, i64> {
 }
 
 fn resolve_errno(error: ResolveError) -> i64 {
-    match error {
-        ResolveError::NotFound => -ENOENT,
-        ResolveError::NotDir => -ENOTDIR,
-        ResolveError::Loop => -ELOOP,
-        ResolveError::NameTooLong => -ENAMETOOLONG,
-    }
+    -(error.errno() as i64)
 }
 
 /// Resolve a user path to a VFS node and its canonical absolute path.
@@ -2920,8 +2919,8 @@ unsafe fn sys_fstat(fd: u64, stat_ptr: u64) -> i64 {
 }
 
 unsafe fn sys_fstatat(_dirfd: i64, path_ptr: u64, stat_ptr: u64, flags: u64) -> i64 {
-    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-    const AT_EMPTY_PATH: u64 = 0x1000;
+    const AT_SYMLINK_NOFOLLOW: u64 = canq_common::syscall::AT_SYMLINK_NOFOLLOW as u64;
+    const AT_EMPTY_PATH: u64 = canq_common::syscall::AT_EMPTY_PATH as u64;
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return -EINVAL;
     }
@@ -3516,18 +3515,20 @@ unsafe fn sys_uname(ptr: u64) -> i64 {
 }
 
 fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
+    use canq_common::syscall::FcntlCmd;
     let pid = crate::task::current_pid();
     let Some(desc) = crate::proc::fd_get(pid, fd) else {
         return -EBADF;
     };
-    match cmd {
-        0 | 1030 => {
+    let command = FcntlCmd::decode(cmd as u32);
+    match command {
+        FcntlCmd::DupFd | FcntlCmd::DupFdCloexec => {
             if arg as usize >= crate::proc::MAX_FDS {
                 return -EINVAL;
             }
             match crate::proc::fd_dup_from(pid, fd, arg) {
                 Some(new_fd) => {
-                    if cmd == 1030 {
+                    if matches!(command, FcntlCmd::DupFdCloexec) {
                         let flags = desc.flags | O_CLOEXEC;
                         let _ = crate::proc::fd_set_flags(pid, new_fd, flags);
                     }
@@ -3536,15 +3537,9 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
                 None => -EMFILE,
             }
         }
-        1 => {
-            if desc.flags & O_CLOEXEC != 0 {
-                1
-            } else {
-                0
-            }
-        }
-        2 => {
-            let flags = if arg & 1 != 0 {
+        FcntlCmd::GetFd => canq_common::syscall::fcntl_getfd(desc.flags & O_CLOEXEC != 0),
+        FcntlCmd::SetFd => {
+            let flags = if canq_common::syscall::fcntl_setfd(arg as u32) {
                 desc.flags | O_CLOEXEC
             } else {
                 desc.flags & !O_CLOEXEC
@@ -3555,16 +3550,23 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
                 -EBADF
             }
         }
-        3 => ((desc.flags & O_NONBLOCK) | 2) as i64, // F_GETFL: O_RDWR
-        4 => {
-            let flags = (desc.flags & !O_NONBLOCK) | (arg & O_NONBLOCK);
-            if crate::proc::fd_set_flags(pid, fd, flags) {
+        FcntlCmd::GetFl => {
+            canq_common::syscall::fcntl_getfl(desc.flags & O_NONBLOCK != 0) as i64
+        }
+        FcntlCmd::SetFl => {
+            let flags = canq_common::syscall::fcntl_setfl(desc.flags as u32, arg as u32);
+            if crate::proc::fd_set_flags(pid, fd, flags as u64) {
                 0
             } else {
                 -EBADF
             }
         }
-        5 | 6 | 7 | 8 | 9 | 10 => 0,
+        FcntlCmd::GetLk
+        | FcntlCmd::SetLk
+        | FcntlCmd::SetLkW
+        | FcntlCmd::SetOwn
+        | FcntlCmd::GetOwn
+        | FcntlCmd::GetSig => 0,
         _ => -EINVAL,
     }
 }
@@ -3736,7 +3738,7 @@ unsafe fn sys_prctl(option: u64, arg2: u64, _arg3: u64, _arg4: u64) -> i64 {
 }
 
 unsafe fn sys_statx(_dirfd: i64, path_ptr: u64, flags: u64, _mask: u64, buf: u64) -> i64 {
-    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_SYMLINK_NOFOLLOW: u64 = canq_common::syscall::AT_SYMLINK_NOFOLLOW as u64;
     let mut path = [0u8; 256];
     let mut canon = [0u8; 256];
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
@@ -3992,9 +3994,9 @@ unsafe fn sys_readv(fd: u64, iov_ptr: u64, count: u64) -> i64 {
     total
 }
 
-const POLLIN: u32 = 1;
-const POLLOUT: u32 = 4;
-const POLLNVAL: u32 = 0x20;
+const POLLIN: u32 = canq_common::poll::POLLIN as u32;
+const POLLOUT: u32 = canq_common::poll::POLLOUT as u32;
+const POLLNVAL: u32 = canq_common::poll::POLLNVAL as u32;
 
 unsafe fn socket_read(index: u16, buf: u64, len: u64, flags: u64) -> i64 {
     if len == 0 {
@@ -4500,17 +4502,13 @@ fn sys_inotify_rm_watch(fd: u64, wd: i32) -> i64 {
 }
 
 fn sys_close_range(first: u64, last: u64, flags: u64) -> i64 {
-    const CLOSE_RANGE_CLOEXEC: u64 = 1 << 2;
-    if flags & !CLOSE_RANGE_CLOEXEC != 0
-        || first > last
-        || first > 0xffff_ffff
-        || last > 0xffff_ffff
-    {
+    use canq_common::syscall::CLOSE_RANGE_CLOEXEC;
+    if !canq_common::syscall::close_range_valid(first, last, flags as u32) {
         return -EINVAL;
     }
     let pid = crate::task::current_pid();
     let last = core::cmp::min(last, crate::proc::MAX_FDS as u64 - 1);
-    if flags & CLOSE_RANGE_CLOEXEC != 0 {
+    if flags & CLOSE_RANGE_CLOEXEC as u64 != 0 {
         for fd in first..=last {
             if let Some(desc) = crate::proc::fd_get(pid, fd) {
                 crate::proc::fd_set_flags(pid, fd, desc.flags | O_CLOEXEC);
@@ -4740,13 +4738,6 @@ fn ready_mask(pid: u64, fd: i64, events: u32) -> u32 {
     ready
 }
 
-#[derive(Clone, Copy)]
-struct PollFd {
-    fd: i32,
-    events: u16,
-    revents: u16,
-}
-
 unsafe fn poll_wait(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
     let pid = crate::task::current_pid();
     let deadline = if timeout_ms < 0 {
@@ -4798,11 +4789,7 @@ unsafe fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i64 {
         if !crate::mm::read_user_bytes(fds_ptr + index as u64 * 8, &mut raw) {
             return -EFAULT;
         }
-        fds[index] = PollFd {
-            fd: i32::from_ne_bytes(raw[0..4].try_into().unwrap()),
-            events: u16::from_ne_bytes(raw[4..6].try_into().unwrap()),
-            revents: 0,
-        };
+        fds[index] = PollFd::from_ne_bytes(raw);
     }
     if nfds == 0 {
         let pid = crate::task::current_pid();
@@ -4829,11 +4816,7 @@ unsafe fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i64 {
         return ready as i64;
     }
     for index in 0..nfds as usize {
-        let mut raw = [0u8; 8];
-        raw[0..4].copy_from_slice(&fds[index].fd.to_ne_bytes());
-        raw[4..6].copy_from_slice(&fds[index].events.to_ne_bytes());
-        raw[6..8].copy_from_slice(&fds[index].revents.to_ne_bytes());
-        if !crate::mm::write_user_bytes(fds_ptr + index as u64 * 8, &raw) {
+        if !crate::mm::write_user_bytes(fds_ptr + index as u64 * 8, &fds[index].to_ne_bytes()) {
             return -EFAULT;
         }
     }
@@ -4961,10 +4944,15 @@ unsafe fn sys_select(
     timeout_ptr: u64,
 ) -> i64 {
     let nfds = core::cmp::min(nfds, 64) as usize;
-    let mut sets = [[0u8; 128]; 3];
+    let words = (nfds + 63) / 64;
+    let mut sets = [FdSet::new(); 3];
     for (index, ptr) in [readfds, writefds, exceptfds].iter().enumerate() {
-        if *ptr != 0 && !crate::mm::read_user_bytes(*ptr, &mut sets[index]) {
-            return -EFAULT;
+        if *ptr != 0 {
+            let mut raw = [0u8; FD_SET_WORDS * 8];
+            if !crate::mm::read_user_bytes(*ptr, &mut raw[..words * 8]) {
+                return -EFAULT;
+            }
+            sets[index] = FdSet::from_ne_bytes(&raw[..words * 8]).unwrap_or_default();
         }
     }
     let mut timeout_ms = -1i32;
@@ -4983,31 +4971,18 @@ unsafe fn sys_select(
         };
     }
 
-    let mut fds = [PollFd {
-        fd: -1,
-        events: 0,
-        revents: 0,
-    }; 128];
+    let mut fds = [PollFd::new(-1, 0); 128];
     let mut count = 0usize;
     for fd in 0..nfds {
-        let mut events = 0u16;
-        if sets[0][fd / 8] & (1 << (fd % 8)) != 0 {
-            events |= POLLIN as u16;
-        }
-        if sets[1][fd / 8] & (1 << (fd % 8)) != 0 {
-            events |= POLLOUT as u16;
-        }
-        if sets[2][fd / 8] & (1 << (fd % 8)) != 0 {
-            events |= 0;
-        }
+        let events = select_events(
+            sets[0].contains(fd),
+            sets[1].contains(fd),
+            sets[2].contains(fd),
+        );
         if events == 0 {
             continue;
         }
-        fds[count] = PollFd {
-            fd: fd as i32,
-            events,
-            revents: 0,
-        };
+        fds[count] = PollFd::new(fd as i32, events);
         count += 1;
     }
     if count == 0 {
@@ -5018,7 +4993,11 @@ unsafe fn sys_select(
             Some(crate::apic::pit_ticks() + (timeout_ms as u64 + 9) / 10)
         };
         loop {
-            if crate::proc::has_interrupt(pid, crate::task::current_tid(), crate::task::current_blocked()) {
+            if crate::proc::has_interrupt(
+                pid,
+                crate::task::current_tid(),
+                crate::task::current_blocked(),
+            ) {
                 return -EINTR;
             }
             if let Some(deadline) = deadline {
@@ -5031,19 +5010,27 @@ unsafe fn sys_select(
         }
     }
     let ready = poll_wait(&mut fds[..count], timeout_ms);
-    let mut result_sets = [[0u8; 128]; 3];
+    let mut result_sets = [FdSet::new(); 3];
     for entry in fds[..count].iter() {
         let fd = entry.fd as usize;
-        if entry.revents as u32 & POLLIN != 0 {
-            result_sets[0][fd / 8] |= 1 << (fd % 8);
+        if read_ready(entry.revents) {
+            result_sets[0].insert(fd);
         }
-        if entry.revents as u32 & POLLOUT != 0 {
-            result_sets[1][fd / 8] |= 1 << (fd % 8);
+        if write_ready(entry.revents) {
+            result_sets[1].insert(fd);
+        }
+        if except_ready(entry.revents) {
+            result_sets[2].insert(fd);
         }
     }
     for (index, ptr) in [readfds, writefds, exceptfds].iter().enumerate() {
-        if *ptr != 0 && !crate::mm::write_user_bytes(*ptr, &result_sets[index]) {
-            return -EFAULT;
+        if *ptr != 0 {
+            let mut raw = [0u8; FD_SET_WORDS * 8];
+            if !result_sets[index].write_ne_bytes(&mut raw[..words * 8])
+                || !crate::mm::write_user_bytes(*ptr, &raw[..words * 8])
+            {
+                return -EFAULT;
+            }
         }
     }
     ready as i64

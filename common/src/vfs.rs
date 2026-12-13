@@ -180,6 +180,18 @@ pub enum ResolveError {
     NameTooLong,
 }
 
+impl ResolveError {
+    /// Positive Linux errno for this resolution failure.
+    pub const fn errno(self) -> crate::syscall::Errno {
+        match self {
+            Self::NotFound => crate::syscall::ENOENT,
+            Self::NotDir => crate::syscall::ENOTDIR,
+            Self::Loop => crate::syscall::ELOOP,
+            Self::NameTooLong => crate::syscall::ENAMETOOLONG,
+        }
+    }
+}
+
 pub trait PathOps {
     type Node: Copy;
 
@@ -454,6 +466,14 @@ mod tests {
             }
         )
         .is_none());
+    }
+
+    #[test]
+    fn resolve_errors_map_to_errno() {
+        assert_eq!(ResolveError::NotFound.errno(), 2);
+        assert_eq!(ResolveError::NotDir.errno(), 20);
+        assert_eq!(ResolveError::Loop.errno(), 40);
+        assert_eq!(ResolveError::NameTooLong.errno(), 36);
     }
 
     #[test]

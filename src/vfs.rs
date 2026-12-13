@@ -25,25 +25,25 @@ use crate::procfs;
 use crate::tmpfs;
 use crate::unix_socket;
 
-const ENOENT: isize = -2;
-const EACCES: isize = -13;
-const EINVAL: isize = -22;
-const ELOOP: isize = -40;
-const ENAMETOOLONG: isize = -36;
-const ENOTDIR: isize = -20;
-const EISDIR: isize = -21;
-const EROFS: isize = -30;
-const EEXIST: isize = -17;
-const EXDEV: isize = -18;
-const EOPNOTSUPP: isize = -95;
+const ENOENT: isize = -(canq_common::syscall::ENOENT as isize);
+const EACCES: isize = -(canq_common::syscall::EACCES as isize);
+const EINVAL: isize = -(canq_common::syscall::EINVAL as isize);
+const ELOOP: isize = -(canq_common::syscall::ELOOP as isize);
+const ENAMETOOLONG: isize = -(canq_common::syscall::ENAMETOOLONG as isize);
+const ENOTDIR: isize = -(canq_common::syscall::ENOTDIR as isize);
+const EISDIR: isize = -(canq_common::syscall::EISDIR as isize);
+const EROFS: isize = -(canq_common::syscall::EROFS as isize);
+const EEXIST: isize = -(canq_common::syscall::EEXIST as isize);
+const EXDEV: isize = -(canq_common::syscall::EXDEV as isize);
+const EOPNOTSUPP: isize = -(canq_common::syscall::EOPNOTSUPP as isize);
 
-const O_WRONLY: u32 = 1;
-const O_RDWR: u32 = 2;
-const O_CREAT: u32 = 0x40;
-const O_EXCL: u32 = 0x80;
-const O_TRUNC: u32 = 0x200;
-const O_DIRECTORY: u32 = 0x0001_0000;
-const O_NOFOLLOW: u32 = 0x0002_0000;
+const O_WRONLY: u32 = canq_common::syscall::O_WRONLY;
+const O_RDWR: u32 = canq_common::syscall::O_RDWR;
+const O_CREAT: u32 = canq_common::syscall::O_CREAT;
+const O_EXCL: u32 = canq_common::syscall::O_EXCL;
+const O_TRUNC: u32 = canq_common::syscall::O_TRUNC;
+const O_DIRECTORY: u32 = canq_common::syscall::O_DIRECTORY;
+const O_NOFOLLOW: u32 = canq_common::syscall::O_NOFOLLOW;
 
 const SYS_FB_TARGET: &[u8] = b"../../devices/platform/ramfb/graphics/fb0";
 const SYS_FB_SUBSYSTEM_TARGET: &[u8] = b"../../../../bus/platform";
@@ -301,12 +301,7 @@ fn copy_path(out: &mut [u8; 64], path: &[u8]) {
 struct ResolveOps;
 
 fn map_resolve_error(error: ResolveError) -> isize {
-    match error {
-        ResolveError::NotFound => ENOENT,
-        ResolveError::NotDir => ENOTDIR,
-        ResolveError::Loop => ELOOP,
-        ResolveError::NameTooLong => ENAMETOOLONG,
-    }
+    -(error.errno() as isize)
 }
 
 impl PathOps for ResolveOps {
@@ -598,7 +593,7 @@ pub fn with_file<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<R, isize>
 }
 
 pub fn unlink(path: &[u8], flags: u32) -> Result<(), isize> {
-    const AT_REMOVEDIR: u32 = 0x200;
+    const AT_REMOVEDIR: u32 = canq_common::syscall::AT_REMOVEDIR;
     if unix_socket::path_bound(path) {
         if flags & AT_REMOVEDIR != 0 {
             return Err(ENOTDIR);

@@ -122,14 +122,14 @@ impl Region for VmRegion {
 // the old 64-entry table, so keep enough headroom for the session manager and
 // its clients.
 pub const MAX_FDS: usize = 256;
-const EBADF: isize = -9;
-const ENOENT: isize = -2;
-const EMFILE: isize = -24;
-const EINVAL: isize = -22;
-const ESPIPE: isize = -29;
-const EISDIR: isize = -21;
-const EACCES: isize = -13;
-const ELOOP: isize = -40;
+const EBADF: isize = -(canq_common::syscall::EBADF as isize);
+const ENOENT: isize = -(canq_common::syscall::ENOENT as isize);
+const EMFILE: isize = -(canq_common::syscall::EMFILE as isize);
+const EINVAL: isize = -(canq_common::syscall::EINVAL as isize);
+const ESPIPE: isize = -(canq_common::syscall::ESPIPE as isize);
+const EISDIR: isize = -(canq_common::syscall::EISDIR as isize);
+const EACCES: isize = -(canq_common::syscall::EACCES as isize);
+const ELOOP: isize = -(canq_common::syscall::ELOOP as isize);
 
 pub struct FdStat {
     pub mode: u32,
@@ -195,6 +195,14 @@ enum FdKind {
 struct FdTable {
     entries: [FdKind; MAX_FDS],
     cloexec: [bool; MAX_FDS],
+}
+
+impl canq_common::fd::Slot for FdKind {
+    const EMPTY: Self = Self::Empty;
+
+    fn is_free(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
 }
 
 /// Set up the standard descriptors in a zeroed `FdTable`.  The caller must
@@ -1293,12 +1301,7 @@ impl AddressSpace {
             crate::vfs::Node::UnixSocket => return Err(EACCES),
         };
         let mut table = self.fds.lock();
-        let fd = table
-            .entries
-            .iter()
-            .position(|entry| matches!(entry, FdKind::Empty))
-            .ok_or(EMFILE)?;
-        table.entries[fd] = entry;
+        let fd = canq_common::fd::install(&mut table.entries, 0, entry).ok_or(EMFILE)?;
         Ok(fd)
     }
 
@@ -1386,20 +1389,8 @@ impl AddressSpace {
     pub fn create_pipe(&self) -> Result<(usize, usize), isize> {
         let index = crate::pipe::create().ok_or(EMFILE)?;
         let mut table = self.fds.lock();
-        let mut read_fd = None;
-        let mut write_fd = None;
-        let mut i = 0;
-        while i < MAX_FDS {
-            if matches!(table.entries[i], FdKind::Empty) {
-                if read_fd.is_none() {
-                    read_fd = Some(i);
-                } else if write_fd.is_none() {
-                    write_fd = Some(i);
-                    break;
-                }
-            }
-            i += 1;
-        }
+        let read_fd = canq_common::fd::first_free(&table.entries, 0);
+        let write_fd = read_fd.and_then(|fd| canq_common::fd::first_free(&table.entries, fd + 1));
         match (read_fd, write_fd) {
             (Some(read_fd), Some(write_fd)) => {
                 table.entries[read_fd] = FdKind::Pipe { index, read: true };
@@ -1418,12 +1409,7 @@ impl AddressSpace {
 
     fn install_entry(&self, entry: FdKind) -> Result<usize, isize> {
         let mut table = self.fds.lock();
-        let fd = table
-            .entries
-            .iter()
-            .position(|slot| matches!(slot, FdKind::Empty))
-            .ok_or(EMFILE)?;
-        table.entries[fd] = entry;
+        let fd = canq_common::fd::install(&mut table.entries, 0, entry).ok_or(EMFILE)?;
         table.cloexec[fd] = false;
         Ok(fd)
     }
@@ -1586,11 +1572,11 @@ impl AddressSpace {
 
     /// Poll one descriptor.  Returns Linux POLL* bits.
     pub fn poll_fd(&self, fd: usize, events: u16) -> u16 {
-        const POLLIN: u16 = 0x1;
-        const POLLOUT: u16 = 0x4;
-        const POLLERR: u16 = 0x8;
-        const POLLHUP: u16 = 0x10;
-        const POLLNVAL: u16 = 0x20;
+        const POLLIN: u16 = canq_common::poll::POLLIN;
+        const POLLOUT: u16 = canq_common::poll::POLLOUT;
+        const POLLERR: u16 = canq_common::poll::POLLERR;
+        const POLLHUP: u16 = canq_common::poll::POLLHUP;
+        const POLLNVAL: u16 = canq_common::poll::POLLNVAL;
         let table = self.fds.lock();
         let entry = match table.entries.get(fd) {
             Some(entry) => entry,
@@ -2140,16 +2126,9 @@ impl AddressSpace {
             Some(entry) if !matches!(entry, FdKind::Empty) => *entry,
             _ => return Err(EBADF),
         };
-        let target = table
-            .entries
-            .iter()
-            .enumerate()
-            .skip(min_fd)
-            .position(|(_, slot)| matches!(slot, FdKind::Empty))
-            .map(|offset| offset + min_fd)
-            .ok_or(EMFILE)?;
+        let target =
+            canq_common::fd::duplicate(&mut table.entries, fd, min_fd).ok_or(EMFILE)?;
         retain_entry(&entry);
-        table.entries[target] = entry;
         table.cloexec[target] = false;
         Ok(target)
     }
@@ -2164,24 +2143,24 @@ impl AddressSpace {
             Some(entry) if !matches!(entry, FdKind::Empty) => *entry,
             _ => return Err(EBADF),
         };
-        release_entry(&table.entries[target]);
+        if let Some(old) = canq_common::fd::install_at(&mut table.entries, target, entry) {
+            release_entry(&old);
+        } else {
+            return Err(EBADF);
+        }
         retain_entry(&entry);
-        table.entries[target] = entry;
         table.cloexec[target] = false;
         Ok(target)
     }
 
     pub fn close_fd(&self, fd: usize) -> Result<(), isize> {
         let mut table = self.fds.lock();
-        match table.entries.get_mut(fd) {
-            Some(entry) if !matches!(entry, FdKind::Empty) => {
-                release_entry(entry);
-                *entry = FdKind::Empty;
-                table.cloexec[fd] = false;
-                Ok(())
-            }
-            _ => Err(EBADF),
-        }
+        let Some(entry) = canq_common::fd::close(&mut table.entries, fd) else {
+            return Err(EBADF);
+        };
+        release_entry(&entry);
+        table.cloexec[fd] = false;
+        Ok(())
     }
 
     pub fn lseek_fd(&self, fd: usize, offset: isize, whence: usize) -> Result<usize, isize> {
