@@ -1244,7 +1244,6 @@ src/
   paging.rs       kernel address space, W^X, satp, TLB shootdown
   refcount.rs     AtomicUsize refcount shared with Kani
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
-  child_table.rs  fixed child-slot table and Kani-checked slot allocator
   fs.rs           newc initramfs parser, DTB initrd and file lookup
   tmpfs.rs        /tmp, /run, /dev/shm and the disk-backed /persist stores
   pipe.rs         fixed-pool pipes for shell pipelines
@@ -1257,6 +1256,7 @@ src/
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
   console.rs      16550 UART RX interrupts, line discipline and polled TX
   main.rs         boot flow and self-tests
+common/           shared protocol and data-structure crate (see docs/unification.md)
 user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)
@@ -1265,7 +1265,8 @@ scripts/          mkinitramfs.py, fetch-clang.sh, clang-smoke.sh,
                   display-smoke.py
 intrusive_heap/   standalone no_std intrusive min-heap (timer building block)
 loom_models/      Loom/permutation models (refcount/shootdown use kernel source)
-verify/           Kani proofs for frame_alloc, asid_alloc, paging_core, refcount and child_table
+verify/           Kani proofs for frame_alloc, asid_alloc, paging_core, refcount,
+                  child_table, task handles, reaping and process policy
 specs/
   FrameAlloc.tla  TLA+ model of the physical frame allocator
   PageTable.tla   TLA+ model of the abstract Sv39 mapping

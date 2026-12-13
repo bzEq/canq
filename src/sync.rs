@@ -20,6 +20,7 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
+use canq_common::task_ref::TaskRef;
 use canq_common::turnstile::{Turnstile as WaitQueue, WaiterOps};
 use intrusive_collections::{intrusive_adapter, LinkedListLink, UnsafeRef};
 
@@ -29,33 +30,38 @@ use crate::sched::{self, current_task, Task, TASK_BLOCKED};
 pub(crate) struct TaskWaiters;
 
 impl WaiterOps for TaskWaiters {
-    type Handle = *mut Task;
+    type Handle = TaskRef;
 
-    fn next(handle: *mut Task) -> Option<*mut Task> {
-        let next = unsafe { (*handle).wait_next };
-        (!next.is_null()).then_some(next)
+    fn next(handle: TaskRef) -> Option<TaskRef> {
+        let task = sched::resolve_task_ref(handle)?;
+        let next = unsafe { (*task).wait_next };
+        (!next.is_none()).then_some(next)
     }
 
-    fn set_next(handle: *mut Task, next: Option<*mut Task>) {
-        unsafe {
-            (*handle).wait_next = next.unwrap_or(core::ptr::null_mut());
+    fn set_next(handle: TaskRef, next: Option<TaskRef>) {
+        if let Some(task) = sched::resolve_task_ref(handle) {
+            unsafe {
+                (*task).wait_next = next.unwrap_or(TaskRef::NONE);
+            }
         }
     }
 
-    fn set_waiting(handle: *mut Task, turnstile: *mut ()) {
-        unsafe {
-            (*handle)
-                .waiting_on
-                .store(turnstile as *mut Turnstile, Ordering::Relaxed);
+    fn set_waiting(handle: TaskRef, turnstile: *mut ()) {
+        if let Some(task) = sched::resolve_task_ref(handle) {
+            unsafe {
+                (*task)
+                    .waiting_on
+                    .store(turnstile as *mut Turnstile, Ordering::Relaxed);
+            }
         }
     }
 
-    fn priority(handle: *mut Task) -> u8 {
-        unsafe { (*handle).eprio() }
+    fn priority(handle: TaskRef) -> u8 {
+        sched::resolve_task_ref(handle).map_or(0, |task| unsafe { (*task).eprio() })
     }
 
-    fn ticket(handle: *mut Task) -> u64 {
-        unsafe { (*handle).wait_ticket }
+    fn ticket(handle: TaskRef) -> u64 {
+        sched::resolve_task_ref(handle).map_or(0, |task| unsafe { (*task).wait_ticket })
     }
 }
 
@@ -158,6 +164,9 @@ struct TurnstileInner {
 pub struct Turnstile {
     /// Lock-free readable by the PI chain walk; written under `inner`.
     pub owner: AtomicPtr<Task>,
+    /// Generation-tagged identity of `owner`, packed with `TaskRef::to_bits`.
+    /// Zero means no owner.
+    owner_ref: AtomicU64,
     /// Minimum effective priority while this turnstile is held.  A plain
     /// mutex uses 0; a priority-ceiling mutex sets this to its ceiling.
     ceiling: u8,
@@ -180,6 +189,7 @@ impl Turnstile {
         assert!(ceiling <= crate::sched::PRIO_MAX);
         Self {
             owner: AtomicPtr::new(core::ptr::null_mut()),
+            owner_ref: AtomicU64::new(0),
             ceiling,
             owner_link: LinkedListLink::new(),
             inner: IrqSpinLock::new(TurnstileInner {
@@ -218,17 +228,43 @@ impl Turnstile {
         inner.waiters.max_priority().max(self.ceiling)
     }
 
-    pub(crate) fn owner_ptr(&self) -> *mut Task {
+    /// Raw owner pointer, including an owner whose slot was already released.
+    pub(crate) fn owner_raw(&self) -> *mut Task {
         self.owner.load(Ordering::Relaxed)
     }
 
+    /// Owner pointer validated against the generation captured when ownership
+    /// was installed.  A recycled task slot therefore reads as "no owner".
+    pub(crate) fn owner_ptr(&self) -> *mut Task {
+        let owner = self.owner.load(Ordering::Acquire);
+        if owner.is_null() {
+            return core::ptr::null_mut();
+        }
+        let expected = TaskRef::from_bits(self.owner_ref.load(Ordering::Acquire));
+        if expected.is_none() {
+            return core::ptr::null_mut();
+        }
+        match sched::task_ref_of(owner) {
+            Some(actual) if actual == expected => owner,
+            _ => core::ptr::null_mut(),
+        }
+    }
+
     pub(crate) fn set_owner_ptr(&self, owner: *mut Task) {
-        self.owner.store(owner, Ordering::Relaxed);
+        if owner.is_null() {
+            self.owner.store(core::ptr::null_mut(), Ordering::Release);
+            self.owner_ref.store(0, Ordering::Release);
+        } else {
+            let handle = sched::task_ref_of(owner).expect("turnstile owner must be live");
+            self.owner_ref.store(handle.to_bits(), Ordering::Release);
+            self.owner.store(owner, Ordering::Release);
+        }
     }
 
     /// Enqueue a PI-futex waiter.  Ownership is not linked into the owner's
     /// `Mutex` list; PI futex states are scanned by `recompute_priority`.
     pub(crate) fn enqueue_waiter(&self, task: *mut Task) {
+        let handle = sched::task_ref_of(task).expect("turnstile waiter must be live");
         let mut inner = self.inner.lock_raw();
         unsafe {
             (*task).state.store(TASK_BLOCKED, Ordering::Relaxed);
@@ -237,9 +273,9 @@ impl Turnstile {
             inner.blocked_total += 1;
             inner
                 .waiters
-                .enqueue_at(task, self as *const Turnstile as *mut ());
+                .enqueue_at(handle, self as *const Turnstile as *mut ());
             let prio = (*task).eprio();
-            let owner = self.owner.load(Ordering::Relaxed);
+            let owner = self.owner_ptr();
             if !owner.is_null() {
                 sched::propagate_priority(owner, prio);
             }
@@ -249,18 +285,21 @@ impl Turnstile {
     /// Remove a waiter that timed out or was interrupted.  Returns true when
     /// it was still queued.
     pub(crate) fn remove_waiter(&self, task: *mut Task) -> bool {
+        let Some(handle) = sched::task_ref_of(task) else {
+            return false;
+        };
         let mut inner = self.inner.lock_raw();
-        inner.waiters.remove(task)
+        inner.waiters.remove(handle)
     }
 
     /// Pop the highest-priority waiter and clear its `waiting_on` link.
     pub(crate) fn take_highest_waiter(&self) -> Option<*mut Task> {
         let mut inner = self.inner.lock_raw();
-        let task = inner.waiters.best()?;
-        if !inner.waiters.remove(task) {
+        let handle = inner.waiters.best()?;
+        if !inner.waiters.remove(handle) {
             return None;
         }
-        Some(task)
+        sched::resolve_task_ref(handle)
     }
 
     pub(crate) fn waiter_count(&self) -> usize {
@@ -270,7 +309,7 @@ impl Turnstile {
 
     pub(crate) fn best_waiter(&self) -> Option<*mut Task> {
         let inner = self.inner.lock_raw();
-        inner.waiters.best()
+        inner.waiters.best().and_then(sched::resolve_task_ref)
     }
 }
 
@@ -286,7 +325,7 @@ impl canq_common::pi::PiQueue for Turnstile {
     /// Replace the owner and transfer the table's lifetime reference.
     fn set_owner(&mut self, owner: Option<*mut Task>) {
         let new = owner.unwrap_or(core::ptr::null_mut());
-        let old = self.owner_ptr();
+        let old = self.owner_raw();
         if old == new {
             return;
         }
@@ -378,10 +417,10 @@ impl<T> Mutex<T> {
         loop {
             let acquired = {
                 let mut t = self.turnstile.inner.lock_raw();
-                let owner = self.turnstile.owner.load(Ordering::Relaxed);
+                let owner = self.turnstile.owner_ptr();
                 if owner.is_null() {
                     assert!(!queued, "woken waiter found an unowned turnstile");
-                    self.turnstile.owner.store(cur, Ordering::Relaxed);
+                    self.turnstile.set_owner_ptr(cur);
                     self.turnstile.link_owner(cur);
                     true
                 } else if woken && owner == cur {
@@ -397,7 +436,9 @@ impl<T> Mutex<T> {
                             (*cur).blocks.fetch_add(1, Ordering::Relaxed);
                             (*cur).wait_ticket = new_wait_ticket();
                             t.blocked_total += 1;
-                            t.waiters.enqueue_at(cur, ts as *mut ());
+                            let handle = sched::task_ref_of(cur)
+                                .expect("mutex waiter must be live");
+                            t.waiters.enqueue_at(handle, ts as *mut ());
                             // Priority inheritance: donate our effective
                             // priority to the owner and up its chain.
                             let prio = (*cur).eprio();
@@ -434,20 +475,20 @@ impl<T> Mutex<T> {
         {
             let mut t = self.turnstile.inner.lock_raw();
 
-            let owner = self.turnstile.owner.load(Ordering::Relaxed);
+            let owner = self.turnstile.owner_ptr();
             assert_eq!(owner, cur, "unlock by a non-owner");
 
             self.turnstile.unlink_owner(cur);
 
-            if let Some(w) = t.waiters.best() {
-                t.waiters.remove(w);
-                self.turnstile.owner.store(w, Ordering::Relaxed);
+            if let Some(handle) = t.waiters.best() {
+                t.waiters.remove(handle);
+                let w = sched::resolve_task_ref(handle)
+                    .expect("mutex waiter disappeared before handoff");
+                self.turnstile.set_owner_ptr(w);
                 self.turnstile.link_owner(w);
                 wake = w;
             } else {
-                self.turnstile
-                    .owner
-                    .store(core::ptr::null_mut(), Ordering::Relaxed);
+                self.turnstile.set_owner_ptr(core::ptr::null_mut());
             }
         }
 

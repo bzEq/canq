@@ -8,17 +8,21 @@
 
 pub mod arch;
 pub mod buddy;
+pub mod child_table;
 pub mod cpio;
 pub mod fork_copy;
 pub mod frame_alloc;
 pub mod frame_cache;
 pub mod frame_refs;
 pub mod futex;
+pub mod generation;
 pub mod irq;
 pub mod oom;
 pub mod path;
 pub mod pi;
+pub mod process;
 pub mod priority;
+pub mod reap;
 pub mod segment;
 pub mod shootdown;
 pub mod signal;

@@ -59,7 +59,9 @@ impl Semaphore {
                         (*cur).state.store(TASK_BLOCKED, Ordering::Relaxed);
                         (*cur).blocks.fetch_add(1, Ordering::Relaxed);
                         (*cur).wait_ticket = new_wait_ticket();
-                        s.waiters.enqueue_at(cur, core::ptr::null_mut());
+                        let handle = sched::task_ref_of(cur)
+                            .expect("semaphore waiter must be live");
+                        s.waiters.enqueue_at(handle, core::ptr::null_mut());
                     }
                     false
                 }
@@ -112,7 +114,9 @@ impl Semaphore {
                 unsafe {
                     (*cur).blocks.fetch_add(1, Ordering::Relaxed);
                     (*cur).wait_ticket = new_wait_ticket();
-                    s.waiters.enqueue_at(cur, core::ptr::null_mut());
+                    let handle = sched::task_ref_of(cur)
+                        .expect("semaphore waiter must be live");
+                    s.waiters.enqueue_at(handle, core::ptr::null_mut());
                 }
                 // arm() marks us blocked and inserts the timer while the
                 // wait-queue lock is held, so a post or expiry cannot slip
@@ -152,10 +156,10 @@ impl Semaphore {
             let mut s = self.inner.lock_raw();
             s.count += 1;
             let next = s.waiters.best();
-            if let Some(task) = next {
-                let _ = s.waiters.remove(task);
+            if let Some(handle) = next {
+                let _ = s.waiters.remove(handle);
             }
-            next
+            next.and_then(sched::resolve_task_ref)
         };
         if let Some(w) = wake {
             // SAFETY: `w` was just popped from our waiter list by us and is
@@ -171,5 +175,8 @@ impl Semaphore {
 /// Remove `task` from a semaphore waiter list.  Returns true when it was
 /// still queued and has now been removed.
 fn remove_waiter(list: &mut WaitQueue<TaskWaiters>, task: *mut Task) -> bool {
-    list.remove(task)
+    let Some(handle) = sched::task_ref_of(task) else {
+        return false;
+    };
+    list.remove(handle)
 }

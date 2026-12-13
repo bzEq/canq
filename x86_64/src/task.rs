@@ -14,7 +14,7 @@
 
 use core::arch::{asm, global_asm};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 use crate::{apic, cpu, frames, gdt, mm, percpu, vmalloc};
@@ -336,36 +336,18 @@ static CURRENT: [AtomicUsize; percpu::MAX_CPUS] = [const { AtomicUsize::new(0) }
 static PREV_TASK: [AtomicUsize; percpu::MAX_CPUS] =
     [const { AtomicUsize::new(usize::MAX) }; percpu::MAX_CPUS];
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-/// Generation for each reusable scheduler slot.  It starts at one and is
-/// bumped whenever a slot is emptied; stale handles compare differently.
-static GENERATIONS: [AtomicU32; MAX_TASKS] =
-    [const { AtomicU32::new(1) }; MAX_TASKS];
+/// Generation for each reusable scheduler slot.  The shared table starts at
+/// one and is bumped whenever a slot is emptied, so stale handles compare
+/// differently from the new occupant.
+static GENERATIONS: canq_common::generation::GenerationTable<MAX_TASKS> =
+    canq_common::generation::GenerationTable::new();
 
 pub fn generation(index: usize) -> u32 {
-    if index >= MAX_TASKS {
-        return 0;
-    }
-    GENERATIONS[index].load(Ordering::Acquire)
+    GENERATIONS.get(index)
 }
 
 fn bump_generation(index: usize) {
-    if index >= MAX_TASKS {
-        return;
-    }
-    let mut generation = GENERATIONS[index].load(Ordering::Relaxed);
-    loop {
-        let next = generation.wrapping_add(1);
-        let next = if next == 0 { 1 } else { next };
-        match GENERATIONS[index].compare_exchange_weak(
-            generation,
-            next,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return,
-            Err(observed) => generation = observed,
-        }
-    }
+    GENERATIONS.bump(index);
 }
 
 /// A handle to a live normal task slot, tagged with its current generation.
@@ -374,9 +356,7 @@ pub fn task_ref(index: usize) -> Option<canq_common::task_ref::TaskRef> {
         return None;
     }
     match unsafe { &*task(index) } {
-        Task::Normal(thread) if thread.state != TaskState::Unused => Some(
-            canq_common::task_ref::TaskRef::new(index as u16, generation(index)),
-        ),
+        Task::Normal(thread) if thread.state != TaskState::Unused => GENERATIONS.handle(index),
         _ => None,
     }
 }
@@ -1498,7 +1478,14 @@ unsafe fn reap_exited_locked(cpu: usize) {
         // Never free a stack that is still current on another CPU.  A task
         // can be marked Exited before its switch completes; freeing its
         // stack there unmaps the page the switcher is about to return on.
-        if t.state == TaskState::Exited && t.cpu == cpu && !t.on_cpu {
+        let reap = canq_common::reap::may_reap(canq_common::reap::ReapFacts {
+            exited: t.state == TaskState::Exited,
+            on_cpu: t.on_cpu,
+            last_cpu: t.cpu as u32,
+            this_cpu: cpu as u32,
+            generation_valid: GENERATIONS.handle(index).is_some(),
+        });
+        if reap {
             assert!(t.stack_top != 0, "exited task without a stack");
             if crate::mm::release_lock_owner(index) {
                 crate::println!(

@@ -6,9 +6,13 @@
 //! table deliberately uses static storage so process creation never depends on
 //! the kernel heap.
 
+use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use canq_common::process::{
+    ProcessCore, State, WaitOptions, WCONTINUED, WNOHANG, WUNTRACED,
+};
 use canq_common::signal::{bit, is_stop_signal, stop_mask, SIGCHLD, SIGCONT, SIGKILL};
 
 use crate::mm::AddressSpace;
@@ -85,25 +89,10 @@ fn console_fds() -> [FileDesc; MAX_FDS] {
     fds
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum State {
-    Free,
-    Live,
-    Zombie,
-}
-
 #[derive(Clone, Copy)]
 struct Process {
-    pid: u64,
-    parent: u64,
-    /// Process group and session; both equal `pid` for a new leader.
-    pgid: u64,
-    sid: u64,
-    state: State,
-    tasks: u32,
-    status: i64,
-    /// Raw terminating signal for wait4, or 0 for a normal exit.
-    term_signal: u64,
+    /// Shared lifecycle fields: pid, parent, thread-group ids, exit/wait state.
+    core: ProcessCore,
     root: u64,
     aspace: *mut AddressSpace,
     fds: [FileDesc; MAX_FDS],
@@ -111,26 +100,13 @@ struct Process {
     cwd_len: u8,
     sigactions: [SigAction; 65],
     pending: u64,
-    /// SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU parked the process.
-    stopped: bool,
-    stop_signal: u64,
-    /// Unconsumed wait4(WUNTRACED) and wait4(WCONTINUED) events.
-    stop_pending: bool,
-    continued_pending: bool,
     comm: [u8; 16],
     ctty: i16,
 }
 
 impl Process {
     const EMPTY: Self = Self {
-        pid: 0,
-        parent: 0,
-        pgid: 0,
-        sid: 0,
-        state: State::Free,
-        tasks: 0,
-        status: 0,
-        term_signal: 0,
+        core: ProcessCore::EMPTY,
         root: 0,
         aspace: ptr::null_mut(),
         fds: [FileDesc::EMPTY; MAX_FDS],
@@ -138,13 +114,23 @@ impl Process {
         cwd_len: 1,
         sigactions: [SigAction::DEFAULT; 65],
         pending: 0,
-        stopped: false,
-        stop_signal: 0,
-        stop_pending: false,
-        continued_pending: false,
         comm: [0; 16],
         ctty: -1,
     };
+}
+
+impl Deref for Process {
+    type Target = ProcessCore;
+
+    fn deref(&self) -> &ProcessCore {
+        &self.core
+    }
+}
+
+impl DerefMut for Process {
+    fn deref_mut(&mut self) -> &mut ProcessCore {
+        &mut self.core
+    }
 }
 
 static PROCS: SyncUnsafeCell<[Process; MAX_PROCS]> =
@@ -175,7 +161,7 @@ fn aspace_slot(slot: usize) -> *mut AddressSpace {
 fn find_free_locked() -> Option<usize> {
     let table = procs();
     for slot in 0..MAX_PROCS {
-        if unsafe { (*table.add(slot)).state } == State::Free {
+        if unsafe { (*table.add(slot)).core.state } == State::Free {
             return Some(slot);
         }
     }
@@ -198,14 +184,7 @@ pub unsafe fn create(parent: u64, root: u64, aspace: *mut AddressSpace) -> Optio
     let slot = find_free_locked()?;
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     *procs().add(slot) = Process {
-        pid,
-        parent,
-        pgid: pid,
-        sid: pid,
-        state: State::Live,
-        tasks: 1,
-        status: 0,
-        term_signal: 0,
+        core: ProcessCore::new(pid, parent),
         root,
         aspace,
         fds: console_fds(),
@@ -213,10 +192,6 @@ pub unsafe fn create(parent: u64, root: u64, aspace: *mut AddressSpace) -> Optio
         cwd_len: 1,
         sigactions: [SigAction::DEFAULT; 65],
         pending: 0,
-        stopped: false,
-        stop_signal: 0,
-        stop_pending: false,
-        continued_pending: false,
         comm: [0; 16],
         ctty: -1,
     };
@@ -234,8 +209,7 @@ pub fn thread_create(pid: u64) -> bool {
     for slot in 0..MAX_PROCS {
         let p = unsafe { &mut *table.add(slot) };
         if p.state == State::Live && p.pid == pid {
-            p.tasks = p.tasks.saturating_add(1);
-            return true;
+            return p.core.add_task();
         }
     }
     false
@@ -262,14 +236,7 @@ pub unsafe fn fork_child(
         let slot = find_free_locked()?;
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
         *procs().add(slot) = Process {
-            pid,
-            parent,
-            pgid: pid,
-            sid: pid,
-            state: State::Live,
-            tasks: 1,
-            status: 0,
-            term_signal: 0,
+            core: ProcessCore::new(pid, parent),
             root: 0,
             aspace: ptr::null_mut(),
             fds: console_fds(),
@@ -277,10 +244,6 @@ pub unsafe fn fork_child(
             cwd_len: 1,
             sigactions: [SigAction::DEFAULT; 65],
             pending: 0,
-            stopped: false,
-            stop_signal: 0,
-            stop_pending: false,
-            continued_pending: false,
             comm: [0; 16],
             ctty: -1,
         };
@@ -365,15 +328,9 @@ pub unsafe fn task_reaped(
             if p.state != State::Live || p.pid != pid {
                 continue;
             }
-            p.tasks = p.tasks.saturating_sub(1);
-            if p.tasks != 0 {
+            if !p.core.exit_task(status, term_signal) {
                 return None;
             }
-            p.status = status;
-            if term_signal != 0 {
-                p.term_signal = term_signal;
-            }
-            p.state = State::Zombie;
             LAST_EXIT.store(status as u64, Ordering::Release);
             REAPED.fetch_add(1, Ordering::Relaxed);
             released = true;
@@ -511,8 +468,13 @@ pub enum WaitOutcome {
 /// Try to reap a zombie child of `parent` or report a stop/continue event.
 /// `want` values `<= 0` match any child; a positive value matches one pid.
 pub unsafe fn try_wait(parent: u64, want: i64, options: u64) -> WaitOutcome {
-    const WUNTRACED: u64 = 2;
-    const WCONTINUED: u64 = 8;
+    use canq_common::process::WaitAction;
+
+    let options = WaitOptions {
+        nohang: options & WNOHANG as u64 != 0,
+        untraced: options & WUNTRACED as u64 != 0,
+        continued: options & WCONTINUED as u64 != 0,
+    };
     let _guard = LOCK.lock();
     let table = procs();
     let mut running = false;
@@ -522,35 +484,33 @@ pub unsafe fn try_wait(parent: u64, want: i64, options: u64) -> WaitOutcome {
         if p.state == State::Free || p.parent != parent {
             continue;
         }
-        if want > 0 && p.pid != want as u64 {
-            continue;
+        let pid_matches = want <= 0 || p.pid == want as u64;
+        match p.core.wait_action(options, pid_matches) {
+            WaitAction::NoChild => continue,
+            WaitAction::Reap => {
+                let pid = p.pid;
+                let status = p.status;
+                let term_signal = p.term_signal;
+                let aspace = p.aspace;
+                *table.add(slot) = Process::EMPTY;
+                WAITS.fetch_add(1, Ordering::Relaxed);
+                return WaitOutcome::Reaped {
+                    pid,
+                    status,
+                    term_signal,
+                    aspace,
+                };
+            }
+            WaitAction::Stopped => {
+                let signal = p.core.take_stop().unwrap_or(0);
+                return WaitOutcome::Stopped { pid: p.pid, signal };
+            }
+            WaitAction::Continued => {
+                p.core.take_continued();
+                return WaitOutcome::Continued { pid: p.pid };
+            }
+            WaitAction::Running => running = true,
         }
-        if p.state == State::Zombie {
-            let pid = p.pid;
-            let status = p.status;
-            let term_signal = p.term_signal;
-            let aspace = p.aspace;
-            *table.add(slot) = Process::EMPTY;
-            WAITS.fetch_add(1, Ordering::Relaxed);
-            return WaitOutcome::Reaped {
-                pid,
-                status,
-                term_signal,
-                aspace,
-            };
-        }
-        if options & WUNTRACED != 0 && p.stop_pending {
-            p.stop_pending = false;
-            return WaitOutcome::Stopped {
-                pid: p.pid,
-                signal: p.stop_signal,
-            };
-        }
-        if options & WCONTINUED != 0 && p.continued_pending {
-            p.continued_pending = false;
-            return WaitOutcome::Continued { pid: p.pid };
-        }
-        running = true;
     }
 
     if running {
@@ -766,10 +726,7 @@ pub fn signal(pid: u64, sig: u64) -> bool {
             p.pending |= bit(sig as u32);
             if sig as u32 == SIGCONT {
                 p.pending &= !stop_mask();
-                if p.stopped {
-                    p.stopped = false;
-                    p.stop_pending = false;
-                    p.continued_pending = true;
+                if p.core.resume() {
                     resumed = true;
                     parent = p.parent;
                 }
@@ -808,10 +765,7 @@ pub fn stop_process(pid: u64, sig: u64) -> bool {
             }
             found = true;
             if !p.stopped {
-                p.stopped = true;
-                p.stop_signal = sig;
-                p.stop_pending = true;
-                p.continued_pending = false;
+                p.core.stop(sig);
                 parent = p.parent;
             }
             break;
@@ -1179,7 +1133,7 @@ pub fn counts() -> (usize, usize, usize) {
     let mut zombie = 0;
     let mut free = 0;
     for slot in 0..MAX_PROCS {
-        match unsafe { (*table.add(slot)).state } {
+        match unsafe { (*table.add(slot)).core.state } {
             State::Live => live += 1,
             State::Zombie => zombie += 1,
             State::Free => free += 1,
@@ -1194,7 +1148,7 @@ pub fn live_count() -> usize {
     let table = procs();
     let mut count = 0;
     for slot in 0..MAX_PROCS {
-        if unsafe { (*table.add(slot)).state } != State::Free {
+        if unsafe { (*table.add(slot)).core.state } != State::Free {
             count += 1;
         }
     }

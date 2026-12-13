@@ -127,6 +127,15 @@ pointers; the current x86 binding still uses task-slot indices internally.
   Both kernels now store their region type in this table; only the region
   representation (page count plus `PteFlags` on RISC-V, byte bounds plus
   `PROT_*` on x86) remains local.
+- `common/src/task_ref.rs` and `common/src/generation.rs`: generation-tagged
+  task-slot handles and the shared slot-generation table used by both kernels.
+- `common/src/reap.rs`: the shared reap/free predicates for final switch-out
+  and deferred zero-reference reclamation.
+- `common/src/process.rs`: process state, exit/stop/continue transitions,
+  `wait4` candidate classification and Linux wait-status encoding.  x86's
+  process table embeds `ProcessCore`; both wait loops use `WaitAction`.
+- `common/src/child_table.rs`: the parent/child slot table and free-slot
+  allocator used by the RISC-V scheduler and `wait`.
 - `common/src/priority.rs`: priority levels and the legacy chain bound.
 - `common/src/path.rs`: lexical path normalization.
 - x86 PI futexes now use turnstiles (`x86_64/src/turnstile.rs` binds the
@@ -151,7 +160,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - Move the turnstile queue algorithm into `common/`; x86 binds it to task
   slots while keeping its PI probes green.
 
-### Phase 2: enum Task + global priority queue (scheduler done, TaskRef pending)
+### Phase 2: enum Task + global priority queue (done)
 
 - x86 is already the reference: `enum Task`, per-priority global buckets,
   `on_cpu` / `PREV_TASK` handoff.
@@ -163,8 +172,13 @@ pointers; the current x86 binding still uses task-slot indices internally.
   `GLOBAL_RQ` serves every hart; `spawn_on` pins a task with an `affinity`
   field, while `spawn_on_stealable` leaves it unpinned.  The outgoing task
   crosses the assembly switch in `Cpu.prev_task`.
-- Still pending: generation-tagged `TaskRef` handles and the final RISC-V
-  reference-count wiring.
+- Task handles are generation-tagged in both kernels.  `common::task_ref`
+  carries `(slot, generation)`; `common::generation::GenerationTable` supplies
+  the counter.  RISC-V assigns a generation on registration and bumps it on
+  unregister; turnstile waiter links store `TaskRef`, owner references carry a
+  generation that is checked on every PI read, and `find_task_ref` /
+  `resolve_task_ref` make lookup generation-safe.  x86 uses the same table for
+  its scheduler slots and turnstile bindings.
 - Retire `WorkStealing.tla` as the scheduler model; use
   `PriorityQueue.tla` / `GlobalQueue.tla` plus `SwitchHandoff.tla`.
 - Gate: RISC-V `check.sh`, x86 `check.sh`/XFCE, `make tlc`.
@@ -172,8 +186,9 @@ pointers; the current x86 binding still uses task-slot indices internally.
 ### Phase 3: one turnstile PI engine
 
 - Both kernels now own a `common::pi::PiTable`; only the user-word protocol
-  and the `PiQueue` task binding (raw task pointer vs. task slot) stay per
-  architecture.
+  and the `PiQueue` external handle (raw task pointer vs. slot index) stay per
+  architecture.  Shared turnstile waiter links are generation-tagged
+  `TaskRef`s on both sides.
 - Run both kernels' PI futexes through `common::turnstile`.
 - Port x86's `EOWNERDEAD`/`WAITERS`/PI2/requeue/robust/shared-key
   semantics onto the shared engine; keep RISC-V's PI timeout.
@@ -184,12 +199,20 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - Gate: `PiDeath`, `PiRequeue`, `RobustList`, `PiPool`, `PiKey`,
   `FutexPi` and the Loom turnstile model; x86 PI probes and RISC-V IPC test.
 
-### Phase 4: task reclamation
+### Phase 4: task reclamation (shared policy done)
 
-- Use x86's `TaskReap` inventory, `GroupExit` safe-point exit and
-  `SwitchHandoff` reaping rules.
-- Add RISC-V's last-release `RefCount` Loom proof to the generation-tagged
-  task handles; merge the RISC-V orphan/wait4 lifecycle.
+- `common::reap` now owns the rules both schedulers apply: a task is reapable
+  only after exit, off-CPU, on the CPU that performed the final switch, with a
+  still-valid generation; deferred records are freed only at zero references
+  and after every online CPU has passed their free epoch.  RISC-V keeps its
+  refcount/epoch free list and x86 keeps its per-CPU reap inventory, but both
+  call the same predicates.
+- `common::child_table` now owns the parent/child slot table used by the
+  RISC-V wait/reaper path.  `common::process` owns the process record
+  (`ProcessCore`), exit/stop/continue transitions, wait candidate
+  classification and wait-status encoding.  x86's process table embeds
+  `ProcessCore`; RISC-V's leader task still stores the same fields but uses
+  the shared wait policy and leader predicate.
 - Gate: `TaskReap`, `GroupExit`, `SwitchHandoff`, Loom refcount, runtime
   reaping checks.
 
@@ -351,11 +374,16 @@ pointers; the current x86 binding still uses task-slot indices internally.
 ## Remaining gaps
 
 - RISC-V's scheduler conversion is complete (enum `Task`, one global ready
-  queue, per-task affinity).  Turnstile owner handles are retained for as
-  long as they are stored, waiter handles are live blocked tasks (RISC-V) or
-  task slots removed from every turnstile on exit under `PI_LOCK` (x86), and
-  the Loom refcount model covers the last-release path.  Generation-tagged
-  `TaskRef` handles remain an optional hardening step, not a lifetime gap.
+  queue, per-task affinity).  Both kernels now use generation-tagged
+  `TaskRef` handles for turnstile waiters, and RISC-V validates its turnstile
+  owner generation on every PI read.  The scheduler algorithms themselves are
+  still separate (RISC-V intrusive global priority queue, x86 per-priority
+  slot buckets); only the handle, lifecycle and reap policy are shared.
+- The process storage layer is still split: x86 owns a `Process` table built
+  on `ProcessCore`, while RISC-V keeps leader fields in `TaskData` and a
+  pointer-based child table.  Wait/exit policy, generation/reap rules and the
+  child-slot table are shared, so moving RISC-V to a real process record is a
+  storage refactor rather than a protocol change.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

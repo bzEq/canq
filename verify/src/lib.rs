@@ -27,6 +27,15 @@ mod frame_cache;
 #[path = "../../common/src/task_ref.rs"]
 mod task_ref;
 
+#[path = "../../common/src/generation.rs"]
+mod generation;
+
+#[path = "../../common/src/reap.rs"]
+mod reap;
+
+#[path = "../../common/src/process.rs"]
+mod process;
+
 #[cfg(kani)]
 mod proofs {
     use super::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
@@ -488,7 +497,7 @@ mod refcount_proofs {
     }
 }
 
-#[path = "../../src/child_table.rs"]
+#[path = "../../common/src/child_table.rs"]
 mod child_table;
 
 #[cfg(kani)]
@@ -556,6 +565,139 @@ mod task_ref_proofs {
         assert_eq!(task.generation(), generation);
         assert_eq!(task.matches(generation), true);
         assert_eq!(task.matches(other), generation == other);
+    }
+}
+
+#[cfg(kani)]
+mod task_ref_bits_proofs {
+    use super::task_ref::TaskRef;
+
+    #[kani::proof]
+    fn bits_round_trip_for_real_slots() {
+        let slot: u16 = kani::any();
+        let generation: u32 = kani::any();
+        kani::assume(slot != u16::MAX);
+        let task = TaskRef::new(slot, generation);
+        let decoded = TaskRef::from_bits(task.to_bits());
+        assert_eq!(decoded.slot(), slot);
+        assert_eq!(decoded.generation(), generation);
+        assert!(!decoded.is_none());
+    }
+
+    #[kani::proof]
+    fn zero_low_half_is_the_none_encoding() {
+        let bits: u64 = kani::any();
+        assert_eq!(TaskRef::from_bits(bits).is_none(), bits as u16 == 0);
+    }
+}
+
+#[cfg(kani)]
+mod generation_proofs {
+    use super::generation::GenerationTable;
+    use super::task_ref::TaskRef;
+
+    #[kani::proof]
+    fn handles_validate_against_current_generation() {
+        let slot: usize = kani::any();
+        kani::assume(slot < 4);
+        let table = GenerationTable::<4>::new();
+        let handle = table.handle(slot).unwrap();
+        assert!(table.validate(handle));
+        let other: u32 = kani::any();
+        kani::assume(other != handle.generation());
+        assert!(!table.validate(TaskRef::new(handle.slot(), other)));
+    }
+
+    #[kani::proof]
+    fn out_of_range_slots_are_rejected() {
+        let slot: usize = kani::any();
+        kani::assume(slot >= 4);
+        let table = GenerationTable::<4>::new();
+        assert_eq!(table.handle(slot), None);
+        assert_eq!(table.get(slot), 0);
+    }
+}
+
+#[cfg(kani)]
+mod reap_proofs {
+    use super::reap::{deferred_free_ready, may_reap, ReapFacts};
+
+    #[kani::proof]
+    fn reap_requires_exit_and_local_switch() {
+        let facts = ReapFacts {
+            exited: kani::any(),
+            on_cpu: kani::any(),
+            last_cpu: kani::any(),
+            this_cpu: kani::any(),
+            generation_valid: kani::any(),
+        };
+        if may_reap(facts) {
+            assert!(facts.exited);
+            assert!(!facts.on_cpu);
+            assert_eq!(facts.last_cpu, facts.this_cpu);
+            assert!(facts.generation_valid);
+        }
+    }
+
+    #[kani::proof]
+    fn deferred_free_needs_zero_refs_and_elapsed_epoch() {
+        let refs: u32 = kani::any();
+        let free_epoch: u64 = kani::any();
+        let min_epoch: u64 = kani::any();
+        if deferred_free_ready(refs, free_epoch, min_epoch) {
+            assert_eq!(refs, 0);
+            assert!(free_epoch != 0);
+            assert!(free_epoch <= min_epoch);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod process_proofs {
+    use super::process::{wait_action, wait_status, State, WaitAction, WaitOptions};
+
+    #[kani::proof]
+    fn zombies_always_report_reapable() {
+        let options = WaitOptions {
+            nohang: kani::any(),
+            untraced: kani::any(),
+            continued: kani::any(),
+        };
+        let action = wait_action(
+            State::Zombie,
+            true,
+            true,
+            options,
+            kani::any(),
+            kani::any(),
+        );
+        assert_eq!(action, WaitAction::Reap);
+    }
+
+    #[kani::proof]
+    fn non_child_is_never_reported() {
+        let options = WaitOptions {
+            nohang: kani::any(),
+            untraced: kani::any(),
+            continued: kani::any(),
+        };
+        let action = wait_action(
+            State::Live,
+            false,
+            true,
+            options,
+            kani::any(),
+            kani::any(),
+        );
+        assert_eq!(action, WaitAction::NoChild);
+    }
+
+    #[kani::proof]
+    fn signal_death_replaces_status_encoding() {
+        let status: i64 = kani::any();
+        let signal: u64 = kani::any();
+        kani::assume(signal != 0);
+        assert_eq!(wait_status(status, signal), signal as u32);
     }
 }
 

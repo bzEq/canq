@@ -26,7 +26,6 @@ extern crate alloc;
 mod arch_traits;
 mod asid_alloc;
 mod asm;
-mod child_table;
 mod console;
 mod cpu;
 mod devfs;

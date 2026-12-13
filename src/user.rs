@@ -7,6 +7,9 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use canq_common::process::{
+    wait_action, wait_status, State as ProcessState, WaitAction, WaitOptions,
+};
 use canq_common::signal::{stopped_status, WAIT_CONTINUED};
 use canq_common::vfs::{dirent_reclen, dirent_type, encode_dirent, Dirent};
 
@@ -17,7 +20,7 @@ use crate::mm::{self, AddressSpace, MmapError};
 use crate::paging_core::{pte_pa, PagingError, PteFlags, PAGE_SIZE};
 use crate::sched::{
     self, current_task, task_exit, task_exit_with_status, Task, UserContext, MAX_CHILDREN,
-    PRIO_MED, TASK_DEAD, TASK_STOPPED,
+    PRIO_MED, TASK_DEAD,
 };
 use crate::trap::{TrapFrame, SSTATUS_FS_INITIAL, SSTATUS_SPIE, SSTATUS_SUM};
 
@@ -1657,9 +1660,13 @@ fn linux_ecall(
         LINUX_READV => sys_readv(a0, a1, a2),
         LINUX_EXIT => {
             let status = a0 & 0xff;
-            if unsafe { (*current_task()).tgid.load(Ordering::Acquire) }
-                == unsafe { (*current_task()).id }
-            {
+            let cur = current_task();
+            if unsafe {
+                canq_common::process::is_leader(
+                    (*cur).id,
+                    (*cur).tgid.load(Ordering::Acquire),
+                )
+            } {
                 USER_EXIT_CODE.store(status, Ordering::Release);
                 USER_DONE.fetch_add(1, Ordering::Release);
             }
@@ -5370,6 +5377,11 @@ fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool)
     if pid == 0 || pid < -1 || options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
         return ECHILD;
     }
+    let wait_options = WaitOptions {
+        nohang: options & WNOHANG != 0,
+        untraced: linux_status && options & WUNTRACED != 0,
+        continued: linux_status && options & WCONTINUED != 0,
+    };
     let parent = current_task();
     loop {
         let mut running = false;
@@ -5380,66 +5392,83 @@ fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool)
                 i += 1;
                 continue;
             }
-            if pid >= 0 && unsafe { (*child).id as isize } != pid {
-                i += 1;
-                continue;
-            }
+            let child_id = unsafe { (*child).id };
+            let pid_matches = pid < 0 || child_id as isize == pid;
             let state = unsafe { (*child).state.load(Ordering::Acquire) };
-            if state == TASK_DEAD {
-                let raw = unsafe { (*child).exit_status.load(Ordering::Acquire) } as u32;
-                let term = unsafe { (*child).term_signal.load(Ordering::Acquire) };
-                let status = if linux_status {
-                    if term != 0 {
-                        term
+            let process_state = if state == TASK_DEAD {
+                ProcessState::Zombie
+            } else {
+                ProcessState::Live
+            };
+            let stop_pending = state == crate::sched::TASK_STOPPED
+                && unsafe { (*child).stop_pending.load(Ordering::Acquire) };
+            let continued_pending =
+                unsafe { (*child).continued_pending.load(Ordering::Acquire) };
+            match wait_action(
+                process_state,
+                true,
+                pid_matches,
+                wait_options,
+                stop_pending,
+                continued_pending,
+            ) {
+                WaitAction::NoChild => {}
+                WaitAction::Reap => {
+                    let raw = unsafe { (*child).exit_status.load(Ordering::Acquire) } as u32;
+                    let term = unsafe { (*child).term_signal.load(Ordering::Acquire) };
+                    let status = if linux_status {
+                        wait_status(raw as i64, term as u64)
                     } else {
-                        (raw & 0xff) << 8
-                    }
-                } else {
-                    raw
-                };
-                if status_ptr != 0 {
-                    if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
-                        return error;
-                    }
-                }
-                let reaped = unsafe { (*parent).children.take(i) };
-                assert_eq!(reaped, child, "child table changed while waiting");
-                sched::check_children(parent);
-                let id = unsafe { (*child).id as isize };
-                sched::task_release(child);
-                return id;
-            }
-            if linux_status && state == TASK_STOPPED && options & WUNTRACED != 0 {
-                if unsafe { (*child).stop_pending.swap(false, Ordering::AcqRel) } {
-                    let sig = unsafe { (*child).stop_signal.load(Ordering::Acquire) };
-                    let status = stopped_status(sig);
+                        raw
+                    };
                     if status_ptr != 0 {
                         if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
                             return error;
                         }
                     }
-                    return unsafe { (*child).id as isize };
+                    let reaped = unsafe { (*parent).children.take(i) };
+                    assert_eq!(reaped, child, "child table changed while waiting");
+                    sched::check_children(parent);
+                    sched::task_release(child);
+                    return child_id as isize;
                 }
-            }
-            if linux_status
-                && options & WCONTINUED != 0
-                && unsafe { (*child).continued_pending.swap(false, Ordering::AcqRel) }
-            {
-                let status = WAIT_CONTINUED;
-                if status_ptr != 0 {
-                    if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
-                        return error;
+                WaitAction::Stopped => {
+                    if unsafe { (*child).stop_pending.swap(false, Ordering::AcqRel) } {
+                        let sig = unsafe { (*child).stop_signal.load(Ordering::Acquire) };
+                        let status = stopped_status(sig);
+                        if status_ptr != 0 {
+                            if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
+                                return error;
+                            }
+                        }
+                        return child_id as isize;
                     }
+                    running = true;
                 }
-                return unsafe { (*child).id as isize };
+                WaitAction::Continued => {
+                    if unsafe {
+                        (*child)
+                            .continued_pending
+                            .swap(false, Ordering::AcqRel)
+                    } {
+                        let status = WAIT_CONTINUED;
+                        if status_ptr != 0 {
+                            if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
+                                return error;
+                            }
+                        }
+                        return child_id as isize;
+                    }
+                    running = true;
+                }
+                WaitAction::Running => running = true,
             }
-            running = true;
             i += 1;
         }
         if !running {
             return ECHILD;
         }
-        if options & WNOHANG != 0 {
+        if wait_options.nohang {
             return 0;
         }
         if linux_status && crate::signal::pending_unblocked(parent) {

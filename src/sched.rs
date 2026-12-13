@@ -27,7 +27,10 @@ use core::sync::atomic::{
 use intrusive_collections::LinkedList;
 
 use crate::asm::{first_switch, __switch_to};
-use crate::child_table::ChildTable;
+use canq_common::child_table::ChildTable;
+use canq_common::generation::GenerationTable;
+use canq_common::reap::{deferred_free_ready, may_reap, ReapFacts};
+use canq_common::task_ref::TaskRef;
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
 use crate::mm::AddressSpace;
 use crate::sbi;
@@ -80,7 +83,7 @@ pub use canq_common::priority::{PRIO_HIGH, PRIO_IDLE, PRIO_LOW, PRIO_MAX, PRIO_M
 /// ra + sp + s0..s11, see asm/switch.S.
 const CTX_FRAME_SIZE: usize = 112;
 
-pub use crate::child_table::MAX_CHILDREN;
+pub use canq_common::child_table::MAX_CHILDREN;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -125,6 +128,9 @@ pub struct TaskData {
     /// run it anywhere.  Matches the x86_64 scheduler's affinity field.
     pub affinity: AtomicU32,
     pub id: u32,
+    /// Registration slot and generation used by generation-tagged handles.
+    pub slot: u16,
+    pub generation: u32,
     pub name: &'static str,
     pub kstack: *const u8,
     /// Per-process address space; null for kernel threads and idle.
@@ -147,7 +153,7 @@ pub struct TaskData {
     pub rq_next: *mut Task,
     pub rq_prev: *mut Task,
     /// Intrusive link/ticket for a turnstile wait queue.
-    pub wait_next: *mut Task,
+    pub wait_next: TaskRef,
     pub wait_ticket: u64,
     /// Intrusive link for the orphan list.
     pub orphan_next: *mut Task,
@@ -531,7 +537,7 @@ fn reclaim_tasks() {
     let mut keep = [core::ptr::null_mut::<Task>(); MAX_TASKS];
     let mut kept = 0usize;
     while let Some(t) = unsafe { list.pop() } {
-        if unsafe { (*t).free_epoch } <= min_epoch {
+        if unsafe { deferred_free_ready(0, (*t).free_epoch, min_epoch) } {
             unsafe { free_task_struct(t) };
         } else if kept < keep.len() {
             keep[kept] = t;
@@ -548,6 +554,9 @@ pub fn current_task() -> *mut Task {
 }
 
 static TASKS: IrqSpinLock<[Option<*mut Task>; MAX_TASKS]> = IrqSpinLock::new([None; MAX_TASKS]);
+/// Generations for the reusable entries of `TASKS`.  `unregister_task` bumps
+/// the generation so handles to the previous occupant fail validation.
+static TASK_GENERATIONS: GenerationTable<MAX_TASKS> = GenerationTable::new();
 
 /// True when the current hart is running a real task rather than its boot/idle
 /// context.  Boot-time paths such as loading /persist from virtio-blk run on
@@ -558,17 +567,23 @@ pub fn in_task() -> bool {
     !current.is_null() && !unsafe { (*current).is_idle() }
 }
 
-fn register_task(t: *mut Task) -> bool {
+fn register_task(t: *mut Task) -> Option<u16> {
     let mut tasks = TASKS.lock();
     let mut i = 0;
     while i < MAX_TASKS {
         if tasks[i].is_none() {
+            let slot = i as u16;
+            let generation = TASK_GENERATIONS.get(i);
+            unsafe {
+                (*t).slot = slot;
+                (*t).generation = generation;
+            }
             tasks[i] = Some(t);
-            return true;
+            return Some(slot);
         }
         i += 1;
     }
-    false
+    None
 }
 
 fn unregister_task(t: *mut Task) {
@@ -577,10 +592,67 @@ fn unregister_task(t: *mut Task) {
     while i < MAX_TASKS {
         if tasks[i] == Some(t) {
             tasks[i] = None;
+            TASK_GENERATIONS.bump(i);
             return;
         }
         i += 1;
     }
+}
+
+/// Current generation-tagged handle for a task that is still registered.
+/// This does not take the task-table lock, so it must only be used on a
+/// pointer that a reference keeps valid.
+pub fn task_ref_of(t: *mut Task) -> Option<TaskRef> {
+    if t.is_null() {
+        return None;
+    }
+    let task = unsafe { &*t };
+    let slot = task.slot as usize;
+    if slot >= MAX_TASKS || task.generation == 0 {
+        return None;
+    }
+    if TASK_GENERATIONS.get(slot) != task.generation {
+        return None;
+    }
+    Some(TaskRef::new(task.slot, task.generation))
+}
+
+/// Resolve a generation-tagged handle to a live registered task.  The caller
+/// must keep IRQs disabled or hold a reference before using the pointer.
+pub fn resolve_task_ref(task_ref: TaskRef) -> Option<*mut Task> {
+    if task_ref.is_none() || task_ref.generation == 0 {
+        return None;
+    }
+    let slot = task_ref.slot as usize;
+    if slot >= MAX_TASKS {
+        return None;
+    }
+    let tasks = TASKS.lock();
+    let task = tasks[slot]?;
+    let data = unsafe { &*task };
+    if data.generation == task_ref.generation
+        && TASK_GENERATIONS.get(slot) == task_ref.generation
+    {
+        Some(task)
+    } else {
+        None
+    }
+}
+
+/// Look up a live task by id and return its generation-tagged handle.  A
+/// stale handle cannot name the next occupant of a recycled slot.
+pub fn find_task_ref(id: u32) -> Option<TaskRef> {
+    let tasks = TASKS.lock();
+    let mut i = 0;
+    while i < MAX_TASKS {
+        if let Some(t) = tasks[i] {
+            if unsafe { (*t).id == id && (*t).state.load(Ordering::Acquire) != TASK_DEAD } {
+                return Some(TaskRef::new(i as u16, TASK_GENERATIONS.get(i)));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Look up a live task by id.  The caller must keep IRQs disabled until it
@@ -588,17 +660,9 @@ fn unregister_task(t: *mut Task) {
 /// lock is released before return and deferred reclamation may free an
 /// unreferenced task after the next scheduling point.
 pub fn find_task(id: u32) -> *mut Task {
-    let tasks = TASKS.lock();
-    let mut i = 0;
-    while i < MAX_TASKS {
-        if let Some(t) = tasks[i] {
-            if unsafe { (*t).id == id && (*t).state.load(Ordering::Acquire) != TASK_DEAD } {
-                return t;
-            }
-        }
-        i += 1;
-    }
-    core::ptr::null_mut()
+    find_task_ref(id)
+        .and_then(resolve_task_ref)
+        .unwrap_or(core::ptr::null_mut())
 }
 
 /// Run `f` on a live user task (one with an address space) while the task
@@ -894,6 +958,8 @@ unsafe fn alloc_task_struct(
             cpu: AtomicU32::new(cpu as u32),
             affinity: AtomicU32::new(if unpinned { NO_CPU } else { cpu as u32 }),
             id,
+            slot: u16::MAX,
+            generation: 0,
             name,
             kstack: core::ptr::null(),
             mm: core::ptr::null_mut(),
@@ -906,7 +972,7 @@ unsafe fn alloc_task_struct(
             children: ChildTable::new(),
             rq_next: core::ptr::null_mut(),
             rq_prev: core::ptr::null_mut(),
-            wait_next: core::ptr::null_mut(),
+            wait_next: TaskRef::NONE,
             wait_ticket: 0,
             orphan_next: core::ptr::null_mut(),
             free_next: core::ptr::null_mut(),
@@ -940,7 +1006,7 @@ unsafe fn alloc_task_struct(
             free_epoch: 0,
     };
     core::ptr::write(p, if idle { Task::Idle(data) } else { Task::Normal(data) });
-    if !register_task(p) {
+    if register_task(p).is_none() {
         slab_kernel::free(
             p as *mut u8,
             core::mem::size_of::<Task>(),
@@ -1489,6 +1555,13 @@ pub(crate) unsafe fn finish_task_switch() {
         // The task is off-CPU and will never run again: release its address
         // space and stack.  We are running on `next`'s satp, so freeing the
         // dead root and user pages is safe.
+        debug_assert!(may_reap(ReapFacts {
+            exited: true,
+            on_cpu: false,
+            last_cpu: this_cpu().id,
+            this_cpu: this_cpu().id,
+            generation_valid: task_ref_of(last).is_some(),
+        }));
         (*last).reaped.store(true, Ordering::Relaxed);
         unregister_task(last);
         let mm = (*last).mm;
@@ -1605,7 +1678,10 @@ pub fn task_exit_with_status(status: usize) -> ! {
         (*cur).exit_status.store(status, Ordering::Release);
         // Threads are not waitable children; only a process leader reports
         // SIGCHLD to the parent.
-        if (*cur).tgid.load(Ordering::Acquire) == (*cur).id {
+        if canq_common::process::is_leader(
+            (*cur).id,
+            (*cur).tgid.load(Ordering::Acquire),
+        ) {
             let parent = (*cur).parent.load(Ordering::Acquire);
             if !parent.is_null() {
                 crate::signal::send(parent, crate::signal::SIGCHLD);
@@ -1716,7 +1792,7 @@ pub unsafe fn propagate_priority(mut task: *mut Task, mut prio: u8) {
             break;
         }
         prio = new;
-        task = (*ts).owner.load(Ordering::Relaxed);
+        task = (*ts).owner_ptr();
     }
 }
 
@@ -1788,11 +1864,7 @@ pub unsafe fn check_pi(task: *mut Task) {
         let ptr = ts as *const Turnstile as *mut Turnstile;
         assert!(!seen[..n].contains(&ptr), "duplicate held turnstile");
         seen[n] = ptr;
-        assert_eq!(
-            ts.owner.load(Ordering::Relaxed),
-            task,
-            "held turnstile owner mismatch"
-        );
+        assert_eq!(ts.owner_ptr(), task, "held turnstile owner mismatch");
         let waiter = ts.max_waiter_prio();
         if waiter > candidate {
             candidate = waiter;

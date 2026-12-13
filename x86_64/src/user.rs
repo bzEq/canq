@@ -7305,11 +7305,7 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
             } => {
                 let mut ok = true;
                 if status_ptr != 0 {
-                    let wait_status = if term_signal != 0 {
-                        term_signal as u32
-                    } else {
-                        (((status as u64) & 0xff) << 8) as u32
-                    };
+                    let wait_status = canq_common::process::wait_status(status, term_signal);
                     ok = crate::mm::write_user_bytes(status_ptr, &wait_status.to_ne_bytes());
                 }
                 if ok && rusage != 0 {
