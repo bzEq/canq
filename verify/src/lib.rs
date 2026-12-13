@@ -24,6 +24,9 @@ mod oom;
 #[path = "../../common/src/frame_cache.rs"]
 mod frame_cache;
 
+#[path = "../../common/src/task_ref.rs"]
+mod task_ref;
+
 #[cfg(kani)]
 mod proofs {
     use super::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
@@ -536,6 +539,23 @@ mod oom_proofs {
                 assert!(chosen.rss_bytes >= b.rss_bytes);
             }
         }
+    }
+}
+
+#[cfg(kani)]
+mod task_ref_proofs {
+    use super::task_ref::TaskRef;
+
+    #[kani::proof]
+    fn generation_tags_slots() {
+        let slot: u16 = kani::any();
+        let generation: u32 = kani::any();
+        let other: u32 = kani::any();
+        let task = TaskRef::new(slot, generation);
+        assert_eq!(task.slot(), slot);
+        assert_eq!(task.generation(), generation);
+        assert_eq!(task.matches(generation), true);
+        assert_eq!(task.matches(other), generation == other);
     }
 }
 

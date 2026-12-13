@@ -14,7 +14,7 @@
 
 use core::arch::{asm, global_asm};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 use crate::{apic, cpu, frames, gdt, mm, percpu, vmalloc};
@@ -336,6 +336,50 @@ static CURRENT: [AtomicUsize; percpu::MAX_CPUS] = [const { AtomicUsize::new(0) }
 static PREV_TASK: [AtomicUsize; percpu::MAX_CPUS] =
     [const { AtomicUsize::new(usize::MAX) }; percpu::MAX_CPUS];
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Generation for each reusable scheduler slot.  It starts at one and is
+/// bumped whenever a slot is emptied; stale handles compare differently.
+static GENERATIONS: [AtomicU32; MAX_TASKS] =
+    [const { AtomicU32::new(1) }; MAX_TASKS];
+
+pub fn generation(index: usize) -> u32 {
+    if index >= MAX_TASKS {
+        return 0;
+    }
+    GENERATIONS[index].load(Ordering::Acquire)
+}
+
+fn bump_generation(index: usize) {
+    if index >= MAX_TASKS {
+        return;
+    }
+    let mut generation = GENERATIONS[index].load(Ordering::Relaxed);
+    loop {
+        let next = generation.wrapping_add(1);
+        let next = if next == 0 { 1 } else { next };
+        match GENERATIONS[index].compare_exchange_weak(
+            generation,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(observed) => generation = observed,
+        }
+    }
+}
+
+/// A handle to a live normal task slot, tagged with its current generation.
+pub fn task_ref(index: usize) -> Option<canq_common::task_ref::TaskRef> {
+    if index >= MAX_TASKS {
+        return None;
+    }
+    match unsafe { &*task(index) } {
+        Task::Normal(thread) if thread.state != TaskState::Unused => Some(
+            canq_common::task_ref::TaskRef::new(index as u16, generation(index)),
+        ),
+        _ => None,
+    }
+}
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static SWITCHES_CPU: [AtomicU64; percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; percpu::MAX_CPUS];
@@ -1481,6 +1525,7 @@ unsafe fn reap_exited_locked(cpu: usize) {
             if t.wait_epoch != 0 {
                 WAITERS_CPU[t.cpu].fetch_sub(1, Ordering::Relaxed);
             }
+            bump_generation(index);
             *tasks.add(index) = Task::EMPTY;
             EXITED.fetch_add(1, Ordering::Relaxed);
         }

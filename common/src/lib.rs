@@ -23,6 +23,7 @@ pub mod segment;
 pub mod shootdown;
 pub mod signal;
 pub mod slab;
+pub mod task_ref;
 pub mod turnstile;
 pub mod va;
 pub mod vfs;
