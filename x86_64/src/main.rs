@@ -1353,8 +1353,21 @@ pub extern "C" fn kmain() -> ! {
         "page reclaim self-test failed"
     );
     assert!(
+        slab_kernel::large_self_test(),
+        "large chunk allocator self-test failed"
+    );
+    assert!(
         slab_kernel::alloc_self_test(),
         "Box/Vec allocator self-test failed"
+    );
+    let segments = slab_kernel::segment_stats();
+    crate::println!(
+        "canq-x86: slab segments={} free_pages={} virtual_chunks={} virtual_bytes={} mapped_bytes={}",
+        segments.segments,
+        segments.free_pages,
+        segments.virtual_chunks,
+        segments.virtual_bytes,
+        segments.virtual_mapped_bytes
     );
 
     let lapic_id = unsafe { apic::init_bsp() };

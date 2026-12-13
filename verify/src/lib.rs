@@ -12,6 +12,9 @@
 #[path = "../../common/src/frame_alloc.rs"]
 mod frame_alloc;
 
+#[path = "../../common/src/buddy.rs"]
+mod buddy;
+
 #[cfg(kani)]
 mod proofs {
     use super::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
@@ -496,6 +499,78 @@ mod child_table_proofs {
     }
 }
 
+#[cfg(kani)]
+mod buddy_proofs {
+    use super::buddy::BuddyAllocator;
+    use super::frame_alloc::{FrameError, PhysFrame, FRAME_SIZE};
+
+    const BASE: usize = 0x8000_0000;
+    type Small = BuddyAllocator<1, 2, 3>;
+
+    #[repr(align(4096))]
+    struct Arena([u8; 4 * FRAME_SIZE]);
+
+    fn allocator(arena: &mut Arena, reserve: usize) -> Small {
+        let mut b = Small::new(BASE, arena.0.as_mut_ptr() as usize, 4);
+        b.reserve_range(0, reserve);
+        b
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn reserved_frames_are_never_allocated() {
+        let mut arena = Arena([0; 4 * FRAME_SIZE]);
+        let mut b = allocator(&mut arena, 2);
+        let first = b.alloc().unwrap();
+        let second = b.alloc().unwrap();
+        assert!(first.address() >= BASE + 2 * FRAME_SIZE);
+        assert!(second.address() >= BASE + 2 * FRAME_SIZE);
+        assert_ne!(first, second);
+        assert!(b.alloc().is_none());
+        assert_eq!(b.free_frames(), 0);
+        assert_eq!(b.reserved_frames(), 2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn split_and_merge_round_trip() {
+        let mut arena = Arena([0; 4 * FRAME_SIZE]);
+        let mut b = allocator(&mut arena, 2);
+        let before = (b.free_frames(), b.allocated_frames(), b.reserved_frames());
+        let frame = b.alloc_order(1).unwrap();
+        assert_eq!(frame.address(), BASE + 2 * FRAME_SIZE);
+        assert_eq!(b.free_frames(), before.0 - 2);
+        assert!(b.free_order(frame, 1).is_ok());
+        assert_eq!(
+            (b.free_frames(), b.allocated_frames(), b.reserved_frames()),
+            before
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn double_free_is_rejected() {
+        let mut arena = Arena([0; 4 * FRAME_SIZE]);
+        let mut b = allocator(&mut arena, 2);
+        let frame = b.alloc().unwrap();
+        assert!(b.free(frame).is_ok());
+        assert_eq!(b.free(frame), Err(FrameError::NotAllocated));
+        assert_eq!(b.free(PhysFrame::from_address(BASE)), Err(FrameError::Reserved));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn release_builds_an_aligned_run() {
+        let mut arena = Arena([0; 4 * FRAME_SIZE]);
+        let mut b = Small::new(BASE, arena.0.as_mut_ptr() as usize, 4);
+        b.reserve_range(0, 4);
+        b.release_range(0, 4);
+        let run = b.alloc_contiguous(4).unwrap();
+        assert_eq!(run.address(), BASE);
+        assert!(b.free_contiguous(run, 4).is_ok());
+    }
+}
+
 #[path = "../../common/src/slab.rs"]
 mod slab;
 
@@ -524,6 +599,7 @@ mod slab_proofs {
                     data: core::ptr::null_mut(),
                     size: 0,
                     in_use: 0,
+                    kind: super::slab::CHUNK_SEGMENT,
                 },
             }
         }

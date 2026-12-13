@@ -353,6 +353,29 @@ pub fn map_page(va: usize, pa: usize, flags: PteFlags) -> Result<(), PagingError
     pt.map(&mut mem, va, pa, flags)
 }
 
+/// Invalidate one kernel page on the current hart.  Callers that mapped the
+/// page on every hart can use this after installing a fresh translation.
+pub fn flush_page(va: usize) {
+    unsafe {
+        asm!("sfence.vma {}, zero", in(reg) va, options(nostack));
+    }
+}
+
+/// Unmap one kernel page without a cross-hart shootdown.
+///
+/// # Safety
+/// No other hart may access `va` after this call.  VMALLOC uses this for
+/// fresh virtual addresses that are never reused, so remote stale TLB
+/// entries are unreachable.
+pub fn unmap_page_local(va: usize) -> Result<usize, PagingError> {
+    let root = ROOT.load(Ordering::Acquire);
+    let pt = PageTable::from_root(root);
+    let mut mem = KernelMem;
+    let old = pt.unmap(&mut mem, va)?;
+    flush_page(va);
+    Ok(pte_pa(old))
+}
+
 pub(crate) fn online_mask() -> usize {
     let mut mask = 0usize;
     for h in 0..MAX_CPUS {

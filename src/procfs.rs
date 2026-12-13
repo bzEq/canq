@@ -17,6 +17,7 @@ pub enum File {
     Version,
     CpuInfo,
     MemInfo,
+    SlabInfo,
     Mounts,
     Stat,
     Uptime,
@@ -41,10 +42,11 @@ pub enum Node {
     Dir,
 }
 
-const STATIC: [(&[u8], File); 6] = [
+const STATIC: [(&[u8], File); 7] = [
     (b"version", File::Version),
     (b"cpuinfo", File::CpuInfo),
     (b"meminfo", File::MemInfo),
+    (b"slabinfo", File::SlabInfo),
     (b"mounts", File::Mounts),
     (b"stat", File::Stat),
     (b"uptime", File::Uptime),
@@ -455,6 +457,58 @@ fn generate(file: File, out: &mut Buf) {
             out.push(b" kB\nMemAvailable:   ");
             out.num((free as u64) * 4);
             out.push(b" kB\nBuffers:        0 kB\nCached:         0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\n");
+            let slab_kb = (crate::slab_kernel::slab_bytes() / 1024) as u64;
+            out.push(b"Slab:           ");
+            out.num(slab_kb);
+            out.push(b" kB\nSReclaimable:   0 kB\nSUnreclaim:     ");
+            out.num(slab_kb);
+            out.push(b" kB\nVmallocUsed:    ");
+            out.num((crate::slab_kernel::segment_stats().virtual_mapped_bytes / 1024) as u64);
+            out.push(b" kB\n");
+        }
+        File::SlabInfo => {
+            out.push(b"slabinfo - version: 2.1\n");
+            out.push(b"# name active_objs num_objs objsize pages\n");
+            let stats = crate::slab_kernel::stats();
+            let chunk_size = crate::slab_kernel::chunk_size();
+            let mut i = 0;
+            while i < stats.len() {
+                let bin = stats[i];
+                out.push(b"size-");
+                out.num(bin.block_size as u64);
+                out.push(b" ");
+                out.num(bin.in_use as u64);
+                out.push(b" ");
+                out.num((bin.chunks * chunk_size / bin.block_size) as u64);
+                out.push(b" ");
+                out.num(bin.block_size as u64);
+                out.push(b" ");
+                out.num((bin.chunks * chunk_size / 4096) as u64);
+                out.push(b"\n");
+                i += 1;
+            }
+            let fallback = crate::slab_kernel::fallback_stats();
+            out.push(b"fallback used_blocks=");
+            out.num(fallback.used_blocks as u64);
+            out.push(b" free_blocks=");
+            out.num(fallback.free_blocks as u64);
+            out.push(b" used_bytes=");
+            out.num(fallback.used_bytes as u64);
+            out.push(b" free_bytes=");
+            out.num(fallback.free_bytes as u64);
+            out.push(b"\n");
+            let segments = crate::slab_kernel::segment_stats();
+            out.push(b"segments=");
+            out.num(segments.segments as u64);
+            out.push(b" free_pages=");
+            out.num(segments.free_pages as u64);
+            out.push(b" virtual_chunks=");
+            out.num(segments.virtual_chunks as u64);
+            out.push(b" virtual_bytes=");
+            out.num(segments.virtual_bytes as u64);
+            out.push(b" mapped_bytes=");
+            out.num(segments.virtual_mapped_bytes as u64);
+            out.push(b"\n");
         }
         File::Mounts => {
             out.push(b"/dev/root / initramfs ro,relatime 0 0\n");
@@ -562,6 +616,7 @@ pub fn inode(file: File) -> u64 {
         File::Version => 1,
         File::CpuInfo => 2,
         File::MemInfo => 3,
+        File::SlabInfo => 7,
         File::Mounts => 4,
         File::Stat => 5,
         File::Uptime => 6,

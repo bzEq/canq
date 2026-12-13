@@ -469,6 +469,69 @@ mod tests {
     }
 
     #[test]
+    fn random_alloc_free_matches_model() {
+        let mut a = arena();
+        let mut b = buddy(&mut a);
+        let baseline = (b.free_frames(), b.allocated_frames(), b.reserved_frames());
+        let mut model: [Option<usize>; 64] = [None; 64];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+
+        let mut op = 0;
+        while op < 2000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let index = (seed as usize) % model.len();
+            if seed & 1 == 0 {
+                let order = ((seed >> 8) as usize) % 4;
+                if let Some(frame) = b.alloc_order(order) {
+                    let start = (frame.address() - BASE) / FRAME_SIZE;
+                    let end = start + (1 << order);
+                    let mut i = start;
+                    while i < end {
+                        assert!(model[i].is_none(), "buddy returned an overlapping block");
+                        model[i] = Some(order);
+                        i += 1;
+                    }
+                }
+            } else if let Some(order) = model[index] {
+                let start = index & !((1 << order) - 1);
+                let end = start + (1 << order);
+                let mut i = start;
+                while i < end {
+                    model[i] = None;
+                    i += 1;
+                }
+                let frame = PhysFrame::from_address(BASE + start * FRAME_SIZE);
+                assert!(b.free_order(frame, order).is_ok());
+            }
+
+            let live = model.iter().filter(|slot| slot.is_some()).count();
+            assert_eq!(b.allocated_frames(), 2 + live);
+            op += 1;
+        }
+
+        let mut i = 0;
+        while i < model.len() {
+            if let Some(order) = model[i] {
+                let start = i & !((1 << order) - 1);
+                let frame = PhysFrame::from_address(BASE + start * FRAME_SIZE);
+                assert!(b.free_order(frame, order).is_ok());
+                let mut j = start;
+                while j < start + (1 << order) {
+                    model[j] = None;
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        assert_eq!(
+            (b.free_frames(), b.allocated_frames(), b.reserved_frames()),
+            baseline
+        );
+    }
+
+    #[test]
     fn exhaustion_and_reuse() {
         let mut a = arena();
         let mut b = Small::new(BASE, a.0.as_mut_ptr() as usize, 8);

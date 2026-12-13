@@ -1,8 +1,9 @@
 //! Per-process Sv39 address spaces.
 //!
 //! Every process gets a private root page table.  The shared kernel mappings
-//! (root entries 0 and 2: devices and RAM) are copied into it, so the kernel
-//! keeps running identity-mapped while user code executes.  The user window
+//! (root entries 0 and 2, plus the VMALLOC top-level table) are copied into
+//! it, so the kernel keeps running identity-mapped while user code executes.
+//! The user window
 //! is root entry 4 (4 GiB .. 5 GiB), which the kernel page table leaves
 //! empty; user leaf PTEs carry the U bit, kernel PTEs do not.
 //!

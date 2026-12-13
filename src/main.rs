@@ -42,6 +42,7 @@ mod mm;
 mod paging;
 mod paging_core;
 mod ramfb;
+mod vmalloc;
 mod pipe;
 mod panic;
 mod procfs;
@@ -253,6 +254,7 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     // are identity mapped; text is RX, rodata R, everything else RW NX.
     paging::init();
     paging::enable();
+    vmalloc::init_root();
     paging::self_test();
     crate::futex::shared_key_self_test();
     crate::trace::boot(crate::trace::BOOT_PAGING, 0, 0);
@@ -286,6 +288,11 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     assert!(
         crate::slab_kernel::page_self_test(),
         "page reclaim self-test failed"
+    );
+    crate::vmalloc::self_test();
+    assert!(
+        crate::slab_kernel::large_self_test(),
+        "large chunk allocator self-test failed"
     );
     assert!(
         crate::slab_kernel::alloc_self_test(),

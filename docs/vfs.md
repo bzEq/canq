@@ -40,8 +40,8 @@ both directions on the same fd.  Device nodes report `S_IFCHR` from `stat`;
 
 Generated files:
 
-- `/proc/version`, `/proc/cpuinfo`, `/proc/meminfo`, `/proc/mounts`,
-  `/proc/stat`, `/proc/uptime`;
+- `/proc/version`, `/proc/cpuinfo`, `/proc/meminfo`, `/proc/slabinfo`,
+  `/proc/mounts`, `/proc/stat`, `/proc/uptime`;
 - `/proc/self` and `/proc/<pid>` directories for every live process (thread
   group leader);
 - `/proc/<pid>/{stat,cmdline,status,comm}`;

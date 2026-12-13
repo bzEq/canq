@@ -360,8 +360,14 @@ GTK3 window path.
   frames.  The same slab is the `alloc` crate global allocator, so kernel code
   can use `Box`, `Vec` and `String`.  Large requests cache whole fallback
   chunks and `trim()` returns them, so growing a `Vec` past 64 KiB does not
-  permanently consume the heap.  Task structs use the same slab and are
-  recycled: the live reference is dropped in
+  permanently consume the heap.  A fallback chunk larger than one segment's
+  31 data pages is mapped virtually contiguous in VMALLOC, so it may span
+  physically discontiguous frames; the header lives in the mapped page below
+  the data.  Fallback alignment is handled inside the chunk and is not
+  limited to the 64 KiB chunk page.  `/proc/meminfo` reports `Slab`,
+  `SUnreclaim` and `VmallocUsed`, and `/proc/slabinfo` lists per-class chunk
+  usage plus segment and fallback counters.  Task structs use the same slab
+  and are recycled: the live reference is dropped in
   `finish_task_switch`, parent/orphan links keep a zombie alive until
   `wait`/the reaper releases it, and the final drop defers the block until
   every online CPU has passed a scheduling point.
@@ -1369,8 +1375,14 @@ specs/
 - Task stacks and user pages are freed on task exit.  Kernel objects use a
   segment-backed size-class slab; empty chunks and segments return their
   frames to the buddy allocator, while destroyed address spaces and dead
-  Task structs are recycled.  A zombie Task remains allocated
-  while its parent's child table or the orphan list holds a reference, and
+  Task structs are recycled.  Chunks larger than one segment use a 1 GiB
+  bump-allocated VMALLOC window; freeing returns the physical frames, but
+  the virtual range and its page-table frames are not reused.  `try_alloc`
+  and the `GlobalAlloc` adapter report exhaustion by returning null, so
+  `Vec::try_reserve` can fail cleanly; infallible `Box`/`Vec` growth still
+  panics through `alloc_error_handler`.  A zombie Task
+  remains allocated while its parent's child table or the orphan list holds
+  a reference, and
   `wait`/the reaper release it; repeated spawn/exit reuses the slab blocks.
 - TLB shootdown uses eight fixed request slots, batches of at most 64 pages,
   and waits for every ack; a lost or delayed IPI is retried after a bounded

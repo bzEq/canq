@@ -9,12 +9,10 @@
 //!
 //! Callers must pass the same `size` and `align` to [`Slab::free`] that they
 //! passed to [`Slab::alloc`].  Allocations that do not fit a class, or need
-//! more than 64-byte alignment, use a fallback free list.  Cached fallback
-//! chunks whose alignment fits in one page are reused whole; a `trim()`
-//! releases them to the backend.  Blocks requiring more than one page of
-//! alignment bypass the cache and are released immediately.  The backend
-//! owns one metadata record per chunk, so the slab never splits or coalesces
-//! a cached chunk.
+//! more than 64-byte alignment, use a fallback free list.  Fallback chunks
+//! are reused whole at any power-of-two alignment; a `trim()` releases them
+//! to the backend.  The backend owns one metadata record per chunk, so the
+//! slab never splits or coalesces a cached chunk.
 
 use core::mem::size_of;
 use core::ptr;
@@ -25,6 +23,8 @@ pub const MIN_BLOCK: usize = 32;
 pub const MAX_BLOCK: usize = 64 * 1024;
 /// Power-of-two classes from 32 bytes through 64 KiB.
 pub const CLASSES: usize = 12;
+/// Free fallback bytes kept after a free before older chunks are trimmed.
+pub const FALLBACK_CACHE_LIMIT: usize = 4 * 1024 * 1024;
 /// Chunk alignment covers every object alignment the slab handles.
 const CHUNK_ALIGN: usize = 64;
 /// Fallback blocks are page-granular so they can be returned as whole pages.
@@ -42,7 +42,14 @@ pub struct ChunkHeader {
     pub data: *mut u8,
     pub size: usize,
     pub in_use: usize,
+    /// Backend kind: [`CHUNK_SEGMENT`] or [`CHUNK_VIRTUAL`].
+    pub kind: u8,
 }
+
+/// A chunk carved from a 2 MiB segment.
+pub const CHUNK_SEGMENT: u8 = 0;
+/// A chunk backed by a contiguous virtual mapping.
+pub const CHUNK_VIRTUAL: u8 = 1;
 
 pub trait Backend {
     fn alloc_chunk(&mut self, size: usize, align: usize) -> Option<Chunk>;
@@ -79,8 +86,6 @@ struct FallbackHeader {
     /// Total visible block size; for cached blocks this is a multiple of
     /// `SLAB_PAGE`.
     size: usize,
-    /// Alignment used for the backend allocation.
-    align: usize,
     /// Metadata for the backing chunk/run.
     chunk: *mut ChunkHeader,
 }
@@ -143,6 +148,13 @@ impl<B: Backend> Slab<B> {
 
     /// Allocate one object.  The returned memory is uninitialized.
     pub fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
+        self.try_alloc(size, align)
+            .expect("slab allocation failed")
+    }
+
+    /// Fallible variant of [`Slab::alloc`], for callers that can propagate
+    /// memory pressure instead of panicking.
+    pub fn try_alloc(&mut self, size: usize, align: usize) -> Option<*mut u8> {
         assert!(
             align.is_power_of_two(),
             "slab alignment must be a power of two"
@@ -161,7 +173,7 @@ impl<B: Backend> Slab<B> {
                 let chunk = Self::chunk_for(bin, p);
                 unsafe { (*chunk).in_use += 1 };
                 bin.in_use += 1;
-                return p;
+                return Some(p);
             }
         }
 
@@ -173,7 +185,7 @@ impl<B: Backend> Slab<B> {
             self.trim_fallback();
             chunk = self.backend.alloc_chunk(chunk_size, CHUNK_ALIGN);
         }
-        let chunk = chunk.expect("slab backing allocation failed");
+        let chunk = chunk?;
         let header = chunk.header;
         let bin = &mut self.bins[index];
         unsafe {
@@ -197,7 +209,7 @@ impl<B: Backend> Slab<B> {
             i += 1;
         }
         bin.in_use += 1;
-        chunk.data
+        Some(chunk.data)
     }
 
     /// Return an object allocated by [`Slab::alloc`] with the same size and
@@ -303,96 +315,75 @@ impl<B: Backend> Slab<B> {
 
     /// Allocate a block outside the size classes.  Cached chunks are kept in
     /// address order and reused whole; the backend owns their metadata.
-    fn alloc_fallback(&mut self, size: usize, align: usize) -> *mut u8 {
-        if align <= SLAB_PAGE {
-            let mut prev: *mut FallbackHeader = ptr::null_mut();
-            let mut cur = self.fallback;
-            while !cur.is_null() {
-                let header = cur as usize;
-                let data = Self::align_up(
-                    header
-                        .checked_add(FALLBACK_OVERHEAD)
-                        .expect("fallback overflow"),
-                    align,
-                );
-                let end = data.checked_add(size).expect("fallback overflow");
-                let block_size = unsafe { (*cur).size };
-                let block_end = header.checked_add(block_size).expect("fallback overflow");
+    fn alloc_fallback(&mut self, size: usize, align: usize) -> Option<*mut u8> {
+        let mut prev: *mut FallbackHeader = ptr::null_mut();
+        let mut cur = self.fallback;
+        while !cur.is_null() {
+            let header = cur as usize;
+            let data = Self::align_up(
+                header
+                    .checked_add(FALLBACK_OVERHEAD)
+                    .expect("fallback overflow"),
+                align,
+            );
+            let end = data.checked_add(size).expect("fallback overflow");
+            let block_size = unsafe { (*cur).size };
+            let block_end = header.checked_add(block_size).expect("fallback overflow");
 
-                if end <= block_end {
-                    let next = unsafe { (*cur).next };
-                    if prev.is_null() {
-                        self.fallback = next;
-                    } else {
-                        unsafe { (*prev).next = next };
-                    }
-
-                    unsafe {
-                        *((data - FALLBACK_LINK) as *mut *mut FallbackHeader) = cur;
-                    }
-                    self.fallback_used_blocks += 1;
-                    self.fallback_used_bytes = self
-                        .fallback_used_bytes
-                        .checked_add(size)
-                        .expect("fallback stats overflow");
-                    return data as *mut u8;
+            if end <= block_end {
+                let next = unsafe { (*cur).next };
+                if prev.is_null() {
+                    self.fallback = next;
+                } else {
+                    unsafe { (*prev).next = next };
                 }
 
-                prev = cur;
-                cur = unsafe { (*cur).next };
+                unsafe {
+                    *((data - FALLBACK_LINK) as *mut *mut FallbackHeader) = cur;
+                }
+                self.fallback_used_blocks += 1;
+                self.fallback_used_bytes = self
+                    .fallback_used_bytes
+                    .checked_add(size)
+                    .expect("fallback stats overflow");
+                return Some(data as *mut u8);
             }
 
-            let data_offset = Self::align_up(FALLBACK_OVERHEAD, align);
-            let total = Self::align_up(
-                data_offset.checked_add(size).expect("fallback overflow"),
-                SLAB_PAGE,
-            );
-            let alloc_align = align.max(size_of::<usize>());
-            let chunk = self
-                .alloc_fallback_chunk(total, alloc_align)
-                .expect("fallback allocation failed");
-            let data = unsafe { chunk.data.add(data_offset) };
-            unsafe {
-                let header = chunk.data as *mut FallbackHeader;
-                (*header).next = ptr::null_mut();
-                (*header).size = total;
-                (*header).align = alloc_align;
-                (*header).chunk = chunk.header;
-                *((data.sub(FALLBACK_LINK)) as *mut *mut FallbackHeader) = header;
-            }
-            self.fallback_used_blocks += 1;
-            self.fallback_used_bytes = self
-                .fallback_used_bytes
-                .checked_add(size)
-                .expect("fallback stats overflow");
-            return data;
+            prev = cur;
+            cur = unsafe { (*cur).next };
         }
 
-        // Alignment above one page cannot be represented by the cached
-        // page-granular block list: release it directly on free.
-        let data_offset = Self::align_up(FALLBACK_OVERHEAD, align);
+        // A chunk starts page-aligned, so the data offset lies in
+        // `FALLBACK_OVERHEAD..align + FALLBACK_OVERHEAD` for any alignment.
         let total = Self::align_up(
-            data_offset.checked_add(size).expect("fallback overflow"),
-            size_of::<usize>(),
+            align
+                .checked_add(FALLBACK_OVERHEAD)
+                .and_then(|v| v.checked_add(size))
+                .expect("fallback overflow"),
+            SLAB_PAGE,
         );
-        let chunk = self
-            .alloc_fallback_chunk(total, align)
-            .expect("fallback allocation failed");
-        let data = unsafe { chunk.data.add(data_offset) };
+        // The backend only needs page alignment; the fallback header aligns
+        // the visible block itself, so over-aligned requests stay cacheable.
+        let chunk = self.alloc_fallback_chunk(total, SLAB_PAGE.max(size_of::<usize>()))?;
+        let header = chunk.data as *mut FallbackHeader;
+        let data = Self::align_up(
+            (header as usize)
+                .checked_add(FALLBACK_OVERHEAD)
+                .expect("fallback overflow"),
+            align,
+        );
         unsafe {
-            let header = chunk.data as *mut FallbackHeader;
             (*header).next = ptr::null_mut();
             (*header).size = total;
-            (*header).align = align;
             (*header).chunk = chunk.header;
-            *((data.sub(FALLBACK_LINK)) as *mut *mut FallbackHeader) = header;
+            *((data - FALLBACK_LINK) as *mut *mut FallbackHeader) = header;
         }
         self.fallback_used_blocks += 1;
         self.fallback_used_bytes = self
             .fallback_used_bytes
             .checked_add(size)
             .expect("fallback stats overflow");
-        data
+        Some(data as *mut u8)
     }
 
     fn alloc_fallback_chunk(&mut self, total: usize, align: usize) -> Option<Chunk> {
@@ -443,12 +434,8 @@ impl<B: Backend> Slab<B> {
         self.fallback_used_blocks -= 1;
         self.fallback_used_bytes -= size;
 
-        let align = unsafe { (*header).align };
-        if align <= SLAB_PAGE {
-            self.insert_fallback(header);
-        } else {
-            self.backend.free_chunk(unsafe { (*header).chunk });
-        }
+        self.insert_fallback(header);
+        self.trim_fallback_excess();
     }
 
     fn trim_fallback(&mut self) {
@@ -458,6 +445,20 @@ impl<B: Backend> Slab<B> {
             let next = unsafe { (*cur).next };
             self.backend.free_chunk(unsafe { (*cur).chunk });
             cur = next;
+        }
+    }
+
+    /// Drop cached chunks from the front until the cache is under its
+    /// watermark.  The list is address-ordered; this is a coarse eviction
+    /// policy, not LRU.
+    fn trim_fallback_excess(&mut self) {
+        let mut bytes = self.fallback_stats().free_bytes;
+        while bytes > FALLBACK_CACHE_LIMIT && !self.fallback.is_null() {
+            let cur = self.fallback;
+            self.fallback = unsafe { (*cur).next };
+            let freed = unsafe { (*cur).size };
+            self.backend.free_chunk(unsafe { (*cur).chunk });
+            bytes = bytes.saturating_sub(freed);
         }
     }
 
@@ -516,6 +517,16 @@ impl<B: Backend> Slab<B> {
         }
         out
     }
+
+    /// Size of one size-class chunk requested from the backend.
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
+    /// Backend statistics, for procfs and self-tests.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
 }
 
 #[cfg(test)]
@@ -536,7 +547,9 @@ mod tests {
             let start = (self.base + self.used + align - 1) & !(align - 1);
             let end = start + size;
             let data_end = self.data.as_ptr() as usize + self.data.len();
-            assert!(end <= data_end);
+            if end > data_end {
+                return None;
+            }
             self.used = end - self.base;
 
             let len = self.headers.len();
@@ -547,6 +560,7 @@ mod tests {
                     data: start as *mut u8,
                     size,
                     in_use: 0,
+                    kind: CHUNK_SEGMENT,
                 });
                 self.headers.set_len(len + 1);
             }
@@ -562,8 +576,8 @@ mod tests {
         }
     }
 
-    fn slab() -> Slab<Bump> {
-        let mut data = vec![0; 512 * 1024 + 4096];
+    fn slab_with(arena: usize) -> Slab<Bump> {
+        let mut data = vec![0; arena + 4096];
         let raw = data.as_mut_ptr() as usize;
         let base = (raw + 63) & !63;
         Slab::new(
@@ -571,12 +585,16 @@ mod tests {
                 data,
                 base,
                 used: 0,
-                headers: Vec::with_capacity(256),
+                headers: Vec::with_capacity(4096),
                 frees: 0,
                 freed_ptr: 0,
             },
             1024,
         )
+    }
+
+    fn slab() -> Slab<Bump> {
+        slab_with(512 * 1024)
     }
 
     #[test]
@@ -677,13 +695,21 @@ mod tests {
     }
 
     #[test]
-    fn fallback_over_page_alignment_is_released_directly() {
+    fn fallback_over_page_alignment_is_cached() {
         let mut s = slab();
         let p = s.alloc(128, 8192);
         assert!(!p.is_null());
         assert_eq!(p as usize % 8192, 0);
+        unsafe { p.write(0x3c) };
         s.free(p, 128, 8192);
-        assert_eq!(s.fallback_stats().free_blocks, 0);
+        assert_eq!(s.fallback_stats().free_blocks, 1);
+        assert_eq!(s.backend.frees, 0);
+
+        let q = s.alloc(128, 8192);
+        assert_eq!(q, p);
+        assert_eq!(unsafe { q.read() }, 0x3c);
+        s.free(q, 128, 8192);
+        s.trim();
         assert_eq!(s.backend.frees, 1);
     }
 
@@ -707,6 +733,126 @@ mod tests {
         assert_eq!(stats.used_blocks, 0);
         assert_eq!(stats.free_blocks, baseline.free_blocks);
         assert_eq!(stats.free_bytes, baseline.free_bytes);
+    }
+
+    #[test]
+    fn fallback_cache_stays_under_watermark() {
+        let mut s = slab_with(12 * 1024 * 1024);
+        let size = 2 * 1024 * 1024;
+        let mut ptrs = [core::ptr::null_mut(); 4];
+        for p in ptrs.iter_mut() {
+            *p = s.alloc(size, 8);
+            assert!(!p.is_null());
+        }
+        for p in ptrs {
+            s.free(p, size, 8);
+        }
+        let stats = s.fallback_stats();
+        assert!(stats.free_bytes <= FALLBACK_CACHE_LIMIT);
+        s.trim();
+        assert_eq!(s.fallback_stats().free_blocks, 0);
+    }
+
+    #[test]
+    fn random_mixed_alloc_free_is_consistent() {
+        let mut s = slab();
+        let mut live: [Option<(*mut u8, usize, usize, u8)>; 32] = [None; 32];
+        let aligns = [8usize, 64, 4096, 8192];
+        let mut seed = 0x5eed_1234_abcd_ef01u64;
+        let mut op = 0;
+        while op < 2000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let slot = (seed as usize) % live.len();
+            if live[slot].is_none() {
+                let size = match (seed >> 8) % 4 {
+                    0 => 1 + ((seed >> 16) as usize % 64),
+                    1 => 1 + ((seed >> 16) as usize % 4096),
+                    2 => MAX_BLOCK + 1 + ((seed >> 16) as usize % 4096),
+                    _ => 32 * 1024 + ((seed >> 16) as usize % (32 * 1024)),
+                };
+                let align = aligns[((seed >> 24) as usize) % aligns.len()];
+                if let Some(p) = s.try_alloc(size, align) {
+                    let tag = op as u8;
+                    unsafe {
+                        p.write(tag);
+                        if size > 1 {
+                            p.add(size - 1).write(!tag);
+                        }
+                    }
+                    let start = p as usize;
+                    let end = start + size;
+                    let mut j = 0;
+                    while j < live.len() {
+                        if j != slot {
+                            if let Some((q, qsize, _, _)) = live[j] {
+                                let qstart = q as usize;
+                                let qend = qstart + qsize;
+                                if start < qend && qstart < end {
+                                    panic!(
+                                        "overlap op={op} slot={slot} size={size} align={align} p={p:?} with slot={j} q={q:?} qsize={qsize}"
+                                    );
+                                }
+                            }
+                        }
+                        j += 1;
+                    }
+                    live[slot] = Some((p, size, align, tag));
+                }
+            } else if let Some((p, size, align, tag)) = live[slot].take() {
+                unsafe {
+                    assert_eq!(p.read(), tag, "live slab block was overwritten");
+                    if size > 1 {
+                        assert_eq!(p.add(size - 1).read(), !tag, "live slab tail was overwritten");
+                    }
+                }
+                s.free(p, size, align);
+            }
+            let mut j = 0;
+            while j < live.len() {
+                if let Some((q, qsize, qalign, qtag)) = live[j] {
+                    unsafe {
+                        if q.read() != qtag
+                            || (qsize > 1 && q.add(qsize - 1).read() != !qtag)
+                        {
+                            panic!(
+                                "corruption after op={op} slot={j} q={q:?} qsize={qsize} qalign={qalign} qtag={qtag}"
+                            );
+                        }
+                    }
+                }
+                j += 1;
+            }
+            op += 1;
+        }
+
+        for entry in live.iter_mut() {
+            if let Some((p, size, align, tag)) = entry.take() {
+                unsafe {
+                    assert_eq!(p.read(), tag);
+                    if size > 1 {
+                        assert_eq!(p.add(size - 1).read(), !tag);
+                    }
+                }
+                s.free(p, size, align);
+            }
+        }
+        s.trim();
+        assert_eq!(s.stats().iter().map(|bin| bin.in_use).sum::<usize>(), 0);
+        assert_eq!(s.fallback_stats().used_blocks, 0);
+        assert_eq!(s.fallback_stats().free_blocks, 0);
+    }
+
+    #[test]
+    fn try_alloc_reports_backend_exhaustion() {
+        let mut s = slab();
+        let p = s.try_alloc(600 * 1024, 8);
+        assert!(p.is_none());
+        assert_eq!(s.fallback_stats().free_blocks, 0);
+        // A failed attempt must leave the allocator usable.
+        let q = s.try_alloc(64, 8).expect("small allocation after failure");
+        s.free(q, 64, 8);
     }
 
     #[test]

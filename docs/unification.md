@@ -83,7 +83,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
   so both kernels share the `Box`/`Vec`/`String` implementation.  Empty
   chunks return their pages and empty segments return their frames;
   fallback allocations above 64 KiB cache whole chunks and `trim()` releases
-  them.
+  them.  Chunks that do not fit the 31 data pages of one segment are backed
+  by VMALLOC (`src/vmalloc.rs` on RISC-V, `x86_64/src/vmalloc.rs`), which
+  maps arbitrary physical frames into a contiguous virtual range and keeps
+  a metadata page below the data.  The slab core also provides `try_alloc`
+  so `GlobalAlloc` can return null on memory pressure instead of panicking.
 - `common/src/frame_refs.rs`: the COW frame reference table.  Sharing,
   concurrent release and the single last-release transition are one atomic
   implementation; each kernel only supplies its physical base and allocator

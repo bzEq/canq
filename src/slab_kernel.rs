@@ -25,6 +25,14 @@ impl SegmentSource for Segments {
     fn free_segment(&mut self, base: *mut u8) {
         crate::frames::free_segment(base);
     }
+
+    fn alloc_large(&mut self, size: usize, align: usize) -> Option<*mut u8> {
+        crate::vmalloc::alloc(size, align)
+    }
+
+    fn free_large(&mut self, data: *mut u8, size: usize) {
+        unsafe { crate::vmalloc::free(data, size) }
+    }
 }
 
 static SLAB: IrqSpinLock<Slab<SegmentAllocator<Segments>>> =
@@ -32,6 +40,11 @@ static SLAB: IrqSpinLock<Slab<SegmentAllocator<Segments>>> =
 
 pub fn alloc(size: usize, align: usize) -> *mut u8 {
     SLAB.lock().alloc(size, align)
+}
+
+/// Fallible kernel allocation for callers that can return `ENOMEM`.
+pub fn try_alloc(size: usize, align: usize) -> Option<*mut u8> {
+    SLAB.lock().try_alloc(size, align)
 }
 
 /// Return a block to its class or to the fallback free list.
@@ -49,7 +62,9 @@ pub struct KernelAllocator;
 
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        alloc(layout.size().max(1), layout.align())
+        // GlobalAlloc may report failure with a null pointer; `try_reserve`
+        // relies on that instead of panicking inside the allocator.
+        try_alloc(layout.size().max(1), layout.align()).unwrap_or(core::ptr::null_mut())
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -65,6 +80,27 @@ pub fn stats() -> [canq_common::slab::BinStats; canq_common::slab::CLASSES] {
 /// Fallback usage and free-list shape.
 pub fn fallback_stats() -> canq_common::slab::FallbackStats {
     SLAB.lock().fallback_stats()
+}
+
+/// Segment and virtual-chunk statistics from the slab backend.
+pub fn segment_stats() -> canq_common::segment::SegmentStats {
+    SLAB.lock().backend().stats()
+}
+
+/// Size of one size-class chunk.
+pub fn chunk_size() -> usize {
+    SLAB.lock().chunk_size()
+}
+
+/// Bytes held by live and cached slab chunks.
+pub fn slab_bytes() -> usize {
+    let slab = SLAB.lock();
+    let mut bytes = 0;
+    for bin in slab.stats() {
+        bytes += bin.chunks * slab.chunk_size();
+    }
+    let fallback = slab.fallback_stats();
+    bytes + fallback.used_bytes + fallback.free_bytes
 }
 
 /// Live blocks in the class used by `size`/`align`.
@@ -238,4 +274,32 @@ pub fn alloc_self_test() -> bool {
         clean
     );
     ok && clean
+}
+
+/// Exercise a chunk larger than one 2 MiB segment through VMALLOC.
+pub fn large_self_test() -> bool {
+    trim();
+    let before = fallback_stats();
+    let size = canq_common::segment::DATA_PAGES * canq_common::segment::PAGE_SIZE + 1;
+    let p = alloc(size, 64);
+    assert!(!p.is_null(), "large self-test allocation failed");
+    unsafe {
+        p.write(0x5a);
+        p.add(size - 1).write(0xa5);
+    }
+    let filled = unsafe { p.read() == 0x5a && p.add(size - 1).read() == 0xa5 };
+    free(p, size, 64);
+    let cached = fallback_stats().free_bytes >= size;
+    trim();
+    let after = fallback_stats();
+    let clean = after.free_blocks == before.free_blocks && after.free_bytes == before.free_bytes;
+    let ok = filled && cached && clean;
+    crate::println!(
+        "[slab] large chunk self-test: {} (size={} cached={} clean={})",
+        if ok { "ok" } else { "FAIL" },
+        size,
+        cached,
+        clean
+    );
+    ok
 }

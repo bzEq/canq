@@ -90,6 +90,8 @@ def main():
         (b"\x03", 0.9),
         (b"echo after-trap\n", 0.9),
         (b"cat /proc/version\n", 0.9),
+        (b"cat /proc/meminfo\n", 0.9),
+        (b"cat /proc/slabinfo\n", 0.9),
         (b"cat /proc/mounts\n", 0.9),
         (b"ls /dev\n", 0.9),
         (b"ps\n", 1.5),
@@ -162,6 +164,9 @@ def main():
         and "after-fg" in shell_output
         and "caught-int" in shell_output
         and "Linux version" in shell_output
+        and "Slab:" in shell_output
+        and "slabinfo - version: 2.1" in shell_output
+        and "size-64" in shell_output
         and "proc /proc proc" in shell_output
         and "console" in shell_output
         and "PID" in shell_output
