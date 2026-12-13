@@ -8731,11 +8731,11 @@ pub unsafe fn run(source: &mut dyn FrameSource, kernel_root: u64) -> ! {
     assert_ne!(parent_pa, child_pa, "COW pages were not isolated");
     assert!(parent_data.flags & PTE_WRITE != 0 && parent_data.flags & PTE_COW == 0);
     assert!(child_data.flags & PTE_WRITE != 0 && child_data.flags & PTE_COW == 0);
-    assert_eq!(
-        crate::frames::refs(image.data_frame),
-        0,
-        "original data frame still held"
-    );
+    // The original data frame may already have been recycled by the buddy
+    // allocator for an unrelated page after both COW copies released it.
+    // What matters is that neither live root still maps it.
+    assert_ne!(parent_pa, image.data_frame, "parent still maps the COW source");
+    assert_ne!(child_pa, image.data_frame, "child still maps the COW source");
     assert_eq!(
         ptr::read_volatile((HHDM_BASE + parent_pa) as *const u8),
         0x42

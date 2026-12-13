@@ -18,6 +18,8 @@ pub const MEMORY_SIZE: usize = 2 * 1024 * 1024 * 1024;
 pub const MEMORY_END: usize = MEMORY_START + MEMORY_SIZE;
 pub const N_FRAMES: usize = MEMORY_SIZE / FRAME_SIZE;
 pub const BITMAP_WORDS: usize = (N_FRAMES + 63) / 64;
+pub const FREE_WORDS: usize = 2 * BITMAP_WORDS;
+pub const MAX_ORDER: usize = 20;
 
 // execve copies the VMA and descriptor tables on the kernel stack; GTK and
 // XFCE clients need more headroom than the embedded test images.
@@ -29,8 +31,8 @@ extern "C" {
     static _ekernel: u8;
 }
 
-static ALLOC: IrqSpinLock<FrameAllocator<BITMAP_WORDS>> =
-    IrqSpinLock::new(FrameAllocator::new(MEMORY_START, N_FRAMES));
+static ALLOC: IrqSpinLock<FrameAllocator<BITMAP_WORDS, FREE_WORDS, MAX_ORDER>> =
+    IrqSpinLock::new(FrameAllocator::new(MEMORY_START, MEMORY_START, N_FRAMES));
 
 /// Reference count per physical frame.  A frame mapped by more than one
 /// address space (COW fork) is freed only by the last `free_frame`; the
@@ -97,6 +99,7 @@ pub fn alloc_frame() -> Option<PhysFrame> {
 /// identity map makes the physical address directly accessible.  Heap pages
 /// are not COW-shared, so they bypass the frame reference table.
 pub fn alloc_heap_pages(pages: usize) -> Option<*mut u8> {
+    let pages = pages.next_power_of_two();
     let frame = ALLOC.lock().alloc_contiguous(pages)?;
     Some(frame.address() as *mut u8)
 }
@@ -105,6 +108,7 @@ pub fn alloc_heap_pages(pages: usize) -> Option<*mut u8> {
 pub fn free_heap_pages(ptr: *mut u8, pages: usize) {
     assert!(!ptr.is_null(), "free null heap pages");
     let frame = PhysFrame::from_address(ptr as usize);
+    let pages = pages.next_power_of_two();
     let result = ALLOC.lock().free_contiguous(frame, pages);
     assert!(result.is_ok(), "free_heap_pages: {:?}", result);
 }

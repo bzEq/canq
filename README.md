@@ -341,10 +341,11 @@ GTK3 window path.
 
 ## Physical memory
 
-- `src/frame_alloc.rs` is a bitmap frame allocator: 4 KiB frames, 2 GiB of
-  RAM (524288 frames, 8192 words for the allocation bitmap and 8192 for the
-  reservation bitmap), round-robin single-frame allocation and contiguous
-  allocation for stacks.
+- `src/frame_alloc.rs` uses a buddy allocator: 4 KiB frames, orders 0..19
+  for 2 GiB of RAM, per-order free lists and a flat free-block bitset.
+  Allocations split larger blocks and frees merge with the buddy.  The
+  original bitmap implementation remains in `common/src/frame_alloc.rs` as
+  the Kani/host-test reference.
 - `src/frames.rs` reserves OpenSBI (the first 2 MiB) and the kernel image
   (text/data/bss, boot stacks and the allocator's own bitmaps), then manages
   the rest. `init()` must run on the boot hart before any task is created.
@@ -1232,7 +1233,7 @@ src/
   sbi.rs          TIME / IPI / HSM
   slab_kernel.rs  page-backed slab binding, GlobalAlloc and self-tests
   asid_alloc.rs   16-bit ASID bitmap allocator (arch independent)
-  frame_alloc.rs  bitmap physical frame allocator (arch independent)
+  frame_alloc.rs  buddy physical frame allocator (bitmap reference)
   frames.rs       RAM layout, reservations, task stacks
   paging_core.rs  Sv39 PTE/walk/map/unmap/protect (arch independent)
   paging.rs       kernel address space, W^X, satp, TLB shootdown

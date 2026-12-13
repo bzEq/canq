@@ -71,9 +71,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - `common/src/pi.rs`: the bounded PI table used by both kernels (lookup,
   allocation/eviction, owner lifetime transfer, waiter access, root
   teardown).  Each kernel supplies only a `PiQueue` binding.
-- `common/src/frame_alloc.rs`: the bitmap physical frame allocator and
-  `PhysFrame`/`FrameError` types.  Each kernel keeps its memory-map setup
-  and stack policy in `frames.rs`.
+- `common/src/buddy.rs`: the production buddy physical frame allocator
+  with per-order free lists, split/merge and a flat free-block bitset.
+  `common/src/frame_alloc.rs` keeps the bitmap allocator as the Kani/host
+  reference and supplies the shared `PhysFrame`/`FrameError` types.  Each
+  kernel keeps its memory-map setup and stack policy in `frames.rs`.
 - `common/src/slab.rs`: the size-class slab allocator (allocation, free
   lists, chunk growth and stats).  Each kernel binds it to physical frames
   through `common/src/page_alloc.rs` and registers the binding as the

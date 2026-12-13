@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod arch;
+pub mod buddy;
 pub mod cpio;
 pub mod fork_copy;
 pub mod frame_alloc;

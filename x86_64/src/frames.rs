@@ -18,11 +18,13 @@ use crate::sync::IrqSpinLock;
 pub const MANAGED_LIMIT: usize = 64 * 1024 * 1024 * 1024;
 pub const N_FRAMES: usize = MANAGED_LIMIT / FRAME_SIZE;
 pub const BITMAP_WORDS: usize = (N_FRAMES + 63) / 64;
+pub const FREE_WORDS: usize = 2 * BITMAP_WORDS;
+pub const MAX_ORDER: usize = 25;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-static ALLOC: IrqSpinLock<FrameAllocator<BITMAP_WORDS>> =
-    IrqSpinLock::new(FrameAllocator::new(0, N_FRAMES));
+static ALLOC: IrqSpinLock<FrameAllocator<BITMAP_WORDS, FREE_WORDS, MAX_ORDER>> =
+    IrqSpinLock::new(FrameAllocator::new(0, HHDM_BASE as usize, N_FRAMES));
 
 static REFS: FrameRefs<N_FRAMES> = FrameRefs::new(0);
 
@@ -133,6 +135,7 @@ pub fn alloc_frame() -> Option<u64> {
 /// Allocate contiguous pages for the page-backed kernel heap and return
 /// their HHDM address.  Heap pages are kernel-only and bypass COW refs.
 pub fn alloc_heap_pages(pages: usize) -> Option<*mut u8> {
+    let pages = pages.next_power_of_two();
     let frame = ALLOC.lock().alloc_contiguous(pages)?;
     Some((HHDM_BASE + frame.address() as u64) as *mut u8)
 }
@@ -143,6 +146,7 @@ pub fn free_heap_pages(ptr: *mut u8, pages: usize) {
     let phys = ptr as u64;
     assert!(phys >= HHDM_BASE, "heap pointer outside HHDM");
     let frame = PhysFrame::from_address((phys - HHDM_BASE) as usize);
+    let pages = pages.next_power_of_two();
     let result = ALLOC.lock().free_contiguous(frame, pages);
     assert!(result.is_ok(), "free_heap_pages: {:?}", result);
 }
