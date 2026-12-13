@@ -1,7 +1,8 @@
 //! Bump allocator over a static kernel heap.
 //!
-//! This mirrors the RISC-V boot heap: slab chunks and oversized fallback
-//! allocations come from here, and the bump pointer never moves backwards.
+//! This mirrors the RISC-V boot heap: slab chunks and fresh oversized
+//! fallback blocks come from here, and the bump pointer never moves
+//! backwards.  The slab recycles freed fallback blocks itself.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,7 +23,8 @@ pub fn alloc_bytes(size: usize, align: usize) -> *mut u8 {
     assert!(align.is_power_of_two());
     let _guard = LOCK.lock();
 
-    let base = HEAP.get() as usize;
+    // SAFETY: the heap is static and only used through this allocator.
+    let base = unsafe { (&*HEAP.get()).0.as_ptr() as usize };
     let mut next = NEXT.load(Ordering::Relaxed);
     if next == 0 {
         next = base;

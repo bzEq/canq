@@ -79,8 +79,9 @@ pointers; the current x86 binding still uses task-slot indices internally.
   heap and registers that binding as the `alloc` crate `GlobalAlloc`, so
   both kernels share the `Box`/`Vec`/`String` implementation.  Slab
   blocks are recycled; fallback allocations above 128 KiB or with more
-  than 64-byte alignment still consume fresh bump-heap space, because the
-  backing heap does not reclaim memory yet.
+  than 64-byte alignment use a first-fit free list with splitting and
+  coalescing.  The backing bump heap still never returns frames to the
+  physical allocator.
 - `common/src/frame_refs.rs`: the COW frame reference table.  Sharing,
   concurrent release and the single last-release transition are one atomic
   implementation; each kernel only supplies its physical base and allocator

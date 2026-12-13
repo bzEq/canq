@@ -281,6 +281,10 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
         "slab allocator self-test failed"
     );
     assert!(
+        crate::slab_kernel::fallback_self_test(),
+        "fallback allocator self-test failed"
+    );
+    assert!(
         crate::slab_kernel::alloc_self_test(),
         "Box/Vec allocator self-test failed"
     );

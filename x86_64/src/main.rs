@@ -1346,6 +1346,10 @@ pub extern "C" fn kmain() -> ! {
     task::priority_self_test();
     assert!(slab_kernel::self_test(), "slab allocator self-test failed");
     assert!(
+        slab_kernel::fallback_self_test(),
+        "fallback allocator self-test failed"
+    );
+    assert!(
         slab_kernel::alloc_self_test(),
         "Box/Vec allocator self-test failed"
     );

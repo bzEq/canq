@@ -29,8 +29,7 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
     SLAB.lock().alloc(size, align)
 }
 
-/// Return a block to its class.  Fallback allocations (huge or
-/// over-aligned) are ignored because the bump heap cannot reclaim them.
+/// Return a block to its class or to the fallback free list.
 pub fn free(p: *mut u8, size: usize, align: usize) {
     SLAB.lock().free(p, size, align);
 }
@@ -51,6 +50,11 @@ unsafe impl GlobalAlloc for KernelAllocator {
 /// Per-class usage, for self-tests and future procfs reporting.
 pub fn stats() -> [canq_common::slab::BinStats; canq_common::slab::CLASSES] {
     SLAB.lock().stats()
+}
+
+/// Fallback usage and free-list shape.
+pub fn fallback_stats() -> canq_common::slab::FallbackStats {
+    SLAB.lock().fallback_stats()
 }
 
 /// Live blocks in the class used by `size`/`align`.
@@ -107,6 +111,54 @@ pub fn self_test() -> bool {
     ok
 }
 
+/// Exercise large and over-aligned fallback allocations: freeing must make
+/// them reusable and adjacent blocks must coalesce.
+pub fn fallback_self_test() -> bool {
+    let before = fallback_stats();
+    let size = canq_common::slab::MAX_BLOCK + 1;
+
+    let a = alloc(size, 8);
+    let b = alloc(size, 8);
+    assert!(
+        !a.is_null() && !b.is_null(),
+        "fallback self-test allocation failed"
+    );
+    unsafe {
+        a.write(0x5a);
+        b.write(0xa5);
+    }
+    free(a, size, 8);
+    free(b, size, 8);
+
+    let free_stats = fallback_stats();
+    let coalesced =
+        free_stats.free_blocks == before.free_blocks + 1 && free_stats.free_bytes >= size * 2;
+    let reused = alloc(size, 8);
+    let reuse_ok = reused == a && unsafe { reused.read() } == 0x5a;
+    free(reused, size, 8);
+
+    let aligned = alloc(128, 4096);
+    let align_ok = !aligned.is_null() && aligned as usize % 4096 == 0;
+    free(aligned, 128, 4096);
+    let aligned_again = alloc(128, 4096);
+    let align_reuse_ok = aligned_again == aligned;
+    free(aligned_again, 128, 4096);
+
+    let after = fallback_stats();
+    let clean = after.used_blocks == before.used_blocks && after.used_bytes == before.used_bytes;
+    let ok = coalesced && reuse_ok && align_ok && align_reuse_ok && clean;
+    crate::println!(
+        "[slab] fallback self-test: {} (free_blocks={} free_bytes={} reuse={} align={} clean={})",
+        if ok { "ok" } else { "FAIL" },
+        after.free_blocks,
+        after.free_bytes,
+        reuse_ok,
+        align_ok && align_reuse_ok,
+        clean
+    );
+    ok
+}
+
 /// Exercise the alloc crate through the slab: Box, Vec growth and drop must
 /// return every block to its class.
 pub fn alloc_self_test() -> bool {
@@ -119,7 +171,11 @@ pub fn alloc_self_test() -> bool {
     for i in 0..4096u32 {
         v.push(i);
     }
-    let ok = *value == 0x1234_5678_9abc_def0u64 && v.len() == 4096 && v[1234] == 1234;
+    let mut big = Vec::with_capacity(200 * 1024);
+    big.push(1u8);
+    let big_ok = big.capacity() >= 200 * 1024 && big[0] == 1;
+    let ok = *value == 0x1234_5678_9abc_def0u64 && v.len() == 4096 && v[1234] == 1234 && big_ok;
+    drop(big);
     drop(v);
     drop(value);
 

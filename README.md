@@ -356,8 +356,10 @@ GTK3 window path.
   allocator (`common/src/slab.rs`, bound in `slab_kernel.rs`) backed by the
   boot heap in `heap.rs`; destroyed address spaces return to the slab.
   The same slab is the `alloc` crate global allocator, so kernel code can
-  use `Box`, `Vec` and `String`.  Task structs use the same slab and are
-  recycled: the live reference is dropped in
+  use `Box`, `Vec` and `String`.  Large or over-aligned requests use a
+  first-fit fallback free list with splitting and coalescing, so growing a
+  `Vec` past 128 KiB does not leak each old buffer.  Task structs use the
+  same slab and are recycled: the live reference is dropped in
   `finish_task_switch`, parent/orphan links keep a zombie alive until
   `wait`/the reaper releases it, and the final drop defers the block until
   every online CPU has passed a scheduling point.
