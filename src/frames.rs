@@ -11,7 +11,8 @@ use canq_common::frame_refs::{FrameRefs, Release};
 use crate::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
 use crate::sync::IrqSpinLock;
 
-/// QEMU virt RAM layout (must match run.sh: -m 2G; Clang needs the room).
+/// QEMU virt RAM layout (must match run.sh: -m 2G).  The identity map must
+/// stay below USER_BASE (4 GiB), so RAM cannot grow past 2 GiB yet.
 pub const MEMORY_START: usize = 0x8000_0000;
 pub const MEMORY_SIZE: usize = 2 * 1024 * 1024 * 1024;
 pub const MEMORY_END: usize = MEMORY_START + MEMORY_SIZE;

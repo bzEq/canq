@@ -216,9 +216,8 @@ def unpack_clang(root):
     )
     fallback = os.path.join(sample_dir, "build-pingpong.sh")
     with open(fallback, "w") as f:
-        # The kernel's exec argv limit is 64 entries and the clang driver's
-        # integrated compile avoids spawning -cc1 with hundreds of feature
-        # flags.  A separate link-only driver invocation is below the limit.
+        # The two-step form keeps the driver's -cc1 feature list out of the
+        # link job and uses less peak memory than a one-step compile+link.
         f.write(
             "#!/bin/sh\n"
             "set -e\n"

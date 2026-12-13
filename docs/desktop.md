@@ -316,18 +316,25 @@ destruction deliberately do not return them to the frame allocator.
 
 `CANQ_XFCE_CLANG=1 scripts/xfce-demo.sh` also unpacks the riscv64
 clang/lld cache from `scripts/fetch-clang.sh` and ships `/root/pingpong.c`
-plus `/root/build-pingpong.sh`.  The kernel's exec argv limit is 64
-entries, while the clang driver's `-cc1` child carries hundreds of
-`-target-feature` flags, so a one-step
-`clang -pthread pingpong.c -o /tmp/pingpong` fails with
-`Argument list too long`.  The helper uses the two-step form, which stays
-below the limit:
+plus `/root/build-pingpong.sh`.  The kernel now accepts 768 exec
+arguments in static storage, which covers the clang driver's `-cc1` child
+(594 arguments on this target), so the direct form works:
+
+```sh
+clang -pthread /root/pingpong.c -o /tmp/pingpong
+/tmp/pingpong
+```
+
+The helper uses the two-step form to keep peak memory lower:
 
 ```sh
 clang -fintegrated-cc1 -c /root/pingpong.c -o /tmp/pingpong.o
 clang -pthread /tmp/pingpong.o -o /tmp/pingpong
 /tmp/pingpong
 ```
+
+`./build-pingpong.sh` also works: non-ELF script images return `ENOEXEC`,
+so the shell interprets the script instead of reporting `Out of memory`.
 
 The kernel manages 2 GiB of RAM, so keep `CANQ_MEM` at 2G; use
 `CANQ_DEMO_VNC=0.0.0.0:2` to expose the demo on the LAN.  The clang package

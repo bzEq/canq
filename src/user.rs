@@ -55,13 +55,29 @@ const MODE_ARGS: [&[u8]; 28] = [
     b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12", b"13", b"14",
     b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22", b"23", b"24", b"25", b"26", b"27",
 ];
-const MAX_USER_ARGS: usize = 64;
+const MAX_USER_ARGS: usize = 768;
 // argv/envp entries are copied through this kernel stack buffer.  Xorg's
 // popen() of xkbcomp passes the whole command line as one argument.
 const MAX_ARG_LEN: usize = 512;
 // Total bytes for all argv and envp strings of one exec.  The strings share
 // one buffer so that a large environment does not multiply stack usage.
 const MAX_ARG_BYTES: usize = 16 * 1024;
+
+/// Exec string storage.  QEMU's clang driver spawns -cc1 with 594 arguments
+/// (269 -target-feature pairs), so the argv/envp tables cannot live on the
+/// 64 KiB kernel stack.
+struct ExecArgs {
+    data: [u8; MAX_ARG_BYTES],
+    arg_ranges: [(usize, usize); MAX_USER_ARGS],
+    env_ranges: [(usize, usize); MAX_USER_ARGS],
+}
+
+static EXEC_ARGS: crate::sync::IrqSpinLock<ExecArgs> =
+    crate::sync::IrqSpinLock::new(ExecArgs {
+        data: [0; MAX_ARG_BYTES],
+        arg_ranges: [(0, 0); MAX_USER_ARGS],
+        env_ranges: [(0, 0); MAX_USER_ARGS],
+    });
 
 const SCRATCH_MAGIC: u64 = 0x4341_4e51_544c_4231; // "CANQTLB1"
 
@@ -222,6 +238,7 @@ const EFAULT: isize = -14;
 const EINVAL: isize = -22;
 const ESRCH: isize = -3;
 const ENOMEM: isize = -12;
+const ENOEXEC: isize = -8;
 const ENOSYS: isize = -38;
 const ENOENT: isize = -2;
 const ENAMETOOLONG: isize = -36;
@@ -1113,37 +1130,18 @@ fn sys_execve(
         Ok(len) => len,
         Err(error) => return error,
     };
+    // Scripts are not ELF images.  Return ENOEXEC so the shell can fall back
+    // to interpreting them (POSIX execve behavior); mapping the loader error
+    // to ENOMEM made `./script` report "Out of memory".
+    match crate::vfs::with_file(&path[..len], |data| data.starts_with(b"\x7fELF")) {
+        Ok(true) => {}
+        Ok(false) => return ENOEXEC,
+        Err(error) => return error,
+    }
     let image = match crate::vfs::with_file(&path[..len], load_image) {
         Ok(result) => result,
         Err(error) => return error,
     };
-    let mut data = [0u8; MAX_ARG_BYTES];
-    let mut used = 0;
-    let mut arg_ranges = [(0usize, 0usize); MAX_USER_ARGS];
-    let mut argc = match copy_user_argv(argv_ptr, &mut data, &mut used, &mut arg_ranges) {
-        Ok(n) => n,
-        Err(error) => return error,
-    };
-    let mut env_ranges = [(0usize, 0usize); MAX_USER_ARGS];
-    let envc = match copy_user_argv(envp_ptr, &mut data, &mut used, &mut env_ranges) {
-        Ok(n) => n,
-        Err(error) => return error,
-    };
-    let mut args: [&[u8]; MAX_USER_ARGS] = [b""; MAX_USER_ARGS];
-    let mut envs: [&[u8]; MAX_USER_ARGS] = [b""; MAX_USER_ARGS];
-    let mut i = 0;
-    while i < argc {
-        let (start, len) = arg_ranges[i];
-        args[i] = &data[start..start + len];
-        i += 1;
-    }
-    i = 0;
-    while i < envc {
-        let (start, len) = env_ranges[i];
-        envs[i] = &data[start..start + len];
-        i += 1;
-    }
-
     let new_as = match image {
         Ok(as_) => as_,
         Err(_) => return ENOMEM,
@@ -1170,17 +1168,49 @@ fn sys_execve(
     }
     let entry = unsafe { (*new_as).entry };
 
-    // With no user argv, provide the legacy [path, mode] pair so the
-    // embedded test image can still select its scenario.
-    let default_args: [&[u8]; 2] = [&path[..len], b"0"];
-    let (stack, argv, envp) = if argc == 0 {
-        argc = 2;
-        match build_user_stack(new_as, &default_args, &envs[..envc]) {
-            Some(layout) => layout,
-            None => return ENOMEM,
-        }
-    } else {
-        match build_user_stack(new_as, &args[..argc], &envs[..envc]) {
+    let mut argc;
+    let (stack, argv, envp) = {
+        let mut exec = EXEC_ARGS.lock();
+        let ExecArgs {
+            data,
+            arg_ranges,
+            env_ranges,
+        } = &mut *exec;
+        let mut used = 0;
+        argc = match copy_user_argv(argv_ptr, data, &mut used, arg_ranges) {
+            Ok(n) => n,
+            Err(error) => return error,
+        };
+        let envc = match copy_user_argv(envp_ptr, data, &mut used, env_ranges) {
+            Ok(n) => n,
+            Err(error) => return error,
+        };
+        // With no user argv, provide the legacy [path, mode] pair so the
+        // embedded test image can still select its scenario.
+        let default_args: [&[u8]; 2] = [&path[..len], b"0"];
+        let layout = {
+            let mut args: [&[u8]; MAX_USER_ARGS] = [b""; MAX_USER_ARGS];
+            let mut envs: [&[u8]; MAX_USER_ARGS] = [b""; MAX_USER_ARGS];
+            let mut i = 0;
+            while i < argc {
+                let (start, len) = arg_ranges[i];
+                args[i] = &data[start..start + len];
+                i += 1;
+            }
+            i = 0;
+            while i < envc {
+                let (start, len) = env_ranges[i];
+                envs[i] = &data[start..start + len];
+                i += 1;
+            }
+            if argc == 0 {
+                argc = 2;
+                build_user_stack(new_as, &default_args, &envs[..envc])
+            } else {
+                build_user_stack(new_as, &args[..argc], &envs[..envc])
+            }
+        };
+        match layout {
             Some(layout) => layout,
             None => return ENOMEM,
         }
