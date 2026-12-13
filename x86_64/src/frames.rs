@@ -7,6 +7,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use canq_common::frame_cache::FrameCache;
 use canq_common::frame_refs::{FrameRefs, Release};
 
 use crate::addr::HHDM_BASE;
@@ -27,6 +28,25 @@ static ALLOC: IrqSpinLock<FrameAllocator<BITMAP_WORDS, FREE_WORDS, MAX_ORDER>> =
     IrqSpinLock::new(FrameAllocator::new(0, HHDM_BASE as usize, N_FRAMES));
 
 static REFS: FrameRefs<N_FRAMES> = FrameRefs::new(0);
+
+const PCP_MAX: usize = 32;
+const PCP_BATCH: usize = 16;
+
+static CACHES: [IrqSpinLock<FrameCache<PCP_MAX>>; crate::percpu::MAX_CPUS] =
+    [const { IrqSpinLock::new(FrameCache::new()) }; crate::percpu::MAX_CPUS];
+
+fn cpu_index() -> usize {
+    let pc = unsafe { crate::percpu::current() };
+    if pc.is_null() {
+        return 0;
+    }
+    let id = unsafe { (*pc).cpu_index as usize };
+    if id < crate::percpu::MAX_CPUS {
+        id
+    } else {
+        0
+    }
+}
 
 fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & !(align - 1)
@@ -107,8 +127,39 @@ pub fn init(entries: &[crate::MemmapRecord]) {
 }
 
 pub fn stats() -> (usize, usize, usize) {
+    let mut cached = 0;
+    let mut i = 0;
+    while i < CACHES.len() {
+        cached += CACHES[i].lock().len();
+        i += 1;
+    }
     let a = ALLOC.lock();
-    (a.free_frames(), a.allocated_frames(), a.reserved_frames())
+    (
+        a.free_frames() + cached,
+        a.allocated_frames().saturating_sub(cached),
+        a.reserved_frames(),
+    )
+}
+
+pub fn cached_frames() -> usize {
+    let mut n = 0;
+    let mut cpu = 0;
+    while cpu < CACHES.len() {
+        n += CACHES[cpu].lock().len();
+        cpu += 1;
+    }
+    n
+}
+
+pub fn drain_caches() {
+    let mut cpu = 0;
+    while cpu < CACHES.len() {
+        let mut cache = CACHES[cpu].lock();
+        while let Some(addr) = cache.pop() {
+            let _ = ALLOC.lock().free(PhysFrame::from_address(addr));
+        }
+        cpu += 1;
+    }
 }
 
 /// Keep a boot module's physical range out of the frame allocator.
@@ -123,19 +174,56 @@ pub fn reserve_module(base: u64, size: u64) {
     crate::println!("canq-x86: reserved module frames {start}..{end}");
 }
 pub fn free_frames() -> usize {
-    ALLOC.lock().free_frames()
+    stats().0
 }
 
 pub fn alloc_frame() -> Option<u64> {
-    let frame = ALLOC.lock().alloc()?;
-    REFS.mark_allocated(frame.address());
-    Some(frame.address() as u64)
+    let cpu = cpu_index();
+    let mut cache = CACHES[cpu].lock();
+    if let Some(addr) = cache.pop() {
+        REFS.mark_allocated(addr);
+        return Some(addr as u64);
+    }
+
+    let mut batch = [0usize; PCP_BATCH];
+    let mut n = 0;
+    {
+        let mut alloc = ALLOC.lock();
+        while n < batch.len() {
+            match alloc.alloc() {
+                Some(frame) => {
+                    batch[n] = frame.address();
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    if n == 0 {
+        drop(cache);
+        crate::oom::note_failure();
+        return None;
+    }
+
+    REFS.mark_allocated(batch[0]);
+    let first = batch[0] as u64;
+    let mut i = 1;
+    while i < n {
+        // Cached frames have no owner and therefore no reference yet; the
+        // pop path installs the initial reference when one is handed out.
+        let _ = cache.push(batch[i]);
+        i += 1;
+    }
+    Some(first)
 }
 
 /// Allocate one 2 MiB segment for the kernel slab and return its HHDM
 /// address.  Segments are kernel-only and bypass COW refs.
 pub fn alloc_segment() -> Option<*mut u8> {
-    let frame = ALLOC.lock().alloc_order(9)?;
+    let Some(frame) = ALLOC.lock().alloc_order(9) else {
+        crate::oom::note_failure();
+        return None;
+    };
     Some((HHDM_BASE + frame.address() as u64) as *mut u8)
 }
 
@@ -160,11 +248,36 @@ pub fn share_frame(frame: u64) -> Result<(), FrameError> {
 }
 
 /// Drop one reference; the last reference returns the frame to the allocator.
+fn cached_frame(addr: usize) -> bool {
+    let mut cpu = 0;
+    while cpu < CACHES.len() {
+        if CACHES[cpu].lock().contains(addr) {
+            return true;
+        }
+        cpu += 1;
+    }
+    false
+}
+
 pub fn free_frame(frame: u64) -> Result<(), FrameError> {
     let phys = PhysFrame::from_address(frame as usize);
     match REFS.release(frame as usize) {
         Release::Shared => Ok(()),
-        Release::Last | Release::Untracked => ALLOC.lock().free(phys),
+        Release::Last => {
+            let mut cache = CACHES[cpu_index()].lock();
+            if cache.push(frame as usize) {
+                Ok(())
+            } else {
+                ALLOC.lock().free(phys)
+            }
+        }
+        Release::Untracked => {
+            if cached_frame(frame as usize) {
+                Err(FrameError::NotAllocated)
+            } else {
+                ALLOC.lock().free(phys)
+            }
+        }
     }
 }
 

@@ -621,6 +621,48 @@ pub fn with_user_task<R>(id: u32, f: impl FnOnce(&Task) -> R) -> Option<R> {
     None
 }
 
+/// Collect user-process RSS candidates for the OOM policy.
+pub fn oom_candidates(out: &mut [canq_common::oom::Candidate]) -> usize {
+    let tasks = TASKS.lock();
+    let mut n = 0;
+    let mut i = 0;
+    while i < MAX_TASKS && n < out.len() {
+        if let Some(t) = tasks[i] {
+            let task = unsafe { &*t };
+            if !task.mm.is_null()
+                && task.state.load(Ordering::Acquire) != TASK_DEAD
+                && task.tgid.load(Ordering::Acquire) == task.id
+            {
+                let rss = unsafe { (*task.mm).memory_stats().rss_bytes } as u64;
+                out[n] = canq_common::oom::Candidate {
+                    pid: task.id,
+                    rss_bytes: rss,
+                    protected: task.id == 1,
+                };
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Terminate a user process selected by the OOM policy.  The caller must use
+/// scheduler/idle context, not an allocator lock.
+pub fn oom_kill(pid: u32) -> bool {
+    let leader = tgid_leader(pid);
+    if leader.is_null() {
+        return false;
+    }
+    unsafe {
+        (*leader)
+            .term_signal
+            .store(crate::signal::SIGKILL, Ordering::Release);
+    }
+    mark_group_exit(pid, 128 + crate::signal::SIGKILL as usize);
+    true
+}
+
 /// Page-table bytes across live thread-group leaders.  Shared mm objects
 /// are counted once because only the leader is visited.
 pub fn total_page_table_bytes() -> usize {
@@ -1591,6 +1633,7 @@ pub fn idle_loop() -> ! {
         yield_now();
         crate::vmalloc::reclaim_delayed();
         crate::slab_kernel::reclaim_if_low();
+        crate::oom::poll();
         crate::cpu::wfi();
     }
 }

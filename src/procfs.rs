@@ -475,7 +475,9 @@ fn generate(file: File, out: &mut Buf) {
             out.num(vmalloc.pending_ranges as u64);
             out.push(b" ranges\nPageTables:     ");
             out.num((sched::total_page_table_bytes() / 1024) as u64);
-            out.push(b" kB\n");
+            out.push(b" kB\nPcpCached:      ");
+            out.num(crate::frames::cached_frames() as u64);
+            out.push(b" pages\n");
         }
         File::SlabInfo => {
             out.push(b"slabinfo - version: 2.1\n");

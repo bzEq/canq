@@ -18,6 +18,12 @@ mod buddy;
 #[path = "../../common/src/va.rs"]
 mod va;
 
+#[path = "../../common/src/oom.rs"]
+mod oom;
+
+#[path = "../../common/src/frame_cache.rs"]
+mod frame_cache;
+
 #[cfg(kani)]
 mod proofs {
     use super::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
@@ -499,6 +505,55 @@ mod child_table_proofs {
             None => assert_eq!(occupied, u64::MAX),
         }
         assert_eq!(first_free_slot(occupied).is_some(), occupied != u64::MAX);
+    }
+}
+
+#[cfg(kani)]
+mod oom_proofs {
+    use super::oom::{choose_victim, Candidate};
+
+    #[kani::proof]
+    fn victim_is_unprotected_and_largest() {
+        let a = Candidate {
+            pid: kani::any(),
+            rss_bytes: kani::any(),
+            protected: kani::any(),
+        };
+        let b = Candidate {
+            pid: kani::any(),
+            rss_bytes: kani::any(),
+            protected: kani::any(),
+        };
+        kani::assume(a.pid != b.pid);
+        let candidates = [a, b];
+        if let Some(pid) = choose_victim(&candidates) {
+            let chosen = if a.pid == pid { a } else { b };
+            assert!(!chosen.protected);
+            if !a.protected {
+                assert!(chosen.rss_bytes >= a.rss_bytes);
+            }
+            if !b.protected {
+                assert!(chosen.rss_bytes >= b.rss_bytes);
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod frame_cache_proofs {
+    use super::frame_cache::FrameCache;
+
+    #[kani::proof]
+    fn bounded_lifo_cache() {
+        let a: usize = kani::any();
+        let b: usize = kani::any();
+        let mut cache = FrameCache::<2>::new();
+        assert!(cache.push(a));
+        assert!(cache.push(b));
+        assert!(!cache.push(a));
+        assert_eq!(cache.pop(), Some(b));
+        assert_eq!(cache.pop(), Some(a));
+        assert_eq!(cache.pop(), None);
     }
 }
 

@@ -91,7 +91,10 @@ pointers; the current x86 binding still uses task-slot indices internally.
   until a scheduler/idle TLB flush, then returned to a coalescing VA free
   list; empty level-0 page tables are pruned.  The slab core also provides
   `try_alloc` so `GlobalAlloc` can return null on memory pressure instead of
-  panicking.
+  panicking.  Physical frames are cached per CPU (32 entries, batch refill);
+  idle context drains those caches, trims the slab and, below a 32 MiB
+  critical reserve, applies a shared largest-RSS OOM victim policy while
+  protecting PID 1.
 - `common/src/frame_refs.rs`: the COW frame reference table.  Sharing,
   concurrent release and the single last-release transition are one atomic
   implementation; each kernel only supplies its physical base and allocator

@@ -1382,8 +1382,9 @@ specs/
   exhaustion by returning null, so `Vec::try_reserve` can fail cleanly;
   infallible `Box`/`Vec` growth still panics through `alloc_error_handler`.
   User page allocation retries after trimming cached chunks and returns
-  `ENOMEM` when the retry fails.  There is no OOM killer or hard per-process
-  limit yet.  A zombie Task
+  `ENOMEM` when the retry fails.  The OOM policy kills only in idle context
+  after reclaim; there is no hard per-process RSS limit or cgroup-style
+  accounting.  A zombie Task
   remains allocated while its parent's child table or the orphan list holds
   a reference, and
   `wait`/the reaper release it; repeated spawn/exit reuses the slab blocks.

@@ -39,6 +39,7 @@ mod fs;
 mod futex;
 mod irq;
 mod mm;
+mod oom;
 mod paging;
 mod paging_core;
 mod ramfb;
@@ -534,6 +535,7 @@ extern "C" fn test_main(_arg: usize) {
         crate::vmalloc::lifecycle_self_test(),
         "VMALLOC lifecycle self-test failed"
     );
+    assert!(crate::oom::policy_self_test(), "OOM policy self-test failed");
 
     let value = *SHARED.lock();
     let blocked = SHARED.blocked_count();

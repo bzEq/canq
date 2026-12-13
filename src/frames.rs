@@ -6,6 +6,7 @@
 
 use core::ptr::addr_of;
 
+use canq_common::frame_cache::FrameCache;
 use canq_common::frame_refs::{FrameRefs, Release};
 
 use crate::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
@@ -40,6 +41,21 @@ static ALLOC: IrqSpinLock<FrameAllocator<BITMAP_WORDS, FREE_WORDS, MAX_ORDER>> =
 /// knowing whether a page is shared.  The table is relative to the start of
 /// managed RAM.
 static REFS: FrameRefs<N_FRAMES> = FrameRefs::new(MEMORY_START);
+
+const PCP_MAX: usize = 32;
+const PCP_BATCH: usize = 16;
+
+static CACHES: [IrqSpinLock<FrameCache<PCP_MAX>>; crate::cpu::MAX_CPUS] =
+    [const { IrqSpinLock::new(FrameCache::new()) }; crate::cpu::MAX_CPUS];
+
+fn cpu_index() -> usize {
+    let id = crate::cpu::this_cpu().id as usize;
+    if id < crate::cpu::MAX_CPUS {
+        id
+    } else {
+        0
+    }
+}
 
 /// Number of mappings that currently reference `frame`.
 pub fn refs(frame: PhysFrame) -> usize {
@@ -85,19 +101,93 @@ pub fn reserve_phys(start: usize, end: usize) {
 }
 
 pub fn stats() -> (usize, usize, usize) {
+    let mut cached = 0;
+    let mut i = 0;
+    while i < CACHES.len() {
+        cached += CACHES[i].lock().len();
+        i += 1;
+    }
     let a = ALLOC.lock();
-    (a.free_frames(), a.allocated_frames(), a.reserved_frames())
+    (
+        a.free_frames() + cached,
+        a.allocated_frames().saturating_sub(cached),
+        a.reserved_frames(),
+    )
+}
+
+/// Return cached frames to the buddy allocator.  Called by pressure/OOM
+/// reclaim before deciding that memory is exhausted.
+pub fn cached_frames() -> usize {
+    let mut n = 0;
+    let mut cpu = 0;
+    while cpu < CACHES.len() {
+        n += CACHES[cpu].lock().len();
+        cpu += 1;
+    }
+    n
+}
+
+pub fn drain_caches() {
+    let mut cpu = 0;
+    while cpu < CACHES.len() {
+        let mut cache = CACHES[cpu].lock();
+        while let Some(addr) = cache.pop() {
+            let _ = ALLOC.lock().free(PhysFrame::from_address(addr));
+        }
+        cpu += 1;
+    }
+}
+
+pub fn free_frames() -> usize {
+    stats().0
 }
 
 pub fn alloc_frame() -> Option<PhysFrame> {
-    let frame = ALLOC.lock().alloc()?;
-    REFS.mark_allocated(frame.address());
-    Some(frame)
+    let cpu = cpu_index();
+    let mut cache = CACHES[cpu].lock();
+    if let Some(addr) = cache.pop() {
+        REFS.mark_allocated(addr);
+        return Some(PhysFrame::from_address(addr));
+    }
+
+    let mut batch = [0usize; PCP_BATCH];
+    let mut n = 0;
+    {
+        let mut alloc = ALLOC.lock();
+        while n < batch.len() {
+            match alloc.alloc() {
+                Some(frame) => {
+                    batch[n] = frame.address();
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    if n == 0 {
+        drop(cache);
+        crate::oom::note_failure();
+        return None;
+    }
+
+    REFS.mark_allocated(batch[0]);
+    let first = PhysFrame::from_address(batch[0]);
+    let mut i = 1;
+    while i < n {
+        // Cached frames have no owner and therefore no reference yet; the
+        // pop path installs the initial reference when one is handed out.
+        let _ = cache.push(batch[i]);
+        i += 1;
+    }
+    Some(first)
 }
 
 /// Allocate one 2 MiB segment for the kernel slab.
 pub fn alloc_segment() -> Option<*mut u8> {
-    let frame = ALLOC.lock().alloc_order(9)?;
+    let Some(frame) = ALLOC.lock().alloc_order(9) else {
+        crate::oom::note_failure();
+        return None;
+    };
     Some(frame.address() as *mut u8)
 }
 
@@ -110,16 +200,44 @@ pub fn free_segment(ptr: *mut u8) {
 }
 
 /// Drop one reference to `frame`; free it when the last reference goes away.
+fn cached_frame(addr: usize) -> bool {
+    let mut cpu = 0;
+    while cpu < CACHES.len() {
+        if CACHES[cpu].lock().contains(addr) {
+            return true;
+        }
+        cpu += 1;
+    }
+    false
+}
+
 pub fn free_frame(frame: PhysFrame) -> Result<(), FrameError> {
     match REFS.release(frame.address()) {
         Release::Shared => Ok(()),
-        Release::Last | Release::Untracked => ALLOC.lock().free(frame),
+        Release::Last => {
+            let mut cache = CACHES[cpu_index()].lock();
+            if cache.push(frame.address()) {
+                Ok(())
+            } else {
+                ALLOC.lock().free(frame)
+            }
+        }
+        Release::Untracked => {
+            if cached_frame(frame.address()) {
+                Err(FrameError::NotAllocated)
+            } else {
+                ALLOC.lock().free(frame)
+            }
+        }
     }
 }
 
 /// Try to allocate a task stack (8 contiguous frames, identity mapped).
 pub fn try_alloc_stack() -> Option<*mut u8> {
-    let frame = ALLOC.lock().alloc_contiguous(STACK_FRAMES)?;
+    let Some(frame) = ALLOC.lock().alloc_contiguous(STACK_FRAMES) else {
+        crate::oom::note_failure();
+        return None;
+    };
     Some(frame.address() as *mut u8)
 }
 

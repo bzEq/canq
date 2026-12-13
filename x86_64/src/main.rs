@@ -21,6 +21,7 @@ mod ioapic;
 mod irq;
 mod mm;
 mod net;
+mod oom;
 mod page_table;
 mod percpu;
 mod persist;

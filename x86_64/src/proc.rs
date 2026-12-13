@@ -706,6 +706,36 @@ pub fn set_sigaction(pid: u64, sig: u64, action: SigAction) -> Option<SigAction>
     None
 }
 
+/// Collect live user processes for the OOM policy.  PID 1 is protected.
+pub fn oom_candidates(out: &mut [canq_common::oom::Candidate]) -> usize {
+    let _guard = LOCK.lock();
+    let table = procs();
+    let mut n = 0;
+    let mut slot = 0;
+    while slot < MAX_PROCS && n < out.len() {
+        let p = unsafe { &*table.add(slot) };
+        if p.state == State::Live
+            && p.aspace != core::ptr::null_mut()
+            && p.pid != KERNEL_PID
+        {
+            let rss = unsafe { (*p.aspace).memory_stats().rss_bytes };
+            out[n] = canq_common::oom::Candidate {
+                pid: p.pid as u32,
+                rss_bytes: rss,
+                protected: p.pid == 1,
+            };
+            n += 1;
+        }
+        slot += 1;
+    }
+    n
+}
+
+/// Ask the process table to terminate an OOM victim.
+pub fn oom_kill(pid: u32) -> bool {
+    signal(pid as u64, SIGKILL as u64)
+}
+
 /// Queue `sig` for `pid`.
 ///
 /// SIGCONT resumes a stopped process even when its disposition is SIG_IGN,

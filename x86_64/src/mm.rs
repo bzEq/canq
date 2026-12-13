@@ -287,6 +287,12 @@ impl ForkBackend for ForkOps<'_, '_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub vm_bytes: u64,
+    pub rss_bytes: u64,
+}
+
 pub struct AddressSpace {
     pub root: u64,
     vmas: VmaTable<Vma, MAX_VMAS>,
@@ -306,6 +312,31 @@ impl AddressSpace {
 
     pub fn vma_count(&self) -> usize {
         self.vmas.len()
+    }
+
+    /// Approximate VmSize and resident bytes for the OOM policy and status.
+    pub fn memory_stats(&self) -> MemoryStats {
+        let _mm = MM_LOCK.lock();
+        let mut vm_bytes = 0u64;
+        let mut rss_bytes = 0u64;
+        let mut i = 0;
+        while i < self.vmas.len() {
+            let vma = self.vmas.get(i);
+            vm_bytes += vma.end.saturating_sub(vma.start);
+            let mut page = align_up(vma.start, PAGE_SIZE);
+            let end = vma.end & !(PAGE_SIZE - 1);
+            while page < end {
+                if unsafe { walk(self.root, page, HHDM_BASE) }.is_some() {
+                    rss_bytes += PAGE_SIZE;
+                }
+                page += PAGE_SIZE;
+            }
+            i += 1;
+        }
+        MemoryStats {
+            vm_bytes,
+            rss_bytes,
+        }
     }
 
     /// CPUs with this address space currently loaded.
