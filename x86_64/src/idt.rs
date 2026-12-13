@@ -3,6 +3,8 @@
 use core::arch::{asm, global_asm};
 use core::ptr;
 
+use canq_common::trap::TrapContext as _;
+
 use crate::gdt;
 use crate::sync::SyncUnsafeCell;
 use crate::trace;
@@ -285,6 +287,52 @@ pub unsafe fn load() {
     );
 }
 
+/// Semantic view of the register block saved by `isr_common`.
+pub struct InterruptTrap {
+    base: *mut u64,
+    user: bool,
+}
+
+impl InterruptTrap {
+    unsafe fn get(&self, slot: usize) -> u64 {
+        *self.base.add(slot)
+    }
+
+    unsafe fn set(&mut self, slot: usize, value: u64) {
+        *self.base.add(slot) = value;
+    }
+}
+
+impl canq_common::trap::TrapContext for InterruptTrap {
+    fn user_mode(&self) -> bool {
+        self.user
+    }
+
+    fn pc(&self) -> u64 {
+        unsafe { self.get(17) }
+    }
+
+    fn set_pc(&mut self, pc: u64) {
+        unsafe { self.set(17, pc) }
+    }
+
+    fn sp(&self) -> u64 {
+        unsafe { self.get(20) }
+    }
+
+    fn set_sp(&mut self, sp: u64) {
+        unsafe { self.set(20, sp) }
+    }
+
+    fn return_value(&self) -> u64 {
+        unsafe { self.get(14) }
+    }
+
+    fn set_return_value(&mut self, value: i64) {
+        unsafe { self.set(14, value as u64) }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn interrupt_dispatch(
     vector: u64,
@@ -294,13 +342,18 @@ pub extern "C" fn interrupt_dispatch(
     user_rsp: u64,
     frame: *mut u64,
 ) {
+    let trap = InterruptTrap {
+        base: frame,
+        user: cs & 3 != 0,
+    };
+    debug_assert_eq!(trap.pc(), rip);
     match vector {
         32 => {
             trace::record(trace::IRQ_TIMER, vector, crate::apic::ticks(), 0);
             crate::apic::timer_tick();
             crate::event::timer_tick();
             crate::task::on_timer();
-            if cs & 3 != 0 {
+            if trap.user_mode() {
                 unsafe {
                     crate::user::deliver_interrupt_pending(frame);
                 }
@@ -323,7 +376,7 @@ pub extern "C" fn interrupt_dispatch(
             if crate::mm::page_fault(va, error, rip) {
                 return;
             }
-            if cs & 3 != 0 {
+            if trap.user_mode() {
                 use canq_common::signal::SIGSEGV;
                 let code = if error & 1 == 0 { 1 } else { 2 }; // MAPERR/ACCERR
                 let delivered = unsafe {
@@ -367,7 +420,7 @@ pub extern "C" fn interrupt_dispatch(
         0xff => {}
         _ => {
             let cr2 = unsafe { crate::cpu::read_cr2() };
-            if cs & 3 != 0 {
+            if trap.user_mode() {
                 crate::user::user_fault(vector, error, cr2, rip, user_rsp);
             }
             crate::println!(
@@ -380,7 +433,7 @@ pub extern "C" fn interrupt_dispatch(
     // A thread asked to terminate by exit_group exits only when it is about
     // to return to user mode; at this point the interrupt path holds no
     // kernel locks and the syscall frame still has to be unwound normally.
-    if cs & 3 != 0 {
+    if trap.user_mode() {
         if let Some(status) = crate::task::exit_requested() {
             crate::task::exit_current(status);
         }

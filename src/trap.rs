@@ -1,6 +1,8 @@
 use core::arch::asm;
 use core::sync::atomic::Ordering;
 
+use canq_common::trap::TrapContext as _;
+
 use crate::cpu::{this_cpu, MAX_CPUS};
 use crate::sbi;
 
@@ -27,6 +29,56 @@ const _: () = assert!(core::mem::offset_of!(TrapFrame, sepc) == 256);
 const _: () = assert!(core::mem::offset_of!(TrapFrame, sstatus) == 264);
 const _: () = assert!(core::mem::offset_of!(TrapFrame, scause) == 272);
 const _: () = assert!(core::mem::offset_of!(TrapFrame, stval) == 280);
+
+impl canq_common::trap::TrapContext for TrapFrame {
+    fn user_mode(&self) -> bool {
+        self.sstatus & SSTATUS_SPP == 0
+    }
+
+    fn pc(&self) -> u64 {
+        self.sepc as u64
+    }
+
+    fn set_pc(&mut self, pc: u64) {
+        self.sepc = pc as usize;
+    }
+
+    fn sp(&self) -> u64 {
+        self.regs[2] as u64
+    }
+
+    fn set_sp(&mut self, sp: u64) {
+        self.regs[2] = sp as usize;
+    }
+
+    fn return_value(&self) -> u64 {
+        self.regs[10] as u64
+    }
+
+    fn set_return_value(&mut self, value: i64) {
+        self.regs[10] = value as usize;
+    }
+
+    fn fault_address(&self) -> u64 {
+        self.stval as u64
+    }
+}
+
+impl canq_common::trap::SyscallFrame for TrapFrame {
+    fn syscall_number(&self) -> u64 {
+        self.regs[17] as u64
+    }
+
+    fn syscall_arg(&self, index: usize) -> u64 {
+        debug_assert!(index < canq_common::trap::MAX_SYSCALL_ARGS);
+        self.regs[10 + index] as u64
+    }
+
+    fn advance_syscall(&mut self) {
+        // ecall is always a 4-byte instruction.
+        self.sepc += 4;
+    }
+}
 
 /// Per-hart trap-entry state, pointed to by sscratch while user code runs.
 /// The layout and 32-byte size are hard-coded in asm/trap.S.
@@ -124,7 +176,7 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
         }
     } else {
         let cause = scause & 0xff;
-        let from_user = frame.sstatus & SSTATUS_SPP == 0;
+        let from_user = frame.user_mode();
         if from_user {
             match cause {
                 // Environment call from U-mode.
@@ -160,7 +212,7 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
     // Deliver pending signals before returning to U-mode.  A handled signal
     // rewrites the trap frame to enter the user handler; a stop changes the
     // task state so the scheduler below switches away.
-    if frame.sstatus & SSTATUS_SPP == 0 {
+    if frame.user_mode() {
         let task = crate::sched::current_task();
         if crate::sched::group_exit_pending(task) {
             let status = unsafe { (*task).group_status.load(Ordering::Acquire) };
@@ -173,7 +225,7 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 "[trap] bad user return: id={} name={} sepc={:#x} sstatus={:#x}",
                 id,
                 name,
-                frame.sepc,
+                frame.pc(),
                 frame.sstatus
             );
             panic!("user return outside the user window");

@@ -7,9 +7,11 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod arch;
+pub mod boot;
 pub mod buddy;
 pub mod child_table;
 pub mod cpio;
+pub mod cpu;
 pub mod fork_copy;
 pub mod frame_alloc;
 pub mod frame_cache;
@@ -29,6 +31,7 @@ pub mod shootdown;
 pub mod signal;
 pub mod slab;
 pub mod task_ref;
+pub mod trap;
 pub mod turnstile;
 pub mod va;
 pub mod vfs;

@@ -1354,6 +1354,58 @@ impl SyscallFrame {
     }
 }
 
+impl canq_common::trap::TrapContext for SyscallFrame {
+    fn user_mode(&self) -> bool {
+        true
+    }
+
+    fn pc(&self) -> u64 {
+        self.user_rip
+    }
+
+    fn set_pc(&mut self, pc: u64) {
+        self.user_rip = pc;
+    }
+
+    fn sp(&self) -> u64 {
+        self.user_rsp
+    }
+
+    fn set_sp(&mut self, sp: u64) {
+        self.user_rsp = sp;
+    }
+
+    fn return_value(&self) -> u64 {
+        self.rax
+    }
+
+    fn set_return_value(&mut self, value: i64) {
+        self.rax = value as u64;
+    }
+}
+
+impl canq_common::trap::SyscallFrame for SyscallFrame {
+    fn syscall_number(&self) -> u64 {
+        self.rax
+    }
+
+    fn syscall_arg(&self, index: usize) -> u64 {
+        match index {
+            0 => self.rdi,
+            1 => self.rsi,
+            2 => self.rdx,
+            3 => self.r10,
+            4 => self.r8,
+            5 => self.r9,
+            _ => panic!("syscall argument index out of range"),
+        }
+    }
+
+    fn advance_syscall(&mut self) {
+        // SYSCALL already saved the next RIP in RCX/user_rip.
+    }
+}
+
 global_asm!(
     r#"
     .section .text
@@ -1962,7 +2014,10 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
     if trace_this {
         TRACE_LAST.store(result as u64, Ordering::Relaxed);
     }
-    frame.rax = result as u64;
+    canq_common::trap::apply(
+        frame,
+        canq_common::trap::SyscallAction::Return(result),
+    );
     unsafe {
         deliver_pending(frame);
     }

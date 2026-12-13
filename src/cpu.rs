@@ -65,10 +65,9 @@ pub fn set_this_cpu(id: usize) {
     CPUS[id].online.store(true, Ordering::Release);
 }
 
-/// Disable supervisor interrupts, returning the old SIE bit (0 or 2).
-#[inline(always)]
 /// Enable the FPU in S-mode and mark it Initial.  User traps restore their
 /// own FS bits in `sstatus`; task switches save/restore the register file.
+#[inline(always)]
 pub fn enable_fpu() {
     unsafe {
         asm!(
@@ -79,6 +78,7 @@ pub fn enable_fpu() {
     }
 }
 
+/// Disable supervisor interrupts, returning the old SIE bit (0 or 2).
 pub fn irq_save() -> usize {
     let old: usize;
     // Do not mark this `nomem`: memory accesses must not move across the
@@ -115,4 +115,53 @@ pub fn disable_irqs() {
 #[inline(always)]
 pub fn wfi() {
     unsafe { asm!("wfi", options(nomem, nostack)) };
+}
+
+/// RISC-V binding for the shared CPU primitives.
+pub struct RiscvCpu;
+
+impl canq_common::cpu::CpuOps for RiscvCpu {
+    type IrqState = usize;
+
+    fn current_cpu() -> usize {
+        crate::cpu::this_cpu().id as usize
+    }
+
+    fn irq_save() -> Self::IrqState {
+        crate::cpu::irq_save()
+    }
+
+    fn irq_restore(state: Self::IrqState) {
+        crate::cpu::irq_restore(state);
+    }
+
+    fn irqs_enabled() -> bool {
+        crate::cpu::irqs_enabled()
+    }
+
+    fn wait_for_interrupt() {
+        crate::cpu::wfi();
+    }
+
+    fn halt() -> ! {
+        loop {
+            crate::cpu::wfi();
+        }
+    }
+
+    fn flush_tlb_all() {
+        crate::paging::flush_tlb();
+    }
+
+    fn flush_tlb_page(address: u64) {
+        crate::paging::flush_page(address as usize);
+    }
+
+    fn send_reschedule_ipi(cpu: usize) -> bool {
+        if cpu >= MAX_CPUS {
+            return false;
+        }
+        crate::sbi::send_ipi(1usize << cpu);
+        true
+    }
 }

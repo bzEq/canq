@@ -17,7 +17,7 @@ use crate::addr::HHDM_BASE;
 use crate::page_table::{
     kernel_root, remap_4k, unmap_4k, zero_frame, PageTableBuilder, PTE_NX, PTE_PRESENT, PTE_WRITE,
 };
-use crate::{apic, cpu, frames, percpu, task, vmalloc};
+use crate::{cpu, frames, percpu, task, vmalloc};
 
 /// A TLB requester must be able to acknowledge another CPU's shootdown while
 /// it waits for the single request slot.  Keeping IRQs disabled while
@@ -128,10 +128,7 @@ fn invalidate_pages(va: u64, pages: usize) {
         if mask & (1 << cpu) == 0 {
             continue;
         }
-        let pc = percpu::get(cpu);
-        unsafe {
-            apic::send_ipi_to((*pc).lapic_id as u8, apic::RESCHEDULE_VECTOR);
-        }
+        let _ = <crate::cpu::X86Cpu as canq_common::cpu::CpuOps>::send_reschedule_ipi(cpu);
     }
 
     let start = cpu::rdtsc();

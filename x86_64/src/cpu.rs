@@ -172,6 +172,14 @@ pub fn interrupts_disable() {
     }
 }
 
+pub fn interrupts_enabled() -> bool {
+    let flags: u64;
+    unsafe {
+        asm!("pushfq", "pop {}", out(reg) flags);
+    }
+    flags & (1 << 9) != 0
+}
+
 /// Save RFLAGS, then disable interrupts.  Returns the previous RFLAGS.
 pub unsafe fn interrupt_save_disable() -> u64 {
     let flags: u64;
@@ -277,4 +285,65 @@ pub unsafe fn switch_to_kernel_pml4(root: u64) {
         SMAP_ACTIVE.store(true, Ordering::Relaxed);
     }
     write_cr4(cr4);
+}
+
+/// x86_64 binding for the shared CPU primitives.
+pub struct X86Cpu;
+
+impl canq_common::cpu::CpuOps for X86Cpu {
+    type IrqState = u64;
+
+    fn current_cpu() -> usize {
+        unsafe { (*crate::percpu::current()).cpu_index as usize }
+    }
+
+    fn irq_save() -> Self::IrqState {
+        unsafe { crate::cpu::interrupt_save_disable() }
+    }
+
+    fn irq_restore(state: Self::IrqState) {
+        unsafe { crate::cpu::interrupt_restore(state) }
+    }
+
+    fn irqs_enabled() -> bool {
+        crate::cpu::interrupts_enabled()
+    }
+
+    fn wait_for_interrupt() {
+        unsafe {
+            // `sti` takes effect after the following instruction, so `hlt`
+            // runs with interrupts enabled; the saved flags then restore the
+            // caller's interrupt state.
+            asm!("pushfq", "sti", "hlt", "popfq");
+        }
+    }
+
+    fn halt() -> ! {
+        crate::cpu::halt()
+    }
+
+    fn flush_tlb_all() {
+        unsafe {
+            let root = crate::cpu::read_cr3();
+            crate::cpu::write_cr3(root);
+        }
+    }
+
+    fn flush_tlb_page(address: u64) {
+        crate::cpu::invlpg(address);
+    }
+
+    fn send_reschedule_ipi(cpu: usize) -> bool {
+        if cpu >= crate::percpu::MAX_CPUS {
+            return false;
+        }
+        let pc = crate::percpu::get(cpu);
+        unsafe {
+            if (*pc).online == 0 {
+                return false;
+            }
+            crate::apic::send_ipi_to((*pc).lapic_id as u8, crate::apic::RESCHEDULE_VECTOR);
+        }
+        true
+    }
 }

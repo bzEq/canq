@@ -70,6 +70,7 @@ mod virtio_input;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
+use canq_common::boot::{BootInfo, BootOps};
 use cpu::MAX_CPUS;
 use paging_core::{pte_pa, PteFlags};
 use sched::{
@@ -200,180 +201,231 @@ fn alloc_error(layout: core::alloc::Layout) -> ! {
     );
 }
 
+struct RiscvBoot {
+    hartid: usize,
+    dtb: usize,
+    info: BootInfo,
+}
+
+impl RiscvBoot {
+    fn new(hartid: usize, dtb: usize) -> Self {
+        assert!(hartid < MAX_CPUS, "hartid out of range");
+        Self {
+            hartid,
+            dtb,
+            info: BootInfo::new("riscv64", hartid, MAX_CPUS),
+        }
+    }
+}
+
+impl BootOps for RiscvBoot {
+    fn info(&self) -> BootInfo {
+        self.info
+    }
+
+    fn early(&mut self) {
+        console::init();
+        crate::println!();
+        crate::println!("canq: RISC-V64 multicore kernel");
+        crate::println!("canq: Linux-style context switch + Solaris-style turnstiles");
+        crate::println!("canq: priority inheritance enabled");
+        crate::println!("canq: boot hart {}, {MAX_CPUS} harts configured", self.hartid);
+
+        cpu::set_this_cpu(self.hartid);
+        cpu::enable_fpu();
+        trap::init_trap_vector();
+        canq_common::cpu::self_test::<cpu::RiscvCpu>();
+    }
+
+    fn memory(&mut self) {
+        // Physical memory first: task stacks are allocated from here.  The
+        // DTB and an optional QEMU -initrd live in RAM; reserve both before
+        // any frame can be handed out.
+        frames::init();
+        let initrd = crate::fs::init_from_dtb(self.dtb);
+        if let Some((start, end)) = initrd {
+            crate::println!(
+                "canq: initrd {start:#x}..{end:#x} ({} MiB)",
+                (end - start) / (1024 * 1024)
+            );
+            frames::reserve_phys(start, end);
+        }
+        crate::fs::init_index();
+        crate::trace::set_enabled(crate::fs::trace_requested());
+        crate::trace::set_all_probes(crate::fs::trace_all_requested());
+        crate::trace::boot(crate::trace::BOOT_START, self.hartid as u64, self.dtb as u64);
+        let dtb_size = crate::fs::dtb_size();
+        if dtb_size != 0 {
+            frames::reserve_phys(self.dtb, self.dtb + dtb_size);
+        }
+        frames::self_test();
+        let (free_frames, _, reserved_frames) = frames::stats();
+        crate::trace::boot(
+            crate::trace::BOOT_FRAMES,
+            free_frames as u64,
+            reserved_frames as u64,
+        );
+
+        // Idle contexts for every hart (their stacks are the boot stacks).
+        for c in 0..MAX_CPUS {
+            sched::create_idle(c);
+        }
+
+        spawn_tests();
+    }
+
+    fn paging(&mut self) {
+        // Build and install the Sv39 kernel address space. All kernel
+        // accesses are identity mapped; text is RX, rodata R, everything
+        // else RW NX.
+        paging::init();
+        paging::enable();
+        vmalloc::init_root();
+        paging::self_test();
+        crate::futex::shared_key_self_test();
+        crate::trace::boot(crate::trace::BOOT_PAGING, 0, 0);
+    }
+
+    fn irq(&mut self) {
+        trap::init_timer();
+
+        // The PLIC lives in device MMIO, so it is reachable only after
+        // paging.
+        irq::init();
+        irq::init_local();
+        assert!(
+            console::init_rx_irq(),
+            "console: UART0 RX interrupt registration failed"
+        );
+        crate::println!("canq: UART0 RX interrupt enabled (PLIC source 10)");
+        crate::trace::boot(
+            crate::trace::BOOT_IRQ,
+            console::UART0_SOURCE as u64,
+            0,
+        );
+    }
+
+    fn smp(&mut self) {
+        // OpenSBI only entered us on the boot hart, so start the others
+        // through SBI HSM; each one enters secondary_entry() in boot.S and
+        // parks on KERNEL_READY until device discovery is complete.
+        for h in 0..MAX_CPUS {
+            if h != self.hartid {
+                let err = sbi::hart_start(h, asm::secondary_entry as usize, 0);
+                crate::println!("canq: hart {h} start -> {err}");
+            }
+        }
+        crate::trace::boot(crate::trace::BOOT_SMP, MAX_CPUS as u64, self.hartid as u64);
+        // OpenSBI's warm init may have cleared this hart's S-mode PLIC
+        // enables and SEIE while starting the others; re-arm after the HSM
+        // calls.
+        irq::init_local();
+    }
+
+    fn devices(&mut self) {
+        tmpfs::self_test();
+
+        // The slab self-test compares per-class `in_use` snapshots.  Run it
+        // on the boot hart while the APs are parked and before any task can
+        // exit, so no other CPU can allocate or free a block while the
+        // snapshots are taken.
+        assert!(
+            crate::slab_kernel::self_test(),
+            "slab allocator self-test failed"
+        );
+        assert!(
+            crate::slab_kernel::fallback_self_test(),
+            "fallback allocator self-test failed"
+        );
+        assert!(
+            crate::slab_kernel::page_self_test(),
+            "page reclaim self-test failed"
+        );
+        crate::vmalloc::self_test();
+        assert!(
+            crate::slab_kernel::large_self_test(),
+            "large chunk allocator self-test failed"
+        );
+        assert!(
+            crate::slab_kernel::virtual_segment_self_test(),
+            "virtual segment self-test failed"
+        );
+        assert!(
+            crate::slab_kernel::alloc_self_test(),
+            "Box/Vec allocator self-test failed"
+        );
+        crate::vmalloc::enable_reclaim();
+
+        if ramfb::init() {
+            crate::println!("canq: ramfb {}x{} XRGB8888", ramfb::WIDTH, ramfb::HEIGHT);
+        } else {
+            crate::println!("canq: no ramfb display");
+        }
+        let inputs = virtio_input::init();
+        if inputs != 0 {
+            crate::println!("canq: {inputs} virtio input device(s)");
+        } else {
+            crate::println!("canq: no virtio input device");
+        }
+
+        if virtio_blk::init() {
+            crate::println!(
+                "canq: virtio-blk {} MiB",
+                virtio_blk::capacity_sectors() / 2048
+            );
+            if tmpfs::PERSIST.load_persistent() {
+                crate::println!("canq: /persist loaded from disk");
+            } else {
+                crate::println!("canq: /persist disk image unusable; running volatile");
+            }
+        } else {
+            crate::println!("canq: no virtio-blk device; /persist is volatile");
+        }
+        crate::trace::boot(crate::trace::BOOT_DEVICES, inputs as u64, 0);
+        arch_traits::bindings();
+        canq_common::arch::Console::write_bytes(
+            &arch_traits::CONSOLE,
+            b"canq: arch console trait ok\n",
+        );
+        let present = inputs.min(arch_traits::INPUTS.len());
+        let input_refs: [&dyn canq_common::arch::InputDevice; 2] =
+            [&arch_traits::INPUTS[0], &arch_traits::INPUTS[1]];
+        let block: Option<&dyn canq_common::arch::BlockDevice> = if virtio_blk::present() {
+            Some(&arch_traits::BLOCK)
+        } else {
+            None
+        };
+        let summary = canq_common::arch::summarize(
+            &arch_traits::TIMER,
+            block,
+            &input_refs[..present],
+        );
+        crate::println!(
+            "canq: arch devices timer={}Hz block={}MiB inputs={}",
+            summary.timer_hz,
+            summary.block_sectors / 2048,
+            summary.inputs
+        );
+    }
+
+    fn scheduler(&mut self) -> ! {
+        // Device discovery is complete: release the APs parked in
+        // secondary_entry() and enter the scheduler.
+        KERNEL_READY.store(true, Ordering::Release);
+        crate::println!("canq: entering scheduler on hart {}", self.hartid);
+        crate::trace::boot(
+            crate::trace::BOOT_SCHEDULER,
+            self.hartid as u64,
+            0,
+        );
+        sched::idle_loop()
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
-    console::init();
-    crate::println!();
-    crate::println!("canq: RISC-V64 multicore kernel");
-    crate::println!("canq: Linux-style context switch + Solaris-style turnstiles");
-    crate::println!("canq: priority inheritance enabled");
-    crate::println!("canq: boot hart {hartid}, {MAX_CPUS} harts configured");
-
-    assert!(hartid < MAX_CPUS, "hartid out of range");
-    cpu::set_this_cpu(hartid);
-    cpu::enable_fpu();
-    trap::init_trap_vector();
-
-    // Physical memory first: task stacks are allocated from here.  The DTB
-    // and an optional QEMU -initrd live in RAM; reserve both before any
-    // frame can be handed out.
-    frames::init();
-    let initrd = crate::fs::init_from_dtb(dtb);
-    if let Some((start, end)) = initrd {
-        crate::println!(
-            "canq: initrd {start:#x}..{end:#x} ({} MiB)",
-            (end - start) / (1024 * 1024)
-        );
-        frames::reserve_phys(start, end);
-    }
-    crate::fs::init_index();
-    crate::trace::set_enabled(crate::fs::trace_requested());
-    crate::trace::set_all_probes(crate::fs::trace_all_requested());
-    crate::trace::boot(crate::trace::BOOT_START, hartid as u64, dtb as u64);
-    let dtb_size = crate::fs::dtb_size();
-    if dtb_size != 0 {
-        frames::reserve_phys(dtb, dtb + dtb_size);
-    }
-    frames::self_test();
-    let (free_frames, _, reserved_frames) = frames::stats();
-    crate::trace::boot(
-        crate::trace::BOOT_FRAMES,
-        free_frames as u64,
-        reserved_frames as u64,
-    );
-
-    // Idle contexts for every hart (their stacks are the boot stacks).
-    for c in 0..MAX_CPUS {
-        sched::create_idle(c);
-    }
-
-    spawn_tests();
-
-    trap::init_timer();
-
-    // Build and install the Sv39 kernel address space. All kernel accesses
-    // are identity mapped; text is RX, rodata R, everything else RW NX.
-    paging::init();
-    paging::enable();
-    vmalloc::init_root();
-    paging::self_test();
-    crate::futex::shared_key_self_test();
-    crate::trace::boot(crate::trace::BOOT_PAGING, 0, 0);
-
-    // The PLIC lives in device MMIO, so it is reachable only after paging.
-    irq::init();
-    irq::init_local();
-    assert!(
-        console::init_rx_irq(),
-        "console: UART0 RX interrupt registration failed"
-    );
-    crate::println!("canq: UART0 RX interrupt enabled (PLIC source 10)");
-    crate::trace::boot(
-        crate::trace::BOOT_IRQ,
-        console::UART0_SOURCE as u64,
-        0,
-    );
-    tmpfs::self_test();
-
-    // The slab self-test compares per-class `in_use` snapshots.  Run it on
-    // the boot hart before the APs start and before any task can exit, so no
-    // other CPU can allocate or free a block while the snapshots are taken.
-    assert!(
-        crate::slab_kernel::self_test(),
-        "slab allocator self-test failed"
-    );
-    assert!(
-        crate::slab_kernel::fallback_self_test(),
-        "fallback allocator self-test failed"
-    );
-    assert!(
-        crate::slab_kernel::page_self_test(),
-        "page reclaim self-test failed"
-    );
-    crate::vmalloc::self_test();
-    assert!(
-        crate::slab_kernel::large_self_test(),
-        "large chunk allocator self-test failed"
-    );
-    assert!(
-        crate::slab_kernel::virtual_segment_self_test(),
-        "virtual segment self-test failed"
-    );
-    assert!(
-        crate::slab_kernel::alloc_self_test(),
-        "Box/Vec allocator self-test failed"
-    );
-    crate::vmalloc::enable_reclaim();
-
-    if ramfb::init() {
-        crate::println!("canq: ramfb {}x{} XRGB8888", ramfb::WIDTH, ramfb::HEIGHT);
-    } else {
-        crate::println!("canq: no ramfb display");
-    }
-    let inputs = virtio_input::init();
-    if inputs != 0 {
-        crate::println!("canq: {inputs} virtio input device(s)");
-    } else {
-        crate::println!("canq: no virtio input device");
-    }
-
-    if virtio_blk::init() {
-        crate::println!(
-            "canq: virtio-blk {} MiB",
-            virtio_blk::capacity_sectors() / 2048
-        );
-        if tmpfs::PERSIST.load_persistent() {
-            crate::println!("canq: /persist loaded from disk");
-        } else {
-            crate::println!("canq: /persist disk image unusable; running volatile");
-        }
-    } else {
-        crate::println!("canq: no virtio-blk device; /persist is volatile");
-    }
-    crate::trace::boot(crate::trace::BOOT_DEVICES, inputs as u64, 0);
-    arch_traits::bindings();
-    canq_common::arch::Console::write_bytes(
-        &arch_traits::CONSOLE,
-        b"canq: arch console trait ok\n",
-    );
-    let present = inputs.min(arch_traits::INPUTS.len());
-    let input_refs: [&dyn canq_common::arch::InputDevice; 2] =
-        [&arch_traits::INPUTS[0], &arch_traits::INPUTS[1]];
-    let block: Option<&dyn canq_common::arch::BlockDevice> = if virtio_blk::present() {
-        Some(&arch_traits::BLOCK)
-    } else {
-        None
-    };
-    let summary = canq_common::arch::summarize(
-        &arch_traits::TIMER,
-        block,
-        &input_refs[..present],
-    );
-    crate::println!(
-        "canq: arch devices timer={}Hz block={}MiB inputs={}",
-        summary.timer_hz,
-        summary.block_sectors / 2048,
-        summary.inputs
-    );
-
-    // The kernel is fully initialized. OpenSBI only entered us on the
-    // boot hart, so start the others through SBI HSM; each one enters
-    // secondary_entry() in boot.S, which installs its boot stack.
-    KERNEL_READY.store(true, Ordering::Release);
-    for h in 0..MAX_CPUS {
-        if h != hartid {
-            let err = sbi::hart_start(h, asm::secondary_entry as usize, 0);
-            crate::println!("canq: hart {h} start -> {err}");
-        }
-    }
-    crate::trace::boot(crate::trace::BOOT_SMP, MAX_CPUS as u64, hartid as u64);
-    // OpenSBI's warm init may have cleared this hart's S-mode PLIC enables
-    // and SEIE while starting the others; re-arm after the HSM calls.
-    irq::init_local();
-
-    crate::println!("canq: entering scheduler on hart {hartid}");
-    crate::trace::boot(crate::trace::BOOT_SCHEDULER, hartid as u64, 0);
-    sched::idle_loop()
+    let mut boot = RiscvBoot::new(hartid, dtb);
+    canq_common::boot::run(&mut boot)
 }
 
 #[no_mangle]

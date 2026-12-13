@@ -1794,16 +1794,17 @@ fn linux_ecall(
         LINUX_FUTEX => sys_futex(a0, a1, a2, a3, a4, a5),
         _ => ENOSYS,
     };
-    if ret == EINTR
+    let action = if ret == EINTR
         && restartable_syscall(nr)
         && crate::signal::restart_pending(current_task())
     {
         // Leave a0/sepc untouched: the signal handler runs first, then
         // rt_sigreturn re-executes the ecall with its original arguments.
-        return;
-    }
-    frame.regs[10] = ret as usize;
-    frame.sepc += 4;
+        canq_common::trap::SyscallAction::Restart
+    } else {
+        canq_common::trap::SyscallAction::Return(ret as i64)
+    };
+    canq_common::trap::apply(frame, action);
 }
 
 fn restartable_syscall(nr: usize) -> bool {
@@ -5498,13 +5499,14 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
     debug_assert_eq!(frame.scause, 8);
     USER_ECALLS.fetch_add(1, Ordering::Relaxed);
 
-    let nr = frame.regs[17];
-    let a0 = frame.regs[10];
-    let a1 = frame.regs[11];
-    let a2 = frame.regs[12];
-    let a3 = frame.regs[13];
-    let a4 = frame.regs[14];
-    let a5 = frame.regs[15];
+    let args = canq_common::trap::SyscallArgs::capture(frame);
+    let nr = args.number as usize;
+    let a0 = args.arg(0) as usize;
+    let a1 = args.arg(1) as usize;
+    let a2 = args.arg(2) as usize;
+    let a3 = args.arg(3) as usize;
+    let a4 = args.arg(4) as usize;
+    let a5 = args.arg(5) as usize;
     crate::trace::record(
         crate::trace::SYSCALL_ENTER,
         nr as u64,
@@ -5526,8 +5528,10 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
         if ret == 0 {
             return;
         }
-        frame.regs[10] = ret as usize;
-        frame.sepc += 4;
+        canq_common::trap::apply(
+            frame,
+            canq_common::trap::SyscallAction::Return(ret as i64),
+        );
         return;
     }
 
@@ -5565,14 +5569,15 @@ pub fn handle_ecall(frame: &mut TrapFrame) {
         _ => ENOSYS,
     };
 
-    if ret == EINTR
+    let action = if ret == EINTR
         && matches!(nr, SYS_READ | SYS_WRITE)
         && crate::signal::restart_pending(current_task())
     {
-        return;
-    }
-    frame.regs[10] = ret as usize;
-    frame.sepc += 4; // ecall is always a 4-byte instruction
+        canq_common::trap::SyscallAction::Restart
+    } else {
+        canq_common::trap::SyscallAction::Return(ret as i64)
+    };
+    canq_common::trap::apply(frame, action);
 }
 
 /// Resolve a user store fault on a COW page.  Returns false when this is

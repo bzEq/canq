@@ -584,13 +584,7 @@ fn kick(cpu: usize) {
     if cpu == this_cpu() {
         return;
     }
-    let pc = percpu::get(cpu);
-    if pc.is_null() || unsafe { (*pc).online } == 0 {
-        return;
-    }
-    unsafe {
-        apic::send_ipi_to((*pc).lapic_id as u8, apic::RESCHEDULE_VECTOR);
-    }
+    let _ = <crate::cpu::X86Cpu as canq_common::cpu::CpuOps>::send_reschedule_ipi(cpu);
 }
 
 fn eprio_of(index: usize) -> u8 {
@@ -1260,13 +1254,7 @@ pub fn notify() {
         if cpu == current || WAITERS_CPU[cpu].load(Ordering::Relaxed) == 0 {
             continue;
         }
-        let pc = percpu::get(cpu);
-        if pc.is_null() || unsafe { (*pc).online } == 0 {
-            continue;
-        }
-        unsafe {
-            apic::send_ipi_to((*pc).lapic_id as u8, apic::RESCHEDULE_VECTOR);
-        }
+        let _ = <crate::cpu::X86Cpu as canq_common::cpu::CpuOps>::send_reschedule_ipi(cpu);
     }
 }
 

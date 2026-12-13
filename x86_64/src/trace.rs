@@ -37,15 +37,17 @@ pub const SYSCALL_ENTER: u16 = 192;
 pub const SYSCALL_EXIT: u16 = 193;
 
 // Boot-stage markers, recorded in a separate small ring before the normal
-// per-CPU rings can be used.
-pub const BOOT_START: u16 = 1;
-pub const BOOT_FRAMES: u16 = 2;
-pub const BOOT_PAGING: u16 = 3;
-pub const BOOT_IRQ: u16 = 4;
-pub const BOOT_DEVICES: u16 = 5;
-pub const BOOT_SMP: u16 = 6;
+// per-CPU rings can be used.  The ids come from the shared boot contract.
+use canq_common::boot::BootStage;
+
+pub const BOOT_START: u16 = BootStage::Early as u16;
+pub const BOOT_FRAMES: u16 = BootStage::Memory as u16;
+pub const BOOT_PAGING: u16 = BootStage::Paging as u16;
+pub const BOOT_IRQ: u16 = BootStage::Irq as u16;
+pub const BOOT_DEVICES: u16 = BootStage::Devices as u16;
+pub const BOOT_SMP: u16 = BootStage::Smp as u16;
 #[allow(dead_code)]
-pub const BOOT_SCHEDULER: u16 = 7;
+pub const BOOT_SCHEDULER: u16 = BootStage::Scheduler as u16;
 
 /// Event payload layout for the P0 probes: a 16-byte header plus three u64
 /// words.

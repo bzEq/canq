@@ -6,7 +6,7 @@ The repository currently contains two independent kernel crates:
 |---|---|---|
 | binary | `canq` | `canq-x86` |
 | architecture | RISC-V 64, QEMU `virt` | x86_64 long mode, Limine/QEMU `q35` |
-| scheduler | global priority ready queue, per-task affinity | global per-priority FIFO buckets |
+| scheduler | shared per-priority FIFO buckets, per-task affinity | shared per-priority FIFO buckets |
 | PI | turnstiles + `FUTEX_LOCK_PI` | PI futex table now backed by turnstiles |
 | Task | `enum Task { Idle, Normal }` | `enum Task { Idle, Normal }` |
 | MM | Sv39, VMAs, COW, TLB shootdown | 4-level paging, VMAs, COW, TLB shootdown |
@@ -140,6 +140,26 @@ pointers; the current x86 binding still uses task-slot indices internally.
   use `WaitAction`.
 - `common/src/child_table.rs`: the parent/child slot table and free-slot
   allocator used by the RISC-V scheduler and `wait`.
+- `common/src/trap.rs`: the semantic trap/syscall frame contract.  Assembly
+  still builds the native RISC-V `TrapFrame` or x86 `SyscallFrame`/interrupt
+  register block, but shared code reads user mode, PC/SP, syscall number and
+  arguments, fault address and the return register through `TrapContext` /
+  `SyscallFrame`.  `complete_syscall` owns the return-value plus PC-advance
+  protocol (a no-op advance on x86, `sepc += 4` on RISC-V), and `restart`
+  leaves the frame untouched for `ERESTARTSYS` handling.
+- `common/src/cpu.rs`: `CpuOps` for local-CPU policy: interrupt save/restore,
+  current CPU, halt/wait, TLB invalidation and reschedule IPIs.  `IrqGuard`
+  and `without_interrupts` are shared, and both ports run the same boot-time
+  contract self-test.  RISC-V's `RiscvCpu` and x86's `X86Cpu` are only
+  register-encoding adapters.
+- `common/src/boot.rs`: the canonical boot phases
+  (`early -> memory -> paging -> irq -> smp -> devices -> scheduler`),
+  portable `BootInfo` validation and the `BootOps` runner.  RISC-V's
+  `rust_main` and x86's `kmain` are now thin wrappers; each architecture
+  implements the phase callbacks, including its own firmware handoff,
+  page-table construction and device probing.  Secondary CPUs are started in
+  `smp` but do not run user tasks until `devices` has completed, so device
+  discovery still runs single-threaded on the boot CPU.
 - `common/src/priority.rs`: priority levels and the legacy chain bound.
 - `common/src/path.rs`: lexical path normalization.
 - x86 PI futexes now use turnstiles (`x86_64/src/turnstile.rs` binds the
@@ -377,6 +397,22 @@ pointers; the current x86 binding still uses task-slot indices internally.
   futexes (robust/PI handoff), but leaves musl's value `2` untouched: it is
   both the regular-mutex contention marker and the per-waiter protocol word
   of musl's condvar, and Linux never writes it from the kernel.
+- Trap and syscall entry are now described by `common::trap`: RISC-V's
+  `TrapFrame` and x86's `SyscallFrame`/`InterruptTrap` implement
+  `TrapContext` and `SyscallFrame`, syscall argument capture uses the shared
+  `SyscallArgs`, and `complete_syscall` is the one return protocol.  The
+  signal frames, `sret`/`iretq`/`sysret` and the assembly that builds the
+  native register block stay architecture-specific.
+- `common::cpu` now owns the local-CPU contract used by shared policy:
+  interrupt save/restore and `IrqGuard`, current CPU, halt/wait, TLB flush
+  and reschedule IPIs.  Both kernels expose only a zero-sized selector type
+  (`RiscvCpu`, `X86Cpu`) and run the shared contract self-test at boot.
+- `common::boot` owns the boot phase order and `BootInfo` validation.
+  `rust_main` and `kmain` are thin wrappers around `boot::run`; the
+  architecture-specific `BootOps` implementations still contain firmware
+  parsing, page-table construction and device probing.  Secondary CPUs
+  start in the `smp` phase but cannot run user tasks before `scheduler`, so
+  device discovery remains single-threaded on the boot CPU.
 - Keep `arch/riscv64` and `arch/x86_64` boot paths; a single build should
   produce both images from the same core sources.
 
@@ -394,19 +430,19 @@ pointers; the current x86 binding still uses task-slot indices internally.
 
 ## Remaining gaps
 
-- RISC-V's scheduler conversion is complete (enum `Task`, one global ready
-  queue, per-task affinity).  Both kernels now use generation-tagged
-  `TaskRef` handles for turnstile waiters, and RISC-V validates its turnstile
-  owner generation on every PI read.  The scheduler algorithms themselves are
-  still separate (RISC-V intrusive global priority queue, x86 per-priority
-  slot buckets); only the handle, lifecycle and reap policy are shared.
-- Both kernels now have a process table built around `ProcessCore`, and both
-  schedulers use the shared per-priority bucket core.  The remaining split is
-  inside each architecture's implementation: x86 associates runqueue slots
-  with its `Process` table, RISC-V keeps a separate task table and looks up
-  the process by `tgid`; context switch, affinity and trap code stay per
-  architecture.  The next unification step is the syscall/VFS layer, not the
-  process or runqueue storage.
+- RISC-V's scheduler conversion is complete (enum `Task`, per-task affinity)
+  and both kernels now run the shared `common::runqueue::PriorityQueue`
+  buckets.  Both use generation-tagged `TaskRef` handles for turnstile
+  waiters, and RISC-V validates its turnstile owner generation on every PI
+  read.  What remains per architecture is the link storage, affinity/on-CPU
+  eligibility and the context switch itself.
+- Both kernels now have a process table built around `ProcessCore`.  The
+  remaining split is inside each architecture's implementation: x86
+  associates runqueue slots with its `Process` table, RISC-V keeps a separate
+  task table and looks up the process by `tgid`; context switch, trap entry
+  and boot firmware handoff stay per architecture.  Trap/syscall frames and
+  the boot phase sequence are now shared contracts, so the next unification
+  step is the syscall/VFS policy layer.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

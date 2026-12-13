@@ -42,11 +42,7 @@ pub struct RiscvIpi;
 
 impl Ipi for RiscvIpi {
     fn send(&self, target: usize) -> bool {
-        if target >= usize::BITS as usize {
-            return false;
-        }
-        crate::sbi::send_ipi(1usize << target);
-        true
+        <crate::cpu::RiscvCpu as canq_common::cpu::CpuOps>::send_reschedule_ipi(target)
     }
 
     fn eoi(&self) {}

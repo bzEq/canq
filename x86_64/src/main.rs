@@ -918,680 +918,760 @@ fn alloc_error(layout: core::alloc::Layout) -> ! {
     );
 }
 
-#[no_mangle]
-pub extern "C" fn kmain() -> ! {
-    console::init();
-    crate::println!();
-    crate::println!("canq-x86: entered via Limine");
-    unsafe {
-        cpu::mask_pic();
-        cpu::enable_sse();
+struct X86Boot {
+    start: u64,
+    phys_base: u64,
+    hhdm: u64,
+    root: u64,
+    lapic_phys: u64,
+    cpu_count: u64,
+    bsp_lapic_id: u32,
+    mp_cpus: *mut *mut MpInfo,
+    ap_count: usize,
+    page_source: frames::PageSource,
+}
+
+impl X86Boot {
+    const fn new() -> Self {
+        Self {
+            start: 0,
+            phys_base: 0,
+            hhdm: 0,
+            root: 0,
+            lapic_phys: 0,
+            cpu_count: 0,
+            bsp_lapic_id: 0,
+            mp_cpus: core::ptr::null_mut(),
+            ap_count: 0,
+            page_source: frames::PageSource,
+        }
     }
-    let start = cpu::rdtsc();
+}
 
-    let base = unsafe { (*addr_of!(LIMINE_BASE_REVISION_TAG))[2] };
-    if base != 0 {
-        crate::println!("canq-x86: Limine base revision unsupported (tag={base})");
-        cpu::halt();
+impl canq_common::boot::BootOps for X86Boot {
+    fn info(&self) -> canq_common::boot::BootInfo {
+        let info = boot_info();
+        let mut boot = canq_common::boot::BootInfo::new("x86_64", 0, self.cpu_count as usize);
+        if info.initramfs_size != 0 {
+            boot = boot.with_initrd(info.initramfs_phys, info.initramfs_size);
+        }
+        boot
     }
-    stage("base revision", start);
 
-    layout_self_test();
-    crate::println!("canq-x86: layout self-test ok");
-    stage("layout", start);
+    fn early(&mut self) {
+        console::init();
+        crate::println!();
+        crate::println!("canq-x86: entered via Limine");
+        unsafe {
+            cpu::mask_pic();
+            cpu::enable_sse();
+        }
+        let start = cpu::rdtsc();
 
-    let mut cmdline = [0u8; 256];
-    let cmdline_len = unsafe {
-        let response = (*addr_of!(EXECUTABLE_CMDLINE_REQUEST)).response;
-        if response.is_null() || (*response).cmdline.is_null() {
-            0
-        } else {
-            let src = (*response).cmdline;
-            let mut len = 0;
-            while len < cmdline.len() - 1 && *src.add(len) != 0 {
-                len += 1;
+        let base = unsafe { (*addr_of!(LIMINE_BASE_REVISION_TAG))[2] };
+        if base != 0 {
+            crate::println!("canq-x86: Limine base revision unsupported (tag={base})");
+            cpu::halt();
+        }
+        stage("base revision", start);
+
+        layout_self_test();
+        crate::println!("canq-x86: layout self-test ok");
+        stage("layout", start);
+
+        let mut cmdline = [0u8; 256];
+        let cmdline_len = unsafe {
+            let response = (*addr_of!(EXECUTABLE_CMDLINE_REQUEST)).response;
+            if response.is_null() || (*response).cmdline.is_null() {
+                0
+            } else {
+                let src = (*response).cmdline;
+                let mut len = 0;
+                while len < cmdline.len() - 1 && *src.add(len) != 0 {
+                    len += 1;
+                }
+                ptr::copy_nonoverlapping(src, cmdline.as_mut_ptr(), len);
+                len
             }
-            ptr::copy_nonoverlapping(src, cmdline.as_mut_ptr(), len);
-            len
+        };
+        let cmdline_bytes = &cmdline[..cmdline_len];
+        parse_boot_args(cmdline_bytes);
+        {
+            let info = boot_info_mut();
+            info.cmdline = cmdline;
+            info.cmdline_len = cmdline_len;
         }
-    };
-    let cmdline_bytes = &cmdline[..cmdline_len];
-    parse_boot_args(cmdline_bytes);
-    {
-        let info = boot_info_mut();
-        info.cmdline = cmdline;
-        info.cmdline_len = cmdline_len;
-    }
-    if cmdline_len > 0 {
-        crate::println!(
-            "canq-x86: cmdline={}",
-            core::str::from_utf8(cmdline_bytes).unwrap_or("?")
-        );
-    }
-    trace::boot(trace::BOOT_START, 0, 0);
-    stage("cmdline", start);
-
-    let bootloader = unsafe {
-        let boot = (*addr_of!(BOOTLOADER_INFO_REQUEST)).response;
-        if boot.is_null() {
-            None
-        } else {
-            Some((cstr((*boot).name), cstr((*boot).version)))
-        }
-    };
-    if let Some((name, version)) = bootloader {
-        crate::println!("canq-x86: bootloader {name} {version}");
-    }
-
-    let (phys_base, virt_base) = unsafe {
-        let address = (*addr_of!(EXECUTABLE_ADDRESS_REQUEST)).response;
-        if address.is_null() {
-            crate::println!("canq-x86: executable address request missing");
-            cpu::halt();
-        }
-        ((*address).physical_base, (*address).virtual_base)
-    };
-    crate::println!("canq-x86: executable physical={phys_base:#x} virtual={virt_base:#x}");
-    if virt_base != KERNEL_BASE {
-        crate::println!(
-            "canq-x86: executable virtual base {virt_base:#x} != KERNEL_BASE {KERNEL_BASE:#x}"
-        );
-        cpu::halt();
-    }
-    KERNEL_PHYS_BASE.store(phys_base, Ordering::Relaxed);
-
-    let limine_hhdm = unsafe {
-        let hhdm = (*addr_of!(HHDM_REQUEST)).response;
-        if hhdm.is_null() {
-            crate::println!("canq-x86: HHDM request missing");
-            cpu::halt();
-        }
-        (*hhdm).offset
-    };
-    crate::println!("canq-x86: Limine HHDM offset={limine_hhdm:#x}");
-
-    let paging_mode = unsafe {
-        let paging = (*addr_of!(PAGING_MODE_REQUEST)).response;
-        if paging.is_null() {
-            crate::println!("canq-x86: paging mode request missing");
-            cpu::halt();
-        }
-        (*paging).mode
-    };
-    crate::println!("canq-x86: paging mode={paging_mode}");
-    if paging_mode != 0 {
-        crate::println!("canq-x86: expected 4-level paging mode");
-        cpu::halt();
-    }
-
-    let (cpu_count, bsp_lapic_id, mp_flags, mp_cpus) = unsafe {
-        let mp = (*addr_of!(MP_REQUEST)).response;
-        if mp.is_null() {
-            crate::println!("canq-x86: MP request missing");
-            cpu::halt();
-        }
-        ((*mp).cpu_count, (*mp).bsp_lapic_id, (*mp).flags, (*mp).cpus)
-    };
-    crate::println!("canq-x86: {cpu_count} CPUs, BSP LAPIC={bsp_lapic_id}");
-    stage("requests", start);
-
-    // Copy the memory map out of bootloader memory before it can be reused.
-    let memmap_count = unsafe {
-        let memmap = (*addr_of!(MEMMAP_REQUEST)).response;
-        if memmap.is_null() {
-            crate::println!("canq-x86: memory map request missing");
-            cpu::halt();
-        }
-        let count = (*memmap).entry_count as usize;
-        if count > MAX_MEMMAP_ENTRIES {
+        if cmdline_len > 0 {
             crate::println!(
-                "canq-x86: memory map has {count} entries, bootinfo holds {MAX_MEMMAP_ENTRIES}"
+                "canq-x86: cmdline={}",
+                core::str::from_utf8(cmdline_bytes).unwrap_or("?")
+            );
+        }
+        trace::boot(trace::BOOT_START, 0, 0);
+        stage("cmdline", start);
+
+        let bootloader = unsafe {
+            let boot = (*addr_of!(BOOTLOADER_INFO_REQUEST)).response;
+            if boot.is_null() {
+                None
+            } else {
+                Some((cstr((*boot).name), cstr((*boot).version)))
+            }
+        };
+        if let Some((name, version)) = bootloader {
+            crate::println!("canq-x86: bootloader {name} {version}");
+        }
+
+        let (phys_base, virt_base) = unsafe {
+            let address = (*addr_of!(EXECUTABLE_ADDRESS_REQUEST)).response;
+            if address.is_null() {
+                crate::println!("canq-x86: executable address request missing");
+                cpu::halt();
+            }
+            ((*address).physical_base, (*address).virtual_base)
+        };
+        crate::println!("canq-x86: executable physical={phys_base:#x} virtual={virt_base:#x}");
+        if virt_base != KERNEL_BASE {
+            crate::println!(
+                "canq-x86: executable virtual base {virt_base:#x} != KERNEL_BASE {KERNEL_BASE:#x}"
             );
             cpu::halt();
         }
-        let entries = (*memmap).entries;
-        let info = boot_info_mut();
-        for i in 0..count {
-            let entry = *entries.add(i);
-            info.memmap[i] = MemmapRecord {
-                base: (*entry).base,
-                length: (*entry).length,
-                kind: (*entry).kind,
-            };
-        }
-        info.memmap_count = count;
-        info.limine_hhdm = limine_hhdm;
-        info.kernel_phys_base = phys_base;
-        info.kernel_virt_base = virt_base;
-        info.cpu_count = cpu_count;
-        info.bsp_lapic_id = bsp_lapic_id;
-        info.mp_flags = mp_flags;
-        info.mp_cpus = mp_cpus;
-        count
-    };
+        KERNEL_PHYS_BASE.store(phys_base, Ordering::Relaxed);
+        self.phys_base = phys_base;
 
-    let (initramfs_phys, initramfs_size) = unsafe {
-        let mut found = (0u64, 0u64);
-        let response = (*addr_of!(MODULE_REQUEST)).response;
-        if response.is_null() {
-            crate::println!("canq-x86: no Limine modules");
-        } else {
-            let count = (*response).module_count as usize;
-            for index in 0..count {
-                let file = *(*response).modules.add(index);
-                if file.is_null() {
-                    continue;
-                }
-                let raw = (*file).address as u64;
-                let size = (*file).size;
-                let phys = if raw >= HHDM_BASE {
-                    raw - HHDM_BASE
-                } else {
-                    raw
-                };
-                let path = cstr((*file).path);
+        let limine_hhdm = unsafe {
+            let hhdm = (*addr_of!(HHDM_REQUEST)).response;
+            if hhdm.is_null() {
+                crate::println!("canq-x86: HHDM request missing");
+                cpu::halt();
+            }
+            (*hhdm).offset
+        };
+        crate::println!("canq-x86: Limine HHDM offset={limine_hhdm:#x}");
+        self.hhdm = limine_hhdm;
+
+        let paging_mode = unsafe {
+            let paging = (*addr_of!(PAGING_MODE_REQUEST)).response;
+            if paging.is_null() {
+                crate::println!("canq-x86: paging mode request missing");
+                cpu::halt();
+            }
+            (*paging).mode
+        };
+        crate::println!("canq-x86: paging mode={paging_mode}");
+        if paging_mode != 0 {
+            crate::println!("canq-x86: expected 4-level paging mode");
+            cpu::halt();
+        }
+
+        let (cpu_count, bsp_lapic_id, mp_flags, mp_cpus) = unsafe {
+            let mp = (*addr_of!(MP_REQUEST)).response;
+            if mp.is_null() {
+                crate::println!("canq-x86: MP request missing");
+                cpu::halt();
+            }
+            ((*mp).cpu_count, (*mp).bsp_lapic_id, (*mp).flags, (*mp).cpus)
+        };
+        crate::println!("canq-x86: {cpu_count} CPUs, BSP LAPIC={bsp_lapic_id}");
+        self.cpu_count = cpu_count;
+        self.bsp_lapic_id = bsp_lapic_id;
+        self.mp_cpus = mp_cpus;
+        stage("requests", start);
+
+        // Copy the memory map out of bootloader memory before it can be reused.
+        let memmap_count = unsafe {
+            let memmap = (*addr_of!(MEMMAP_REQUEST)).response;
+            if memmap.is_null() {
+                crate::println!("canq-x86: memory map request missing");
+                cpu::halt();
+            }
+            let count = (*memmap).entry_count as usize;
+            if count > MAX_MEMMAP_ENTRIES {
                 crate::println!(
-                    "canq-x86: module {index} {path} addr={raw:#x} phys={phys:#x} size={size}"
+                    "canq-x86: memory map has {count} entries, bootinfo holds {MAX_MEMMAP_ENTRIES}"
                 );
-                if path.ends_with("initramfs.cpio") && found.1 == 0 {
-                    found = (phys, size);
+                cpu::halt();
+            }
+            let entries = (*memmap).entries;
+            let info = boot_info_mut();
+            for i in 0..count {
+                let entry = *entries.add(i);
+                info.memmap[i] = MemmapRecord {
+                    base: (*entry).base,
+                    length: (*entry).length,
+                    kind: (*entry).kind,
+                };
+            }
+            info.memmap_count = count;
+            info.limine_hhdm = limine_hhdm;
+            info.kernel_phys_base = phys_base;
+            info.kernel_virt_base = virt_base;
+            info.cpu_count = cpu_count;
+            info.bsp_lapic_id = bsp_lapic_id;
+            info.mp_flags = mp_flags;
+            info.mp_cpus = mp_cpus;
+            count
+        };
+
+        let (initramfs_phys, initramfs_size) = unsafe {
+            let mut found = (0u64, 0u64);
+            let response = (*addr_of!(MODULE_REQUEST)).response;
+            if response.is_null() {
+                crate::println!("canq-x86: no Limine modules");
+            } else {
+                let count = (*response).module_count as usize;
+                for index in 0..count {
+                    let file = *(*response).modules.add(index);
+                    if file.is_null() {
+                        continue;
+                    }
+                    let raw = (*file).address as u64;
+                    let size = (*file).size;
+                    let phys = if raw >= HHDM_BASE {
+                        raw - HHDM_BASE
+                    } else {
+                        raw
+                    };
+                    let path = cstr((*file).path);
+                    crate::println!(
+                        "canq-x86: module {index} {path} addr={raw:#x} phys={phys:#x} size={size}"
+                    );
+                    if path.ends_with("initramfs.cpio") && found.1 == 0 {
+                        found = (phys, size);
+                    }
                 }
             }
-        }
-        let info = boot_info_mut();
-        info.initramfs_phys = found.0;
-        info.initramfs_size = found.1;
-        found
-    };
-    if initramfs_size == 0 {
-        crate::println!("canq-x86: no initramfs module loaded");
-    } else {
-        crate::println!("canq-x86: initramfs phys={initramfs_phys:#x} size={initramfs_size}");
-    }
-
-    let fb = unsafe {
-        let response = (*addr_of!(FRAMEBUFFER_REQUEST)).response;
-        if response.is_null() || (*response).framebuffer_count == 0 {
-            None
+            let info = boot_info_mut();
+            info.initramfs_phys = found.0;
+            info.initramfs_size = found.1;
+            found
+        };
+        if initramfs_size == 0 {
+            crate::println!("canq-x86: no initramfs module loaded");
         } else {
-            let entry = *(*response).framebuffers;
-            if entry.is_null() {
+            crate::println!("canq-x86: initramfs phys={initramfs_phys:#x} size={initramfs_size}");
+        }
+
+        let fb = unsafe {
+            let response = (*addr_of!(FRAMEBUFFER_REQUEST)).response;
+            if response.is_null() || (*response).framebuffer_count == 0 {
                 None
             } else {
-                let raw = (*entry).address as u64;
-                let phys = if raw >= HHDM_BASE {
-                    raw - HHDM_BASE
+                let entry = *(*response).framebuffers;
+                if entry.is_null() {
+                    None
                 } else {
-                    raw
-                };
-                Some((
-                    phys,
-                    (*entry).width,
-                    (*entry).height,
-                    (*entry).pitch,
-                    (*entry).bpp,
-                    (*entry).red_mask_size,
-                    (*entry).red_mask_shift,
-                    (*entry).green_mask_size,
-                    (*entry).green_mask_shift,
-                    (*entry).blue_mask_size,
-                    (*entry).blue_mask_shift,
-                ))
-            }
-        }
-    };
-    if let Some((phys, width, height, pitch, bpp, rs, rsh, gs, gsh, bs, bsh)) = fb {
-        let info = boot_info_mut();
-        info.fb_phys = phys;
-        info.fb_width = width;
-        info.fb_height = height;
-        info.fb_pitch = pitch;
-        info.fb_bpp = bpp;
-        info.fb_red_size = rs;
-        info.fb_red_shift = rsh;
-        info.fb_green_size = gs;
-        info.fb_green_shift = gsh;
-        info.fb_blue_size = bs;
-        info.fb_blue_shift = bsh;
-        crate::println!(
-            "canq-x86: framebuffer {}x{} pitch={} bpp={} phys={phys:#x} rgb={rs}/{gs}/{bs}",
-            width,
-            height,
-            pitch,
-            bpp
-        );
-    } else {
-        crate::println!("canq-x86: no Limine framebuffer");
-    }
-
-    let info = boot_info();
-    crate::println!("canq-x86: memory map: {memmap_count} entries (copied)");
-    for entry in &info.memmap[..memmap_count] {
-        let end = entry.base.wrapping_add(entry.length);
-        crate::println!(
-            "  {:#018x}-{:#018x} {:<24} {}",
-            entry.base,
-            end,
-            memmap_kind(entry.kind),
-            entry.length
-        );
-    }
-    stage("bootinfo", start);
-
-    if !cpu::cpu_has_nx() {
-        crate::println!("canq-x86: CPU does not support NX");
-        cpu::halt();
-    }
-    let allow_1g = cpu::cpu_has_1g_pages();
-    let has_smep = cpu::cpu_has_smep();
-    let has_smap = cpu::cpu_has_smap();
-    crate::println!(
-        "canq-x86: cpu: NX=yes 1G={} SMEP={} SMAP={} SYSCALL={}",
-        yes(allow_1g),
-        yes(has_smep),
-        yes(has_smap),
-        yes(cpu::cpu_has_syscall())
-    );
-
-    let entries = &info.memmap[..memmap_count];
-    frames::init(entries);
-    if info.initramfs_size != 0 {
-        frames::reserve_module(info.initramfs_phys, info.initramfs_size);
-    }
-    stage("frames", start);
-
-    let mut page_source = frames::PageSource;
-    let mut pt = PageTableBuilder::new(limine_hhdm, &mut page_source, allow_1g);
-
-    let hhdm_mapped = map_hhdm(&mut pt, entries);
-    crate::println!("canq-x86: HHDM maps {hhdm_mapped:#x} bytes of RAM");
-    trace::boot(
-        trace::BOOT_FRAMES,
-        hhdm_mapped,
-        frames::free_frames() as u64,
-    );
-
-    let sections = kernel_sections();
-    map_kernel_image(&mut pt, phys_base, &sections);
-    map_kernel_hhdm_alias(&mut pt, phys_base, &sections);
-
-    for index in VMALLOC_PML4_START..VMALLOC_PML4_START + VMALLOC_PML4_COUNT {
-        pt.precreate_pdpt(index);
-    }
-    crate::println!(
-        "canq-x86: pre-created {} VMALLOC PDPTs (PML4 {}-{})",
-        VMALLOC_PML4_COUNT,
-        VMALLOC_PML4_START,
-        VMALLOC_PML4_START + VMALLOC_PML4_COUNT - 1
-    );
-
-    let lapic_phys = apic::phys_base();
-    pt.map_4k(
-        LAPIC_MMIO_BASE,
-        lapic_phys,
-        PTE_PRESENT | PTE_WRITE | PTE_GLOBAL | PTE_NX | PTE_PCD | PTE_PWT,
-    );
-    crate::println!("canq-x86: LAPIC MMIO {lapic_phys:#x} -> {LAPIC_MMIO_BASE:#x}");
-
-    let root = pt.root();
-    let pages_1g = pt.pages_1g();
-    let pages_2m = pt.pages_2m();
-    let pages_4k = pt.pages_4k();
-    set_kernel_root(root);
-
-    for index in 0..KERNEL_PML4_START {
-        assert!(
-            pt.root_entry(index) == 0,
-            "kernel PML4 user entry {index} is not empty"
-        );
-    }
-    assert!(pt.root_entry(VMALLOC_PML4_START) & PTE_PRESENT != 0);
-    assert!(pt.root_entry(PERCPU_PML4_INDEX) == 0);
-    assert!(pt.root_entry(KERNEL_PML4_INDEX) & PTE_PRESENT != 0);
-    drop(pt);
-    let (free_frames, allocated_frames, reserved_frames) = frames::stats();
-
-    crate::println!(
-        "canq-x86: kernel PML4 phys={root:#x}, frames free={free_frames} allocated={allocated_frames} reserved={reserved_frames}, pages: 1G={pages_1g} 2M={pages_2m} 4K={pages_4k}"
-    );
-    crate::println!(
-        "canq-x86: PML4 user half empty; VMALLOC and kernel image present; PERCPU unmapped"
-    );
-
-    verify_layout(root, limine_hhdm, phys_base);
-    check_mapping(
-        "lapic mmio",
-        root,
-        limine_hhdm,
-        LAPIC_MMIO_BASE,
-        lapic_phys,
-        true,
-        false,
-    );
-    stage("page tables", start);
-    trace::boot(trace::BOOT_PAGING, root, phys_base);
-
-    unsafe {
-        gdt::init();
-        idt::init();
-        gdt::load();
-        gdt::load_tr(0);
-        crate::user::setup_syscall_msrs();
-        idt::load();
-    }
-    crate::println!("canq-x86: GDT/TSS/IDT loaded");
-    stage("descriptors", start);
-    trace::boot(trace::BOOT_IRQ, lapic_phys, bsp_lapic_id as u64);
-
-    task::init();
-    let ap_online = unsafe { smp::start_aps(mp_cpus, cpu_count, bsp_lapic_id) };
-    let expected_aps = cpu_count.saturating_sub(1);
-    crate::println!("canq-x86: SMP online {ap_online}/{expected_aps} APs");
-    if ap_online < expected_aps {
-        crate::println!("canq-x86: warning: not all APs came online");
-    }
-    stage("smp", start);
-    trace::boot(trace::BOOT_SMP, ap_online, expected_aps);
-
-    crate::println!("canq-x86: enabling NX/WP");
-    unsafe {
-        cpu::enable_nx_wp();
-    }
-    crate::println!("canq-x86: switching CR3");
-    unsafe {
-        cpu::switch_to_kernel_pml4(root);
-    }
-    let cr3 = unsafe { cpu::read_cr3() };
-    crate::println!("canq-x86: CR3 switched to {cr3:#x}");
-    if cr3 != root {
-        panic!("CR3 readback {cr3:#x} != kernel PML4 {root:#x}");
-    }
-    let cr0 = unsafe { cpu::read_cr0() };
-    let cr4 = unsafe { cpu::read_cr4() };
-    let efer = unsafe { cpu::rdmsr(0xc000_0080) };
-    crate::println!(
-        "canq-x86: protections: CR0.WP={} EFER.NXE={} CR4.PGE={} SMEP={} SMAP={}",
-        yes(cr0 & (1 << 16) != 0),
-        yes(efer & (1 << 11) != 0),
-        yes(cr4 & (1 << 7) != 0),
-        yes(cr4 & (1 << 20) != 0),
-        yes(cr4 & (1 << 21) != 0)
-    );
-    crate::println!(
-        "canq-x86: SMP online {} APs after BSP CR3 switch",
-        smp::online()
-    );
-    stage("cr3 switch", start);
-
-    let bsp_percpu = percpu::get(0);
-    unsafe {
-        (*bsp_percpu).user_rsp = 0;
-        (*bsp_percpu).kernel_rsp = percpu::bsp_kernel_stack_top();
-        (*bsp_percpu).cpu_index = 0;
-        (*bsp_percpu).lapic_id = bsp_lapic_id as u64;
-        (*bsp_percpu).apic_base = LAPIC_MMIO_BASE;
-        (*bsp_percpu).online = 1;
-        (*bsp_percpu).ipi_count = 0;
-        percpu::set_gs_base(bsp_percpu as u64);
-        percpu::set_kernel_gs_base(0);
-    }
-    crate::println!("canq-x86: per-CPU 0 ready (GS base set)");
-    trace::record(trace::SMP_ONLINE, 0, bsp_lapic_id as u64, 0);
-
-    frames::self_test();
-    unsafe {
-        mm::self_test();
-    }
-    task::self_test();
-    task::priority_self_test();
-    assert!(slab_kernel::self_test(), "slab allocator self-test failed");
-    assert!(
-        slab_kernel::fallback_self_test(),
-        "fallback allocator self-test failed"
-    );
-    assert!(
-        slab_kernel::page_self_test(),
-        "page reclaim self-test failed"
-    );
-    assert!(
-        slab_kernel::large_self_test(),
-        "large chunk allocator self-test failed"
-    );
-    assert!(
-        slab_kernel::virtual_segment_self_test(),
-        "virtual segment self-test failed"
-    );
-    assert!(
-        slab_kernel::alloc_self_test(),
-        "Box/Vec allocator self-test failed"
-    );
-    let segments = slab_kernel::segment_stats();
-    crate::println!(
-        "canq-x86: slab segments={} free_pages={} virtual_chunks={} virtual_bytes={} mapped_bytes={}",
-        segments.segments,
-        segments.free_pages,
-        segments.virtual_chunks,
-        segments.virtual_bytes,
-        segments.virtual_mapped_bytes
-    );
-    let vmalloc = vmalloc::stats();
-    crate::println!(
-        "canq-x86: vmalloc total={} used={} free={} pending={} lost={}",
-        vmalloc.total_bytes,
-        vmalloc.used_bytes,
-        vmalloc.free_bytes,
-        vmalloc.pending_ranges,
-        vmalloc.lost_pages
-    );
-
-    let lapic_id = unsafe { apic::init_bsp() };
-    if lapic_id as u32 != bsp_lapic_id {
-        crate::println!("canq-x86: LAPIC id {lapic_id} != Limine BSP LAPIC {bsp_lapic_id}");
-    }
-    stage("lapic", start);
-
-    cpu::interrupts_enable();
-    let timer_ticks = apic::wait_ticks(3, 5_000_000_000);
-    cpu::interrupts_disable();
-    crate::println!("canq-x86: LAPIC timer observed {timer_ticks} ticks");
-    if timer_ticks < 3 {
-        panic!("LAPIC timer did not deliver interrupts");
-    }
-    stage("timer", start);
-
-    task::preempt_self_test();
-
-    let ap_count = expected_aps as usize;
-    if ap_count > 0 {
-        task::ap_self_test(ap_count);
-        task::migration_self_test(ap_count);
-        task::running_migration_self_test(ap_count);
-        tlb::self_test(ap_count);
-    }
-    if ap_count > 0 {
-        let mut before = [0u64; percpu::MAX_CPUS];
-        for i in 1..=ap_count {
-            before[i] = unsafe { (*percpu::get(i)).ipi_count };
-        }
-
-        unsafe {
-            apic::send_ipi_all_but_self(0xfe);
-        }
-
-        let ipi_start = cpu::rdtsc();
-        let mut acked;
-        loop {
-            acked = 0;
-            for i in 1..=ap_count {
-                if unsafe { (*percpu::get(i)).ipi_count } > before[i] {
-                    acked += 1;
+                    let raw = (*entry).address as u64;
+                    let phys = if raw >= HHDM_BASE {
+                        raw - HHDM_BASE
+                    } else {
+                        raw
+                    };
+                    Some((
+                        phys,
+                        (*entry).width,
+                        (*entry).height,
+                        (*entry).pitch,
+                        (*entry).bpp,
+                        (*entry).red_mask_size,
+                        (*entry).red_mask_shift,
+                        (*entry).green_mask_size,
+                        (*entry).green_mask_shift,
+                        (*entry).blue_mask_size,
+                        (*entry).blue_mask_shift,
+                    ))
                 }
             }
-            if acked == ap_count {
-                break;
-            }
-            if cpu::rdtsc().wrapping_sub(ipi_start) > 5_000_000_000 {
-                break;
-            }
-            core::hint::spin_loop();
+        };
+        if let Some((phys, width, height, pitch, bpp, rs, rsh, gs, gsh, bs, bsh)) = fb {
+            let info = boot_info_mut();
+            info.fb_phys = phys;
+            info.fb_width = width;
+            info.fb_height = height;
+            info.fb_pitch = pitch;
+            info.fb_bpp = bpp;
+            info.fb_red_size = rs;
+            info.fb_red_shift = rsh;
+            info.fb_green_size = gs;
+            info.fb_green_shift = gsh;
+            info.fb_blue_size = bs;
+            info.fb_blue_shift = bsh;
+            crate::println!(
+                "canq-x86: framebuffer {}x{} pitch={} bpp={} phys={phys:#x} rgb={rs}/{gs}/{bs}",
+                width,
+                height,
+                pitch,
+                bpp
+            );
+        } else {
+            crate::println!("canq-x86: no Limine framebuffer");
         }
 
-        crate::println!("canq-x86: IPI acknowledged by {acked}/{ap_count} APs");
-        if acked < ap_count {
-            crate::println!("canq-x86: warning: not all APs acknowledged the IPI");
+        let info = boot_info();
+        crate::println!("canq-x86: memory map: {memmap_count} entries (copied)");
+        for entry in &info.memmap[..memmap_count] {
+            let end = entry.base.wrapping_add(entry.length);
+            crate::println!(
+                "  {:#018x}-{:#018x} {:<24} {}",
+                entry.base,
+                end,
+                memmap_kind(entry.kind),
+                entry.length
+            );
         }
+        self.start = start;
+        stage("bootinfo", start);
     }
-    stage("ipi", start);
 
-    let block_present = virtio_blk::init();
-    if block_present {
-        match virtio_blk::bump_boot_counter() {
-            Some(counter) => crate::println!(
-                "canq-x86: virtio-blk {} MiB boot-counter={}",
-                virtio_blk::capacity_sectors() / 2048,
-                counter
-            ),
-            None => crate::println!(
-                "canq-x86: virtio-blk {} MiB boot-counter=unavailable",
-                virtio_blk::capacity_sectors() / 2048
-            ),
+    fn memory(&mut self) {
+        let info = boot_info();
+        let limine_hhdm = self.hhdm;
+        let phys_base = self.phys_base;
+        if !cpu::cpu_has_nx() {
+            crate::println!("canq-x86: CPU does not support NX");
+            cpu::halt();
         }
-    } else {
-        crate::println!("canq-x86: no virtio-blk device");
-    }
-
-    let ioapic_base = unsafe { vmalloc::ioremap(&mut page_source, IOAPIC_MMIO_PHYS, PAGE_SIZE) };
-    crate::println!("canq-x86: IOAPIC ioremap {IOAPIC_MMIO_PHYS:#x} -> {ioapic_base:#x}");
-    check_mapping(
-        "ioapic ioremap",
-        root,
-        HHDM_BASE,
-        ioapic_base,
-        IOAPIC_MMIO_PHYS,
-        true,
-        false,
-    );
-    unsafe {
-        ioapic::init(ioapic_base);
-        apic::start_pit_irq();
-        // QEMU/PC firmware maps ISA IRQ0 to GSI2 (the standard IRQ0
-        // override), so the PIT is on IOAPIC pin 2.
-        ioapic::route_irq(ioapic_base, 2, 33, bsp_lapic_id);
-        ioapic::route_irq(ioapic_base, 1, 34, bsp_lapic_id);
-        ioapic::route_irq(ioapic_base, 12, 35, bsp_lapic_id);
-        ps2::init();
-    }
-    crate::irq::init();
-    crate::irq::self_test();
-    if virtio_blk::present() && !virtio_blk::enable_irq(ioapic_base, bsp_lapic_id) {
-        crate::println!("canq-x86: virtio-blk irq unavailable; polling");
-    }
-    if virt_to_phys(ioapic_base).is_some() {
-        panic!("virt_to_phys accepted a VMALLOC ioremap address");
-    }
-
-    cpu::interrupts_enable();
-    let pit_observed = apic::wait_pit_ticks(3, 5_000_000_000);
-    cpu::interrupts_disable();
-    crate::println!("canq-x86: PIT IRQ0 observed {pit_observed} ticks");
-    if pit_observed < 3 {
-        crate::println!("canq-x86: warning: PIT IRQ0 did not fire");
-    }
-    stage("pit", start);
-    trace::boot(trace::BOOT_DEVICES, ioapic_base, IOAPIC_MMIO_PHYS);
-    let block: Option<&dyn canq_common::arch::BlockDevice> = if virtio_blk::present() {
-        Some(&arch_traits::BLOCK)
-    } else {
-        None
-    };
-    arch_traits::bindings(&arch_traits::IoApic::new(ioapic_base), block);
-    canq_common::arch::Console::write_bytes(
-        &arch_traits::CONSOLE,
-        b"canq-x86: arch console trait ok\n",
-    );
-    let input_refs: [&dyn canq_common::arch::InputDevice; 2] =
-        [&arch_traits::INPUTS[0], &arch_traits::INPUTS[1]];
-    let summary = canq_common::arch::summarize(&arch_traits::TIMER, block, &input_refs);
-    if summary.block_sectors == 0 {
+        let allow_1g = cpu::cpu_has_1g_pages();
+        let has_smep = cpu::cpu_has_smep();
+        let has_smap = cpu::cpu_has_smap();
         crate::println!(
-            "canq-x86: arch devices timer={}Hz block=none inputs={}",
-            summary.timer_hz,
-            summary.inputs
+            "canq-x86: cpu: NX=yes 1G={} SMEP={} SMAP={} SYSCALL={}",
+            yes(allow_1g),
+            yes(has_smep),
+            yes(has_smap),
+            yes(cpu::cpu_has_syscall())
         );
-    } else {
+
+        let entries = &info.memmap[..info.memmap_count];
+        frames::init(entries);
+        if info.initramfs_size != 0 {
+            frames::reserve_module(info.initramfs_phys, info.initramfs_size);
+        }
+        stage("frames", self.start);
+
+        let mut pt = PageTableBuilder::new(limine_hhdm, &mut self.page_source, allow_1g);
+
+        let hhdm_mapped = map_hhdm(&mut pt, entries);
+        crate::println!("canq-x86: HHDM maps {hhdm_mapped:#x} bytes of RAM");
+        trace::boot(
+            trace::BOOT_FRAMES,
+            hhdm_mapped,
+            frames::free_frames() as u64,
+        );
+
+        let sections = kernel_sections();
+        map_kernel_image(&mut pt, phys_base, &sections);
+        map_kernel_hhdm_alias(&mut pt, phys_base, &sections);
+
+        for index in VMALLOC_PML4_START..VMALLOC_PML4_START + VMALLOC_PML4_COUNT {
+            pt.precreate_pdpt(index);
+        }
         crate::println!(
-            "canq-x86: arch devices timer={}Hz block={}MiB inputs={}",
-            summary.timer_hz,
-            summary.block_sectors / 2048,
-            summary.inputs
+            "canq-x86: pre-created {} VMALLOC PDPTs (PML4 {}-{})",
+            VMALLOC_PML4_COUNT,
+            VMALLOC_PML4_START,
+            VMALLOC_PML4_START + VMALLOC_PML4_COUNT - 1
+        );
+
+        let lapic_phys = apic::phys_base();
+        pt.map_4k(
+            LAPIC_MMIO_BASE,
+            lapic_phys,
+            PTE_PRESENT | PTE_WRITE | PTE_GLOBAL | PTE_NX | PTE_PCD | PTE_PWT,
+        );
+        crate::println!("canq-x86: LAPIC MMIO {lapic_phys:#x} -> {LAPIC_MMIO_BASE:#x}");
+
+        let root = pt.root();
+        let pages_1g = pt.pages_1g();
+        let pages_2m = pt.pages_2m();
+        let pages_4k = pt.pages_4k();
+        self.root = root;
+        self.lapic_phys = lapic_phys;
+
+        for index in 0..KERNEL_PML4_START {
+            assert!(
+                pt.root_entry(index) == 0,
+                "kernel PML4 user entry {index} is not empty"
+            );
+        }
+        assert!(pt.root_entry(VMALLOC_PML4_START) & PTE_PRESENT != 0);
+        assert!(pt.root_entry(PERCPU_PML4_INDEX) == 0);
+        assert!(pt.root_entry(KERNEL_PML4_INDEX) & PTE_PRESENT != 0);
+        drop(pt);
+        let (free_frames, allocated_frames, reserved_frames) = frames::stats();
+
+        crate::println!(
+            "canq-x86: kernel PML4 phys={root:#x}, frames free={free_frames} allocated={allocated_frames} reserved={reserved_frames}, pages: 1G={pages_1g} 2M={pages_2m} 4K={pages_4k}"
+        );
+        crate::println!(
+            "canq-x86: PML4 user half empty; VMALLOC and kernel image present; PERCPU unmapped"
         );
     }
 
-    // Use a VMALLOC stack with an unmapped guard page for the BSP's syscall
-    // and user-interrupt path.
-    const KERNEL_STACK_PAGES: usize = 32;
-    let kernel_stack_top = unsafe { vmalloc::kernel_stack(&mut page_source, KERNEL_STACK_PAGES) };
-    let kernel_stack_guard = kernel_stack_top - (KERNEL_STACK_PAGES as u64 + 1) * PAGE_SIZE;
-    if unsafe { walk(root, kernel_stack_guard, HHDM_BASE) }.is_some() {
-        panic!("kernel stack guard page is mapped");
+    fn paging(&mut self) {
+        let root = self.root;
+        set_kernel_root(root);
+        verify_layout(root, self.hhdm, self.phys_base);
+        check_mapping(
+            "lapic mmio",
+            root,
+            self.hhdm,
+            LAPIC_MMIO_BASE,
+            self.lapic_phys,
+            true,
+            false,
+        );
+        stage("page tables", self.start);
+        trace::boot(trace::BOOT_PAGING, root, self.phys_base);
     }
-    let stack_leaf = unsafe { walk(root, kernel_stack_top - PAGE_SIZE, HHDM_BASE) }
-        .unwrap_or_else(|| panic!("kernel stack top page is not mapped"));
-    assert!(stack_leaf.flags & PTE_WRITE != 0);
-    assert!(stack_leaf.flags & PTE_NX != 0);
-    assert!(stack_leaf.flags & PTE_USER == 0);
-    if virt_to_phys(kernel_stack_top - PAGE_SIZE).is_some() {
-        panic!("virt_to_phys accepted a VMALLOC kernel stack address");
+
+    fn irq(&mut self) {
+        unsafe {
+            gdt::init();
+            idt::init();
+            gdt::load();
+            gdt::load_tr(0);
+            crate::user::setup_syscall_msrs();
+            idt::load();
+        }
+        crate::println!("canq-x86: GDT/TSS/IDT loaded");
+        canq_common::cpu::self_test::<cpu::X86Cpu>();
+        stage("descriptors", self.start);
+        trace::boot(trace::BOOT_IRQ, self.lapic_phys, self.bsp_lapic_id as u64);
     }
-    task::set_boot_stack(kernel_stack_top);
-    crate::println!(
-        "canq-x86: vmalloc kernel stack top={kernel_stack_top:#x} guard={kernel_stack_guard:#x} ({KERNEL_STACK_PAGES} pages)"
-    );
-    stage("vmalloc", start);
 
-    // From here on the fixed HHDM base is authoritative.
-    verify_layout(root, HHDM_BASE, phys_base);
-    check_mapping(
-        "lapic mmio",
-        root,
-        HHDM_BASE,
-        LAPIC_MMIO_BASE,
-        lapic_phys,
-        true,
-        false,
-    );
+    fn smp(&mut self) {
+        let root = self.root;
+        let mp_cpus = self.mp_cpus;
+        let cpu_count = self.cpu_count;
+        let bsp_lapic_id = self.bsp_lapic_id;
+        task::init();
+        let ap_online = unsafe { smp::start_aps(mp_cpus, cpu_count, bsp_lapic_id) };
+        let expected_aps = cpu_count.saturating_sub(1);
+        crate::println!("canq-x86: SMP online {ap_online}/{expected_aps} APs");
+        if ap_online < expected_aps {
+            crate::println!("canq-x86: warning: not all APs came online");
+        }
+        self.ap_count = expected_aps as usize;
+        stage("smp", self.start);
+        trace::boot(trace::BOOT_SMP, ap_online, expected_aps);
 
-    let text_va = sym!(_stext);
-    let text_phys = phys_base + (text_va - KERNEL_BASE);
-    let through_hhdm = unsafe { ptr::read_volatile((HHDM_BASE + text_phys) as *const u64) };
-    let through_kernel = unsafe { ptr::read_volatile(text_va as *const u64) };
-    if through_hhdm != through_kernel {
-        panic!("HHDM alias of kernel text differs: {through_hhdm:#x} != {through_kernel:#x}");
-    }
-    crate::println!("canq-x86: HHDM alias of kernel text matches: {through_hhdm:#x}");
+        crate::println!("canq-x86: enabling NX/WP");
+        unsafe {
+            cpu::enable_nx_wp();
+        }
+        crate::println!("canq-x86: switching CR3");
+        unsafe {
+            cpu::switch_to_kernel_pml4(root);
+        }
+        let cr3 = unsafe { cpu::read_cr3() };
+        crate::println!("canq-x86: CR3 switched to {cr3:#x}");
+        if cr3 != root {
+            panic!("CR3 readback {cr3:#x} != kernel PML4 {root:#x}");
+        }
+        let cr0 = unsafe { cpu::read_cr0() };
+        let cr4 = unsafe { cpu::read_cr4() };
+        let efer = unsafe { cpu::rdmsr(0xc000_0080) };
+        crate::println!(
+            "canq-x86: protections: CR0.WP={} EFER.NXE={} CR4.PGE={} SMEP={} SMAP={}",
+            yes(cr0 & (1 << 16) != 0),
+            yes(efer & (1 << 11) != 0),
+            yes(cr4 & (1 << 7) != 0),
+            yes(cr4 & (1 << 20) != 0),
+            yes(cr4 & (1 << 21) != 0)
+        );
+        crate::println!(
+            "canq-x86: SMP online {} APs after BSP CR3 switch",
+            smp::online()
+        );
+        stage("cr3 switch", self.start);
 
-    let round_trip = virt_to_phys(phys_to_virt(text_phys));
-    if round_trip != Some(text_phys) {
-        panic!(
-            "phys_to_virt/virt_to_phys round trip failed: {:#x} -> {:?}",
-            text_phys, round_trip
+        let bsp_percpu = percpu::get(0);
+        unsafe {
+            (*bsp_percpu).user_rsp = 0;
+            (*bsp_percpu).kernel_rsp = percpu::bsp_kernel_stack_top();
+            (*bsp_percpu).cpu_index = 0;
+            (*bsp_percpu).lapic_id = bsp_lapic_id as u64;
+            (*bsp_percpu).apic_base = LAPIC_MMIO_BASE;
+            (*bsp_percpu).online = 1;
+            (*bsp_percpu).ipi_count = 0;
+            percpu::set_gs_base(bsp_percpu as u64);
+            percpu::set_kernel_gs_base(0);
+        }
+        crate::println!("canq-x86: per-CPU 0 ready (GS base set)");
+        trace::record(trace::SMP_ONLINE, 0, bsp_lapic_id as u64, 0);
+
+        frames::self_test();
+        unsafe {
+            mm::self_test();
+        }
+        task::self_test();
+        task::priority_self_test();
+        assert!(slab_kernel::self_test(), "slab allocator self-test failed");
+        assert!(
+            slab_kernel::fallback_self_test(),
+            "fallback allocator self-test failed"
+        );
+        assert!(
+            slab_kernel::page_self_test(),
+            "page reclaim self-test failed"
+        );
+        assert!(
+            slab_kernel::large_self_test(),
+            "large chunk allocator self-test failed"
+        );
+        assert!(
+            slab_kernel::virtual_segment_self_test(),
+            "virtual segment self-test failed"
+        );
+        assert!(
+            slab_kernel::alloc_self_test(),
+            "Box/Vec allocator self-test failed"
+        );
+        let segments = slab_kernel::segment_stats();
+        crate::println!(
+            "canq-x86: slab segments={} free_pages={} virtual_chunks={} virtual_bytes={} mapped_bytes={}",
+            segments.segments,
+            segments.free_pages,
+            segments.virtual_chunks,
+            segments.virtual_bytes,
+            segments.virtual_mapped_bytes
+        );
+        let vmalloc = vmalloc::stats();
+        crate::println!(
+            "canq-x86: vmalloc total={} used={} free={} pending={} lost={}",
+            vmalloc.total_bytes,
+            vmalloc.used_bytes,
+            vmalloc.free_bytes,
+            vmalloc.pending_ranges,
+            vmalloc.lost_pages
         );
     }
-    crate::println!(
-        "canq-x86: phys_to_virt({text_phys:#x})={:#x}, round trip ok",
-        phys_to_virt(text_phys)
-    );
-    stage("self test", start);
 
-    crate::println!(
-        "canq-x86: kernel PML4 active, no identity map, hhdm={HHDM_BASE:#x}, kernel={KERNEL_BASE:#x}"
-    );
-    unsafe {
-        fb::init(&mut page_source);
+    fn devices(&mut self) {
+        let root = self.root;
+        let phys_base = self.phys_base;
+        let lapic_phys = self.lapic_phys;
+        let bsp_lapic_id = self.bsp_lapic_id;
+        let ap_count = self.ap_count;
+        let lapic_id = unsafe { apic::init_bsp() };
+        if lapic_id as u32 != bsp_lapic_id {
+            crate::println!("canq-x86: LAPIC id {lapic_id} != Limine BSP LAPIC {bsp_lapic_id}");
+        }
+        stage("lapic", self.start);
+
+        cpu::interrupts_enable();
+        let timer_ticks = apic::wait_ticks(3, 5_000_000_000);
+        cpu::interrupts_disable();
+        crate::println!("canq-x86: LAPIC timer observed {timer_ticks} ticks");
+        if timer_ticks < 3 {
+            panic!("LAPIC timer did not deliver interrupts");
+        }
+        stage("timer", self.start);
+
+        task::preempt_self_test();
+
+        if ap_count > 0 {
+            task::ap_self_test(ap_count);
+            task::migration_self_test(ap_count);
+            task::running_migration_self_test(ap_count);
+            tlb::self_test(ap_count);
+        }
+        if ap_count > 0 {
+            let mut before = [0u64; percpu::MAX_CPUS];
+            for i in 1..=ap_count {
+                before[i] = unsafe { (*percpu::get(i)).ipi_count };
+            }
+
+            unsafe {
+                apic::send_ipi_all_but_self(0xfe);
+            }
+
+            let ipi_start = cpu::rdtsc();
+            let mut acked;
+            loop {
+                acked = 0;
+                for i in 1..=ap_count {
+                    if unsafe { (*percpu::get(i)).ipi_count } > before[i] {
+                        acked += 1;
+                    }
+                }
+                if acked == ap_count {
+                    break;
+                }
+                if cpu::rdtsc().wrapping_sub(ipi_start) > 5_000_000_000 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+
+            crate::println!("canq-x86: IPI acknowledged by {acked}/{ap_count} APs");
+            if acked < ap_count {
+                crate::println!("canq-x86: warning: not all APs acknowledged the IPI");
+            }
+        }
+        stage("ipi", self.start);
+
+        let block_present = virtio_blk::init();
+        if block_present {
+            match virtio_blk::bump_boot_counter() {
+                Some(counter) => crate::println!(
+                    "canq-x86: virtio-blk {} MiB boot-counter={}",
+                    virtio_blk::capacity_sectors() / 2048,
+                    counter
+                ),
+                None => crate::println!(
+                    "canq-x86: virtio-blk {} MiB boot-counter=unavailable",
+                    virtio_blk::capacity_sectors() / 2048
+                ),
+            }
+        } else {
+            crate::println!("canq-x86: no virtio-blk device");
+        }
+
+        let ioapic_base = unsafe { vmalloc::ioremap(&mut self.page_source, IOAPIC_MMIO_PHYS, PAGE_SIZE) };
+        crate::println!("canq-x86: IOAPIC ioremap {IOAPIC_MMIO_PHYS:#x} -> {ioapic_base:#x}");
+        check_mapping(
+            "ioapic ioremap",
+            root,
+            HHDM_BASE,
+            ioapic_base,
+            IOAPIC_MMIO_PHYS,
+            true,
+            false,
+        );
+        unsafe {
+            ioapic::init(ioapic_base);
+            apic::start_pit_irq();
+            // QEMU/PC firmware maps ISA IRQ0 to GSI2 (the standard IRQ0
+            // override), so the PIT is on IOAPIC pin 2.
+            ioapic::route_irq(ioapic_base, 2, 33, bsp_lapic_id);
+            ioapic::route_irq(ioapic_base, 1, 34, bsp_lapic_id);
+            ioapic::route_irq(ioapic_base, 12, 35, bsp_lapic_id);
+            ps2::init();
+        }
+        crate::irq::init();
+        crate::irq::self_test();
+        if virtio_blk::present() && !virtio_blk::enable_irq(ioapic_base, bsp_lapic_id) {
+            crate::println!("canq-x86: virtio-blk irq unavailable; polling");
+        }
+        if virt_to_phys(ioapic_base).is_some() {
+            panic!("virt_to_phys accepted a VMALLOC ioremap address");
+        }
+
+        cpu::interrupts_enable();
+        let pit_observed = apic::wait_pit_ticks(3, 5_000_000_000);
+        cpu::interrupts_disable();
+        crate::println!("canq-x86: PIT IRQ0 observed {pit_observed} ticks");
+        if pit_observed < 3 {
+            crate::println!("canq-x86: warning: PIT IRQ0 did not fire");
+        }
+        stage("pit", self.start);
+        trace::boot(trace::BOOT_DEVICES, ioapic_base, IOAPIC_MMIO_PHYS);
+        let block: Option<&dyn canq_common::arch::BlockDevice> = if virtio_blk::present() {
+            Some(&arch_traits::BLOCK)
+        } else {
+            None
+        };
+        arch_traits::bindings(&arch_traits::IoApic::new(ioapic_base), block);
+        canq_common::arch::Console::write_bytes(
+            &arch_traits::CONSOLE,
+            b"canq-x86: arch console trait ok\n",
+        );
+        let input_refs: [&dyn canq_common::arch::InputDevice; 2] =
+            [&arch_traits::INPUTS[0], &arch_traits::INPUTS[1]];
+        let summary = canq_common::arch::summarize(&arch_traits::TIMER, block, &input_refs);
+        if summary.block_sectors == 0 {
+            crate::println!(
+                "canq-x86: arch devices timer={}Hz block=none inputs={}",
+                summary.timer_hz,
+                summary.inputs
+            );
+        } else {
+            crate::println!(
+                "canq-x86: arch devices timer={}Hz block={}MiB inputs={}",
+                summary.timer_hz,
+                summary.block_sectors / 2048,
+                summary.inputs
+            );
+        }
+
+        // Use a VMALLOC stack with an unmapped guard page for the BSP's syscall
+        // and user-interrupt path.
+        const KERNEL_STACK_PAGES: usize = 32;
+        let kernel_stack_top = unsafe { vmalloc::kernel_stack(&mut self.page_source, KERNEL_STACK_PAGES) };
+        let kernel_stack_guard = kernel_stack_top - (KERNEL_STACK_PAGES as u64 + 1) * PAGE_SIZE;
+        if unsafe { walk(root, kernel_stack_guard, HHDM_BASE) }.is_some() {
+            panic!("kernel stack guard page is mapped");
+        }
+        let stack_leaf = unsafe { walk(root, kernel_stack_top - PAGE_SIZE, HHDM_BASE) }
+            .unwrap_or_else(|| panic!("kernel stack top page is not mapped"));
+        assert!(stack_leaf.flags & PTE_WRITE != 0);
+        assert!(stack_leaf.flags & PTE_NX != 0);
+        assert!(stack_leaf.flags & PTE_USER == 0);
+        if virt_to_phys(kernel_stack_top - PAGE_SIZE).is_some() {
+            panic!("virt_to_phys accepted a VMALLOC kernel stack address");
+        }
+        task::set_boot_stack(kernel_stack_top);
+        crate::println!(
+            "canq-x86: vmalloc kernel stack top={kernel_stack_top:#x} guard={kernel_stack_guard:#x} ({KERNEL_STACK_PAGES} pages)"
+        );
+        stage("vmalloc", self.start);
+
+        // From here on the fixed HHDM base is authoritative.
+        verify_layout(root, HHDM_BASE, phys_base);
+        check_mapping(
+            "lapic mmio",
+            root,
+            HHDM_BASE,
+            LAPIC_MMIO_BASE,
+            lapic_phys,
+            true,
+            false,
+        );
+
+        let text_va = sym!(_stext);
+        let text_phys = phys_base + (text_va - KERNEL_BASE);
+        let through_hhdm = unsafe { ptr::read_volatile((HHDM_BASE + text_phys) as *const u64) };
+        let through_kernel = unsafe { ptr::read_volatile(text_va as *const u64) };
+        if through_hhdm != through_kernel {
+            panic!("HHDM alias of kernel text differs: {through_hhdm:#x} != {through_kernel:#x}");
+        }
+        crate::println!("canq-x86: HHDM alias of kernel text matches: {through_hhdm:#x}");
+
+        let round_trip = virt_to_phys(phys_to_virt(text_phys));
+        if round_trip != Some(text_phys) {
+            panic!(
+                "phys_to_virt/virt_to_phys round trip failed: {:#x} -> {:?}",
+                text_phys, round_trip
+            );
+        }
+        crate::println!(
+            "canq-x86: phys_to_virt({text_phys:#x})={:#x}, round trip ok",
+            phys_to_virt(text_phys)
+        );
+        stage("self test", self.start);
+
+        crate::println!(
+            "canq-x86: kernel PML4 active, no identity map, hhdm={HHDM_BASE:#x}, kernel={KERNEL_BASE:#x}"
+        );
+        unsafe {
+            fb::init(&mut self.page_source);
+        }
+        vmalloc::enable_reclaim();
+        stage("user setup", self.start);
     }
-    vmalloc::enable_reclaim();
-    stage("user setup", start);
-    unsafe {
-        user::run(&mut page_source, root);
+
+    fn scheduler(&mut self) -> ! {
+        unsafe {
+            user::run(&mut self.page_source, self.root);
+        }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn kmain() -> ! {
+    let mut boot = X86Boot::new();
+    canq_common::boot::run(&mut boot)
 }

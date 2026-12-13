@@ -430,8 +430,9 @@ GTK3 window path.
 - The x86_64 layout is deliberately different: a compact higher-half
   kernel, an HHDM direct map for RAM, a vmalloc/ioremap region and no
   identity mapping.  It is described in
-  [`docs/vm-layout.md`](docs/vm-layout.md).  The boot-path skeleton in
-  [`x86_64/`](x86_64/) now implements the kernel PML4/HHDM, LAPIC/PIT/IOAPIC
+  [`docs/vm-layout.md`](docs/vm-layout.md).  The boot path in
+  [`x86_64/`](x86_64/) is a `common::boot::BootOps` implementation and now
+  covers the kernel PML4/HHDM, LAPIC/PIT/IOAPIC
   interrupt paths, SMP AP bring-up with IPIs, VMALLOC `ioremap` and
   guard-page kernel stacks, a physical frame allocator with COW refcounts,
   a minimal VMA/COW address-space core, a per-CPU task scheduler with AP idle
@@ -1222,7 +1223,7 @@ src/
   asm/trap.S      full trap frame save/restore
   asm/switch.S    __switch_to and first_switch
   asm/fpu.S       FPU register save/restore
-  cpu.rs          per-hart state (tp register), IRQ primitives
+  cpu.rs          per-hart state (tp register), IRQ primitives, CpuOps binding
   sched.rs        Task, runqueue, schedule, switch, exit, mm switch
   sync.rs         IrqSpinLock, Turnstile, Mutex and CeilingMutex (handoff, PI, ceiling)
   timer.rs        intrusive timer queue and blocking sleep
@@ -1234,7 +1235,8 @@ src/
   unix_socket.rs  AF_UNIX stream/datagram sockets and SCM_RIGHTS
   ramfb.rs        fw_cfg ramfb configuration and framebuffer
   virtio_input.rs IRQ-driven legacy virtio-mmio keyboard/tablet and evdev queues
-  trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
+  trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions,
+                  shared TrapContext/SyscallFrame impls
   sbi.rs          TIME / IPI / HSM
   slab_kernel.rs  segment-backed slab binding, GlobalAlloc and self-tests
   asid_alloc.rs   16-bit ASID bitmap allocator (arch independent)
@@ -1256,9 +1258,10 @@ src/
   signal.rs       signal state, delivery, signal frame and rt_sigreturn
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
   console.rs      16550 UART RX interrupts, line discipline and polled TX
-  main.rs         boot flow and self-tests
+  main.rs         RISC-V BootOps phases and self-tests
 common/           shared protocol and data-structure crate, including the
-                  per-priority runqueue core (see docs/unification.md)
+                  per-priority runqueue core, trap/syscall frame contract,
+                  CpuOps and the boot stage runner (see docs/unification.md)
 user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)
