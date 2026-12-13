@@ -46,6 +46,7 @@ mod vmalloc;
 mod pipe;
 mod panic;
 mod procfs;
+mod proc;
 mod pty;
 mod refcount;
 mod sbi;

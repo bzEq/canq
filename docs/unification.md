@@ -136,7 +136,8 @@ pointers; the current x86 binding still uses task-slot indices internally.
   checks and context-switch machinery.
 - `common/src/process.rs`: process state, exit/stop/continue transitions,
   `wait4` candidate classification and Linux wait-status encoding.  x86's
-  process table embeds `ProcessCore`; both wait loops use `WaitAction`.
+  table and RISC-V's `src/proc.rs` both embed `ProcessCore`; both wait loops
+  use `WaitAction`.
 - `common/src/child_table.rs`: the parent/child slot table and free-slot
   allocator used by the RISC-V scheduler and `wait`.
 - `common/src/priority.rs`: priority levels and the legacy chain bound.
@@ -188,6 +189,12 @@ pointers; the current x86 binding still uses task-slot indices internally.
   per-CPU affinity/on-CPU eligibility pass and link storage, but they no
   longer implement separate bucket algorithms.  RISC-V queue entries are
   generation-tagged `TaskRef`s, matching x86.
+- RISC-V now has a real process table (`src/proc.rs`) built on
+  `common::process::ProcessCore`.  It owns pid, parent/child links, process
+  group/session, signal dispositions, the address-space snapshot and the
+  exit/wait status.  Threads keep only per-thread state; a process becomes a
+  zombie when its last task switches away.  Both kernels therefore have a
+  process table and a per-priority task-slot runqueue.
 - Retire `WorkStealing.tla` as the scheduler model; use
   `PriorityQueue.tla` / `GlobalQueue.tla` plus `SwitchHandoff.tla`.
 - Gate: RISC-V `check.sh`, x86 `check.sh`/XFCE, `make tlc`.
@@ -208,7 +215,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - Gate: `PiDeath`, `PiRequeue`, `RobustList`, `PiPool`, `PiKey`,
   `FutexPi` and the Loom turnstile model; x86 PI probes and RISC-V IPC test.
 
-### Phase 4: task reclamation (shared policy done)
+### Phase 4: task reclamation and process tables (done)
 
 - `common::reap` now owns the rules both schedulers apply: a task is reapable
   only after exit, off-CPU, on the CPU that performed the final switch, with a
@@ -219,9 +226,9 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - `common::child_table` now owns the parent/child slot table used by the
   RISC-V wait/reaper path.  `common::process` owns the process record
   (`ProcessCore`), exit/stop/continue transitions, wait candidate
-  classification and wait-status encoding.  x86's process table embeds
-  `ProcessCore`; RISC-V's leader task still stores the same fields but uses
-  the shared wait policy and leader predicate.
+  classification and wait-status encoding.  x86's process table and
+  RISC-V's `src/proc.rs` both embed `ProcessCore`; RISC-V keeps only task
+  state (tid, stack, FPU, masks) in `TaskData`.
 - Gate: `TaskReap`, `GroupExit`, `SwitchHandoff`, Loom refcount, runtime
   reaping checks.
 
@@ -316,6 +323,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
   without another syscall.  User page faults now post SIGSEGV through the
   same signal frame path, and `wait4` reports the raw terminating signal
   instead of `128 + sig`, matching Linux.
+- RISC-V now mirrors x86's process-table boundary: `src/proc.rs` owns
+  pid/parent/child links, process groups and sessions, process-wide signal
+  dispositions, the address-space snapshot and exit/wait state.  `wait4`
+  reads zombies from the process table and reaps only after the status copy
+  succeeds, so an EFAULT does not consume the child.
 - Phase 7's syscall/signal/process gaps are closed; next is Phase 8
   (architecture traits for drivers and boot).
 - Keep the XFCE image and smoke test green after each step.
@@ -388,11 +400,13 @@ pointers; the current x86 binding still uses task-slot indices internally.
   owner generation on every PI read.  The scheduler algorithms themselves are
   still separate (RISC-V intrusive global priority queue, x86 per-priority
   slot buckets); only the handle, lifecycle and reap policy are shared.
-- The process storage layer is still split: x86 owns a `Process` table built
-  on `ProcessCore`, while RISC-V keeps leader fields in `TaskData` and a
-  pointer-based child table.  Wait/exit policy, generation/reap rules and the
-  child-slot table are shared, so moving RISC-V to a real process record is a
-  storage refactor rather than a protocol change.
+- Both kernels now have a process table built around `ProcessCore`, and both
+  schedulers use the shared per-priority bucket core.  The remaining split is
+  inside each architecture's implementation: x86 associates runqueue slots
+  with its `Process` table, RISC-V keeps a separate task table and looks up
+  the process by `tgid`; context switch, affinity and trap code stay per
+  architecture.  The next unification step is the syscall/VFS layer, not the
+  process or runqueue storage.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

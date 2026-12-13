@@ -53,7 +53,7 @@ pub fn poll() {
     }
 
     let mut candidates = [Candidate::EMPTY; crate::sched::MAX_TASKS];
-    let n = crate::sched::oom_candidates(&mut candidates[..]);
+    let n = crate::proc::oom_candidates(&mut candidates[..]);
     let Some(pid) = choose_victim(&candidates[..n]) else {
         return;
     };

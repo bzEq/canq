@@ -7,9 +7,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use canq_common::process::{
-    wait_action, wait_status, State as ProcessState, WaitAction, WaitOptions,
-};
+use canq_common::process::{wait_status, WaitOptions};
 use canq_common::signal::{stopped_status, WAIT_CONTINUED};
 use canq_common::vfs::{dirent_reclen, dirent_type, encode_dirent, Dirent};
 
@@ -832,6 +830,64 @@ pub fn spawn_user_argv_pinned(
     spawn_user_argv_impl(cpu, name, as_, args, env, prio, true)
 }
 
+/// Spawn the leader of a new process.  The process-table pid is reserved
+/// before the task exists and becomes the leader's tid.
+fn spawn_process_task(
+    cpu: usize,
+    name: &'static str,
+    prio: u8,
+    as_: *mut AddressSpace,
+    parent_pid: u32,
+    mut ctx: UserContext,
+) -> *mut Task {
+    let Some(pid) = (unsafe { crate::proc::create(parent_pid) }) else {
+        unsafe {
+            if AddressSpace::release(as_) {
+                AddressSpace::destroy(as_);
+                crate::mm::note_reaped();
+            }
+        }
+        return core::ptr::null_mut();
+    };
+    ctx.id = Some(pid);
+    ctx.tgid = pid;
+    if !ctx.signal_parent.is_null() {
+        let source = unsafe { (*ctx.signal_parent).tgid.load(Ordering::Acquire) };
+        crate::proc::copy_actions(source, pid);
+        crate::proc::copy_group(source, pid);
+    }
+    let task = sched::spawn_user_task(cpu, name, prio, as_, ctx);
+    if task.is_null() {
+        unsafe { crate::proc::abort(pid) };
+    }
+    task
+}
+
+/// Spawn an additional thread in an existing process.
+fn spawn_thread_task(
+    cpu: usize,
+    name: &'static str,
+    prio: u8,
+    as_: *mut AddressSpace,
+    ctx: UserContext,
+) -> *mut Task {
+    let pid = ctx.tgid;
+    if !crate::proc::thread_created(pid) {
+        unsafe {
+            if AddressSpace::release(as_) {
+                AddressSpace::destroy(as_);
+                crate::mm::note_reaped();
+            }
+        }
+        return core::ptr::null_mut();
+    }
+    let task = sched::spawn_user_task(cpu, name, prio, as_, ctx);
+    if task.is_null() {
+        crate::proc::thread_aborted(pid);
+    }
+    task
+}
+
 fn spawn_user_argv_impl(
     cpu: usize,
     name: &'static str,
@@ -854,17 +910,18 @@ fn spawn_user_argv_impl(
     frame.regs[10] = args.len();
     frame.regs[11] = argv;
     frame.regs[12] = envp;
-    let task = sched::spawn_user_task(
+    let task = spawn_process_task(
         cpu,
         name,
         prio,
         as_,
+        0,
         UserContext {
             kentry: user_entry,
+            id: None,
             entry,
             sp,
             arg: 0,
-            parent: core::ptr::null_mut(),
             frame: Some(frame),
             pin,
             stealable: false,
@@ -1221,6 +1278,7 @@ fn sys_execve(
 
     unsafe {
         (*task).mm = new_as;
+        crate::proc::set_mm((*task).tgid.load(Ordering::Acquire), new_as);
         (*task).user_entry = entry;
         (*task).user_sp = stack;
         (*task).user_arg = 0;
@@ -3240,7 +3298,7 @@ fn sys_read(fd: usize, ptr: usize, len: usize) -> isize {
         }
         let task = current_task();
         let fg = crate::tty::fg_pgrp();
-        let pgid = unsafe { (*task).pgid.load(Ordering::Acquire) };
+        let pgid = crate::proc::pgid(unsafe { (*task).tgid.load(Ordering::Acquire) });
         if fg != 0 && pgid != fg && !crate::signal::ignored_or_blocked(task, crate::signal::SIGTTIN)
         {
             crate::signal::send_current(crate::signal::SIGTTIN);
@@ -3776,8 +3834,8 @@ fn pty_ioctl(index: usize, master: bool, request: usize, arg: usize) -> isize {
         TIOCSCTTY => {
             let task = current_task();
             if !task.is_null() {
-                let pgid = unsafe { (*task).pgid.load(Ordering::Acquire) };
-                crate::pty::set_fg_pgrp(index, pgid);
+                let tgid = unsafe { (*task).tgid.load(Ordering::Acquire) };
+                crate::pty::set_fg_pgrp(index, crate::proc::pgid(tgid));
             }
             0
         }
@@ -4040,17 +4098,17 @@ fn sys_linux_clone(
     }
     child_frame.sepc = frame.sepc + 4;
 
-    let child = sched::spawn_user_task(
+    let child = spawn_thread_task(
         unsafe { (*parent).cpu.load(Ordering::Acquire) as usize },
         "user-thread",
         PRIO_MED,
         as_,
         UserContext {
             kentry: user_entry,
+            id: None,
             entry: 0,
             sp: 0,
             arg: 0,
-            parent: core::ptr::null_mut(),
             frame: Some(child_frame),
             pin: true,
             stealable: false,
@@ -4398,7 +4456,8 @@ fn sys_kill(pid: isize, sig: usize) -> isize {
         return EINVAL;
     }
     if pid == 0 {
-        let pgid = unsafe { (*current_task()).pgid.load(Ordering::Acquire) };
+        let tgid = unsafe { (*current_task()).tgid.load(Ordering::Acquire) };
+        let pgid = crate::proc::pgid(tgid);
         return if crate::signal::send_pgrp(pgid, sig as u32) {
             0
         } else {
@@ -4413,14 +4472,18 @@ fn sys_kill(pid: isize, sig: usize) -> isize {
         };
     }
     // A positive pid names a process (thread-group id), not a Linux tid.
-    let target = sched::tgid_leader(pid as u32);
-    if target.is_null() {
-        return -3;
+    if sig == 0 {
+        return if crate::proc::is_live(pid as u32) {
+            0
+        } else {
+            -3
+        };
     }
-    if sig != 0 && !crate::signal::send(target, sig as u32) {
-        return -3;
+    if crate::signal::send_process(pid as u32, sig as u32) {
+        0
+    } else {
+        -3
     }
-    0
 }
 
 fn sys_tkill(tid: usize, sig: usize) -> isize {
@@ -4455,59 +4518,58 @@ fn sys_tgkill(tgid: usize, tid: usize, sig: usize) -> isize {
 
 fn sys_setpgid(pid: isize, pgid: isize) -> isize {
     let cur = current_task();
-    let target = if pid == 0 {
-        cur
+    let current_pid = unsafe { (*cur).tgid.load(Ordering::Acquire) };
+    let target_pid = if pid == 0 {
+        current_pid
     } else {
-        sched::find_task(pid as u32)
+        pid as u32
     };
-    if target.is_null() {
-        return -3;
+    if !crate::proc::is_live(target_pid) {
+        return ESRCH;
     }
-    let parent = unsafe { (*target).parent.load(Ordering::Acquire) };
-    if target != cur && parent != cur {
-        return -3;
+    if target_pid != current_pid && crate::proc::parent_pid(target_pid) != current_pid {
+        return ESRCH;
     }
-    let pgid = if pgid == 0 {
-        unsafe { (*target).id }
-    } else {
-        pgid as u32
-    };
-    unsafe { (*target).pgid.store(pgid, Ordering::Release) };
+    let pgid = if pgid == 0 { target_pid } else { pgid as u32 };
+    if !crate::proc::set_pgid(target_pid, pgid) {
+        return ESRCH;
+    }
     0
 }
 
 fn sys_getpgid(pid: isize) -> isize {
-    let target = if pid == 0 {
-        current_task()
+    let cur = current_task();
+    let target_pid = if pid == 0 {
+        unsafe { (*cur).tgid.load(Ordering::Acquire) }
     } else {
-        sched::find_task(pid as u32)
+        pid as u32
     };
-    if target.is_null() {
-        return -3;
+    if !crate::proc::is_live(target_pid) {
+        return ESRCH;
     }
-    unsafe { (*target).pgid.load(Ordering::Acquire) as isize }
+    crate::proc::pgid(target_pid) as isize
 }
 
 fn sys_getsid(pid: isize) -> isize {
-    let target = if pid == 0 {
-        current_task()
+    let cur = current_task();
+    let target_pid = if pid == 0 {
+        unsafe { (*cur).tgid.load(Ordering::Acquire) }
     } else {
-        sched::find_task(pid as u32)
+        pid as u32
     };
-    if target.is_null() {
-        return -3;
+    if !crate::proc::is_live(target_pid) {
+        return ESRCH;
     }
-    unsafe { (*target).sid.load(Ordering::Acquire) as isize }
+    crate::proc::sid(target_pid) as isize
 }
 
 fn sys_setsid() -> isize {
     let cur = current_task();
-    let id = unsafe { (*cur).id };
-    unsafe {
-        (*cur).pgid.store(id, Ordering::Release);
-        (*cur).sid.store(id, Ordering::Release);
+    let pid = unsafe { (*cur).tgid.load(Ordering::Acquire) };
+    if !crate::proc::set_sid_pgid(pid, pid, pid) {
+        return ESRCH;
     }
-    id as isize
+    pid as isize
 }
 
 fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> isize {
@@ -4750,17 +4812,7 @@ fn sys_pselect6(
 fn sys_getppid() -> isize {
     let task = current_task();
     let tgid = unsafe { (*task).tgid.load(Ordering::Acquire) };
-    let leader = sched::tgid_leader(tgid);
-    let parent = if leader.is_null() {
-        unsafe { (*task).parent.load(Ordering::Acquire) }
-    } else {
-        unsafe { (*leader).parent.load(Ordering::Acquire) }
-    };
-    if parent.is_null() {
-        0
-    } else {
-        unsafe { (*parent).id as isize }
-    }
+    crate::proc::parent_pid(tgid) as isize
 }
 
 fn sys_set_tid_address(ptr: usize) -> isize {
@@ -5157,17 +5209,18 @@ fn sys_clone(entry: usize, stack: usize, arg: usize, cpu: usize) -> isize {
 
     // The child owns a new reference; spawn_user_task takes it over.
     as_ref.retain();
-    let child = sched::spawn_user_task(
+    let child = spawn_process_task(
         cpu,
         "user-thread",
         PRIO_MED,
         as_,
+        0,
         UserContext {
             kentry: user_entry,
+            id: None,
             entry,
             sp: stack,
             arg,
-            parent: core::ptr::null_mut(),
             frame: None,
             pin: true,
             stealable: false,
@@ -5198,11 +5251,12 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    if unsafe { (*parent).children.find_free() }.is_none() {
+    let parent_pid = unsafe { (*parent).tgid.load(Ordering::Acquire) };
+    if !crate::proc::children_has_room(parent_pid) {
         crate::println!(
             "[user] fork: pid {} child table full ({}/{})",
-            unsafe { (*parent).id },
-            unsafe { (*parent).children.count() },
+            parent_pid,
+            crate::proc::child_count(parent_pid),
             MAX_CHILDREN
         );
         return EAGAIN;
@@ -5224,23 +5278,24 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
     }
     child_frame.regs[10] = 0;
     child_frame.sepc = frame.sepc + 4;
-    let child = sched::spawn_user_task(
+    let child = spawn_process_task(
         unsafe { (*parent).cpu.load(Ordering::Acquire) as usize },
         "user-vfork",
         PRIO_MED,
         child_as,
+        parent_pid,
         UserContext {
             kentry: user_entry,
+            id: None,
             entry: 0,
             sp: 0,
             arg: 0,
-            parent,
             frame: Some(child_frame),
             pin: true,
             stealable: false,
             tgid: 0,
             clear_child_tid: 0,
-            signal_parent: core::ptr::null_mut(),
+            signal_parent: parent,
             vfork_parent: parent,
         },
     );
@@ -5256,7 +5311,7 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
         sched::yield_now();
     }
     crate::cpu::disable_irqs();
-    sched::check_children(parent);
+    unsafe { crate::proc::check_children((*parent).tgid.load(Ordering::Acquire)) };
     let id = unsafe { (*child).id as isize };
     sched::task_release(child);
     id
@@ -5281,11 +5336,12 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
         );
         return EAGAIN;
     }
-    if unsafe { (*parent).children.find_free() }.is_none() {
+    let parent_pid = unsafe { (*parent).tgid.load(Ordering::Acquire) };
+    if !crate::proc::children_has_room(parent_pid) {
         crate::println!(
             "[user] fork: pid {} child table full ({}/{})",
-            unsafe { (*parent).id },
-            unsafe { (*parent).children.count() },
+            parent_pid,
+            crate::proc::child_count(parent_pid),
             MAX_CHILDREN
         );
         return EAGAIN;
@@ -5305,23 +5361,24 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
     child_frame.regs[10] = 0;
     child_frame.sepc = frame.sepc + 4;
 
-    let child = sched::spawn_user_task(
+    let child = spawn_process_task(
         unsafe { (*parent).cpu.load(Ordering::Acquire) as usize },
         "user-fork",
         PRIO_MED,
         child_as,
+        parent_pid,
         UserContext {
             kentry: user_entry,
+            id: None,
             entry: 0,
             sp: 0,
             arg: 0,
-            parent,
             frame: Some(child_frame),
             pin: true,
             stealable: false,
             tgid: 0,
             clear_child_tid: 0,
-            signal_parent: core::ptr::null_mut(),
+            signal_parent: parent,
             vfork_parent: core::ptr::null_mut(),
         },
     );
@@ -5329,50 +5386,43 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
         return EAGAIN;
     }
     unsafe { (*child).fpu = (*parent).fpu };
-    sched::check_children(parent);
+    unsafe { crate::proc::check_children((*parent).tgid.load(Ordering::Acquire)) };
     let id = unsafe { (*child).id as isize };
     sched::task_release(child);
     id
 }
 
-/// Wait for a child (`pid == -1` for any) and return its exit status.
+/// Wait for a child (`pid == -1` for any) and return its raw exit status.
 fn sys_wait(pid: isize) -> isize {
     if pid < -1 {
         return ECHILD;
     }
-    let parent = current_task();
+    let parent_pid = unsafe { (*current_task()).tgid.load(Ordering::Acquire) };
+    let options = WaitOptions {
+        nohang: false,
+        untraced: false,
+        continued: false,
+    };
     loop {
-        let mut running = false;
-        let mut i = 0;
-        while i < MAX_CHILDREN {
-            let child = unsafe { (*parent).children.get(i) };
-            if child.is_null() {
-                i += 1;
-                continue;
-            }
-            if pid >= 0 && unsafe { (*child).id as isize } != pid {
-                i += 1;
-                continue;
-            }
-            if unsafe { (*child).state.load(Ordering::Acquire) } == TASK_DEAD {
-                let status = unsafe { (*child).exit_status.load(Ordering::Acquire) };
-                unsafe { (*parent).children.take(i) };
-                sched::check_children(parent);
-                sched::task_release(child);
+        match crate::proc::try_wait(parent_pid, pid as i64, options) {
+            crate::proc::WaitOutcome::Reaped { pid, status, .. } => {
+                let parent_pid = unsafe { (*current_task()).tgid.load(Ordering::Acquire) };
+                crate::proc::reap_child(parent_pid, pid);
                 return status as isize;
             }
-            running = true;
-            i += 1;
+            crate::proc::WaitOutcome::Running => sched::yield_now(),
+            crate::proc::WaitOutcome::NoChild => return ECHILD,
+            crate::proc::WaitOutcome::Stopped { .. }
+            | crate::proc::WaitOutcome::Continued { .. } => {
+                sched::yield_now();
+            }
         }
-        if !running {
-            return ECHILD;
-        }
-        sched::yield_now();
     }
 }
 
 /// `waitpid(pid, &status, options)`.  This kernel reports the raw 8-bit exit
-/// status; `WNOHANG` returns 0 when a matching child is still running.
+/// status for the non-Linux ABI; `WNOHANG` returns 0 when a matching child is
+/// still running.
 fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool) -> isize {
     if pid == 0 || pid < -1 || options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
         return ECHILD;
@@ -5383,98 +5433,56 @@ fn wait_child(pid: isize, status_ptr: usize, options: usize, linux_status: bool)
         continued: linux_status && options & WCONTINUED != 0,
     };
     let parent = current_task();
+    let parent_pid = unsafe { (*parent).tgid.load(Ordering::Acquire) };
     loop {
-        let mut running = false;
-        let mut i = 0;
-        while i < MAX_CHILDREN {
-            let child = unsafe { (*parent).children.get(i) };
-            if child.is_null() {
-                i += 1;
-                continue;
+        match crate::proc::try_wait(parent_pid, pid as i64, wait_options) {
+            crate::proc::WaitOutcome::Reaped {
+                pid,
+                status,
+                term_signal,
+            } => {
+                let status = if linux_status {
+                    wait_status(status, term_signal)
+                } else {
+                    status as u32
+                };
+                if status_ptr != 0 {
+                    if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
+                        return error;
+                    }
+                }
+                crate::proc::reap_child(parent_pid, pid);
+                return pid as isize;
             }
-            let child_id = unsafe { (*child).id };
-            let pid_matches = pid < 0 || child_id as isize == pid;
-            let state = unsafe { (*child).state.load(Ordering::Acquire) };
-            let process_state = if state == TASK_DEAD {
-                ProcessState::Zombie
-            } else {
-                ProcessState::Live
-            };
-            let stop_pending = state == crate::sched::TASK_STOPPED
-                && unsafe { (*child).stop_pending.load(Ordering::Acquire) };
-            let continued_pending =
-                unsafe { (*child).continued_pending.load(Ordering::Acquire) };
-            match wait_action(
-                process_state,
-                true,
-                pid_matches,
-                wait_options,
-                stop_pending,
-                continued_pending,
-            ) {
-                WaitAction::NoChild => {}
-                WaitAction::Reap => {
-                    let raw = unsafe { (*child).exit_status.load(Ordering::Acquire) } as u32;
-                    let term = unsafe { (*child).term_signal.load(Ordering::Acquire) };
-                    let status = if linux_status {
-                        wait_status(raw as i64, term as u64)
-                    } else {
-                        raw
-                    };
-                    if status_ptr != 0 {
-                        if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
-                            return error;
-                        }
+            crate::proc::WaitOutcome::Stopped { pid, signal } => {
+                let status = stopped_status(signal as u32);
+                if status_ptr != 0 {
+                    if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
+                        return error;
                     }
-                    let reaped = unsafe { (*parent).children.take(i) };
-                    assert_eq!(reaped, child, "child table changed while waiting");
-                    sched::check_children(parent);
-                    sched::task_release(child);
-                    return child_id as isize;
                 }
-                WaitAction::Stopped => {
-                    if unsafe { (*child).stop_pending.swap(false, Ordering::AcqRel) } {
-                        let sig = unsafe { (*child).stop_signal.load(Ordering::Acquire) };
-                        let status = stopped_status(sig);
-                        if status_ptr != 0 {
-                            if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
-                                return error;
-                            }
-                        }
-                        return child_id as isize;
-                    }
-                    running = true;
-                }
-                WaitAction::Continued => {
-                    if unsafe {
-                        (*child)
-                            .continued_pending
-                            .swap(false, Ordering::AcqRel)
-                    } {
-                        let status = WAIT_CONTINUED;
-                        if status_ptr != 0 {
-                            if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
-                                return error;
-                            }
-                        }
-                        return child_id as isize;
-                    }
-                    running = true;
-                }
-                WaitAction::Running => running = true,
+                return pid as isize;
             }
-            i += 1;
+            crate::proc::WaitOutcome::Continued { pid } => {
+                let status = WAIT_CONTINUED;
+                if status_ptr != 0 {
+                    if let Err(error) = copy_to_user(status_ptr, &status.to_ne_bytes()) {
+                        return error;
+                    }
+                }
+                return pid as isize;
+            }
+            crate::proc::WaitOutcome::Running => {
+                if wait_options.nohang {
+                    return 0;
+                }
+                if linux_status && crate::signal::pending_unblocked(parent) {
+                    return EINTR;
+                }
+                sched::yield_now();
+            }
+            crate::proc::WaitOutcome::NoChild => return ECHILD,
         }
-        if !running {
-            return ECHILD;
-        }
-        if wait_options.nohang {
-            return 0;
-        }
-        if linux_status && crate::signal::pending_unblocked(parent) {
-            return EINTR;
-        }
-        sched::yield_now();
     }
 }
 
@@ -6127,7 +6135,7 @@ pub fn run_init() -> isize {
         ],
         PRIO_MED,
     );
-    crate::tty::set_fg_pgrp(unsafe { (*task).pgid.load(Ordering::Acquire) });
+    crate::tty::set_fg_pgrp(crate::proc::pgid(unsafe { (*task).tgid.load(Ordering::Acquire) }));
     while !unsafe { (*task).reaped.load(Ordering::Acquire) } {
         sched::yield_now();
     }
@@ -6144,7 +6152,7 @@ pub fn run_shell() {
     let as_ = load_image(USER_ELF).expect("user: load interactive shell launcher");
     crate::println!("[user] shell: interactive shell ready");
     let shell = spawn_user_on_pinned(2, "user-shell-interactive", as_, MODE_SHELL_INTERACTIVE, PRIO_MED);
-    crate::tty::set_fg_pgrp(unsafe { (*shell).pgid.load(Ordering::Acquire) });
+    crate::tty::set_fg_pgrp(crate::proc::pgid(unsafe { (*shell).tgid.load(Ordering::Acquire) }));
     // Forks and execs inside the shell also reap address spaces, so wait for
     // this specific task rather than for a global reap count.
     while !unsafe { (*shell).reaped.load(Ordering::Acquire) } {

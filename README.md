@@ -1244,6 +1244,7 @@ src/
   paging.rs       kernel address space, W^X, satp, TLB shootdown
   refcount.rs     AtomicUsize refcount shared with Kani
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
+  proc.rs         fixed process table: pid/parent, groups, exit/wait, signals
   fs.rs           newc initramfs parser, DTB initrd and file lookup
   tmpfs.rs        /tmp, /run, /dev/shm and the disk-backed /persist stores
   pipe.rs         fixed-pool pipes for shell pipelines
@@ -1256,7 +1257,8 @@ src/
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
   console.rs      16550 UART RX interrupts, line discipline and polled TX
   main.rs         boot flow and self-tests
-common/           shared protocol and data-structure crate (see docs/unification.md)
+common/           shared protocol and data-structure crate, including the
+                  per-priority runqueue core (see docs/unification.md)
 user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)
@@ -1385,10 +1387,9 @@ specs/
   User page allocation retries after trimming cached chunks and returns
   `ENOMEM` when the retry fails.  The OOM policy kills only in idle context
   after reclaim; there is no hard per-process RSS limit or cgroup-style
-  accounting.  A zombie Task
-  remains allocated while its parent's child table or the orphan list holds
-  a reference, and
-  `wait`/the reaper release it; repeated spawn/exit reuses the slab blocks.
+  accounting.  A zombie process remains in the fixed process table until
+  its parent waits or the orphan reaper reclaims it; its task structs are
+  already gone.  Repeated spawn/exit reuses both task and process slots.
 - TLB shootdown uses eight fixed request slots, batches of at most 64 pages,
   and waits for every ack; a lost or delayed IPI is retried after a bounded
   spin budget, but there is no per-hart timeout or dynamic queue.  Per-mm

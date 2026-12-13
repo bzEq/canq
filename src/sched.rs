@@ -27,7 +27,6 @@ use core::sync::atomic::{
 use intrusive_collections::LinkedList;
 
 use crate::asm::{first_switch, __switch_to};
-use canq_common::child_table::ChildTable;
 use canq_common::generation::GenerationTable;
 use canq_common::reap::{deferred_free_ready, may_reap, ReapFacts};
 use canq_common::runqueue::{BucketTask, PriorityQueue, QUEUE_LEVELS};
@@ -35,7 +34,6 @@ use canq_common::task_ref::TaskRef;
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
 use crate::mm::AddressSpace;
 use crate::sbi;
-use crate::signal::SigAction;
 use crate::slab_kernel;
 use crate::sync::{IrqSpinLock, OwnerAdapter, Turnstile};
 use crate::trap::TrapFrame;
@@ -144,12 +142,9 @@ pub struct TaskData {
     /// Full initial trap frame used by `fork`; `None` builds one from the
     /// fields above.
     pub user_frame: Option<TrapFrame>,
-    /// Process parent and children.  Parent and orphan-table links hold a
-    /// reference, so the child's Task stays alive until `wait` or the
-    /// orphan reaper releases it.
-    pub parent: AtomicPtr<Task>,
+    /// Per-thread exit status, copied into the process table when the last
+    /// task switches away.
     pub exit_status: AtomicUsize,
-    pub children: ChildTable<Task>,
     /// Intrusive links and priority bucket for the global runqueue.
     pub rq_next: TaskRef,
     pub rq_prev: TaskRef,
@@ -157,8 +152,6 @@ pub struct TaskData {
     /// Intrusive link/ticket for a turnstile wait queue.
     pub wait_next: TaskRef,
     pub wait_ticket: u64,
-    /// Intrusive link for the orphan list.
-    pub orphan_next: *mut Task,
     /// Intrusive link for the deferred-free list.
     pub free_next: *mut Task,
     /// Number of times this task blocked on a turnstile.
@@ -180,19 +173,11 @@ pub struct TaskData {
     /// Turnstile this task is blocked on; null when not blocked.
     /// Read lock-free by the PI chain walk.
     pub waiting_on: AtomicPtr<Turnstile>,
-    /// Process group and session ids.  Tasks start as their own leader.
-    pub pgid: AtomicU32,
-    pub sid: AtomicU32,
     /// Pending/blocked signals and per-signal dispositions.
     pub pending: AtomicU32,
     pub blocked: AtomicU32,
-    pub sigactions: [SigAction; 32],
     /// Non-zero when the task died from a signal (wait4 encodes this).
     pub term_signal: AtomicU32,
-    /// Stop/continue events for wait4(WUNTRACED|WCONTINUED).
-    pub stop_signal: AtomicU32,
-    pub stop_pending: AtomicBool,
-    pub continued_pending: AtomicBool,
     /// Last exec path; separate from `mm` so procfs can read it without
     /// racing an in-flight exec on another hart.
     pub exec_path: IrqSpinLock<TaskPath>,
@@ -333,57 +318,13 @@ static TASK_FREE: IrqSpinLock<FreeList> = IrqSpinLock::new(FreeList::new());
 static TASK_EPOCH: AtomicU64 = AtomicU64::new(1);
 static TASK_FREES: AtomicUsize = AtomicUsize::new(0);
 
-/// Children whose parent exited before reaping them.  The reaper kernel task
-/// removes entries once the child is dead; live entries stay queued.
-struct OrphanList {
-    head: *mut Task,
-    tail: *mut Task,
-    len: usize,
-}
-
-impl OrphanList {
-    const fn new() -> Self {
-        Self {
-            head: core::ptr::null_mut(),
-            tail: core::ptr::null_mut(),
-            len: 0,
-        }
-    }
-
-    unsafe fn push_back(&mut self, task: *mut Task) {
-        (*task).orphan_next = core::ptr::null_mut();
-        if self.tail.is_null() {
-            self.head = task;
-        } else {
-            (*self.tail).orphan_next = task;
-        }
-        self.tail = task;
-        self.len += 1;
-    }
-
-    unsafe fn pop_front(&mut self) -> Option<*mut Task> {
-        let task = self.head;
-        if task.is_null() {
-            return None;
-        }
-        self.head = (*task).orphan_next;
-        if self.head.is_null() {
-            self.tail = core::ptr::null_mut();
-        }
-        (*task).orphan_next = core::ptr::null_mut();
-        self.len = self.len.saturating_sub(1);
-        Some(task)
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-}
-
-static ORPHANS: IrqSpinLock<OrphanList> = IrqSpinLock::new(OrphanList::new());
-
-
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Reserve a task/process id.  The process table uses this for leader pids so
+/// a process id is also its leader tid.
+pub fn alloc_task_id() -> u32 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Number of Task structs returned to the slab (test/debug).
 pub fn task_reclaimed_count() -> usize {
@@ -427,7 +368,6 @@ unsafe fn free_task_struct(t: *mut Task) {
     debug_assert!(!(*t).on_rq.load(Ordering::Relaxed));
     debug_assert!((*t).kstack.is_null());
     debug_assert!((*t).mm.is_null());
-    debug_assert_eq!((*t).children.count(), 0);
     slab_kernel::free(
         t as *mut u8,
         core::mem::size_of::<Task>(),
@@ -610,88 +550,24 @@ pub fn with_user_task<R>(id: u32, f: impl FnOnce(&Task) -> R) -> Option<R> {
     None
 }
 
-/// Collect user-process RSS candidates for the OOM policy.
-pub fn oom_candidates(out: &mut [canq_common::oom::Candidate]) -> usize {
+/// Run `f` on a live user task belonging to process `pid` (its leader or
+/// any thread) while the task table is held.
+pub fn with_process_task<R>(pid: u32, f: impl FnOnce(&Task) -> R) -> Option<R> {
     let tasks = TASKS.lock();
-    let mut n = 0;
-    let mut i = 0;
-    while i < MAX_TASKS && n < out.len() {
-        if let Some(t) = tasks[i] {
-            let task = unsafe { &*t };
-            if !task.mm.is_null()
-                && task.state.load(Ordering::Acquire) != TASK_DEAD
-                && task.tgid.load(Ordering::Acquire) == task.id
-            {
-                let rss = unsafe { (*task.mm).memory_stats().rss_bytes } as u64;
-                out[n] = canq_common::oom::Candidate {
-                    pid: task.id,
-                    rss_bytes: rss,
-                    protected: task.id == 1,
-                };
-                n += 1;
-            }
-        }
-        i += 1;
-    }
-    n
-}
-
-/// Terminate a user process selected by the OOM policy.  The caller must use
-/// scheduler/idle context, not an allocator lock.
-pub fn oom_kill(pid: u32) -> bool {
-    let leader = tgid_leader(pid);
-    if leader.is_null() {
-        return false;
-    }
-    unsafe {
-        (*leader)
-            .term_signal
-            .store(crate::signal::SIGKILL, Ordering::Release);
-    }
-    mark_group_exit(pid, 128 + crate::signal::SIGKILL as usize);
-    true
-}
-
-/// Page-table bytes across live thread-group leaders.  Shared mm objects
-/// are counted once because only the leader is visited.
-pub fn total_page_table_bytes() -> usize {
-    let tasks = TASKS.lock();
-    let mut total = 0;
     let mut i = 0;
     while i < MAX_TASKS {
         if let Some(t) = tasks[i] {
-            let task = unsafe { &*t };
-            if !task.mm.is_null()
-                && task.state.load(Ordering::Acquire) != TASK_DEAD
-                && task.tgid.load(Ordering::Acquire) == task.id
-            {
-                total += unsafe { (*task.mm).page_table_bytes() };
-            }
-        }
-        i += 1;
-    }
-    total
-}
-
-/// Snapshot live user pids for procfs directory listings.
-pub fn user_pids(out: &mut [u32]) -> usize {
-    let tasks = TASKS.lock();
-    let mut n = 0;
-    let mut i = 0;
-    while i < MAX_TASKS && n < out.len() {
-        if let Some(t) = tasks[i] {
             if unsafe {
-                (*t).state.load(Ordering::Acquire) != TASK_DEAD
+                (*t).tgid.load(Ordering::Acquire) == pid
+                    && (*t).state.load(Ordering::Acquire) != TASK_DEAD
                     && !(*t).mm.is_null()
-                    && (*t).tgid.load(Ordering::Acquire) == (*t).id
             } {
-                out[n] = unsafe { (*t).id };
-                n += 1;
+                return Some(f(unsafe { &*t }));
             }
         }
         i += 1;
     }
-    n
+    None
 }
 
 /// Snapshot tasks in a thread group.  The table lock is released before
@@ -719,20 +595,42 @@ pub fn tgid_tasks(tgid: u32, out: &mut [*mut Task]) -> usize {
 /// must keep IRQs disabled while using the pointer (see `find_task`).
 pub fn tgid_leader(tgid: u32) -> *mut Task {
     let tasks = TASKS.lock();
+    let mut fallback: *mut Task = core::ptr::null_mut();
     let mut i = 0;
     while i < MAX_TASKS {
         if let Some(t) = tasks[i] {
             if unsafe {
-                (*t).id == tgid
-                    && (*t).tgid.load(Ordering::Acquire) == tgid
+                (*t).tgid.load(Ordering::Acquire) == tgid
                     && (*t).state.load(Ordering::Acquire) != TASK_DEAD
             } {
-                return t;
+                if unsafe { (*t).id } == tgid {
+                    return t;
+                }
+                if fallback.is_null() {
+                    fallback = t;
+                }
             }
         }
         i += 1;
     }
-    core::ptr::null_mut()
+    fallback
+}
+
+/// Terminate a user process selected by the OOM policy.  The caller must use
+/// scheduler/idle context, not an allocator lock.
+pub fn oom_kill(pid: u32) -> bool {
+    let leader = tgid_leader(pid);
+    if leader.is_null() {
+        return false;
+    }
+    unsafe {
+        (*leader)
+            .term_signal
+            .store(crate::signal::SIGKILL, Ordering::Release);
+    }
+    crate::proc::set_term_signal(pid, crate::signal::SIGKILL as u64);
+    mark_group_exit(pid, 128 + crate::signal::SIGKILL as usize);
+    true
 }
 
 pub fn tgid_thread_count(tgid: u32) -> usize {
@@ -815,18 +713,18 @@ pub fn exit_group(status: usize) -> ! {
 /// Callers must keep IRQs disabled while using the pointers (see
 /// `find_task`).
 pub fn pgrp_tasks(pgid: u32, out: &mut [*mut Task]) -> usize {
-    let tasks = TASKS.lock();
-    let mut n = 0;
+    let mut pids = [0u32; MAX_TASKS];
+    let process_count = crate::proc::pgrp_pids(pgid, &mut pids);
+    let mut n = 0usize;
     let mut i = 0;
-    while i < MAX_TASKS && n < out.len() {
-        if let Some(t) = tasks[i] {
-            if unsafe {
-                (*t).pgid.load(Ordering::Acquire) == pgid
-                    && (*t).state.load(Ordering::Acquire) != TASK_DEAD
-            } {
-                out[n] = t;
-                n += 1;
-            }
+    while i < process_count && n < out.len() {
+        let mut tasks = [core::ptr::null_mut(); MAX_TASKS];
+        let count = tgid_tasks(pids[i], &mut tasks);
+        let mut j = 0;
+        while j < count && n < out.len() {
+            out[n] = tasks[j];
+            n += 1;
+            j += 1;
         }
         i += 1;
     }
@@ -841,7 +739,11 @@ const _: () = assert!(core::mem::align_of::<Task>() <= 64);
 /// dropped; the caller returns `EAGAIN` to user mode.
 unsafe fn abort_spawn(t: *mut Task) {
     (*t).state.store(TASK_DEAD, Ordering::Release);
-    (*t).parent.store(core::ptr::null_mut(), Ordering::Release);
+    let tgid = (*t).tgid.load(Ordering::Acquire);
+    if tgid != 0 && (*t).id == tgid {
+        // This was a process leader; no sibling can be using the snapshot.
+        crate::proc::set_mm(tgid, core::ptr::null_mut());
+    }
     unregister_task(t);
 
     let mm = (*t).mm;
@@ -869,12 +771,13 @@ unsafe fn alloc_task_struct(
     prio: u8,
     unpinned: bool,
     idle: bool,
+    id_override: Option<u32>,
 ) -> Option<*mut Task> {
     let p = slab_kernel::alloc(
         core::mem::size_of::<Task>(),
         core::mem::align_of::<Task>(),
     ) as *mut Task;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = id_override.unwrap_or_else(alloc_task_id);
     let data = TaskData {
             sp: 0,
             state: AtomicU8::new(TASK_RUNNABLE),
@@ -892,15 +795,12 @@ unsafe fn alloc_task_struct(
             user_sp: 0,
             user_arg: 0,
             user_frame: None,
-            parent: AtomicPtr::new(core::ptr::null_mut()),
             exit_status: AtomicUsize::new(0),
-            children: ChildTable::new(),
             rq_next: TaskRef::NONE,
             rq_prev: TaskRef::NONE,
             rq_prio: 0,
             wait_next: TaskRef::NONE,
             wait_ticket: 0,
-            orphan_next: core::ptr::null_mut(),
             free_next: core::ptr::null_mut(),
             blocks: AtomicU32::new(0),
             reaped: AtomicBool::new(false),
@@ -909,15 +809,9 @@ unsafe fn alloc_task_struct(
             owned: LinkedList::new(OwnerAdapter::new()),
             fpu: FpuState::zero(),
             waiting_on: AtomicPtr::new(core::ptr::null_mut()),
-            pgid: AtomicU32::new(id),
-            sid: AtomicU32::new(id),
             pending: AtomicU32::new(0),
             blocked: AtomicU32::new(0),
-            sigactions: [SigAction::default(); 32],
             term_signal: AtomicU32::new(0),
-            stop_signal: AtomicU32::new(0),
-            stop_pending: AtomicBool::new(false),
-            continued_pending: AtomicBool::new(false),
             exec_path: IrqSpinLock::new(TaskPath::new()),
             tgid: AtomicU32::new(id),
             clear_child_tid: AtomicUsize::new(0),
@@ -963,7 +857,7 @@ unsafe fn init_context(stack_top: usize, entry: extern "C" fn(usize), arg: usize
 /// Create the idle context for a hart. Its kernel stack is the hart's
 /// boot stack; the saved sp is filled in the first time it switches away.
 pub fn create_idle(cpu: usize) -> *mut Task {
-    let t = unsafe { alloc_task_struct(cpu, "idle", PRIO_IDLE, false, true) }
+    let t = unsafe { alloc_task_struct(cpu, "idle", PRIO_IDLE, false, true, None) }
         .expect("idle task table full");
     unsafe {
         (*t).state.store(TASK_RUNNING, Ordering::Relaxed);
@@ -1043,7 +937,7 @@ fn spawn_with_mm_impl(
     pin: bool,
 ) -> *mut Task {
     assert!(prio > PRIO_IDLE && prio <= PRIO_MAX, "invalid task priority");
-    let t = match unsafe { alloc_task_struct(cpu, name, prio, unpinned, false) } {
+    let t = match unsafe { alloc_task_struct(cpu, name, prio, unpinned, false, None) } {
         Some(t) => t,
         None => panic!("task table full"),
     };
@@ -1068,11 +962,11 @@ fn spawn_with_mm_impl(
 pub struct UserContext {
     /// Kernel trampoline entered by `first_switch` (normally `user_entry`).
     pub kentry: extern "C" fn(usize),
+    /// Forced task id for a process leader; process pids are leader tids.
+    pub id: Option<u32>,
     pub entry: usize,
     pub sp: usize,
     pub arg: usize,
-    /// Parent process for `fork`; null for the initial process/threads.
-    pub parent: *mut Task,
     /// Exact trap frame to restore (used by `fork`).
     pub frame: Option<TrapFrame>,
     /// Add a reference for the spawner; the caller must `task_release`.
@@ -1084,7 +978,7 @@ pub struct UserContext {
     pub tgid: u32,
     /// User address to clear and futex-wake on thread exit.
     pub clear_child_tid: usize,
-    /// Parent whose signal state and process group ids a thread inherits.
+    /// Parent whose blocked mask and pending state a new task inherits.
     pub signal_parent: *mut Task,
     /// Parent to wake when a vfork child execs or exits.
     pub vfork_parent: *mut Task,
@@ -1108,7 +1002,7 @@ pub fn spawn_user_task(
         !ctx.stealable,
         "user address-space migration is not supported yet"
     );
-    let t = match unsafe { alloc_task_struct(cpu, name, prio, ctx.stealable, false) } {
+    let t = match unsafe { alloc_task_struct(cpu, name, prio, ctx.stealable, false, ctx.id) } {
         Some(t) => t,
         None => {
             unsafe {
@@ -1123,9 +1017,16 @@ pub fn spawn_user_task(
     if ctx.pin {
         unsafe { (*t).refs.fetch_add(1, Ordering::Relaxed) };
     }
-    // Publish the address space on the task before any fallible step so the
-    // abort path releases exactly the reference this spawn took over.
-    unsafe { (*t).mm = mm; }
+    // Publish the address space on the task and the process table before any
+    // fallible step so the abort path releases exactly the reference this
+    // spawn took over.
+    unsafe {
+        (*t).mm = mm;
+        let tgid = (*t).tgid.load(Ordering::Acquire);
+        if tgid != 0 {
+            crate::proc::set_mm(tgid, mm);
+        }
+    }
     let stack = match crate::frames::try_alloc_stack() {
         Some(stack) => stack,
         None => {
@@ -1152,73 +1053,21 @@ pub fn spawn_user_task(
         (*t).clear_child_tid
             .store(ctx.clear_child_tid, Ordering::Release);
         if !ctx.signal_parent.is_null() {
-            (*t).pgid.store(
-                (*ctx.signal_parent).pgid.load(Ordering::Acquire),
-                Ordering::Release,
-            );
-            (*t).sid.store(
-                (*ctx.signal_parent).sid.load(Ordering::Acquire),
-                Ordering::Release,
-            );
             crate::signal::copy_state(ctx.signal_parent, t);
         }
     }
-    if !ctx.parent.is_null() {
-        unsafe {
-            (*t).parent.store(ctx.parent, Ordering::Release);
-            (*t).pgid.store(
-                (*ctx.parent).pgid.load(Ordering::Acquire),
-                Ordering::Release,
-            );
-            (*t).sid
-                .store((*ctx.parent).sid.load(Ordering::Acquire), Ordering::Release);
-            crate::signal::copy_state(ctx.parent, t);
-            // The parent's child table is a strong reference until wait()
-            // or the orphan reaper drops it.
-            (*t).refs.fetch_add(1, Ordering::Relaxed);
-            let parent = &*ctx.parent;
-            if parent.children.add(t).is_none() {
+    unsafe {
+        let tgid = (*t).tgid.load(Ordering::Acquire);
+        if tgid != 0 {
+            let process = crate::proc::find(tgid);
+            if process.is_null() {
                 abort_spawn(t);
                 return core::ptr::null_mut();
             }
-            check_children(ctx.parent);
         }
     }
     unsafe { activate(t, cpu, prio) };
     t
-}
-
-/// Validate the parent/child table after a lifecycle transition.
-pub fn check_children(parent: *mut Task) {
-    assert!(!parent.is_null());
-    let parent_ref = unsafe { &*parent };
-    let mut seen = [core::ptr::null_mut::<Task>(); MAX_CHILDREN];
-    let mut n = 0;
-    let mut i = 0;
-    while i < MAX_CHILDREN {
-        let child = parent_ref.children.get(i);
-        if !child.is_null() {
-            assert!(!seen[..n].contains(&child), "duplicate child slot");
-            assert_eq!(
-                unsafe { (*child).parent.load(Ordering::Acquire) },
-                parent,
-                "child parent link mismatch"
-            );
-            let state = unsafe { (*child).state.load(Ordering::Acquire) };
-            assert!(
-                state == TASK_RUNNING
-                    || state == TASK_RUNNABLE
-                    || state == TASK_BLOCKED
-                    || state == TASK_DEAD
-                    || state == TASK_STOPPED,
-                "invalid child state"
-            );
-            seen[n] = child;
-            n += 1;
-        }
-        i += 1;
-    }
-    assert_eq!(parent_ref.children.count(), n, "child slot count mismatch");
 }
 
 /// Global per-priority FIFO ready queue.  Entries are generation-tagged task
@@ -1569,6 +1418,16 @@ pub(crate) unsafe fn finish_task_switch() {
             crate::mm::AddressSpace::destroy(mm);
             crate::mm::note_reaped();
         }
+        let pid = (*last).tgid.load(Ordering::Acquire);
+        if pid != 0 {
+            let status = (*last).exit_status.load(Ordering::Acquire) as i64;
+            let term = (*last).term_signal.load(Ordering::Acquire) as u64;
+            if let Some(parent_pid) = crate::proc::task_exited(pid, status, term) {
+                if parent_pid != 0 {
+                    crate::signal::send_process(parent_pid, crate::signal::SIGCHLD);
+                }
+            }
+        }
         // Drop the live reference; parent/orphan links and explicit pins
         // keep a zombie's Task around until wait()/the reaper releases it.
         drop_task_ref(last);
@@ -1594,42 +1453,11 @@ pub fn yield_now() {
     irq_restore(flags);
 }
 
-/// Move every child of a dying task to the global orphan queue.  The child
-/// keeps running; a kernel reaper removes its entry after it dies.
-unsafe fn orphan_children(parent: *mut Task) {
-    let mut list = ORPHANS.lock_raw();
-    let mut i = 0;
-    while i < MAX_CHILDREN {
-        let child = (*parent).children.take(i);
-        if !child.is_null() {
-            (*child).parent.store(core::ptr::null_mut(), Ordering::Release);
-            list.push_back(child);
-        }
-        i += 1;
-    }
-}
-
-/// Kernel reaper: drop dead orphan entries and leave live children queued.
+/// Kernel reaper: reclaim zombie processes whose parent is gone.
 pub(crate) extern "C" fn reaper_main(_arg: usize) {
     loop {
-        {
-            let mut list = ORPHANS.lock();
-            let n = list.len();
-            let mut i = 0;
-            while i < n {
-                let Some(task) = (unsafe { list.pop_front() }) else {
-                    break;
-                };
-                unsafe {
-                    if (*task).state.load(Ordering::Acquire) == TASK_DEAD {
-                        (*task).parent.store(core::ptr::null_mut(), Ordering::Release);
-                        task_release(task);
-                    } else {
-                        list.push_back(task);
-                    }
-                }
-                i += 1;
-            }
+        unsafe {
+            crate::proc::reap_orphans();
         }
         yield_now();
         crate::cpu::wfi();
@@ -1637,7 +1465,7 @@ pub(crate) extern "C" fn reaper_main(_arg: usize) {
 }
 
 pub fn orphan_count() -> usize {
-    ORPHANS.lock().len()
+    crate::proc::orphan_count()
 }
 
 pub fn task_exit() -> ! {
@@ -1661,19 +1489,9 @@ pub fn task_exit_with_status(status: usize) -> ! {
         crate::futex::task_exit(cur);
         debug_assert!((*cur).waiting_on.load(Ordering::Relaxed).is_null());
         assert!((*cur).owned.is_empty(), "task exited while holding a turnstile");
-        orphan_children(cur);
         (*cur).exit_status.store(status, Ordering::Release);
-        // Threads are not waitable children; only a process leader reports
-        // SIGCHLD to the parent.
-        if canq_common::process::is_leader(
-            (*cur).id,
-            (*cur).tgid.load(Ordering::Acquire),
-        ) {
-            let parent = (*cur).parent.load(Ordering::Acquire);
-            if !parent.is_null() {
-                crate::signal::send(parent, crate::signal::SIGCHLD);
-            }
-        }
+        // The process becomes a zombie only when its last task has switched
+        // away; finish_task_switch accounts for that transition.
         (*cur).state.store(TASK_DEAD, Ordering::Release);
         // A wake that raced with the transition above may still have queued
         // us on this CPU.  Remove that entry now so no scheduler can pick a

@@ -394,10 +394,8 @@ pub fn read_line(dst: &mut [u8]) -> Result<usize, isize> {
     }
     let task = crate::sched::current_task();
     if !task.is_null() {
-        LAST_READER_PGRP.store(
-            unsafe { (*task).pgid.load(Ordering::Acquire) },
-            Ordering::Release,
-        );
+        let tgid = unsafe { (*task).tgid.load(Ordering::Acquire) };
+        LAST_READER_PGRP.store(crate::proc::pgid(tgid), Ordering::Release);
     }
     let mut line = [0u8; LINE_MAX];
     let mut len = 0usize;

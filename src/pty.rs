@@ -127,7 +127,8 @@ pub fn open_slave(index: usize) -> Result<(), isize> {
     pty.slave_refs += 1;
     let task = crate::sched::current_task();
     if !task.is_null() {
-        pty.fg_pgrp = unsafe { (*task).pgid.load(core::sync::atomic::Ordering::Acquire) };
+        let tgid = unsafe { (*task).tgid.load(core::sync::atomic::Ordering::Acquire) };
+        pty.fg_pgrp = crate::proc::pgid(tgid);
     }
     Ok(())
 }

@@ -86,11 +86,12 @@ fn parse_u32(bytes: &[u8]) -> Option<u32> {
 }
 
 fn current_pid() -> u32 {
-    unsafe { (*current_task()).id }
+    unsafe { (*current_task()).tgid.load(Ordering::Acquire) }
 }
 
 fn task_exists(pid: u32) -> bool {
-    sched::with_user_task(pid, |_| ()).is_some()
+    crate::proc::find(pid) != core::ptr::null_mut()
+        || sched::with_user_task(pid, |_| ()).is_some()
 }
 
 fn basename(path: &[u8]) -> &[u8] {
@@ -211,7 +212,7 @@ fn static_entry(index: usize) -> Option<crate::fs::DirEntry> {
         return Some(make_entry(b"self", 0o120777, inode_for(b"self")));
     }
     let mut pids = [0u32; 64];
-    let n = sched::user_pids(&mut pids);
+    let n = crate::proc::user_pids(&mut pids);
     if index - STATIC.len() - 1 < n {
         let pid = pids[index - STATIC.len() - 1];
         let mut name = [0u8; 10];
@@ -385,33 +386,37 @@ struct TaskSnap {
     memory: crate::mm::MemoryStats,
 }
 
+fn task_snapshot(t: &Task) -> TaskSnap {
+    let mut name = [0u8; 16];
+    let name_bytes = t.name.as_bytes();
+    let name_len = core::cmp::min(name_bytes.len(), name.len());
+    name[..name_len].copy_from_slice(&name_bytes[..name_len]);
+    let path = t.exec_path.lock();
+    let tgid = t.tgid.load(Ordering::Acquire);
+    let mut out = TaskSnap {
+        pid: t.id,
+        tgid,
+        ppid: crate::proc::parent_pid(tgid),
+        pgid: crate::proc::pgid(tgid),
+        sid: crate::proc::sid(tgid),
+        state: t.state.load(Ordering::Acquire),
+        name_len,
+        name,
+        path_len: path.get().len(),
+        path: [0; 64],
+        memory: unsafe { (*t.mm).memory_stats() },
+    };
+    out.path[..out.path_len].copy_from_slice(path.get());
+    out
+}
+
 fn snapshot(pid: u32) -> Option<TaskSnap> {
-    sched::with_user_task(pid, |t: &Task| {
-        let mut name = [0u8; 16];
-        let name_bytes = t.name.as_bytes();
-        let name_len = core::cmp::min(name_bytes.len(), name.len());
-        name[..name_len].copy_from_slice(&name_bytes[..name_len]);
-        let path = t.exec_path.lock();
-        let mut out = TaskSnap {
-            pid: t.id,
-            tgid: t.tgid.load(Ordering::Acquire),
-            ppid: 0,
-            pgid: t.pgid.load(Ordering::Acquire),
-            sid: t.sid.load(Ordering::Acquire),
-            state: t.state.load(Ordering::Acquire),
-            name_len,
-            name,
-            path_len: path.get().len(),
-            path: [0; 64],
-            memory: unsafe { (*t.mm).memory_stats() },
-        };
-        out.path[..out.path_len].copy_from_slice(path.get());
-        let parent = t.parent.load(Ordering::Acquire);
-        if !parent.is_null() {
-            out.ppid = unsafe { (*parent).id };
-        }
-        out
-    })
+    let mut snap = sched::with_process_task(pid, task_snapshot)
+        .or_else(|| sched::with_user_task(pid, task_snapshot))?;
+    // The stat/status files are named by the requested pid or tid, not by
+    // whichever thread happened to satisfy the lookup.
+    snap.pid = pid;
+    Some(snap)
 }
 
 fn state_char(state: u8) -> u8 {
@@ -474,7 +479,7 @@ fn generate(file: File, out: &mut Buf) {
             out.push(b" kB\nVmallocPending: ");
             out.num(vmalloc.pending_ranges as u64);
             out.push(b" ranges\nPageTables:     ");
-            out.num((sched::total_page_table_bytes() / 1024) as u64);
+            out.num((crate::proc::total_page_table_bytes() / 1024) as u64);
             out.push(b" kB\nPcpCached:      ");
             out.num(crate::frames::cached_frames() as u64);
             out.push(b" pages\n");

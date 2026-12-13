@@ -70,11 +70,19 @@ fn bit(sig: u32) -> u32 {
 }
 
 pub fn action(t: *mut Task, sig: u32) -> SigAction {
-    unsafe { (*t).sigactions[sig as usize] }
+    if t.is_null() {
+        return SigAction::default();
+    }
+    let tgid = unsafe { (*t).tgid.load(Ordering::Acquire) };
+    crate::proc::action(tgid, sig)
 }
 
 pub fn set_action(t: *mut Task, sig: u32, action: SigAction) {
-    unsafe { (*t).sigactions[sig as usize] = action };
+    if t.is_null() {
+        return;
+    }
+    let tgid = unsafe { (*t).tgid.load(Ordering::Acquire) };
+    crate::proc::set_action(tgid, sig, action);
 }
 
 pub fn copy_state(parent: *mut Task, child: *mut Task) {
@@ -82,27 +90,18 @@ pub fn copy_state(parent: *mut Task, child: *mut Task) {
         (*child)
             .blocked
             .store((*parent).blocked.load(Ordering::Acquire), Ordering::Release);
-        let mut i = 1;
-        while i < 32 {
-            (*child).sigactions[i] = (*parent).sigactions[i];
-            i += 1;
-        }
         (*child).pending.store(0, Ordering::Release);
         (*child).term_signal.store(0, Ordering::Release);
-        (*child).stop_pending.store(false, Ordering::Release);
-        (*child).continued_pending.store(false, Ordering::Release);
     }
 }
 
 pub fn reset_on_exec(t: *mut Task) {
+    if t.is_null() {
+        return;
+    }
+    let tgid = unsafe { (*t).tgid.load(Ordering::Acquire) };
+    crate::proc::reset_actions(tgid);
     unsafe {
-        let mut i = 1;
-        while i < 32 {
-            if (*t).sigactions[i].handler != SIG_IGN {
-                (*t).sigactions[i] = SigAction::default();
-            }
-            i += 1;
-        }
         (*t).pending.store(0, Ordering::Release);
     }
 }
@@ -177,6 +176,29 @@ pub fn send(t: *mut Task, sig: u32) -> bool {
     true
 }
 
+/// Deliver a process-directed signal.  Stop/continue signals must reach every
+/// stopped thread; ordinary signals are queued on one live thread and the
+/// group-exit or handler path takes it from there.
+pub fn send_process(pid: u32, sig: u32) -> bool {
+    let mut tasks = [core::ptr::null_mut(); 64];
+    let n = sched::tgid_tasks(pid, &mut tasks);
+    if n == 0 {
+        return false;
+    }
+    let all = sig == SIGCONT
+        || matches!(sig, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU);
+    if all {
+        let mut i = 0;
+        while i < n {
+            send(tasks[i], sig);
+            i += 1;
+        }
+    } else {
+        send(tasks[0], sig);
+    }
+    true
+}
+
 pub fn send_pgrp(pgid: u32, sig: u32) -> bool {
     let mut tasks = [core::ptr::null_mut(); 64];
     let n = sched::pgrp_tasks(pgid, &mut tasks);
@@ -194,6 +216,7 @@ pub fn send_current(sig: u32) -> bool {
 
 pub fn terminate(t: *mut Task, sig: u32) -> ! {
     let tgid = unsafe { (*t).tgid.load(Ordering::Acquire) };
+    crate::proc::set_term_signal(tgid, sig as u64);
     let leader = sched::tgid_leader(tgid);
     if !leader.is_null() {
         unsafe { (*leader).term_signal.store(sig, Ordering::Release) };
@@ -204,28 +227,31 @@ pub fn terminate(t: *mut Task, sig: u32) -> ! {
 }
 
 pub fn stop(t: *mut Task, sig: u32) {
+    let tgid = unsafe { (*t).tgid.load(Ordering::Acquire) };
+    let first = crate::proc::stop(tgid, sig as u64);
     unsafe {
-        (*t).stop_signal.store(sig, Ordering::Release);
-        (*t).stop_pending.store(true, Ordering::Release);
-        (*t).continued_pending.store(false, Ordering::Release);
         (*t).state.store(TASK_STOPPED, Ordering::Release);
-        let parent = (*t).parent.load(Ordering::Acquire);
-        if !parent.is_null() {
-            send(parent, SIGCHLD);
+    }
+    if first {
+        let parent = crate::proc::parent_pid(tgid);
+        if parent != 0 {
+            send_process(parent, SIGCHLD);
         }
     }
     cpu::this_cpu().need_resched.store(true, Ordering::Relaxed);
 }
 
 pub fn continue_task(t: *mut Task) {
+    let tgid = unsafe { (*t).tgid.load(Ordering::Acquire) };
     unsafe {
         if (*t).state.load(Ordering::Acquire) == TASK_STOPPED {
-            (*t).stop_pending.store(false, Ordering::Release);
-            (*t).continued_pending.store(true, Ordering::Release);
+            let resumed = crate::proc::resume(tgid);
             sched::make_runnable(t);
-            let parent = (*t).parent.load(Ordering::Acquire);
-            if !parent.is_null() {
-                send(parent, SIGCHLD);
+            if resumed {
+                let parent = crate::proc::parent_pid(tgid);
+                if parent != 0 {
+                    send_process(parent, SIGCHLD);
+                }
             }
         }
     }
@@ -272,7 +298,7 @@ fn setup_frame(frame: &mut TrapFrame, t: *mut Task, sig: u32, act: SigAction) ->
     unsafe {
         (*t).blocked.fetch_or(blocked, Ordering::Release);
         if act.flags & SA_RESETHAND != 0 {
-            (*t).sigactions[sig as usize] = SigAction::default();
+            set_action(t, sig, SigAction::default());
         }
     }
     frame.regs[1] = crate::mm::USER_VDSO_VA;
@@ -331,8 +357,9 @@ pub fn stop_now(t: *mut Task, sig: u32) {
     let continued = unsafe { (*t).pending.fetch_and(!bit(SIGCONT), Ordering::Release) } & bit(SIGCONT)
         != 0;
     if continued {
+        let tgid = unsafe { (*t).tgid.load(Ordering::Acquire) };
+        crate::proc::resume(tgid);
         unsafe {
-            (*t).stop_pending.store(false, Ordering::Release);
             (*t).state.store(crate::sched::TASK_RUNNING, Ordering::Release);
         }
         cpu::irq_restore(flags);
