@@ -1,8 +1,8 @@
 //! Kernel physical frame allocator.
 //!
-//! Reserves OpenSBI, the kernel image (which also contains the bump heap and
-//! the boot stacks), then manages the remaining RAM.  Task stacks come from
-//! here; the bump allocator in `heap.rs` still serves small kernel objects.
+//! Reserves OpenSBI and the kernel image (including the boot stacks), then
+//! manages the remaining RAM.  Task stacks and the page-backed kernel heap
+//! both allocate frames here.
 
 use core::ptr::addr_of;
 
@@ -64,7 +64,7 @@ pub fn init() {
 
     // OpenSBI: 0x8000_0000 .. 0x8020_0000 (2 MiB).
     a.reserve_range(0, 0x20_0000 / FRAME_SIZE);
-    // Kernel image, bump heap, boot stacks and the allocator's own bitmaps.
+    // Kernel image, boot stacks and the allocator's own bitmaps.
     let start = (kstart - MEMORY_START) / FRAME_SIZE;
     let end = (kend - MEMORY_START + FRAME_SIZE - 1) / FRAME_SIZE;
     a.reserve_range(start, end);
@@ -91,6 +91,22 @@ pub fn alloc_frame() -> Option<PhysFrame> {
     let frame = ALLOC.lock().alloc()?;
     REFS.mark_allocated(frame.address());
     Some(frame)
+}
+
+/// Allocate a contiguous run for the page-backed kernel heap.  The kernel
+/// identity map makes the physical address directly accessible.  Heap pages
+/// are not COW-shared, so they bypass the frame reference table.
+pub fn alloc_heap_pages(pages: usize) -> Option<*mut u8> {
+    let frame = ALLOC.lock().alloc_contiguous(pages)?;
+    Some(frame.address() as *mut u8)
+}
+
+/// Release a run returned by [`alloc_heap_pages`].
+pub fn free_heap_pages(ptr: *mut u8, pages: usize) {
+    assert!(!ptr.is_null(), "free null heap pages");
+    let frame = PhysFrame::from_address(ptr as usize);
+    let result = ALLOC.lock().free_contiguous(frame, pages);
+    assert!(result.is_ok(), "free_heap_pages: {:?}", result);
 }
 
 /// Drop one reference to `frame`; free it when the last reference goes away.

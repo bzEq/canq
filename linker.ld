@@ -48,9 +48,5 @@ SECTIONS
         *(.stack .stack.*)
     }
 
-    . = ALIGN(4096);
-    _heap_start = .;
-    . += 16M;
-    _heap_end = .;
     _ekernel = .;
 }

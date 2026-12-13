@@ -23,7 +23,6 @@
 
 extern crate alloc;
 
-mod heap;
 mod arch_traits;
 mod asid_alloc;
 mod asm;
@@ -283,6 +282,10 @@ pub extern "C" fn rust_main(hartid: usize, dtb: usize) -> ! {
     assert!(
         crate::slab_kernel::fallback_self_test(),
         "fallback allocator self-test failed"
+    );
+    assert!(
+        crate::slab_kernel::page_self_test(),
+        "page reclaim self-test failed"
     );
     assert!(
         crate::slab_kernel::alloc_self_test(),

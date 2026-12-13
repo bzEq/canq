@@ -1,27 +1,32 @@
 //! Kernel slab allocator and the `alloc` crate global allocator.
 //!
-//! Chunks come from the static heap (`heap::alloc_bytes`).  The same slab
-//! backs Box/Vec/String allocations through `KernelAllocator`.
+//! Chunks are page-backed through `PageBackend`/`Frames`.  Empty chunks and
+//! trimmed fallback blocks return their pages to the frame allocator.  The
+//! same slab backs Box/Vec/String allocations through `KernelAllocator`.
 
-use crate::heap;
 use crate::sync::IrqSpinLock;
-use canq_common::slab::{Backend, Slab};
+use canq_common::page_alloc::{PageBackend, PageSource};
+use canq_common::slab::Slab;
 use core::alloc::{GlobalAlloc, Layout};
 
 /// Backing chunks are 64 KiB.  Small classes get many blocks per chunk; the
 /// largest class gets one block per chunk.
 const CHUNK_SIZE: usize = 64 * 1024;
 
-struct BumpBackend;
+struct Frames;
 
-impl Backend for BumpBackend {
-    fn alloc_chunk(&mut self, size: usize, align: usize) -> *mut u8 {
-        heap::alloc_bytes(size.max(1), align)
+impl PageSource for Frames {
+    fn alloc_pages(&mut self, pages: usize) -> Option<*mut u8> {
+        crate::frames::alloc_heap_pages(pages)
+    }
+
+    fn free_pages(&mut self, ptr: *mut u8, pages: usize) {
+        crate::frames::free_heap_pages(ptr, pages);
     }
 }
 
-static SLAB: IrqSpinLock<Slab<BumpBackend>> =
-    IrqSpinLock::new(Slab::new(BumpBackend, CHUNK_SIZE));
+static SLAB: IrqSpinLock<Slab<PageBackend<Frames>>> =
+    IrqSpinLock::new(Slab::new(PageBackend::new(Frames), CHUNK_SIZE));
 
 pub fn alloc(size: usize, align: usize) -> *mut u8 {
     SLAB.lock().alloc(size, align)
@@ -30,6 +35,11 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
 /// Return a block to its class or to the fallback free list.
 pub fn free(p: *mut u8, size: usize, align: usize) {
     SLAB.lock().free(p, size, align);
+}
+
+/// Return cached fallback blocks to the frame allocator.
+pub fn trim() {
+    SLAB.lock().trim();
 }
 
 /// GlobalAlloc adapter used by `extern crate alloc` (Box/Vec/String).
@@ -62,7 +72,7 @@ pub fn self_test() -> bool {
     let mut ptrs = [core::ptr::null_mut(); canq_common::slab::CLASSES];
     let mut i = 0;
     while i < canq_common::slab::CLASSES {
-        let size = Slab::<BumpBackend>::block_size(i);
+        let size = Slab::<PageBackend<Frames>>::block_size(i);
         ptrs[i] = alloc(size, 8);
         assert!(!ptrs[i].is_null(), "slab self-test allocation failed");
         i += 1;
@@ -80,7 +90,7 @@ pub fn self_test() -> bool {
 
     i = 0;
     while i < canq_common::slab::CLASSES {
-        let size = Slab::<BumpBackend>::block_size(i);
+        let size = Slab::<PageBackend<Frames>>::block_size(i);
         free(ptrs[i], size, 8);
         i += 1;
     }
@@ -149,6 +159,33 @@ pub fn fallback_self_test() -> bool {
     ok
 }
 
+/// Verify that page-backed chunks and trimmed fallback blocks return their
+/// frames to the physical allocator.
+pub fn page_self_test() -> bool {
+    trim();
+    let before = crate::frames::stats();
+    let size = canq_common::slab::MAX_BLOCK + 1;
+    let big = alloc(size, 8);
+    assert!(!big.is_null(), "page self-test allocation failed");
+    unsafe { big.write(0x5a) };
+    free(big, size, 8);
+    trim();
+
+    let small = alloc(64, 8);
+    free(small, 64, 8);
+    let after = crate::frames::stats();
+    let ok = after == before;
+    crate::println!(
+        "[slab] page reclaim: {} (free={}->{} allocated={}->{})",
+        if ok { "ok" } else { "FAIL" },
+        before.0,
+        after.0,
+        before.1,
+        after.1
+    );
+    ok
+}
+
 /// Exercise the alloc crate through the slab: Box, Vec growth and drop must
 /// return every block to its class.
 pub fn alloc_self_test() -> bool {
@@ -168,6 +205,7 @@ pub fn alloc_self_test() -> bool {
     drop(big);
     drop(v);
     drop(value);
+    trim();
 
     let after = stats();
     let mut clean = true;

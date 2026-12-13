@@ -346,20 +346,22 @@ GTK3 window path.
   reservation bitmap), round-robin single-frame allocation and contiguous
   allocation for stacks.
 - `src/frames.rs` reserves OpenSBI (the first 2 MiB) and the kernel image
-  (text/data/bss, boot stacks, the bump heap and the allocator's own
-  bitmaps), then manages the rest. `init()` must run on the boot hart
-  before any task is created.
+  (text/data/bss, boot stacks and the allocator's own bitmaps), then manages
+  the rest. `init()` must run on the boot hart before any task is created.
 - Task stacks (8 contiguous frames) and per-process address spaces come from
   the frame allocator.  `finish_task_switch()` drops a dead task's mm
   reference and frees its kernel stack; the last reference destroys the page
   tables and user pages.  Kernel objects use the shared size-class slab
-  allocator (`common/src/slab.rs`, bound in `slab_kernel.rs`) backed by the
-  boot heap in `heap.rs`; destroyed address spaces return to the slab.
+  allocator (`common/src/slab.rs`, bound in `slab_kernel.rs`) with chunks
+  allocated from physical frames through `common/src/page_alloc.rs`; empty
+  chunks return their pages, and destroyed address spaces return to the slab.
   The same slab is the `alloc` crate global allocator, so kernel code can
-  use `Box`, `Vec` and `String`.  Large or over-aligned requests use a
-  first-fit fallback free list with splitting and coalescing, so growing a
-  `Vec` past 128 KiB does not leak each old buffer.  Task structs use the
-  same slab and are recycled: the live reference is dropped in
+  use `Box`, `Vec` and `String`.  Large requests use a first-fit fallback
+  free list with splitting and coalescing; `trim()` returns cached fallback
+  pages, so growing a `Vec` past 128 KiB does not permanently consume the
+  heap.  Blocks requiring more than one page of alignment bypass the cache
+  and return their pages on free.  Task structs use the same slab and are
+  recycled: the live reference is dropped in
   `finish_task_switch`, parent/orphan links keep a zombie alive until
   `wait`/the reaper releases it, and the final drop defers the block until
   every online CPU has passed a scheduling point.
@@ -1228,8 +1230,7 @@ src/
   virtio_input.rs IRQ-driven legacy virtio-mmio keyboard/tablet and evdev queues
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
   sbi.rs          TIME / IPI / HSM
-  heap.rs         bump backing allocator for the slab and large objects
-  slab_kernel.rs  kernel slab binding, GlobalAlloc and self-tests
+  slab_kernel.rs  page-backed slab binding, GlobalAlloc and self-tests
   asid_alloc.rs   16-bit ASID bitmap allocator (arch independent)
   frame_alloc.rs  bitmap physical frame allocator (arch independent)
   frames.rs       RAM layout, reservations, task stacks
@@ -1366,10 +1367,11 @@ specs/
   threads remain pinned.  There is no active/push balancing, affinity mask
   or NUMA policy.
 - Task stacks and user pages are freed on task exit.  Kernel objects use a
-  size-class slab; destroyed address spaces and dead Task structs are
-  recycled.  A zombie Task remains allocated while its parent's child table
-  or the orphan list holds a reference, and `wait`/the reaper release it;
-  repeated spawn/exit reuses the slab blocks.
+  page-backed size-class slab; empty chunks and trimmed fallback blocks
+  return their pages to the frame allocator, while destroyed address spaces
+  and dead Task structs are recycled.  A zombie Task remains allocated
+  while its parent's child table or the orphan list holds a reference, and
+  `wait`/the reaper release it; repeated spawn/exit reuses the slab blocks.
 - TLB shootdown uses eight fixed request slots, batches of at most 64 pages,
   and waits for every ack; a lost or delayed IPI is retried after a bounded
   spin budget, but there is no per-hart timeout or dynamic queue.  Per-mm

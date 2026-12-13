@@ -13,6 +13,7 @@ pub mod frame_alloc;
 pub mod frame_refs;
 pub mod futex;
 pub mod irq;
+pub mod page_alloc;
 pub mod path;
 pub mod pi;
 pub mod priority;

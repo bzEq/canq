@@ -52,7 +52,8 @@ pub const USER_HEAP_LIMIT: usize = USER_LIMIT;
 /// physical memory still bound the final allocation.
 pub const MAX_MMAP_PAGES: usize = 65536;
 /// Fixed per-mm VMA capacity.  A full table fails the operation instead of
-/// allocating from the bump heap, which cannot reclaim entries.
+/// growing a dynamic kernel allocation, which could otherwise fail under
+/// memory pressure.
 // Each dynamic shared object contributes several regions once its RELRO
 // segment is protected.  Xorg with its modules and X libraries needs well
 // over 64, so keep enough headroom for a full desktop client.

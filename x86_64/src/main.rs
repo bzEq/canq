@@ -15,7 +15,6 @@ mod fb;
 mod frame_alloc;
 mod frames;
 mod gdt;
-mod heap;
 mod idt;
 mod initramfs;
 mod ioapic;
@@ -1348,6 +1347,10 @@ pub extern "C" fn kmain() -> ! {
     assert!(
         slab_kernel::fallback_self_test(),
         "fallback allocator self-test failed"
+    );
+    assert!(
+        slab_kernel::page_self_test(),
+        "page reclaim self-test failed"
     );
     assert!(
         slab_kernel::alloc_self_test(),

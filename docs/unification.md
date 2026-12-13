@@ -75,13 +75,13 @@ pointers; the current x86 binding still uses task-slot indices internally.
   `PhysFrame`/`FrameError` types.  Each kernel keeps its memory-map setup
   and stack policy in `frames.rs`.
 - `common/src/slab.rs`: the size-class slab allocator (allocation, free
-  lists, chunk growth and stats).  Each kernel binds it to its own bump
-  heap and registers that binding as the `alloc` crate `GlobalAlloc`, so
-  both kernels share the `Box`/`Vec`/`String` implementation.  Slab
-  blocks are recycled; fallback allocations above 128 KiB or with more
-  than 64-byte alignment use a first-fit free list with splitting and
-  coalescing.  The backing bump heap still never returns frames to the
-  physical allocator.
+  lists, chunk growth and stats).  Each kernel binds it to physical frames
+  through `common/src/page_alloc.rs` and registers the binding as the
+  `alloc` crate `GlobalAlloc`, so both kernels share the
+  `Box`/`Vec`/`String` implementation.  Empty slab chunks return their
+  frames, and fallback allocations above 128 KiB use a first-fit free list
+  whose `trim()` releases cached pages.  Blocks requiring more than one
+  page of alignment return their pages immediately on free.
 - `common/src/frame_refs.rs`: the COW frame reference table.  Sharing,
   concurrent release and the single last-release transition are one atomic
   implementation; each kernel only supplies its physical base and allocator

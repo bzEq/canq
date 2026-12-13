@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use canq_common::frame_refs::{FrameRefs, Release};
 
+use crate::addr::HHDM_BASE;
 use crate::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
 use crate::page_table::FrameSource;
 use crate::sync::IrqSpinLock;
@@ -127,6 +128,23 @@ pub fn alloc_frame() -> Option<u64> {
     let frame = ALLOC.lock().alloc()?;
     REFS.mark_allocated(frame.address());
     Some(frame.address() as u64)
+}
+
+/// Allocate contiguous pages for the page-backed kernel heap and return
+/// their HHDM address.  Heap pages are kernel-only and bypass COW refs.
+pub fn alloc_heap_pages(pages: usize) -> Option<*mut u8> {
+    let frame = ALLOC.lock().alloc_contiguous(pages)?;
+    Some((HHDM_BASE + frame.address() as u64) as *mut u8)
+}
+
+/// Release a run returned by [`alloc_heap_pages`].
+pub fn free_heap_pages(ptr: *mut u8, pages: usize) {
+    assert!(!ptr.is_null(), "free null heap pages");
+    let phys = ptr as u64;
+    assert!(phys >= HHDM_BASE, "heap pointer outside HHDM");
+    let frame = PhysFrame::from_address((phys - HHDM_BASE) as usize);
+    let result = ALLOC.lock().free_contiguous(frame, pages);
+    assert!(result.is_ok(), "free_heap_pages: {:?}", result);
 }
 
 /// Number of mappings that currently reference `frame`.
