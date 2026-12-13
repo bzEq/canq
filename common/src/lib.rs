@@ -23,6 +23,7 @@ pub mod pi;
 pub mod process;
 pub mod priority;
 pub mod reap;
+pub mod runqueue;
 pub mod segment;
 pub mod shootdown;
 pub mod signal;

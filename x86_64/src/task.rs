@@ -16,6 +16,9 @@ use core::arch::{asm, global_asm};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use canq_common::runqueue::{BucketTask, PriorityQueue};
+use canq_common::task_ref::TaskRef;
+
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 use crate::{apic, cpu, frames, gdt, mm, percpu, vmalloc};
 
@@ -92,8 +95,8 @@ struct Thread {
     /// indices, not pointers, so `Thread` stays `Copy`.
     queued: bool,
     q_prio: u8,
-    q_next: u16,
-    q_prev: u16,
+    q_next: TaskRef,
+    q_prev: TaskRef,
     rsp: u64,
     stack_top: u64,
     stack_pages: usize,
@@ -168,8 +171,8 @@ impl Thread {
         eprio: PRIO_LOW,
         queued: false,
         q_prio: 0,
-        q_next: TASK_NIL,
-        q_prev: TASK_NIL,
+        q_next: TaskRef::NONE,
+        q_prev: TaskRef::NONE,
         rsp: 0,
         stack_top: 0,
         stack_pages: 0,
@@ -239,25 +242,6 @@ impl RunnableTask {
     }
 }
 
-/// One FIFO bucket per priority.  `nonempty` makes finding the highest
-/// occupied bucket O(1); `heads`/`tails` and the per-thread links make
-/// enqueue, selection and arbitrary removal O(1) apart from skipping tasks
-/// that are pinned elsewhere or still `on_cpu`.
-#[derive(Clone, Copy)]
-struct ReadyQueue {
-    heads: [u16; PRIO_LEVELS],
-    tails: [u16; PRIO_LEVELS],
-    nonempty: u32,
-}
-
-impl ReadyQueue {
-    const EMPTY: Self = Self {
-        heads: [TASK_NIL; PRIO_LEVELS],
-        tails: [TASK_NIL; PRIO_LEVELS],
-        nonempty: 0,
-    };
-}
-
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static PREEMPT_ENABLED: AtomicBool = AtomicBool::new(false);
 static SCHED_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
@@ -324,7 +308,8 @@ pub fn save_current_fpu() {
         asm!("fxsave64 [{}]", in(reg) fpu_state(index), options(nostack));
     }
 }
-static READY: SyncUnsafeCell<ReadyQueue> = SyncUnsafeCell::new(ReadyQueue::EMPTY);
+static READY: SyncUnsafeCell<PriorityQueue<PRIO_LEVELS>> =
+    SyncUnsafeCell::new(PriorityQueue::new());
 /// CPUs currently halted in the idle loop, as a bitmask.
 static IDLE_CPUS: AtomicU64 = AtomicU64::new(0);
 /// Per-CPU idle context index.  Not part of the runnable task set.
@@ -358,6 +343,53 @@ pub fn task_ref(index: usize) -> Option<canq_common::task_ref::TaskRef> {
     match unsafe { &*task(index) } {
         Task::Normal(thread) if thread.state != TaskState::Unused => GENERATIONS.handle(index),
         _ => None,
+    }
+}
+
+/// Queue link accessors for the shared per-priority buckets.
+struct X86Buckets;
+
+fn live_bucket_handle(handle: TaskRef) -> Option<usize> {
+    let index = handle.slot as usize;
+    if task_ref(index)? != handle {
+        return None;
+    }
+    Some(index)
+}
+
+impl BucketTask for X86Buckets {
+    fn next(handle: TaskRef) -> Option<TaskRef> {
+        let index = live_bucket_handle(handle)?;
+        let next = unsafe { normal(index).q_next };
+        (!next.is_none()).then_some(next)
+    }
+
+    fn set_next(handle: TaskRef, next: Option<TaskRef>) {
+        if let Some(index) = live_bucket_handle(handle) {
+            unsafe {
+                normal_mut(index).q_next = next.unwrap_or(TaskRef::NONE);
+            }
+        }
+    }
+
+    fn prev(handle: TaskRef) -> Option<TaskRef> {
+        let index = live_bucket_handle(handle)?;
+        let prev = unsafe { normal(index).q_prev };
+        (!prev.is_none()).then_some(prev)
+    }
+
+    fn set_prev(handle: TaskRef, prev: Option<TaskRef>) {
+        if let Some(index) = live_bucket_handle(handle) {
+            unsafe {
+                normal_mut(index).q_prev = prev.unwrap_or(TaskRef::NONE);
+            }
+        }
+    }
+
+    fn priority(handle: TaskRef) -> u8 {
+        live_bucket_handle(handle)
+            .map(|index| unsafe { normal(index).q_prio })
+            .unwrap_or(0)
     }
 }
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
@@ -428,25 +460,14 @@ fn set_current(cpu: usize, index: usize) {
 fn queue_push(index: RunnableTask) {
     let i = index.index();
     let t = unsafe { normal_mut(i) as *mut Thread };
-    let queue = READY.get();
+    let handle = task_ref(i).expect("queued task has no handle");
     unsafe {
         assert!(!(*t).queued, "task queued twice");
         let p = (*t).eprio as usize;
         assert!(p < PRIO_LEVELS, "bad task priority");
-        let head = (*queue).heads[p];
-        let tail = (*queue).tails[p];
         (*t).queued = true;
         (*t).q_prio = p as u8;
-        (*t).q_prev = tail;
-        (*t).q_next = TASK_NIL;
-        if head == TASK_NIL {
-            (*queue).heads[p] = i as u16;
-        } else {
-            let tail_t = normal_mut(tail as usize) as *mut Thread;
-            (*tail_t).q_next = i as u16;
-        }
-        (*queue).tails[p] = i as u16;
-        (*queue).nonempty |= 1u32 << p;
+        (*READY.get()).push::<X86Buckets>(handle, p as u8);
     }
     wake_idle_cpus();
     kick_lower_priority(unsafe { (*t).eprio }, unsafe { (*t).affinity });
@@ -455,34 +476,19 @@ fn queue_push(index: RunnableTask) {
 /// Unlink a queued task from its bucket.  O(1) with the embedded indices.
 fn queue_unlink(index: usize) -> bool {
     let t = unsafe { normal_mut(index) as *mut Thread };
-    let queue = READY.get();
     unsafe {
         if !(*t).queued {
             return false;
         }
-        let p = (*t).q_prio as usize;
-        assert!(p < PRIO_LEVELS, "bad queued priority");
-        let prev = (*t).q_prev;
-        let next = (*t).q_next;
-        if prev != TASK_NIL {
-            let prev_t = normal_mut(prev as usize) as *mut Thread;
-            (*prev_t).q_next = next;
-        } else {
-            (*queue).heads[p] = next;
-        }
-        if next != TASK_NIL {
-            let next_t = normal_mut(next as usize) as *mut Thread;
-            (*next_t).q_prev = prev;
-        } else {
-            (*queue).tails[p] = prev;
-        }
+        let handle = task_ref(index).expect("queued task has no handle");
+        assert!(
+            (*READY.get()).remove::<X86Buckets>(handle),
+            "queued task missing from ready bucket"
+        );
         (*t).queued = false;
         (*t).q_prio = 0;
-        (*t).q_next = TASK_NIL;
-        (*t).q_prev = TASK_NIL;
-        if (*queue).heads[p] == TASK_NIL {
-            (*queue).nonempty &= !(1u32 << p);
-        }
+        (*t).q_next = TaskRef::NONE;
+        (*t).q_prev = TaskRef::NONE;
         true
     }
 }
@@ -501,13 +507,13 @@ unsafe fn bucket_find(p: usize, cpu: usize) -> Option<usize> {
     if p >= PRIO_LEVELS {
         return None;
     }
-    let queue = READY.get();
-    let tasks = TASKS.get().cast::<Task>();
     for pass in 0..3 {
-        let mut index = (*queue).heads[p];
-        while index != TASK_NIL {
-            let i = index as usize;
-            let Task::Normal(thread) = &*tasks.add(i) else {
+        let mut cursor = unsafe { (*READY.get()).head(p as u8) };
+        while let Some(handle) = cursor {
+            let Some(i) = live_bucket_handle(handle) else {
+                return None;
+            };
+            let Task::Normal(thread) = &*(unsafe { task(i) }) else {
                 return None;
             };
             let next = thread.q_next;
@@ -525,7 +531,7 @@ unsafe fn bucket_find(p: usize, cpu: usize) -> Option<usize> {
                     return Some(i);
                 }
             }
-            index = next;
+            cursor = (!next.is_none()).then_some(next);
         }
     }
     None
@@ -533,10 +539,9 @@ unsafe fn bucket_find(p: usize, cpu: usize) -> Option<usize> {
 
 /// Highest priority bucket with an eligible task for this CPU.
 fn queue_highest_for(cpu: usize) -> Option<u8> {
-    let queue = READY.get();
     unsafe {
         for p in (0..PRIO_LEVELS).rev() {
-            if (*queue).nonempty & (1u32 << p) == 0 {
+            if (*READY.get()).bucket_empty(p as u8) {
                 continue;
             }
             if bucket_find(p, cpu).is_some() {
@@ -652,8 +657,8 @@ pub fn init() {
             eprio: PRIO_NORMAL,
             queued: false,
             q_prio: 0,
-            q_next: TASK_NIL,
-            q_prev: TASK_NIL,
+            q_next: TaskRef::NONE,
+            q_prev: TaskRef::NONE,
             rsp: 0,
             stack_top: percpu::bsp_kernel_stack_top(),
             stack_pages: 0,
@@ -721,8 +726,8 @@ pub unsafe fn init_ap(cpu_index: usize, stack_top: u64) {
             eprio: PRIO_IDLE,
             queued: false,
             q_prio: 0,
-            q_next: TASK_NIL,
-            q_prev: TASK_NIL,
+            q_next: TaskRef::NONE,
+            q_prev: TaskRef::NONE,
             rsp: 0,
             stack_top,
             stack_pages: 0,
@@ -1092,8 +1097,8 @@ unsafe fn spawn_raw(
             eprio: prio,
             queued: false,
             q_prio: 0,
-            q_next: TASK_NIL,
-            q_prev: TASK_NIL,
+            q_next: TaskRef::NONE,
+            q_prev: TaskRef::NONE,
             rsp: sp,
             stack_top: top,
             stack_pages: STACK_PAGES,

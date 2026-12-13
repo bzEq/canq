@@ -30,6 +30,7 @@ use crate::asm::{first_switch, __switch_to};
 use canq_common::child_table::ChildTable;
 use canq_common::generation::GenerationTable;
 use canq_common::reap::{deferred_free_ready, may_reap, ReapFacts};
+use canq_common::runqueue::{BucketTask, PriorityQueue, QUEUE_LEVELS};
 use canq_common::task_ref::TaskRef;
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
 use crate::mm::AddressSpace;
@@ -149,9 +150,10 @@ pub struct TaskData {
     pub parent: AtomicPtr<Task>,
     pub exit_status: AtomicUsize,
     pub children: ChildTable<Task>,
-    /// Intrusive links for the global runqueue.
-    pub rq_next: *mut Task,
-    pub rq_prev: *mut Task,
+    /// Intrusive links and priority bucket for the global runqueue.
+    pub rq_next: TaskRef,
+    pub rq_prev: TaskRef,
+    pub rq_prio: u8,
     /// Intrusive link/ticket for a turnstile wait queue.
     pub wait_next: TaskRef,
     pub wait_ticket: u64,
@@ -291,69 +293,6 @@ impl TaskData {
 
 const _: () = assert!(core::mem::offset_of!(TaskData, sp) == 0);
 
-/// Intrusive FIFO runqueue.  Links live in the task itself.
-#[derive(Clone, Copy)]
-pub struct TaskList {
-    head: *mut Task,
-    tail: *mut Task,
-    len: usize,
-}
-
-// The list is only touched under the runqueue lock.
-unsafe impl Send for TaskList {}
-
-impl TaskList {
-    pub const fn new() -> Self {
-        Self {
-            head: core::ptr::null_mut(),
-            tail: core::ptr::null_mut(),
-            len: 0,
-        }
-    }
-
-    pub fn front(&self) -> *mut Task {
-        self.head
-    }
-
-    pub unsafe fn push_back(&mut self, task: *mut Task) {
-        debug_assert!(!task.is_null());
-        (*task).rq_next = core::ptr::null_mut();
-        (*task).rq_prev = self.tail;
-        if self.tail.is_null() {
-            self.head = task;
-        } else {
-            (*self.tail).rq_next = task;
-        }
-        self.tail = task;
-        self.len += 1;
-    }
-
-    pub unsafe fn remove(&mut self, task: *mut Task) -> bool {
-        let previous = (*task).rq_prev;
-        let next = (*task).rq_next;
-        if previous.is_null() {
-            if self.head != task {
-                return false;
-            }
-            self.head = next;
-        } else {
-            (*previous).rq_next = next;
-        }
-        if next.is_null() {
-            if self.tail != task {
-                return false;
-            }
-            self.tail = previous;
-        } else {
-            (*next).rq_prev = previous;
-        }
-        (*task).rq_next = core::ptr::null_mut();
-        (*task).rq_prev = core::ptr::null_mut();
-        self.len = self.len.saturating_sub(1);
-        true
-    }
-}
-
 /// Tasks whose last reference is gone.  Entries are freed only after every
 /// online CPU has passed through a scheduling point.  Code that holds a raw
 /// Task pointer across a scheduling point must take a reference; transient
@@ -443,20 +382,6 @@ impl OrphanList {
 
 static ORPHANS: IrqSpinLock<OrphanList> = IrqSpinLock::new(OrphanList::new());
 
-pub struct RunQueue {
-    pub tasks: TaskList,
-}
-
-impl RunQueue {
-    pub const fn new() -> Self {
-        Self {
-            tasks: TaskList::new(),
-        }
-    }
-}
-
-// The list is only touched under the runqueue lock.
-unsafe impl Send for RunQueue {}
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 
@@ -970,8 +895,9 @@ unsafe fn alloc_task_struct(
             parent: AtomicPtr::new(core::ptr::null_mut()),
             exit_status: AtomicUsize::new(0),
             children: ChildTable::new(),
-            rq_next: core::ptr::null_mut(),
-            rq_prev: core::ptr::null_mut(),
+            rq_next: TaskRef::NONE,
+            rq_prev: TaskRef::NONE,
+            rq_prio: 0,
             wait_next: TaskRef::NONE,
             wait_ticket: 0,
             orphan_next: core::ptr::null_mut(),
@@ -1295,12 +1221,50 @@ pub fn check_children(parent: *mut Task) {
     assert_eq!(parent_ref.children.count(), n, "child slot count mismatch");
 }
 
-/// Global priority ready queue.  Every runnable normal task is linked here;
-/// CPUs keep only their current task and idle context.
-static GLOBAL_RQ: IrqSpinLock<RunQueue> = IrqSpinLock::new(RunQueue::new());
+/// Global per-priority FIFO ready queue.  Entries are generation-tagged task
+/// slots; CPUs keep only their current task and idle context.
+static GLOBAL_RQ: IrqSpinLock<PriorityQueue<QUEUE_LEVELS>> =
+    IrqSpinLock::new(PriorityQueue::new());
+
+/// Runqueue link accessors for the shared bucket core.
+struct RunQueueOps;
+
+impl BucketTask for RunQueueOps {
+    fn next(handle: TaskRef) -> Option<TaskRef> {
+        let task = resolve_task_ref(handle)?;
+        let next = unsafe { (*task).rq_next };
+        (!next.is_none()).then_some(next)
+    }
+
+    fn set_next(handle: TaskRef, next: Option<TaskRef>) {
+        if let Some(task) = resolve_task_ref(handle) {
+            unsafe {
+                (*task).rq_next = next.unwrap_or(TaskRef::NONE);
+            }
+        }
+    }
+
+    fn prev(handle: TaskRef) -> Option<TaskRef> {
+        let task = resolve_task_ref(handle)?;
+        let prev = unsafe { (*task).rq_prev };
+        (!prev.is_none()).then_some(prev)
+    }
+
+    fn set_prev(handle: TaskRef, prev: Option<TaskRef>) {
+        if let Some(task) = resolve_task_ref(handle) {
+            unsafe {
+                (*task).rq_prev = prev.unwrap_or(TaskRef::NONE);
+            }
+        }
+    }
+
+    fn priority(handle: TaskRef) -> u8 {
+        resolve_task_ref(handle).map_or(0, |task| unsafe { (*task).rq_prio })
+    }
+}
 
 /// Must be called with IRQs disabled and the ready-queue lock held.
-pub unsafe fn enqueue_locked(rq: &mut RunQueue, t: *mut Task) {
+pub unsafe fn enqueue_locked(rq: &mut PriorityQueue<QUEUE_LEVELS>, t: *mut Task) {
     if (*t).on_rq.load(Ordering::Relaxed) {
         return;
     }
@@ -1309,78 +1273,100 @@ pub unsafe fn enqueue_locked(rq: &mut RunQueue, t: *mut Task) {
         TASK_DEAD,
         "enqueued a dead task"
     );
+    let handle = task_ref_of(t).expect("enqueued task has no live handle");
+    let priority = (*t).eprio();
+    (*t).rq_prio = priority;
     (*t).on_rq.store(true, Ordering::Relaxed);
     (*t).state.store(TASK_RUNNABLE, Ordering::Relaxed);
-    rq.tasks.push_back(t);
+    rq.push::<RunQueueOps>(handle, priority);
 }
 
-/// Take the highest-eprio runnable task.  The scan is required because PI
-/// donation/restore can change a queued task's effective priority.
+/// Take the highest-priority runnable task eligible for `cpu`.  Within one
+/// bucket the order is: pinned to this CPU, unpinned last run here, then any
+/// unpinned task.  Tasks still current on another CPU are skipped.
 unsafe fn dequeue_locked(
-    rq: &mut RunQueue,
+    rq: &mut PriorityQueue<QUEUE_LEVELS>,
     current: *mut Task,
     cpu: usize,
 ) -> Option<*mut Task> {
-    loop {
-        let mut best: *mut Task = core::ptr::null_mut();
-        let mut best_prio = 0u8;
-        let mut cursor = rq.tasks.front();
-        while !cursor.is_null() {
-            let next = (*cursor).rq_next;
-            let state = (*cursor).state.load(Ordering::Relaxed);
-            // A task with on_cpu set is still executing somewhere.  Only the
-            // local current task may be picked again (the wake-while-running
-            // path returns to it); another CPU's task must not run here.
-            if (*cursor).on_cpu.load(Ordering::Acquire) != NO_CPU && cursor != current {
-                cursor = next;
-                continue;
-            }
-            let affinity = (*cursor).affinity.load(Ordering::Relaxed);
-            if affinity != NO_CPU && affinity as usize != cpu {
-                cursor = next;
-                continue;
-            }
-            if state != TASK_RUNNABLE && state != TASK_RUNNING {
-                // Drop an entry left behind by a wake/exit race.
-                rq.tasks.remove(cursor);
-                (*cursor).on_rq.store(false, Ordering::Relaxed);
-                cursor = next;
-                continue;
-            }
-            if state == TASK_RUNNABLE {
-                let prio = (*cursor).eprio();
-                if best.is_null() || prio > best_prio {
-                    best = cursor;
-                    best_prio = prio;
-                }
-            }
-            cursor = next;
-        }
-
-        if best.is_null() {
-            return None;
-        }
-        // The state can change while the queue lock is held only by an
-        // IRQ-disabled task that does not own this lock; revalidate.
-        let affinity = (*best).affinity.load(Ordering::Relaxed);
-        if (*best).state.load(Ordering::Relaxed) != TASK_RUNNABLE
-            || ((*best).on_cpu.load(Ordering::Acquire) != NO_CPU && best != current)
-            || (affinity != NO_CPU && affinity as usize != cpu)
-        {
-            rq.tasks.remove(best);
-            (*best).on_rq.store(false, Ordering::Relaxed);
+    for priority in (0..QUEUE_LEVELS).rev() {
+        if rq.bucket_empty(priority as u8) {
             continue;
         }
-        rq.tasks.remove(best);
-        (*best).on_rq.store(false, Ordering::Relaxed);
-        return Some(best);
+        for pass in 0..3 {
+            let mut cursor = rq.head(priority as u8);
+            while let Some(handle) = cursor {
+                let task = resolve_task_ref(handle)
+                    .expect("runqueue handle references a dead task");
+                let next = (*task).rq_next;
+                let state = (*task).state.load(Ordering::Relaxed);
+                if state != TASK_RUNNABLE && state != TASK_RUNNING {
+                    // Drop an entry left behind by a wake/exit race.
+                    rq.remove::<RunQueueOps>(handle);
+                    (*task).on_rq.store(false, Ordering::Relaxed);
+                    cursor = (!next.is_none()).then_some(next);
+                    continue;
+                }
+                // A task with on_cpu set is still executing somewhere.  Only
+                // the local current task may be picked again (the
+                // wake-while-running path returns to it); a task that is
+                // mid-handoff must be left queued, not dropped.
+                if (*task).on_cpu.load(Ordering::Acquire) != NO_CPU && task != current {
+                    cursor = (!next.is_none()).then_some(next);
+                    continue;
+                }
+                if state == TASK_RUNNING && task != current {
+                    cursor = (!next.is_none()).then_some(next);
+                    continue;
+                }
+                let affinity = (*task).affinity.load(Ordering::Acquire);
+                let eligible = match pass {
+                    0 => affinity != NO_CPU && affinity as usize == cpu,
+                    1 => affinity == NO_CPU && (*task).cpu.load(Ordering::Acquire) as usize == cpu,
+                    _ => affinity == NO_CPU,
+                };
+                if eligible {
+                    rq.remove::<RunQueueOps>(handle);
+                    (*task).on_rq.store(false, Ordering::Relaxed);
+                    return Some(task);
+                }
+                cursor = (!next.is_none()).then_some(next);
+            }
+        }
     }
+    None
+}
+
+/// Move a queued task to the bucket for its current effective priority.
+pub unsafe fn reprioritize(task: *mut Task) {
+    if task.is_null() {
+        return;
+    }
+    let flags = irq_save();
+    {
+        let mut rq = GLOBAL_RQ.lock_raw();
+        if (*task).on_rq.load(Ordering::Relaxed) {
+            if let Some(handle) = task_ref_of(task) {
+                if rq.remove::<RunQueueOps>(handle) {
+                    let priority = (*task).eprio();
+                    (*task).rq_prio = priority;
+                    rq.push::<RunQueueOps>(handle, priority);
+                }
+            }
+        }
+    }
+    irq_restore(flags);
 }
 
 /// Remove `task` from the ready queue if it is linked there.
-unsafe fn remove_task_locked(rq: &mut RunQueue, task: *mut Task) {
-    if (*task).on_rq.load(Ordering::Relaxed) && rq.tasks.remove(task) {
-        (*task).on_rq.store(false, Ordering::Relaxed);
+unsafe fn remove_task_locked(rq: &mut PriorityQueue<QUEUE_LEVELS>, task: *mut Task) {
+    if !(*task).on_rq.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(handle) = task_ref_of(task) {
+        if rq.remove::<RunQueueOps>(handle) {
+            (*task).on_rq.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1472,7 +1458,8 @@ pub fn schedule() {
                 enqueue_locked(&mut rq, prev);
             }
 
-            let n = dequeue_locked(&mut rq, prev, cpu.id as usize).unwrap_or(idle);
+            let selected = dequeue_locked(&mut rq, prev, cpu.id as usize);
+            let n = selected.unwrap_or(idle);
             debug_assert_ne!(
                 (*n).state.load(Ordering::Relaxed),
                 TASK_DEAD,
@@ -1785,6 +1772,7 @@ pub unsafe fn propagate_priority(mut task: *mut Task, mut prio: u8) {
             // task was raised or when it blocked on its current turnstile.
             break;
         }
+        reprioritize(task);
         kick_task(task);
 
         let ts = (*task).waiting_on.load(Ordering::Relaxed);
@@ -1834,6 +1822,7 @@ pub unsafe fn recompute_priority(task: *mut Task) {
             // A donation should already have raised us; repair defensively
             // without propagating a lower value.
             let _ = (*task).raise_priority(candidate);
+            reprioritize(task);
             return;
         }
         if candidate == old {
@@ -1845,6 +1834,7 @@ pub unsafe fn recompute_priority(task: *mut Task) {
             .compare_exchange(before, next, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            reprioritize(task);
             return;
         }
     }

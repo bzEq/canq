@@ -131,6 +131,9 @@ pointers; the current x86 binding still uses task-slot indices internally.
   task-slot handles and the shared slot-generation table used by both kernels.
 - `common/src/reap.rs`: the shared reap/free predicates for final switch-out
   and deferred zero-reference reclamation.
+- `common/src/runqueue.rs`: the per-priority FIFO ready-queue core shared by
+  both schedulers.  RISC-V and x86 keep only their affinity/on-CPU eligibility
+  checks and context-switch machinery.
 - `common/src/process.rs`: process state, exit/stop/continue transitions,
   `wait4` candidate classification and Linux wait-status encoding.  x86's
   process table embeds `ProcessCore`; both wait loops use `WaitAction`.
@@ -179,6 +182,12 @@ pointers; the current x86 binding still uses task-slot indices internally.
   generation that is checked on every PI read, and `find_task_ref` /
   `resolve_task_ref` make lookup generation-safe.  x86 uses the same table for
   its scheduler slots and turnstile bindings.
+- `common::runqueue::PriorityQueue` is the shared per-priority FIFO bucket
+  core.  One bucket exists per priority; enqueue, unlink and highest-bucket
+  selection are shared.  Both kernels keep their architecture-specific
+  per-CPU affinity/on-CPU eligibility pass and link storage, but they no
+  longer implement separate bucket algorithms.  RISC-V queue entries are
+  generation-tagged `TaskRef`s, matching x86.
 - Retire `WorkStealing.tla` as the scheduler model; use
   `PriorityQueue.tla` / `GlobalQueue.tla` plus `SwitchHandoff.tla`.
 - Gate: RISC-V `check.sh`, x86 `check.sh`/XFCE, `make tlc`.
