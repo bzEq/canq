@@ -353,15 +353,14 @@ GTK3 window path.
   the frame allocator.  `finish_task_switch()` drops a dead task's mm
   reference and frees its kernel stack; the last reference destroys the page
   tables and user pages.  Kernel objects use the shared size-class slab
-  allocator (`common/src/slab.rs`, bound in `slab_kernel.rs`) with chunks
-  allocated from physical frames through `common/src/page_alloc.rs`; empty
-  chunks return their pages, and destroyed address spaces return to the slab.
-  The same slab is the `alloc` crate global allocator, so kernel code can
-  use `Box`, `Vec` and `String`.  Large requests use a first-fit fallback
-  free list with splitting and coalescing; `trim()` returns cached fallback
-  pages, so growing a `Vec` past 128 KiB does not permanently consume the
-  heap.  Blocks requiring more than one page of alignment bypass the cache
-  and return their pages on free.  Task structs use the same slab and are
+  allocator (`common/src/slab.rs`, bound in `slab_kernel.rs`).  Slab chunks
+  are 64 KiB data pages in 2 MiB segments allocated by `common/src/segment.rs`
+  from the buddy frame allocator; chunk headers live in the segment metadata
+  page.  Empty chunks return their pages and empty segments return their
+  frames.  The same slab is the `alloc` crate global allocator, so kernel code
+  can use `Box`, `Vec` and `String`.  Large requests cache whole fallback
+  chunks and `trim()` returns them, so growing a `Vec` past 64 KiB does not
+  permanently consume the heap.  Task structs use the same slab and are
   recycled: the live reference is dropped in
   `finish_task_switch`, parent/orphan links keep a zombie alive until
   `wait`/the reaper releases it, and the final drop defers the block until
@@ -1231,7 +1230,7 @@ src/
   virtio_input.rs IRQ-driven legacy virtio-mmio keyboard/tablet and evdev queues
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions
   sbi.rs          TIME / IPI / HSM
-  slab_kernel.rs  page-backed slab binding, GlobalAlloc and self-tests
+  slab_kernel.rs  segment-backed slab binding, GlobalAlloc and self-tests
   asid_alloc.rs   16-bit ASID bitmap allocator (arch independent)
   frame_alloc.rs  buddy physical frame allocator (bitmap reference)
   frames.rs       RAM layout, reservations, task stacks
@@ -1368,9 +1367,9 @@ specs/
   threads remain pinned.  There is no active/push balancing, affinity mask
   or NUMA policy.
 - Task stacks and user pages are freed on task exit.  Kernel objects use a
-  page-backed size-class slab; empty chunks and trimmed fallback blocks
-  return their pages to the frame allocator, while destroyed address spaces
-  and dead Task structs are recycled.  A zombie Task remains allocated
+  segment-backed size-class slab; empty chunks and segments return their
+  frames to the buddy allocator, while destroyed address spaces and dead
+  Task structs are recycled.  A zombie Task remains allocated
   while its parent's child table or the orphan list holds a reference, and
   `wait`/the reaper release it; repeated spawn/exit reuses the slab blocks.
 - TLB shootdown uses eight fixed request slots, batches of at most 64 pages,

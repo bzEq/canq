@@ -501,7 +501,7 @@ mod slab;
 
 #[cfg(kani)]
 mod slab_proofs {
-    use super::slab::{Backend, Slab, MAX_BLOCK};
+    use super::slab::{Backend, Chunk, ChunkHeader, Slab, MAX_BLOCK};
 
     #[repr(align(64))]
     struct Aligned([u8; 1024]);
@@ -510,6 +510,7 @@ mod slab_proofs {
         base: *mut u8,
         len: usize,
         next: usize,
+        header: ChunkHeader,
     }
 
     impl Arena {
@@ -518,20 +519,31 @@ mod slab_proofs {
                 base,
                 len,
                 next: 0,
+                header: ChunkHeader {
+                    next: core::ptr::null_mut(),
+                    data: core::ptr::null_mut(),
+                    size: 0,
+                    in_use: 0,
+                },
             }
         }
     }
 
     impl Backend for Arena {
-        fn alloc_chunk(&mut self, size: usize, align: usize) -> *mut u8 {
+        fn alloc_chunk(&mut self, size: usize, align: usize) -> Option<Chunk> {
             let aligned = (self.next + align - 1) & !(align - 1);
             if aligned.checked_add(size).is_none() || aligned + size > self.len {
-                return core::ptr::null_mut();
+                return None;
             }
             self.next = aligned + size;
-            // SAFETY: the range was checked against the backing array.
-            unsafe { self.base.add(aligned) }
+            let data = unsafe { self.base.add(aligned) };
+            Some(Chunk {
+                data,
+                header: &mut self.header,
+            })
         }
+
+        fn free_chunk(&mut self, _header: *mut ChunkHeader) {}
     }
 
     /// Every accepted request is rounded up to a class that satisfies its

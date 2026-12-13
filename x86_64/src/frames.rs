@@ -132,23 +132,21 @@ pub fn alloc_frame() -> Option<u64> {
     Some(frame.address() as u64)
 }
 
-/// Allocate contiguous pages for the page-backed kernel heap and return
-/// their HHDM address.  Heap pages are kernel-only and bypass COW refs.
-pub fn alloc_heap_pages(pages: usize) -> Option<*mut u8> {
-    let pages = pages.next_power_of_two();
-    let frame = ALLOC.lock().alloc_contiguous(pages)?;
+/// Allocate one 2 MiB segment for the kernel slab and return its HHDM
+/// address.  Segments are kernel-only and bypass COW refs.
+pub fn alloc_segment() -> Option<*mut u8> {
+    let frame = ALLOC.lock().alloc_order(9)?;
     Some((HHDM_BASE + frame.address() as u64) as *mut u8)
 }
 
-/// Release a run returned by [`alloc_heap_pages`].
-pub fn free_heap_pages(ptr: *mut u8, pages: usize) {
-    assert!(!ptr.is_null(), "free null heap pages");
+/// Release a segment returned by [`alloc_segment`].
+pub fn free_segment(ptr: *mut u8) {
+    assert!(!ptr.is_null(), "free null segment");
     let phys = ptr as u64;
-    assert!(phys >= HHDM_BASE, "heap pointer outside HHDM");
+    assert!(phys >= HHDM_BASE, "segment pointer outside HHDM");
     let frame = PhysFrame::from_address((phys - HHDM_BASE) as usize);
-    let pages = pages.next_power_of_two();
-    let result = ALLOC.lock().free_contiguous(frame, pages);
-    assert!(result.is_ok(), "free_heap_pages: {:?}", result);
+    let result = ALLOC.lock().free_order(frame, 9);
+    assert!(result.is_ok(), "free_segment: {:?}", result);
 }
 
 /// Number of mappings that currently reference `frame`.

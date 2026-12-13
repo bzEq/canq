@@ -1,34 +1,34 @@
 //! Kernel binding for the slab allocator.
 //!
-//! Chunks are page-backed through `PageBackend`/`Frames`.  Address spaces and
-//! task structs are recycled through the slab; dead tasks return their block
-//! after the scheduler's deferred-free grace period.  Empty chunks and trimmed
-//! fallback blocks return their pages to the frame allocator.  The same slab
-//! backs the kernel's `alloc` crate global allocator for Box/Vec users.
+//! Chunks are 64 KiB data pages inside 2 MiB segments.  Segment metadata
+//! holds the chunk headers; empty chunks and empty segments return their
+//! frames to the buddy allocator.  Address spaces and task structs are
+//! recycled through the slab; dead tasks return their block after the
+//! scheduler's deferred-free grace period.  The same slab backs the kernel's
+//! `alloc` crate global allocator for Box/Vec users.
 
 use crate::sync::IrqSpinLock;
-use canq_common::page_alloc::{PageBackend, PageSource};
+use canq_common::segment::{SegmentAllocator, SegmentSource};
 use canq_common::slab::Slab;
 use core::alloc::{GlobalAlloc, Layout};
 
-/// Backing chunks are 64 KiB.  Small classes get many blocks per chunk; the
-/// largest class gets one block per chunk.
+/// Each class chunk is one 64 KiB data page from a 2 MiB segment.
 const CHUNK_SIZE: usize = 64 * 1024;
 
-struct Frames;
+struct Segments;
 
-impl PageSource for Frames {
-    fn alloc_pages(&mut self, pages: usize) -> Option<*mut u8> {
-        crate::frames::alloc_heap_pages(pages)
+impl SegmentSource for Segments {
+    fn alloc_segment(&mut self) -> Option<*mut u8> {
+        crate::frames::alloc_segment()
     }
 
-    fn free_pages(&mut self, ptr: *mut u8, pages: usize) {
-        crate::frames::free_heap_pages(ptr, pages);
+    fn free_segment(&mut self, base: *mut u8) {
+        crate::frames::free_segment(base);
     }
 }
 
-static SLAB: IrqSpinLock<Slab<PageBackend<Frames>>> =
-    IrqSpinLock::new(Slab::new(PageBackend::new(Frames), CHUNK_SIZE));
+static SLAB: IrqSpinLock<Slab<SegmentAllocator<Segments>>> =
+    IrqSpinLock::new(Slab::new(SegmentAllocator::new(Segments), CHUNK_SIZE));
 
 pub fn alloc(size: usize, align: usize) -> *mut u8 {
     SLAB.lock().alloc(size, align)
@@ -69,13 +69,13 @@ pub fn fallback_stats() -> canq_common::slab::FallbackStats {
 
 /// Live blocks in the class used by `size`/`align`.
 pub fn in_use_for(size: usize, align: usize) -> usize {
-    let index = Slab::<PageBackend<Frames>>::class_for(size, align).expect("slab class");
+    let index = Slab::<SegmentAllocator<Segments>>::class_for(size, align).expect("slab class");
     SLAB.lock().stats()[index].in_use
 }
 
 /// Chunks backing the class used by `size`/`align`.
 pub fn chunks_for(size: usize, align: usize) -> usize {
-    let index = Slab::<PageBackend<Frames>>::class_for(size, align).expect("slab class");
+    let index = Slab::<SegmentAllocator<Segments>>::class_for(size, align).expect("slab class");
     SLAB.lock().stats()[index].chunks
 }
 
@@ -86,7 +86,7 @@ pub fn self_test() -> bool {
     let mut ptrs = [core::ptr::null_mut(); canq_common::slab::CLASSES];
     let mut i = 0;
     while i < canq_common::slab::CLASSES {
-        let size = Slab::<PageBackend<Frames>>::block_size(i);
+        let size = Slab::<SegmentAllocator<Segments>>::block_size(i);
         ptrs[i] = alloc(size, 8);
         assert!(!ptrs[i].is_null(), "slab self-test allocation failed");
         i += 1;
@@ -104,7 +104,7 @@ pub fn self_test() -> bool {
 
     i = 0;
     while i < canq_common::slab::CLASSES {
-        let size = Slab::<PageBackend<Frames>>::block_size(i);
+        let size = Slab::<SegmentAllocator<Segments>>::block_size(i);
         free(ptrs[i], size, 8);
         i += 1;
     }
@@ -126,7 +126,7 @@ pub fn self_test() -> bool {
 }
 
 /// Exercise large and over-aligned fallback allocations: freeing must make
-/// them reusable and adjacent blocks must coalesce.
+/// their cached chunks reusable.
 pub fn fallback_self_test() -> bool {
     let before = fallback_stats();
     let size = canq_common::slab::MAX_BLOCK + 1;
@@ -175,8 +175,8 @@ pub fn fallback_self_test() -> bool {
     ok
 }
 
-/// Verify that page-backed chunks and trimmed fallback blocks return their
-/// frames to the physical allocator.
+/// Verify that segment-backed chunks and trimmed fallback chunks return
+/// their frames to the physical allocator.
 pub fn page_self_test() -> bool {
     trim();
     let before = crate::frames::stats();

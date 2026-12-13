@@ -1,7 +1,7 @@
 //! Kernel physical frame allocator.
 //!
 //! Reserves OpenSBI and the kernel image (including the boot stacks), then
-//! manages the remaining RAM.  Task stacks and the page-backed kernel heap
+//! manages the remaining RAM.  Task stacks and the segment-backed kernel heap
 //! both allocate frames here.
 
 use core::ptr::addr_of;
@@ -95,22 +95,18 @@ pub fn alloc_frame() -> Option<PhysFrame> {
     Some(frame)
 }
 
-/// Allocate a contiguous run for the page-backed kernel heap.  The kernel
-/// identity map makes the physical address directly accessible.  Heap pages
-/// are not COW-shared, so they bypass the frame reference table.
-pub fn alloc_heap_pages(pages: usize) -> Option<*mut u8> {
-    let pages = pages.next_power_of_two();
-    let frame = ALLOC.lock().alloc_contiguous(pages)?;
+/// Allocate one 2 MiB segment for the kernel slab.
+pub fn alloc_segment() -> Option<*mut u8> {
+    let frame = ALLOC.lock().alloc_order(9)?;
     Some(frame.address() as *mut u8)
 }
 
-/// Release a run returned by [`alloc_heap_pages`].
-pub fn free_heap_pages(ptr: *mut u8, pages: usize) {
-    assert!(!ptr.is_null(), "free null heap pages");
+/// Release a segment returned by [`alloc_segment`].
+pub fn free_segment(ptr: *mut u8) {
+    assert!(!ptr.is_null(), "free null segment");
     let frame = PhysFrame::from_address(ptr as usize);
-    let pages = pages.next_power_of_two();
-    let result = ALLOC.lock().free_contiguous(frame, pages);
-    assert!(result.is_ok(), "free_heap_pages: {:?}", result);
+    let result = ALLOC.lock().free_order(frame, 9);
+    assert!(result.is_ok(), "free_segment: {:?}", result);
 }
 
 /// Drop one reference to `frame`; free it when the last reference goes away.
