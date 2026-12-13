@@ -334,6 +334,11 @@ The kernel manages 2 GiB of RAM, so keep `CANQ_MEM` at 2G; use
 cache defaults to `/tmp/opencode/clang-apks`; override it with
 `CANQ_XFCE_CLANG_APKS`.
 
+The demo terminal and Thunar windows can take a minute to paint under TCG.
+`xfce-smoke: ready` marks the point where the clients are launched, not
+where their windows are already visible; the demo rcS (the one
+`scripts/xfce-demo.sh` installs) is what opens them.
+
 ## Next milestones
 
 | Version | Goal | Gate |
