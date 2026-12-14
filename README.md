@@ -1262,8 +1262,8 @@ src/
 common/           shared protocol and data-structure crate, including the
                   per-priority runqueue core, trap/syscall frame contract,
                   CpuOps, boot stage runner, syscall/VFS/fd ABI policy, VFS
-                  object traits and shared file syscall handler bodies
-                  (see docs/unification.md)
+                  object traits, shared file syscall handler bodies and
+                  IPC/event object state machines (see docs/unification.md)
 user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)

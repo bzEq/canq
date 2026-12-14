@@ -1,5 +1,7 @@
 //! Small fixed-pool byte pipes for shell pipelines.
 
+use canq_common::ring::ByteRing;
+
 use crate::sync::IrqSpinLock;
 
 /// Shell pipelines, GLib wakeup pipes and driver plumbing all share this
@@ -12,10 +14,7 @@ const EPIPE: isize = -32;
 #[derive(Clone, Copy)]
 struct Pipe {
     used: bool,
-    buf: [u8; CAPACITY],
-    read: usize,
-    write: usize,
-    count: usize,
+    buf: ByteRing<CAPACITY>,
     readers: usize,
     writers: usize,
     nonblock: bool,
@@ -23,10 +22,7 @@ struct Pipe {
 
 const EMPTY: Pipe = Pipe {
     used: false,
-    buf: [0; CAPACITY],
-    read: 0,
-    write: 0,
-    count: 0,
+    buf: ByteRing::new(),
     readers: 0,
     writers: 0,
     nonblock: false,
@@ -77,7 +73,7 @@ pub fn release(index: usize, read: bool) {
     }
     if pipes[index].readers == 0 && pipes[index].writers == 0 {
         pipes[index].used = false;
-        pipes[index].count = 0;
+        pipes[index].buf.clear();
     }
 }
 
@@ -98,23 +94,14 @@ pub fn read(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
     if index >= MAX_PIPES || !pipes[index].used {
         return Err(-2);
     }
-    if pipes[index].count == 0 {
+    if pipes[index].buf.len() == 0 {
         return if pipes[index].writers == 0 {
             Ok(0)
         } else {
             Err(EAGAIN)
         };
     }
-    let n = core::cmp::min(dst.len(), pipes[index].count);
-    let mut done = 0;
-    while done < n {
-        let pos = pipes[index].read;
-        dst[done] = pipes[index].buf[pos];
-        pipes[index].read = (pos + 1) % CAPACITY;
-        done += 1;
-    }
-    pipes[index].count -= n;
-    Ok(n)
+    Ok(pipes[index].buf.read(dst))
 }
 
 /// Readiness for `poll(2)`.  Returns `(ready, peer_gone)`; the caller maps
@@ -126,12 +113,12 @@ pub fn poll(index: usize, read: bool) -> (bool, bool) {
     }
     if read {
         (
-            pipes[index].count != 0 || pipes[index].writers == 0,
+            pipes[index].buf.len() != 0 || pipes[index].writers == 0,
             pipes[index].writers == 0,
         )
     } else {
         (
-            pipes[index].readers != 0 && pipes[index].count < CAPACITY,
+            pipes[index].readers != 0 && pipes[index].buf.free() != 0,
             pipes[index].readers == 0,
         )
     }
@@ -145,18 +132,8 @@ pub fn write(index: usize, src: &[u8]) -> Result<usize, isize> {
     if pipes[index].readers == 0 {
         return Err(EPIPE);
     }
-    let free = CAPACITY - pipes[index].count;
-    if free == 0 {
+    if pipes[index].buf.free() == 0 {
         return Err(EAGAIN);
     }
-    let n = core::cmp::min(src.len(), free);
-    let mut done = 0;
-    while done < n {
-        let pos = pipes[index].write;
-        pipes[index].buf[pos] = src[done];
-        pipes[index].write = (pos + 1) % CAPACITY;
-        done += 1;
-    }
-    pipes[index].count += n;
-    Ok(n)
+    Ok(pipes[index].buf.write(src))
 }

@@ -5,6 +5,8 @@
 //! so `stat`/`unlink` see the same namespace.  Ancillary `SCM_RIGHTS`
 //! descriptors are carried as tokens owned by the `mm` layer.
 
+use canq_common::ring::ByteRing;
+
 use crate::sync::IrqSpinLock;
 
 // Xorg, both D-Bus daemons, GVFS and their clients share this pool.  A full
@@ -37,20 +39,7 @@ pub const SOCK_DGRAM: u32 = 2;
 pub const SOCK_SEQPACKET: u32 = 5;
 pub const SOCK_NONBLOCK: u32 = 0x800;
 
-#[derive(Clone, Copy)]
-struct Ring {
-    buf: [u8; RING_CAP],
-    read: usize,
-    write: usize,
-    count: usize,
-}
 
-const EMPTY_RING: Ring = Ring {
-    buf: [0; RING_CAP],
-    read: 0,
-    write: 0,
-    count: 0,
-};
 
 #[derive(Clone, Copy)]
 struct Packet {
@@ -105,7 +94,7 @@ struct Socket {
     read_shut: bool,
     write_shut: bool,
     nonblock: bool,
-    ring: Ring,
+    ring: ByteRing<RING_CAP>,
     read_seq: u64,
     write_seq: u64,
     packets: [Packet; MAX_PACKETS],
@@ -134,7 +123,7 @@ const EMPTY_SOCKET: Socket = Socket {
     read_shut: false,
     write_shut: false,
     nonblock: false,
-    ring: EMPTY_RING,
+    ring: ByteRing::new(),
     read_seq: 0,
     write_seq: 0,
     packets: [EMPTY_PACKET; MAX_PACKETS],
@@ -464,31 +453,6 @@ pub fn accept(index: usize) -> Result<usize, isize> {
     Ok(server)
 }
 
-fn ring_write(ring: &mut Ring, src: &[u8]) -> usize {
-    let free = RING_CAP - ring.count;
-    let n = core::cmp::min(src.len(), free);
-    let mut done = 0;
-    while done < n {
-        ring.buf[ring.write] = src[done];
-        ring.write = (ring.write + 1) % RING_CAP;
-        done += 1;
-    }
-    ring.count += n;
-    n
-}
-
-fn ring_read(ring: &mut Ring, dst: &mut [u8]) -> usize {
-    let n = core::cmp::min(dst.len(), ring.count);
-    let mut done = 0;
-    while done < n {
-        dst[done] = ring.buf[ring.read];
-        ring.read = (ring.read + 1) % RING_CAP;
-        done += 1;
-    }
-    ring.count -= n;
-    n
-}
-
 /// Write stream data (and optional ancillary fds) to `index`'s peer.
 pub fn write(index: usize, src: &[u8]) -> Result<usize, isize> {
     write_msg(index, src, &[], 0)
@@ -529,11 +493,11 @@ pub fn write_msg(
         if table[peer].ctrl_count == MAX_CTRL {
             return Err(EAGAIN);
         }
-        if src.len() > RING_CAP - table[peer].ring.count {
+        if src.len() > table[peer].ring.free() {
             return Err(EAGAIN);
         }
     }
-    let n = ring_write(&mut table[peer].ring, src);
+    let n = table[peer].ring.write(src);
     if n == 0 {
         return Err(EAGAIN);
     }
@@ -633,7 +597,7 @@ pub fn read(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
         if table[index].kind == SOCK_DGRAM {
             return Err(EINVAL);
         }
-        let n = ring_read(&mut table[index].ring, dst);
+        let n = table[index].ring.read(dst);
         if n == 0 {
             let peer = table[index].peer;
             if peer == NONE || peer >= MAX_SOCKETS || !table[peer].used {
@@ -701,7 +665,7 @@ pub fn recv(
         table[index].packet_count -= 1;
         return Ok((n, packet.fd_count, packet.from_len, packet.from, 0));
     }
-    let n = ring_read(&mut table[index].ring, dst);
+    let n = table[index].ring.read(dst);
     if n == 0 {
         let peer = table[index].peer;
         if peer == NONE || peer >= MAX_SOCKETS || !table[peer].used {
@@ -764,7 +728,7 @@ pub fn poll(index: usize, events: u16) -> u16 {
     } else {
         if table[index].read_shut {
             revents |= POLLIN;
-        } else if table[index].ring.count != 0 {
+        } else if !table[index].ring.is_empty() {
             revents |= POLLIN;
         } else {
             let peer = table[index].peer;
@@ -779,7 +743,7 @@ pub fn poll(index: usize, events: u16) -> u16 {
             if peer != NONE
                 && peer < MAX_SOCKETS
                 && table[peer].used
-                && table[peer].ring.count < RING_CAP
+                && table[peer].ring.free() != 0
             {
                 revents |= POLLOUT;
             }

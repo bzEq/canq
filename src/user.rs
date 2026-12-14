@@ -2124,10 +2124,10 @@ fn sys_timerfd_create(clockid: usize, flags: usize) -> isize {
 }
 
 fn sys_timerfd_settime(fd: usize, flags: usize, new_ptr: usize, old_ptr: usize) -> isize {
-    if flags & !(crate::timerfd::TFD_TIMER_ABSTIME as usize
-        | crate::timerfd::TFD_TIMER_CANCEL_ON_SET as usize)
-        != 0
-    {
+    use canq_common::timerfd::{
+        decode_itimerspec, encode_itimerspec, TFD_TIMER_ALLOWED_FLAGS,
+    };
+    if flags & !(TFD_TIMER_ALLOWED_FLAGS as usize) != 0 {
         return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
@@ -2141,28 +2141,17 @@ fn sys_timerfd_settime(fd: usize, flags: usize, new_ptr: usize, old_ptr: usize) 
     if let Err(error) = copy_from_user(new_ptr, &mut raw) {
         return error;
     }
-    let isec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
-    let insec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
-    let vsec = i64::from_ne_bytes(raw[16..24].try_into().unwrap());
-    let vnsec = i64::from_ne_bytes(raw[24..32].try_into().unwrap());
-    if isec < 0 || insec < 0 || insec >= 1_000_000_000 || vsec < 0 || vnsec < 0 || vnsec >= 1_000_000_000 {
-        return EINVAL;
-    }
-    let interval = (isec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(insec as u64);
-    let value = (vsec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(vnsec as u64);
+    let (interval, value) = match decode_itimerspec(&raw) {
+        Ok(pair) => pair,
+        Err(error) => return -(error as isize),
+    };
     let old = match crate::timerfd::settime(index, flags as u32, interval, value) {
         Ok(old) => old,
         Err(error) => return error,
     };
     if old_ptr != 0 {
-        if let Err(error) = write_timespec(old_ptr, old.0) {
-            return error;
-        }
-        if let Err(error) = write_timespec(old_ptr + 16, old.1) {
+        let encoded = encode_itimerspec(old.0, old.1);
+        if let Err(error) = copy_to_user(old_ptr, &encoded) {
             return error;
         }
     }
@@ -2181,13 +2170,11 @@ fn sys_timerfd_gettime(fd: usize, ptr: usize) -> isize {
         Ok(value) => value,
         Err(error) => return error,
     };
-    if let Err(error) = write_timespec(ptr, interval) {
-        return error;
+    let encoded = canq_common::timerfd::encode_itimerspec(interval, remaining);
+    match copy_to_user(ptr, &encoded) {
+        Ok(()) => 0,
+        Err(error) => error,
     }
-    if let Err(error) = write_timespec(ptr + 16, remaining) {
-        return error;
-    }
-    0
 }
 
 fn sys_signalfd4(fd: usize, mask_ptr: usize, sizemask: usize, flags: usize) -> isize {
@@ -2261,7 +2248,7 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     }
     let mut events = 0u32;
     let mut data = 0u64;
-    if op != crate::epoll::EPOLL_CTL_DEL as usize {
+    if op != canq_common::epoll::EPOLL_CTL_DEL as usize {
         // Native RISC-V epoll_event is 16 bytes: events at 0, data at 8.
         let mut raw = [0u8; 16];
         if let Err(error) = copy_from_user(event_ptr, &mut raw) {

@@ -2,7 +2,7 @@
 
 use core::sync::atomic::Ordering;
 
-use canq_common::signal::{encode_signalfd_siginfo, signalfd_mask, SIGNALFD_SIGINFO_SIZE};
+use canq_common::signalfd::{encode_signalfd_siginfo, pending_signal, SignalFd, SIGNALFD_SIGINFO_SIZE};
 
 use crate::sched::current_task;
 use crate::sync::IrqSpinLock;
@@ -13,21 +13,21 @@ const EAGAIN: isize = -11;
 const EINVAL: isize = -22;
 
 #[derive(Clone, Copy)]
-struct SignalFd {
+struct SignalFdEntry {
     used: bool,
-    mask: u32,
+    state: SignalFd,
     nonblock: bool,
     refs: usize,
 }
 
-const EMPTY: SignalFd = SignalFd {
+const EMPTY: SignalFdEntry = SignalFdEntry {
     used: false,
-    mask: 0,
+    state: SignalFd::EMPTY,
     nonblock: false,
     refs: 0,
 };
 
-static SIGNALFDS: IrqSpinLock<[SignalFd; MAX_SIGNALFDS]> =
+static SIGNALFDS: IrqSpinLock<[SignalFdEntry; MAX_SIGNALFDS]> =
     IrqSpinLock::new([EMPTY; MAX_SIGNALFDS]);
 
 pub fn create(mask: u32, _flags: u32) -> Option<usize> {
@@ -35,9 +35,9 @@ pub fn create(mask: u32, _flags: u32) -> Option<usize> {
     let mut i = 0;
     while i < MAX_SIGNALFDS {
         if !table[i].used {
-            table[i] = SignalFd {
+            table[i] = SignalFdEntry {
                 used: true,
-                mask: signalfd_mask(mask as u64) as u32,
+                state: SignalFd::new(mask as u64),
                 nonblock: false,
                 refs: 1,
             };
@@ -53,7 +53,7 @@ pub fn set_mask(index: usize, mask: u32) -> Result<(), isize> {
     if index >= MAX_SIGNALFDS || !table[index].used {
         return Err(EBADF);
     }
-    table[index].mask = mask;
+    table[index].state.set_mask(mask as u64);
     Ok(())
 }
 
@@ -86,29 +86,24 @@ pub fn nonblock(index: usize) -> bool {
     index < MAX_SIGNALFDS && table[index].used && table[index].nonblock
 }
 
-fn pending_signal(index: usize) -> Option<u32> {
+fn pending_signal_for(index: usize) -> Option<u32> {
     let table = SIGNALFDS.lock();
     if index >= MAX_SIGNALFDS || !table[index].used {
         return None;
     }
-    let mask = table[index].mask;
+    let mask = table[index].state.mask();
     let task = current_task();
     if task.is_null() {
         return None;
     }
-    let pending = unsafe { (*task).pending.load(Ordering::Acquire) & mask };
-    if pending == 0 {
-        None
-    } else {
-        Some(pending.trailing_zeros() + 1)
-    }
+    pending_signal(mask, unsafe { (*task).pending.load(Ordering::Acquire) } as u64)
 }
 
 pub fn read(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
     if dst.len() < SIGNALFD_SIGINFO_SIZE {
         return Err(EINVAL);
     }
-    let sig = pending_signal(index).ok_or(EAGAIN)?;
+    let sig = pending_signal_for(index).ok_or(EAGAIN)?;
     let task = current_task();
     unsafe {
         (*task)
@@ -127,5 +122,5 @@ pub fn poll(index: usize) -> (bool, bool) {
         return (false, true);
     }
     drop(table);
-    (pending_signal(index).is_some(), false)
+    (pending_signal_for(index).is_some(), false)
 }

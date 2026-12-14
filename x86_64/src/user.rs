@@ -2688,7 +2688,7 @@ impl FdOps for X86Fds {
             return x86_socket_write_buf(desc.index, src, desc.flags);
         }
         if desc.kind == crate::proc::KIND_EVENTFD {
-            if src.len() != 8 {
+            if src.len() < 8 {
                 return Err(canq_common::syscall::EINVAL);
             }
             let value = u64::from_ne_bytes(src[..8].try_into().unwrap());
@@ -4860,6 +4860,9 @@ fn sys_timerfd_create(clock: i32, flags: u64) -> i64 {
 }
 
 unsafe fn sys_timerfd_settime(fd: u64, flags: u64, new_ptr: u64, old_ptr: u64) -> i64 {
+    use canq_common::timerfd::{
+        decode_itimerspec, encode_itimerspec, TFD_TIMER_ALLOWED_FLAGS,
+    };
     let pid = crate::task::current_pid();
     let Some(desc) = crate::proc::fd_get(pid, fd) else {
         return -EBADF;
@@ -4867,27 +4870,24 @@ unsafe fn sys_timerfd_settime(fd: u64, flags: u64, new_ptr: u64, old_ptr: u64) -
     if desc.kind != crate::proc::KIND_TIMERFD || new_ptr == 0 {
         return -EINVAL;
     }
+    if flags & !(TFD_TIMER_ALLOWED_FLAGS as u64) != 0 {
+        return -EINVAL;
+    }
     let mut raw = [0u8; 32];
     if !crate::mm::read_user_bytes(new_ptr, &mut raw) {
         return -EFAULT;
     }
-    let interval = u64::from_ne_bytes(raw[0..8].try_into().unwrap())
-        .saturating_mul(1_000_000_000)
-        .saturating_add(u64::from_ne_bytes(raw[8..16].try_into().unwrap()));
-    let value = u64::from_ne_bytes(raw[16..24].try_into().unwrap())
-        .saturating_mul(1_000_000_000)
-        .saturating_add(u64::from_ne_bytes(raw[24..32].try_into().unwrap()));
-    let rc = crate::event::timerfd_settime(desc.index, flags, interval, value);
-    if rc < 0 {
-        return rc;
-    }
+    let (interval, value) = match decode_itimerspec(&raw) {
+        Ok(pair) => pair,
+        Err(error) => return -(error as i64),
+    };
+    let old = match crate::event::timerfd_settime(desc.index, flags, interval, value) {
+        Ok(old) => old,
+        Err(error) => return error,
+    };
     if old_ptr != 0 {
-        let mut old = [0u8; 32];
-        let rc = crate::event::timerfd_gettime(desc.index, &mut old);
-        if rc < 0 {
-            return rc;
-        }
-        if !crate::mm::write_user_bytes(old_ptr, &old) {
+        let encoded = encode_itimerspec(old.0, old.1);
+        if !crate::mm::write_user_bytes(old_ptr, &encoded) {
             return -EFAULT;
         }
     }

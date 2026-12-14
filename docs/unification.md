@@ -144,6 +144,22 @@ pointers; the current x86 binding still uses task-slot indices internally.
   `FdKind` table and x86 over `FileDesc`, keeping mounts, the writable
   overlay, device dispatch, blocking waits and object release behind the
   per-kernel adapters.
+- `common/src/eventfd.rs`: the eventfd counter/semaphore state machine,
+  overflow checks, 8-byte native read/write conversion and poll readiness.
+  RISC-V `eventfd.rs` and x86 `event.rs` keep their fixed tables, reference
+  counts, nonblock flags and wakeups around this object.
+- `common/src/timerfd.rs`: the timerfd arm/disarm, absolute/relative and
+  periodic expiry state machine, `itimerspec` codec, poll readiness and
+  periodic tick marker.  Each kernel supplies its clock source and wakeups.
+- `common/src/signalfd.rs`: sanitized signalfd mask state and
+  lowest-pending-signal selection shared by both ports; pending-signal
+  storage and atomic consumption stay with each kernel's task/process table.
+- `common/src/epoll.rs`: the fixed-size epoll interest table (`ADD`/`MOD`/
+  `DEL`, duplicate/table-full checks and close cleanup).  Readiness probes
+  and native `epoll_event` record layouts remain per architecture.
+- `common/src/ring.rs`: the fixed-capacity byte ring used by RISC-V pipes
+  and AF_UNIX endpoints and by x86 AF_UNIX sockets/pipes.  Allocation,
+  reference counts, binding and wakeup policy stay local.
 - `common/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
   first-fit gap search, coalescing insertion and range removal/splitting.
   Both kernels now store their region type in this table; only the region
@@ -468,6 +484,21 @@ pointers; the current x86 binding still uses task-slot indices internally.
   devfs/procfs and the x86 initramfs overlay) are still separate, but plan
   their interface through the shared object traits.
 
+### Phase 10: IPC/event objects (done)
+
+- `common::eventfd`, `common::timerfd`, `common::signalfd` and
+  `common::epoll` now own the object state machines and validation shared
+  by both ports.  RISC-V `eventfd.rs`, `timerfd.rs`, `signalfd.rs`,
+  `epoll.rs` and x86 `event.rs`/`net.rs` keep only fixed-table storage,
+  reference/fd flags, clock/wait hooks and readiness probes.
+- `common::ring::ByteRing` is the single byte-ring implementation behind
+  RISC-V pipes and `unix_socket.rs` endpoints and x86 `net.rs` sockets
+  (which also back x86 pipes).  Socket path binding, ancillary descriptors,
+  accept queues and wakeup calls remain per architecture.
+- x86 timerfd now shares the Linux `itimerspec` encoding, old-value return,
+  disarm-on-zero and one-shot expiry count semantics with RISC-V; x86 epoll
+  shares interest-table update/error rules and close cleanup.
+
 ## Invariants for the migration
 
 1. No phase lands without the existing RISC-V `make check` and the x86
@@ -495,8 +526,10 @@ pointers; the current x86 binding still uses task-slot indices internally.
   and boot firmware handoff stay per architecture.  Trap/syscall frames, the
   boot phase sequence, the syscall/VFS/fd ABI vocabulary, VFS object traits
   and the common read/write/seek/stat/open/getdents handler bodies are now
-  shared contracts.  What remains is per-architecture object storage,
-  backend dispatch and the IPC/event object tables.
+  shared contracts, as are the eventfd/timerfd/signalfd/epoll state
+  machines, the byte ring and the file syscall handler bodies.  What remains
+  is per-architecture object storage, backend dispatch, socket state machines
+  and the remaining task/process, MM, driver and build-boundary splits.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

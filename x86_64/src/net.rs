@@ -4,6 +4,9 @@
 //! copy into the peer's ring, so a connected pair works without any network
 //! stack.  Path bindings live in the socket table rather than the VFS.
 
+use canq_common::epoll::EpollInterests;
+use canq_common::ring::ByteRing;
+
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
 pub const MAX_SOCKETS: usize = 512;
@@ -20,7 +23,6 @@ pub const EPIPE: i64 = 32;
 pub const ECONNREFUSED: i64 = 111;
 pub const ENOTSOCK: i64 = 88;
 pub const EAFNOSUPPORT: i64 = 97;
-pub const ENOENT: i64 = 2;
 pub const EINVAL: i64 = 22;
 pub const ENOMEM: i64 = 12;
 
@@ -44,10 +46,7 @@ struct Socket {
     backlog: u8,
     pending: [u16; 8],
     pending_len: u8,
-    head: usize,
-    tail: usize,
-    len: usize,
-    recv: [u8; BUF_SIZE],
+    recv: ByteRing<BUF_SIZE>,
 }
 
 impl Socket {
@@ -64,10 +63,7 @@ impl Socket {
         backlog: 0,
         pending: [NONE; 8],
         pending_len: 0,
-        head: 0,
-        tail: 0,
-        len: 0,
-        recv: [0; BUF_SIZE],
+        recv: ByteRing::new(),
     };
 
     fn path(&self) -> &[u8] {
@@ -76,34 +72,17 @@ impl Socket {
 }
 
 #[derive(Clone, Copy)]
-struct EpollEntry {
-    used: bool,
-    fd: i32,
-    events: u32,
-    data: u64,
-}
-
-impl EpollEntry {
-    const EMPTY: Self = Self {
-        used: false,
-        fd: -1,
-        events: 0,
-        data: 0,
-    };
-}
-
-#[derive(Clone, Copy)]
 struct Epoll {
     used: bool,
     pid: u64,
-    entries: [EpollEntry; MAX_EPOLL_ENTRIES],
+    interests: EpollInterests<MAX_EPOLL_ENTRIES>,
 }
 
 impl Epoll {
     const EMPTY: Self = Self {
         used: false,
         pid: 0,
-        entries: [EpollEntry::EMPTY; MAX_EPOLL_ENTRIES],
+        interests: EpollInterests::new(),
     };
 }
 
@@ -149,9 +128,7 @@ fn init_socket(sock: &mut Socket, state: u8, domain: u16, kind: u16, peer: u16) 
     sock.passcred = false;
     sock.backlog = 0;
     sock.pending_len = 0;
-    sock.head = 0;
-    sock.tail = 0;
-    sock.len = 0;
+    sock.recv.clear();
 }
 
 fn alloc(domain: u16, kind: u16) -> Option<u16> {
@@ -357,13 +334,7 @@ pub fn send(index: u16, bytes: &[u8]) -> i64 {
     if peer.peer_closed || !peer.used {
         return -EPIPE;
     }
-    let space = BUF_SIZE - peer.len;
-    let n = core::cmp::min(bytes.len(), space);
-    for &byte in &bytes[..n] {
-        peer.recv[peer.tail] = byte;
-        peer.tail = (peer.tail + 1) % BUF_SIZE;
-    }
-    peer.len += n;
+    let n = peer.recv.write(bytes);
     drop(_guard);
     crate::task::notify();
     n as i64
@@ -378,18 +349,13 @@ pub fn recv(index: u16, out: &mut [u8]) -> i64 {
     if sock.state != STATE_CONNECTED {
         return -107; // ENOTCONN
     }
-    if sock.len == 0 {
+    if sock.recv.is_empty() {
         if sock.peer_closed {
             return 0;
         }
         return -EAGAIN;
     }
-    let n = core::cmp::min(out.len(), sock.len);
-    for slot in 0..n {
-        out[slot] = sock.recv[sock.head];
-        sock.head = (sock.head + 1) % BUF_SIZE;
-    }
-    sock.len -= n;
+    let n = sock.recv.read(out);
     drop(_guard);
     crate::task::notify();
     n as i64
@@ -406,11 +372,11 @@ pub fn events(index: u16, requested: u32) -> u32 {
         return POLLERR;
     };
     let mut ready = 0;
-    if sock.len > 0 || sock.peer_closed {
+    if !sock.recv.is_empty() || sock.peer_closed {
         if requested & POLLIN != 0 {
             ready |= POLLIN;
         }
-        if sock.peer_closed && sock.len == 0 {
+        if sock.peer_closed && sock.recv.is_empty() {
             ready |= POLLHUP;
         }
     }
@@ -424,7 +390,7 @@ pub fn events(index: u16, requested: u32) -> u32 {
         }
     } else if sock.state == STATE_CONNECTED {
         if let Some(peer) = get(sock.peer) {
-            if peer.len < BUF_SIZE && requested & POLLOUT != 0 {
+            if peer.recv.free() != 0 && requested & POLLOUT != 0 {
                 ready |= POLLOUT;
             }
         }
@@ -461,7 +427,11 @@ pub fn dump() {
         if !epoll.used {
             continue;
         }
-        let entries = epoll.entries.iter().filter(|entry| entry.used).count();
+        let entries = epoll
+            .interests
+            .iter()
+            .filter(|entry| entry.used)
+            .count();
         crate::println!(
             "canq-ps: epoll id={slot} pid={} entries={entries}",
             epoll.pid
@@ -483,7 +453,7 @@ pub fn dump() {
             core::str::from_utf8(&path[..used]).unwrap_or("?"),
             s.peer,
             s.pending_len,
-            s.len
+            s.recv.len()
         );
     }
 }
@@ -517,74 +487,31 @@ pub fn epoll_create(pid: u64) -> i64 {
 /// Remove `fd` from every epoll instance owned by `pid`.
 pub fn epoll_forget(pid: u64, fd: i32) {
     let _guard = LOCK.lock();
+    let fd = fd as isize as usize;
     for epoll in epolls().iter_mut() {
         if !epoll.used || epoll.pid != pid {
             continue;
         }
-        for entry in epoll.entries.iter_mut() {
-            if entry.used && entry.fd == fd {
-                *entry = EpollEntry::EMPTY;
-            }
-        }
+        epoll.interests.remove_fd(fd);
     }
 }
 
 /// Control an epoll instance.  `op` is ADD=1, DEL=2, MOD=3.
 pub fn epoll_ctl(index: u16, op: u64, fd: i32, events: u32, data: u64) -> i64 {
+    if op > u32::MAX as u64 {
+        return -EINVAL;
+    }
     let _guard = LOCK.lock();
     if index as usize >= MAX_EPOLL || !epolls()[index as usize].used {
         return -9; // EBADF
     }
     let epoll = &mut epolls()[index as usize];
-    match op {
-        1 | 3 => {
-            let mut slot = None;
-            for (position, entry) in epoll.entries.iter().enumerate() {
-                if entry.used && entry.fd == fd {
-                    slot = Some(position);
-                    break;
-                }
-            }
-            if op == 1 && slot.is_some() {
-                return -17; // EEXIST
-            }
-            if op == 3 && slot.is_none() {
-                return -ENOENT;
-            }
-            let position = match slot {
-                Some(position) => position,
-                None => {
-                    let mut free = None;
-                    for (position, entry) in epoll.entries.iter().enumerate() {
-                        if !entry.used {
-                            free = Some(position);
-                            break;
-                        }
-                    }
-                    match free {
-                        Some(position) => position,
-                        None => return -28,
-                    }
-                }
-            };
-            epoll.entries[position] = EpollEntry {
-                used: true,
-                fd,
-                events,
-                data,
-            };
-            0
-        }
-        2 => {
-            for entry in epoll.entries.iter_mut() {
-                if entry.used && entry.fd == fd {
-                    *entry = EpollEntry::EMPTY;
-                    return 0;
-                }
-            }
-            -ENOENT
-        }
-        _ => -EINVAL,
+    match epoll
+        .interests
+        .ctl(op as u32, fd as isize as usize, events, data)
+    {
+        Ok(()) => 0,
+        Err(error) => -(error as i64),
     }
 }
 
@@ -596,9 +523,9 @@ pub fn epoll_entries(index: u16, out: &mut [(i32, u32, u64)]) -> usize {
     }
     let epoll = &epolls()[index as usize];
     let mut count = 0;
-    for entry in epoll.entries.iter() {
+    for entry in epoll.interests.iter() {
         if entry.used && count < out.len() {
-            out[count] = (entry.fd, entry.events, entry.data);
+            out[count] = (entry.fd as isize as i32, entry.events, entry.data);
             count += 1;
         }
     }

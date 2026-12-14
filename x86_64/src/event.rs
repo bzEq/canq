@@ -1,6 +1,9 @@
 //! Event file descriptors: `eventfd`, `timerfd`, `signalfd` and `inotify`.
 
-use canq_common::signal::{encode_signalfd_siginfo, signalfd_mask, SIGNALFD_SIGINFO_SIZE};
+use canq_common::eventfd::{EventFd as EventState, EFD_SEMAPHORE};
+use canq_common::signal::{encode_signalfd_siginfo, SIGNALFD_SIGINFO_SIZE};
+use canq_common::signalfd::{pending_signal, SignalFd as SignalState};
+use canq_common::timerfd::TimerFd as TimerState;
 
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
@@ -14,19 +17,16 @@ pub const EAGAIN: i64 = 11;
 pub const EINVAL: i64 = 22;
 pub const EBADF: i64 = 9;
 
-const EFD_SEMAPHORE: u32 = 1;
-
 #[derive(Clone, Copy)]
 struct SignalFd {
     used: bool,
-    /// Signals delivered through this descriptor.
-    mask: u64,
+    state: SignalState,
 }
 
 impl SignalFd {
     const EMPTY: Self = Self {
         used: false,
-        mask: 0,
+        state: SignalState::EMPTY,
     };
 }
 
@@ -61,38 +61,29 @@ impl Watch {
         path_len: 0,
     };
 }
-const TFD_TIMER_ABSTIME: u64 = 1;
-
 #[derive(Clone, Copy)]
 struct EventFd {
     used: bool,
-    counter: u64,
-    semaphore: bool,
+    state: EventState,
 }
 
 impl EventFd {
     const EMPTY: Self = Self {
         used: false,
-        counter: 0,
-        semaphore: false,
+        state: EventState::EMPTY,
     };
 }
 
 #[derive(Clone, Copy)]
 struct TimerFd {
     used: bool,
-    next_ns: u64,
-    interval_ns: u64,
-    /// Whether the current expiry has already poked the poll waiters.
-    notified: bool,
+    state: TimerState,
 }
 
 impl TimerFd {
     const EMPTY: Self = Self {
         used: false,
-        next_ns: u64::MAX,
-        interval_ns: 0,
-        notified: false,
+        state: TimerState::EMPTY,
     };
 }
 
@@ -132,8 +123,7 @@ pub fn eventfd_create(initval: u32, flags: u32) -> i64 {
         if !slot.used {
             *slot = EventFd {
                 used: true,
-                counter: initval as u64,
-                semaphore: flags & EFD_SEMAPHORE != 0,
+                state: EventState::new(initval, flags & EFD_SEMAPHORE != 0),
             };
             return index as i64;
         }
@@ -149,12 +139,10 @@ pub fn eventfd_read(index: u16) -> i64 {
     if !slot.used {
         return -EBADF;
     }
-    if slot.counter == 0 {
-        return -EAGAIN;
+    match slot.state.read_value() {
+        Ok(value) => value as i64,
+        Err(error) => -(error as i64),
     }
-    let value = if slot.semaphore { 1 } else { slot.counter };
-    slot.counter -= value;
-    value as i64
 }
 
 pub fn eventfd_write(index: u16, value: u64) -> i64 {
@@ -168,27 +156,23 @@ pub fn eventfd_write(index: u16, value: u64) -> i64 {
     if !slot.used {
         return -EBADF;
     }
-    slot.counter = slot.counter.saturating_add(value);
+    if let Err(error) = slot.state.write_value(value) {
+        return -(error as i64);
+    }
     drop(_guard);
     crate::task::notify();
     8
 }
 
 pub fn eventfd_events(index: u16, requested: u32) -> u32 {
-    const POLLIN: u32 = canq_common::poll::POLLIN as u32;
-    const POLLOUT: u32 = canq_common::poll::POLLOUT as u32;
     let _guard = LOCK.lock();
     let Some(slot) = eventfds().get(index as usize) else {
         return 0;
     };
-    let mut ready = 0;
-    if slot.used && slot.counter > 0 && requested & POLLIN != 0 {
-        ready |= POLLIN;
+    if !slot.used {
+        return 0;
     }
-    if slot.used && requested & POLLOUT != 0 {
-        ready |= POLLOUT;
-    }
-    ready
+    slot.state.poll_events(requested as u16) as u32
 }
 
 pub fn eventfd_close(index: u16) {
@@ -204,7 +188,7 @@ pub fn timerfd_create(_clock: i32, _flags: u32) -> i64 {
         if !slot.used {
             *slot = TimerFd {
                 used: true,
-                ..TimerFd::EMPTY
+                state: TimerState::new(),
             };
             return index as i64;
         }
@@ -212,25 +196,25 @@ pub fn timerfd_create(_clock: i32, _flags: u32) -> i64 {
     -24
 }
 
-pub fn timerfd_settime(index: u16, flags: u64, interval_ns: u64, value_ns: u64) -> i64 {
+pub fn timerfd_settime(
+    index: u16,
+    flags: u64,
+    interval_ns: u64,
+    value_ns: u64,
+) -> Result<(u64, u64), i64> {
     let _guard = LOCK.lock();
     let Some(slot) = timerfds().get_mut(index as usize) else {
-        return -EBADF;
+        return Err(-EBADF);
     };
     if !slot.used {
-        return -EBADF;
+        return Err(-EBADF);
     }
-    let now = now_ns();
-    slot.next_ns = if flags & TFD_TIMER_ABSTIME != 0 {
-        value_ns
-    } else {
-        now.saturating_add(value_ns)
-    };
-    slot.interval_ns = interval_ns;
-    slot.notified = false;
+    let old = slot
+        .state
+        .settime(flags as u32, interval_ns, value_ns, now_ns());
     drop(_guard);
     crate::task::notify();
-    0
+    Ok(old)
 }
 
 pub fn timerfd_gettime(index: u16, out: &mut [u8; 32]) -> i64 {
@@ -241,12 +225,8 @@ pub fn timerfd_gettime(index: u16, out: &mut [u8; 32]) -> i64 {
     if !slot.used {
         return -EBADF;
     }
-    let now = now_ns();
-    let remaining = slot.next_ns.saturating_sub(now);
-    out[0..8].copy_from_slice(&(remaining / 1_000_000_000).to_ne_bytes());
-    out[8..16].copy_from_slice(&(remaining % 1_000_000_000).to_ne_bytes());
-    out[16..24].copy_from_slice(&(slot.interval_ns / 1_000_000_000).to_ne_bytes());
-    out[24..32].copy_from_slice(&(slot.interval_ns % 1_000_000_000).to_ne_bytes());
+    let (interval, remaining) = slot.state.gettime(now_ns());
+    *out = canq_common::timerfd::encode_itimerspec(interval, remaining);
     0
 }
 
@@ -258,32 +238,21 @@ pub fn timerfd_read(index: u16) -> i64 {
     if !slot.used {
         return -EBADF;
     }
-    let now = now_ns();
-    if now < slot.next_ns {
-        return -EAGAIN;
+    match slot.state.read_value(now_ns()) {
+        Ok(value) => value as i64,
+        Err(error) => -(error as i64),
     }
-    slot.notified = false;
-    if slot.interval_ns == 0 {
-        slot.next_ns = u64::MAX;
-        return 8;
-    }
-    let elapsed = now - slot.next_ns;
-    let count = elapsed / slot.interval_ns + 1;
-    slot.next_ns = slot.next_ns.saturating_add(count * slot.interval_ns);
-    count as i64
 }
 
 pub fn timerfd_events(index: u16, requested: u32) -> u32 {
-    const POLLIN: u32 = canq_common::poll::POLLIN as u32;
     let _guard = LOCK.lock();
     let Some(slot) = timerfds().get(index as usize) else {
         return 0;
     };
-    if slot.used && requested & POLLIN != 0 && now_ns() >= slot.next_ns {
-        POLLIN
-    } else {
-        0
+    if !slot.used {
+        return 0;
     }
+    slot.state.poll_events(now_ns(), requested as u16) as u32
 }
 
 pub fn timerfd_close(index: u16) {
@@ -300,12 +269,7 @@ pub fn timer_tick() {
         let _guard = LOCK.lock();
         let now = now_ns();
         for slot in timerfds().iter_mut() {
-            if slot.used
-                && !slot.notified
-                && slot.next_ns != u64::MAX
-                && now >= slot.next_ns
-            {
-                slot.notified = true;
+            if slot.used && slot.state.tick(now) {
                 due = true;
             }
         }
@@ -321,7 +285,7 @@ pub fn signalfd_create(mask: u64) -> i64 {
         if !slot.used {
             *slot = SignalFd {
                 used: true,
-                mask: signalfd_mask(mask),
+                state: SignalState::new(mask),
             };
             return index as i64;
         }
@@ -335,7 +299,7 @@ pub fn signalfd_set_mask(index: u16, mask: u64) -> i64 {
     if index as usize >= MAX_SIGNALFDS || !table[index as usize].used {
         return -EBADF;
     }
-    table[index as usize].mask = signalfd_mask(mask);
+    table[index as usize].state.set_mask(mask);
     0
 }
 
@@ -351,7 +315,7 @@ pub fn signalfd_read(
         if index as usize >= MAX_SIGNALFDS || !table[index as usize].used {
             return -EBADF;
         }
-        table[index as usize].mask
+        table[index as usize].state.mask()
     };
     match crate::proc::take_pending_mask(pid, tid, mask) {
         Some(sig) => {
@@ -370,9 +334,11 @@ pub fn signalfd_events(index: u16, pid: u64, tid: u64, requested: u32) -> u32 {
         if index as usize >= MAX_SIGNALFDS || !table[index as usize].used {
             return 0;
         }
-        table[index as usize].mask
+        table[index as usize].state.mask()
     };
-    if requested & POLLIN != 0 && crate::proc::pending_mask(pid, tid) & mask != 0 {
+    if requested & POLLIN != 0
+        && pending_signal(mask, crate::proc::pending_mask(pid, tid)).is_some()
+    {
         POLLIN
     } else {
         0

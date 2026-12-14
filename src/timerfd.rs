@@ -1,31 +1,25 @@
 //! Timerfd objects backed by the platform time counter.
 
+use canq_common::timerfd::TimerFd as TimerState;
+
 use crate::sync::IrqSpinLock;
 
 const MAX_TIMERFDS: usize = 32;
-const EAGAIN: isize = -11;
 const EBADF: isize = -9;
 const EINVAL: isize = -22;
-
-pub const TFD_TIMER_ABSTIME: u32 = 1;
-pub const TFD_TIMER_CANCEL_ON_SET: u32 = 2;
 
 #[derive(Clone, Copy)]
 struct TimerFd {
     used: bool,
+    state: TimerState,
     nonblock: bool,
-    interval_ns: u64,
-    next_ns: u64,
-    armed: bool,
     refs: usize,
 }
 
 const EMPTY: TimerFd = TimerFd {
     used: false,
+    state: TimerState::EMPTY,
     nonblock: false,
-    interval_ns: 0,
-    next_ns: 0,
-    armed: false,
     refs: 0,
 };
 
@@ -33,6 +27,10 @@ static TIMERFDS: IrqSpinLock<[TimerFd; MAX_TIMERFDS]> = IrqSpinLock::new([EMPTY;
 
 fn now_ns() -> u64 {
     crate::trap::rdtime().saturating_mul(100)
+}
+
+fn errno(error: canq_common::syscall::Errno) -> isize {
+    -(error as isize)
 }
 
 pub fn create(clockid: u32, _flags: u32) -> Option<usize> {
@@ -45,10 +43,8 @@ pub fn create(clockid: u32, _flags: u32) -> Option<usize> {
         if !table[i].used {
             table[i] = TimerFd {
                 used: true,
+                state: TimerState::new(),
                 nonblock: false,
-                interval_ns: 0,
-                next_ns: 0,
-                armed: false,
                 refs: 1,
             };
             return Some(i);
@@ -99,27 +95,9 @@ pub fn settime(
     if index >= MAX_TIMERFDS || !table[index].used {
         return Err(EBADF);
     }
-    let now = now_ns();
-    let old = if table[index].armed {
-        (
-            table[index].interval_ns,
-            table[index].next_ns.saturating_sub(now),
-        )
-    } else {
-        (table[index].interval_ns, 0)
-    };
-    table[index].interval_ns = interval_ns;
-    if value_ns == 0 {
-        table[index].armed = false;
-        table[index].next_ns = 0;
-    } else {
-        table[index].armed = true;
-        table[index].next_ns = if flags & TFD_TIMER_ABSTIME != 0 {
-            value_ns
-        } else {
-            now.saturating_add(value_ns)
-        };
-    }
+    let old = table[index]
+        .state
+        .settime(flags, interval_ns, value_ns, now_ns());
     Ok(old)
 }
 
@@ -128,13 +106,7 @@ pub fn gettime(index: usize) -> Result<(u64, u64), isize> {
     if index >= MAX_TIMERFDS || !table[index].used {
         return Err(EBADF);
     }
-    let now = now_ns();
-    let remaining = if table[index].armed {
-        table[index].next_ns.saturating_sub(now)
-    } else {
-        0
-    };
-    Ok((table[index].interval_ns, remaining))
+    Ok(table[index].state.gettime(now_ns()))
 }
 
 pub fn read(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
@@ -145,23 +117,7 @@ pub fn read(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
     if index >= MAX_TIMERFDS || !table[index].used {
         return Err(EBADF);
     }
-    let now = now_ns();
-    if !table[index].armed || now < table[index].next_ns {
-        return Err(EAGAIN);
-    }
-    let expirations = if table[index].interval_ns == 0 {
-        table[index].armed = false;
-        1
-    } else {
-        let elapsed = now - table[index].next_ns;
-        let count = elapsed / table[index].interval_ns + 1;
-        table[index].next_ns = table[index]
-            .next_ns
-            .saturating_add(count.saturating_mul(table[index].interval_ns));
-        count
-    };
-    dst[..8].copy_from_slice(&expirations.to_ne_bytes());
-    Ok(8)
+    table[index].state.read_bytes(now_ns(), dst).map_err(errno)
 }
 
 pub fn poll(index: usize) -> (bool, bool) {
@@ -169,8 +125,5 @@ pub fn poll(index: usize) -> (bool, bool) {
     if index >= MAX_TIMERFDS || !table[index].used {
         return (false, true);
     }
-    (
-        table[index].armed && now_ns() >= table[index].next_ns,
-        false,
-    )
+    (table[index].state.ready(now_ns()), false)
 }
