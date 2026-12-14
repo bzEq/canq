@@ -2164,35 +2164,30 @@ impl AddressSpace {
     }
 
     pub fn lseek_fd(&self, fd: usize, offset: isize, whence: usize) -> Result<usize, isize> {
+        let whence = whence as u64;
+        let offset = offset as i64;
         let mut table = self.fds.lock();
         match table.entries.get_mut(fd) {
             Some(FdKind::File {
                 data, offset: pos, ..
             }) => {
-                let base = match whence {
-                    0 => 0isize,
-                    1 => *pos as isize,
-                    2 => data.len() as isize,
-                    _ => return Err(EINVAL),
-                };
-                let new = base.checked_add(offset).ok_or(EINVAL)?;
-                if new < 0 {
-                    return Err(EINVAL);
-                }
+                let new = canq_common::syscall::seek_offset(
+                    whence,
+                    *pos as u64,
+                    data.len() as u64,
+                    offset,
+                )
+                .map_err(|error| -(error as isize))?;
                 *pos = new as usize;
                 Ok(new as usize)
             }
             Some(FdKind::Dir { index, .. }) => {
-                let base = match whence {
-                    0 => 0isize,
-                    1 => *index as isize,
-                    2 => return Err(EINVAL),
-                    _ => return Err(EINVAL),
-                };
-                let new = base.checked_add(offset).ok_or(EINVAL)?;
-                if new < 0 {
+                if whence == 2 {
                     return Err(EINVAL);
                 }
+                let new =
+                    canq_common::syscall::seek_offset(whence, *index as u64, 0, offset)
+                        .map_err(|error| -(error as isize))?;
                 *index = new as usize;
                 Ok(new as usize)
             }
@@ -2204,31 +2199,25 @@ impl AddressSpace {
                 ..
             }) => {
                 let len = store.store().len(*index).ok_or(ENOENT)?;
-                let base = match whence {
-                    0 => 0isize,
-                    1 => *pos as isize,
-                    2 => len as isize,
-                    _ => return Err(EINVAL),
-                };
-                let new = base.checked_add(offset).ok_or(EINVAL)?;
-                if new < 0 {
-                    return Err(EINVAL);
-                }
+                let new = canq_common::syscall::seek_offset(
+                    whence,
+                    *pos as u64,
+                    len as u64,
+                    offset,
+                )
+                .map_err(|error| -(error as isize))?;
                 *pos = new as usize;
                 *append = false;
                 Ok(new as usize)
             }
             Some(FdKind::Dev { offset: pos, .. }) => {
-                let base = match whence {
-                    0 => 0isize,
-                    1 => *pos as isize,
-                    2 => *pos as isize,
-                    _ => return Err(EINVAL),
-                };
-                let new = base.checked_add(offset).ok_or(EINVAL)?;
-                if new < 0 {
-                    return Err(EINVAL);
-                }
+                let new = canq_common::syscall::seek_offset(
+                    whence,
+                    *pos as u64,
+                    *pos as u64,
+                    offset,
+                )
+                .map_err(|error| -(error as isize))?;
                 *pos = new as usize;
                 Ok(new as usize)
             }
@@ -2237,16 +2226,13 @@ impl AddressSpace {
                 offset: pos,
             }) => {
                 let len = crate::procfs::len(*file);
-                let base = match whence {
-                    0 => 0isize,
-                    1 => *pos as isize,
-                    2 => len as isize,
-                    _ => return Err(EINVAL),
-                };
-                let new = base.checked_add(offset).ok_or(EINVAL)?;
-                if new < 0 {
-                    return Err(EINVAL);
-                }
+                let new = canq_common::syscall::seek_offset(
+                    whence,
+                    *pos as u64,
+                    len as u64,
+                    offset,
+                )
+                .map_err(|error| -(error as isize))?;
                 *pos = new as usize;
                 Ok(new as usize)
             }

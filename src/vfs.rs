@@ -16,7 +16,7 @@
 //! `readlink` and `O_NOFOLLOW`.
 
 use canq_common::vfs::{
-    Mount, MountTable, NodeStat, PathOps, ResolveError, MAX_PATH,
+    validate_open_node, Mount, MountTable, NodeStat, PathOps, ResolveError, MAX_PATH,
 };
 
 use crate::devfs;
@@ -37,11 +37,8 @@ const EEXIST: isize = -(canq_common::syscall::EEXIST as isize);
 const EXDEV: isize = -(canq_common::syscall::EXDEV as isize);
 const EOPNOTSUPP: isize = -(canq_common::syscall::EOPNOTSUPP as isize);
 
-const O_WRONLY: u32 = canq_common::syscall::O_WRONLY;
-const O_RDWR: u32 = canq_common::syscall::O_RDWR;
 const O_CREAT: u32 = canq_common::syscall::O_CREAT;
 const O_EXCL: u32 = canq_common::syscall::O_EXCL;
-const O_TRUNC: u32 = canq_common::syscall::O_TRUNC;
 const O_DIRECTORY: u32 = canq_common::syscall::O_DIRECTORY;
 const O_NOFOLLOW: u32 = canq_common::syscall::O_NOFOLLOW;
 
@@ -449,12 +446,14 @@ pub fn open(path: &[u8], flags: u32) -> Result<Opened, isize> {
         Err(error) => return Err(error),
     };
     match node {
-        Node::Dir(_) if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 => Err(EISDIR),
-        Node::Dir(_) => Ok(opened(node, &resolved)),
-        Node::InitFile { .. } if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 => {
-            Err(EROFS)
+        Node::Dir(_) => {
+            validate_open_node(flags, true, false).map_err(|error| -(error as isize))?;
+            Ok(opened(node, &resolved))
         }
-        Node::InitFile { .. } => Ok(opened(node, &resolved)),
+        Node::InitFile { .. } => {
+            validate_open_node(flags, false, false).map_err(|error| -(error as isize))?;
+            Ok(opened(node, &resolved))
+        }
         Node::MemFile { store, index } => {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                 return Err(EEXIST);

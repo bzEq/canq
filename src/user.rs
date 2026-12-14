@@ -13,7 +13,10 @@ use canq_common::poll::{
 };
 use canq_common::process::{wait_status, WaitOptions};
 use canq_common::signal::{stopped_status, WAIT_CONTINUED};
-use canq_common::vfs::{dirent_reclen, dirent_type, encode_dirent, Dirent};
+use canq_common::vfs::{
+    dirent_type, DirRecord, FdOps, NodeStat, StatLayout, UserMemory, DIRENT_NAME_MAX,
+    STAT_BUFFER_SIZE,
+};
 
 use crate::console;
 use crate::cpu::{CPUS, MAX_CPUS};
@@ -1347,44 +1350,11 @@ fn sys_write_fd(fd: usize, ptr: usize, len: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    let mut buf = [0u8; MAX_USER_WRITE];
-    let mut done = 0;
-    while done < len {
-        let chunk = core::cmp::min(MAX_USER_WRITE, len - done);
-        let src = match ptr.checked_add(done) {
-            Some(src) => src,
-            None => return EFAULT,
-        };
-        if let Err(error) = copy_from_user(src, &mut buf[..chunk]) {
-            return error;
-        }
-        match unsafe { (*as_).write_fd(fd, &buf[..chunk]) } {
-            Ok(0) => break,
-            Ok(n) => done += n,
-            Err(error) if error == EAGAIN => {
-                if unsafe { (*as_).is_nonblock(fd) } {
-                    // A short write is reported as progress; the caller
-                    // retries from the current offset.
-                    if done > 0 {
-                        return done as isize;
-                    }
-                    return EAGAIN;
-                }
-                if crate::signal::pending_unblocked(current_task()) {
-                    return EINTR;
-                }
-                crate::cpu::enable_irqs();
-                sched::yield_now();
-                crate::cpu::disable_irqs();
-            }
-            Err(-32) => {
-                crate::signal::send_current(crate::signal::SIGPIPE);
-                return -32;
-            }
-            Err(error) => return error,
-        }
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::write_fd(&fds, fd, ptr, len) {
+        Ok(n) => n as isize,
+        Err(error) => -(error as isize),
     }
-    done as isize
 }
 
 fn sys_readv(fd: usize, iov_ptr: usize, count: usize) -> isize {
@@ -2013,16 +1983,7 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
 }
 
 const O_CLOEXEC: usize = canq_common::syscall::O_CLOEXEC as usize;
-const O_LARGEFILE: usize = canq_common::syscall::O_LARGEFILE as usize;
 const O_NONBLOCK: usize = canq_common::syscall::O_NONBLOCK as usize;
-const O_NOCTTY: usize = canq_common::syscall::O_NOCTTY as usize;
-const O_CREAT: usize = canq_common::syscall::O_CREAT as usize;
-const O_EXCL: usize = canq_common::syscall::O_EXCL as usize;
-const O_TRUNC: usize = canq_common::syscall::O_TRUNC as usize;
-const O_APPEND: usize = canq_common::syscall::O_APPEND as usize;
-const O_DIRECTORY: usize = canq_common::syscall::O_DIRECTORY as usize;
-const O_NOFOLLOW: usize = canq_common::syscall::O_NOFOLLOW as usize;
-const O_PATH: usize = canq_common::syscall::O_PATH as usize;
 
 const AT_FDCWD: usize = canq_common::syscall::AT_FDCWD as usize;
 
@@ -3251,22 +3212,140 @@ fn sys_fchdir(fd: usize) -> isize {
     }
 }
 
+fn errno_from_isize(error: isize) -> canq_common::syscall::Errno {
+    (-error) as canq_common::syscall::Errno
+}
+
+struct RiscvFds {
+    as_: *mut AddressSpace,
+}
+
+impl UserMemory for RiscvFds {
+    fn copy_in(
+        &self,
+        addr: usize,
+        dst: &mut [u8],
+    ) -> Result<(), canq_common::syscall::Errno> {
+        copy_from_user(addr, dst).map_err(errno_from_isize)
+    }
+
+    fn copy_out(
+        &self,
+        addr: usize,
+        src: &[u8],
+    ) -> Result<(), canq_common::syscall::Errno> {
+        copy_to_user(addr, src).map_err(errno_from_isize)
+    }
+}
+
+impl FdOps for RiscvFds {
+    fn read(
+        &self,
+        fd: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, canq_common::syscall::Errno> {
+        unsafe { (*self.as_).read_fd(fd, dst) }.map_err(errno_from_isize)
+    }
+
+    fn read_at(
+        &self,
+        fd: usize,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, canq_common::syscall::Errno> {
+        unsafe { (*self.as_).pread_fd(fd, offset as usize, dst) }.map_err(errno_from_isize)
+    }
+
+    fn write(
+        &self,
+        fd: usize,
+        src: &[u8],
+    ) -> Result<usize, canq_common::syscall::Errno> {
+        match unsafe { (*self.as_).write_fd(fd, src) } {
+            Err(error) if error == -(canq_common::syscall::EPIPE as isize) => {
+                crate::signal::send_current(crate::signal::SIGPIPE);
+                Err(canq_common::syscall::EPIPE)
+            }
+            result => result.map_err(errno_from_isize),
+        }
+    }
+
+    fn seek(
+        &self,
+        fd: usize,
+        offset: i64,
+        whence: u64,
+    ) -> Result<u64, canq_common::syscall::Errno> {
+        unsafe { (*self.as_).lseek_fd(fd, offset as isize, whence as usize) }
+            .map(|pos| pos as u64)
+            .map_err(errno_from_isize)
+    }
+
+    fn stat(
+        &self,
+        fd: usize,
+    ) -> Result<NodeStat, canq_common::syscall::Errno> {
+        let stat = unsafe { (*self.as_).stat_fd(fd) }.map_err(errno_from_isize)?;
+        Ok(NodeStat::new(
+            stat.mode,
+            stat.size as u64,
+            stat.ino,
+            stat.dev as u64,
+        ))
+    }
+
+    fn read_dir(
+        &self,
+        fd: usize,
+    ) -> Result<Option<DirRecord>, canq_common::syscall::Errno> {
+        let entry = unsafe { (*self.as_).read_dir_entry(fd) }.map_err(errno_from_isize)?;
+        Ok(entry.map(|entry| {
+            let mut name = [0u8; DIRENT_NAME_MAX];
+            let name_len = core::cmp::min(entry.name_len, DIRENT_NAME_MAX);
+            name[..name_len].copy_from_slice(&entry.name[..name_len]);
+            DirRecord {
+                ino: entry.ino,
+                off: 0,
+                file_type: dirent_type(entry.mode),
+                name,
+                name_len,
+            }
+        }))
+    }
+
+    fn rewind_dir(&self, fd: usize) -> Result<(), canq_common::syscall::Errno> {
+        unsafe { (*self.as_).rewind_dir_entry(fd) }.map_err(errno_from_isize)
+    }
+
+    fn is_nonblock(&self, fd: usize) -> bool {
+        unsafe { (*self.as_).is_nonblock(fd) }
+    }
+
+    fn short_read(&self, fd: usize) -> bool {
+        unsafe { (*self.as_).is_short_read(fd) }
+    }
+
+    fn short_write_stops(&self, _fd: usize) -> bool {
+        false
+    }
+
+    fn wait_io(
+        &self,
+        _fd: usize,
+        _write: bool,
+    ) -> Result<(), canq_common::syscall::Errno> {
+        if crate::signal::pending_unblocked(current_task()) {
+            return Err(canq_common::syscall::EINTR);
+        }
+        crate::cpu::enable_irqs();
+        sched::yield_now();
+        crate::cpu::disable_irqs();
+        Ok(())
+    }
+}
+
 fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> isize {
-    const ALLOWED: usize = O_CLOEXEC
-        | O_LARGEFILE
-        | O_NONBLOCK
-        | O_NOCTTY
-        | O_CREAT
-        | O_EXCL
-        | O_TRUNC
-        | O_APPEND
-        | O_DIRECTORY
-        | O_NOFOLLOW
-        | O_PATH
-        | 0x3;
-    if flags & !ALLOWED != 0
-        || canq_common::syscall::access_mode(flags as u32).is_none()
-    {
+    if !canq_common::syscall::open_flags_valid(flags as u64) {
         return EINVAL;
     }
     let as_ = unsafe { (*current_task()).mm };
@@ -3327,42 +3406,11 @@ fn sys_read(fd: usize, ptr: usize, len: usize) -> isize {
             Err(error) => error,
         };
     }
-    let mut buf = [0u8; MAX_USER_READ];
-    let mut done = 0;
-    while done < len {
-        let chunk = core::cmp::min(MAX_USER_READ, len - done);
-        let n = match unsafe { (*as_).read_fd(fd, &mut buf[..chunk]) } {
-            Ok(n) => n,
-            Err(error) if error == EAGAIN => {
-                if unsafe { (*as_).is_nonblock(fd) } {
-                    return EAGAIN;
-                }
-                if crate::signal::pending_unblocked(current_task()) {
-                    return EINTR;
-                }
-                crate::cpu::enable_irqs();
-                sched::yield_now();
-                crate::cpu::disable_irqs();
-                continue;
-            }
-            Err(error) => return error,
-        };
-        if n == 0 {
-            break;
-        }
-        let dst = match ptr.checked_add(done) {
-            Some(dst) => dst,
-            None => return EFAULT,
-        };
-        if let Err(error) = copy_to_user(dst, &buf[..n]) {
-            return error;
-        }
-        done += n;
-        if unsafe { (*as_).is_short_read(fd) } {
-            break;
-        }
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::read_fd(&fds, fd, ptr, len) {
+        Ok(n) => n as isize,
+        Err(error) => -(error as isize),
     }
-    done as isize
 }
 
 fn sys_pread64(fd: usize, ptr: usize, len: usize, offset: usize) -> isize {
@@ -3373,31 +3421,11 @@ fn sys_pread64(fd: usize, ptr: usize, len: usize, offset: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    let mut buf = [0u8; MAX_USER_READ];
-    let mut done = 0;
-    while done < len {
-        let chunk = core::cmp::min(MAX_USER_READ, len - done);
-        let pos = match offset.checked_add(done) {
-            Some(pos) => pos,
-            None => return EFAULT,
-        };
-        let n = match unsafe { (*as_).pread_fd(fd, pos, &mut buf[..chunk]) } {
-            Ok(n) => n,
-            Err(error) => return error,
-        };
-        if n == 0 {
-            break;
-        }
-        let dst = match ptr.checked_add(done) {
-            Some(dst) => dst,
-            None => return EFAULT,
-        };
-        if let Err(error) = copy_to_user(dst, &buf[..n]) {
-            return error;
-        }
-        done += n;
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::pread_fd(&fds, fd, ptr, len, offset as u64) {
+        Ok(n) => n as isize,
+        Err(error) => -(error as isize),
     }
-    done as isize
 }
 
 /// Linux `struct stat` for riscv64 (128 bytes).
@@ -3416,6 +3444,17 @@ fn stat_bytes(mode: u32, size: u64, ino: u64, dev: u64) -> [u8; 128] {
     out
 }
 
+struct RiscvStatLayout;
+
+impl StatLayout for RiscvStatLayout {
+    const SIZE: usize = 128;
+
+    fn encode(stat: &NodeStat, out: &mut [u8; STAT_BUFFER_SIZE]) {
+        let raw = stat_bytes(stat.mode, stat.size, stat.ino, stat.dev);
+        out[..Self::SIZE].copy_from_slice(&raw);
+    }
+}
+
 fn sys_ftruncate(fd: usize, len: usize) -> isize {
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
@@ -3432,16 +3471,10 @@ fn sys_fstat(fd: usize, ptr: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    let stat = match unsafe { (*as_).stat_fd(fd) } {
-        Ok(stat) => stat,
-        Err(error) => return error,
-    };
-    match copy_to_user(
-        ptr,
-        &stat_bytes(stat.mode, stat.size as u64, stat.ino, stat.dev as u64),
-    ) {
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::fstat_fd::<_, RiscvStatLayout>(&fds, fd, ptr) {
         Ok(()) => 0,
-        Err(error) => error,
+        Err(error) => -(error as isize),
     }
 }
 
@@ -3461,12 +3494,10 @@ fn sys_fstatat(dirfd: usize, path_ptr: usize, ptr: usize, flags: usize) -> isize
         Ok(stat) => stat,
         Err(error) => return error,
     };
-    match copy_to_user(
-        ptr,
-        &stat_bytes(stat.mode, stat.size, stat.ino, stat.dev),
-    ) {
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::write_stat::<_, RiscvStatLayout>(&fds, ptr, &stat) {
         Ok(()) => 0,
-        Err(error) => error,
+        Err(error) => -(error as isize),
     }
 }
 
@@ -3492,43 +3523,11 @@ fn sys_getdents64(fd: usize, ptr: usize, count: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    let mut written = 0usize;
-    loop {
-        let entry = match unsafe { (*as_).read_dir_entry(fd) } {
-            Ok(Some(entry)) => entry,
-            Ok(None) => break,
-            Err(error) => return error,
-        };
-        let reclen = dirent_reclen(entry.name_len);
-        if written + reclen > count {
-            let _ = unsafe { (*as_).rewind_dir_entry(fd) };
-            if written == 0 {
-                return EINVAL;
-            }
-            break;
-        }
-        let mut raw = [0u8; 128];
-        let encoded = encode_dirent(
-            &mut raw,
-            &Dirent {
-                ino: entry.ino,
-                off: 0,
-                file_type: dirent_type(entry.mode),
-                name: &entry.name[..entry.name_len],
-            },
-        )
-        .expect("dirent does not fit its scratch buffer");
-        debug_assert_eq!(encoded, reclen);
-        let dst = match ptr.checked_add(written) {
-            Some(dst) => dst,
-            None => return EFAULT,
-        };
-        if let Err(error) = copy_to_user(dst, &raw[..reclen]) {
-            return error;
-        }
-        written += reclen;
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::getdents64(&fds, fd, ptr, count) {
+        Ok(written) => written as isize,
+        Err(error) => -(error as isize),
     }
-    written as isize
 }
 
 fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf: usize, size: usize) -> isize {
@@ -5178,9 +5177,10 @@ fn sys_lseek(fd: usize, offset: isize, whence: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    match unsafe { (*as_).lseek_fd(fd, offset, whence) } {
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::lseek_fd(&fds, fd, offset as i64, whence as u64) {
         Ok(pos) => pos as isize,
-        Err(error) => error,
+        Err(error) => -(error as isize),
     }
 }
 

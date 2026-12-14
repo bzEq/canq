@@ -6,9 +6,129 @@
 //! stay with the filesystem.
 
 use crate::path;
+use crate::syscall::{self, Errno, O_CREAT, O_DIRECTORY, O_RDWR, O_TRUNC, O_WRONLY};
 
 pub const MAX_PATH: usize = 256;
 pub const MAX_SYMLINK_DEPTH: usize = 8;
+pub const DIRENT_NAME_MAX: usize = 255;
+/// Largest native `struct stat` on the supported ports (x86_64 uses 144
+/// bytes; riscv64 uses 128).
+pub const STAT_BUFFER_SIZE: usize = 144;
+
+/// Owned directory entry exchanged with the shared `getdents64` handler.
+#[derive(Clone, Copy)]
+pub struct DirRecord {
+    pub ino: u64,
+    pub off: i64,
+    pub file_type: u8,
+    pub name: [u8; DIRENT_NAME_MAX],
+    pub name_len: usize,
+}
+
+impl DirRecord {
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+}
+
+/// User-memory access needed by the shared syscall handler bodies.
+pub trait UserMemory {
+    fn copy_in(&self, addr: usize, dst: &mut [u8]) -> Result<(), Errno>;
+    fn copy_out(&self, addr: usize, src: &[u8]) -> Result<(), Errno>;
+}
+
+/// Descriptor-object operations used by the shared syscall handlers.
+///
+/// Each kernel implements this over its own descriptor table (RISC-V
+/// `FdKind`/`AddressSpace`, x86 `FileDesc`/process table) so read, write,
+/// positional I/O, seek, stat and directory iteration share the same handler
+/// bodies.  Blocking policy, overlay/mount backends, device dispatch and
+/// object release remain architecture-specific.
+pub trait FdOps: UserMemory {
+    /// Read from the current descriptor offset.
+    fn read(&self, fd: usize, dst: &mut [u8]) -> Result<usize, Errno>;
+
+    /// Read at an explicit offset without changing the descriptor offset.
+    fn read_at(&self, fd: usize, offset: u64, dst: &mut [u8]) -> Result<usize, Errno>;
+
+    /// Write at the current descriptor offset.
+    fn write(&self, fd: usize, src: &[u8]) -> Result<usize, Errno>;
+
+    /// Write at an explicit offset without changing the descriptor offset.
+    fn write_at(&self, _fd: usize, _offset: u64, _src: &[u8]) -> Result<usize, Errno> {
+        Err(syscall::ESPIPE)
+    }
+
+    /// Seek `fd` and return the new offset.
+    fn seek(&self, fd: usize, offset: i64, whence: u64) -> Result<u64, Errno>;
+
+    /// Return metadata for `fd`.
+    fn stat(&self, fd: usize) -> Result<NodeStat, Errno>;
+
+    /// Return the next directory entry and advance the directory cursor.
+    fn read_dir(&self, fd: usize) -> Result<Option<DirRecord>, Errno>;
+
+    /// Move the directory cursor back one entry after the last entry did not
+    /// fit in the caller's buffer.
+    fn rewind_dir(&self, fd: usize) -> Result<(), Errno>;
+
+    /// Whether the descriptor was opened with `O_NONBLOCK`.
+    fn is_nonblock(&self, fd: usize) -> bool {
+        let _ = fd;
+        false
+    }
+
+    /// Whether a read should stop after the first transfer (pipes, sockets,
+    /// devices and event objects) instead of filling the whole user buffer.
+    fn short_read(&self, fd: usize) -> bool {
+        let _ = fd;
+        false
+    }
+
+    /// Whether a write that accepted fewer bytes than requested should end
+    /// the syscall instead of continuing with the rest of the user buffer.
+    /// Stream-like backends on RISC-V retry; x86 object helpers report the
+    /// transfer they completed.
+    fn short_write_stops(&self, fd: usize) -> bool {
+        let _ = fd;
+        true
+    }
+
+    /// Resolve an `EAGAIN` from read/write: wait and return `Ok(())` to
+    /// retry, or return the errno to report.
+    fn wait_io(&self, fd: usize, write: bool) -> Result<(), Errno>;
+}
+
+/// Native `struct stat` layout encoder.  The handler owns the syscall body;
+/// each architecture supplies only its ABI field layout.
+pub trait StatLayout {
+    const SIZE: usize;
+    fn encode(stat: &NodeStat, out: &mut [u8; STAT_BUFFER_SIZE]);
+}
+
+/// Open-time node validation shared by both VFS cores.  Callers handle
+/// path resolution, creation and truncation side effects; this owns the
+/// directory/read-only policy that must agree across ports.
+pub fn validate_open_node(flags: u32, is_dir: bool, is_writable: bool) -> Result<(), Errno> {
+    if flags & O_DIRECTORY != 0 && !is_dir {
+        return Err(syscall::ENOTDIR);
+    }
+    if is_dir {
+        if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 {
+            return Err(syscall::EISDIR);
+        }
+        return Ok(());
+    }
+    if is_writable {
+        return Ok(());
+    }
+    if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 {
+        return Err(syscall::EROFS);
+    }
+    // O_EXCL only has an effect together with O_CREAT, which already took
+    // the read-only branch above.
+    Ok(())
+}
 
 /// Architecture-independent node metadata.  Each kernel encodes its own
 /// `struct stat` layout from these fields.

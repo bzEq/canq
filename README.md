@@ -1261,7 +1261,8 @@ src/
   main.rs         RISC-V BootOps phases and self-tests
 common/           shared protocol and data-structure crate, including the
                   per-priority runqueue core, trap/syscall frame contract,
-                  CpuOps, boot stage runner, and syscall/VFS/fd ABI policy
+                  CpuOps, boot stage runner, syscall/VFS/fd ABI policy, VFS
+                  object traits and shared file syscall handler bodies
                   (see docs/unification.md)
 user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
