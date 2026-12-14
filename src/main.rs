@@ -202,16 +202,30 @@ fn alloc_error(layout: core::alloc::Layout) -> ! {
 }
 
 struct RiscvBoot {
+    /// Kernel CPU index.  VF2 enters on hardware hart 1 but has no HSM, so
+    /// the bring-up kernel maps it to CPU 0 and runs single-hart.
     hartid: usize,
+    hw_hartid: usize,
     dtb: usize,
     info: BootInfo,
 }
 
 impl RiscvBoot {
     fn new(hartid: usize, dtb: usize) -> Self {
+        let hw_hartid = hartid;
+        let hartid = if cfg!(board_vf2) { 0 } else { hartid };
         assert!(hartid < MAX_CPUS, "hartid out of range");
+        // U-Boot's `go` passes its argv pointer in a1, while `bootm` passes
+        // the real FDT.  Only trust a1 when it actually has FDT magic;
+        // otherwise fall back to visionfive2's fdt_addr_r.
+        let dtb = if cfg!(board_vf2) && !crate::fs::valid_dtb(dtb) {
+            0x4600_0000
+        } else {
+            dtb
+        };
         Self {
             hartid,
+            hw_hartid,
             dtb,
             info: BootInfo::new("riscv64", hartid, MAX_CPUS),
         }
@@ -229,7 +243,11 @@ impl BootOps for RiscvBoot {
         crate::println!("canq: RISC-V64 multicore kernel");
         crate::println!("canq: Linux-style context switch + Solaris-style turnstiles");
         crate::println!("canq: priority inheritance enabled");
-        crate::println!("canq: boot hart {}, {MAX_CPUS} harts configured", self.hartid);
+        crate::println!(
+            "canq: boot hart {} (kernel CPU {}), {MAX_CPUS} harts configured",
+            self.hw_hartid,
+            self.hartid
+        );
 
         cpu::set_this_cpu(self.hartid);
         cpu::enable_fpu();
@@ -248,6 +266,10 @@ impl BootOps for RiscvBoot {
                 "canq: initrd {start:#x}..{end:#x} ({} MiB)",
                 (end - start) / (1024 * 1024)
             );
+            assert!(
+                start >= frames::MEMORY_START && end <= frames::MEMORY_END,
+                "initrd outside managed RAM; set U-Boot initrd_high to 0x48000000"
+            );
             frames::reserve_phys(start, end);
         }
         crate::fs::init_index();
@@ -255,7 +277,10 @@ impl BootOps for RiscvBoot {
         crate::trace::set_all_probes(crate::fs::trace_all_requested());
         crate::trace::boot(crate::trace::BOOT_START, self.hartid as u64, self.dtb as u64);
         let dtb_size = crate::fs::dtb_size();
-        if dtb_size != 0 {
+        if dtb_size != 0
+            && self.dtb >= frames::MEMORY_START
+            && self.dtb.saturating_add(dtb_size) <= frames::MEMORY_END
+        {
             frames::reserve_phys(self.dtb, self.dtb + dtb_size);
         }
         frames::self_test();
@@ -280,6 +305,8 @@ impl BootOps for RiscvBoot {
         // else RW NX.
         paging::init();
         paging::enable();
+        #[cfg(board_vf2)]
+        crate::println!("canq: VF2 ASIDLEN=0; full TLB flush on mm switches");
         vmalloc::init_root();
         paging::self_test();
         crate::futex::shared_key_self_test();
@@ -297,7 +324,10 @@ impl BootOps for RiscvBoot {
             console::init_rx_irq(),
             "console: UART0 RX interrupt registration failed"
         );
-        crate::println!("canq: UART0 RX interrupt enabled (PLIC source 10)");
+        crate::println!(
+            "canq: UART0 RX interrupt enabled (PLIC source {})",
+            console::UART0_SOURCE
+        );
         crate::trace::boot(
             crate::trace::BOOT_IRQ,
             console::UART0_SOURCE as u64,
@@ -306,20 +336,34 @@ impl BootOps for RiscvBoot {
     }
 
     fn smp(&mut self) {
-        // OpenSBI only entered us on the boot hart, so start the others
-        // through SBI HSM; each one enters secondary_entry() in boot.S and
-        // parks on KERNEL_READY until device discovery is complete.
-        for h in 0..MAX_CPUS {
-            if h != self.hartid {
-                let err = sbi::hart_start(h, asm::secondary_entry as usize, 0);
-                crate::println!("canq: hart {h} start -> {err}");
-            }
+        #[cfg(board_vf2)]
+        {
+            crate::println!("canq: VF2 OpenSBI has no HSM; running on one U74 hart");
+            crate::trace::boot(crate::trace::BOOT_SMP, 1, self.hw_hartid as u64);
+            irq::init_local();
+            return;
         }
-        crate::trace::boot(crate::trace::BOOT_SMP, MAX_CPUS as u64, self.hartid as u64);
-        // OpenSBI's warm init may have cleared this hart's S-mode PLIC
-        // enables and SEIE while starting the others; re-arm after the HSM
-        // calls.
-        irq::init_local();
+        #[cfg(not(board_vf2))]
+        {
+            // OpenSBI only entered us on the boot hart, so start the others
+            // through SBI HSM; each one enters secondary_entry() in boot.S
+            // and parks on KERNEL_READY until device discovery is complete.
+            for h in 0..MAX_CPUS {
+                if h != self.hartid {
+                    let err = sbi::hart_start(h, asm::secondary_entry as usize, 0);
+                    crate::println!("canq: hart {h} start -> {err}");
+                }
+            }
+            crate::trace::boot(
+                crate::trace::BOOT_SMP,
+                MAX_CPUS as u64,
+                self.hartid as u64,
+            );
+            // OpenSBI's warm init may have cleared this hart's S-mode PLIC
+            // enables and SEIE while starting the others; re-arm after the
+            // HSM calls.
+            irq::init_local();
+        }
     }
 
     fn devices(&mut self) {
@@ -356,56 +400,64 @@ impl BootOps for RiscvBoot {
         );
         crate::vmalloc::enable_reclaim();
 
-        if ramfb::init() {
-            crate::println!("canq: ramfb {}x{} XRGB8888", ramfb::WIDTH, ramfb::HEIGHT);
-        } else {
-            crate::println!("canq: no ramfb display");
-        }
-        let inputs = virtio_input::init();
-        if inputs != 0 {
-            crate::println!("canq: {inputs} virtio input device(s)");
-        } else {
-            crate::println!("canq: no virtio input device");
-        }
-
-        if virtio_blk::init() {
-            crate::println!(
-                "canq: virtio-blk {} MiB",
-                virtio_blk::capacity_sectors() / 2048
-            );
-            if tmpfs::PERSIST.load_persistent() {
-                crate::println!("canq: /persist loaded from disk");
+        #[cfg(not(board_vf2))]
+        {
+            if ramfb::init() {
+                crate::println!("canq: ramfb {}x{} XRGB8888", ramfb::WIDTH, ramfb::HEIGHT);
             } else {
-                crate::println!("canq: /persist disk image unusable; running volatile");
+                crate::println!("canq: no ramfb display");
             }
-        } else {
-            crate::println!("canq: no virtio-blk device; /persist is volatile");
+            let inputs = virtio_input::init();
+            if inputs != 0 {
+                crate::println!("canq: {inputs} virtio input device(s)");
+            } else {
+                crate::println!("canq: no virtio input device");
+            }
+
+            if virtio_blk::init() {
+                crate::println!(
+                    "canq: virtio-blk {} MiB",
+                    virtio_blk::capacity_sectors() / 2048
+                );
+                if tmpfs::PERSIST.load_persistent() {
+                    crate::println!("canq: /persist loaded from disk");
+                } else {
+                    crate::println!("canq: /persist disk image unusable; running volatile");
+                }
+            } else {
+                crate::println!("canq: no virtio-blk device; /persist is volatile");
+            }
+            crate::trace::boot(crate::trace::BOOT_DEVICES, inputs as u64, 0);
+            arch_traits::bindings();
+            canq_common::arch::Console::write_bytes(
+                &arch_traits::CONSOLE,
+                b"canq: arch console trait ok\n",
+            );
+            let present = inputs.min(arch_traits::INPUTS.len());
+            let input_refs: [&dyn canq_common::arch::InputDevice; 2] =
+                [&arch_traits::INPUTS[0], &arch_traits::INPUTS[1]];
+            let block: Option<&dyn canq_common::arch::BlockDevice> = if virtio_blk::present() {
+                Some(&arch_traits::BLOCK)
+            } else {
+                None
+            };
+            let summary = canq_common::arch::summarize(
+                &arch_traits::TIMER,
+                block,
+                &input_refs[..present],
+            );
+            crate::println!(
+                "canq: arch devices timer={}Hz block={}MiB inputs={}",
+                summary.timer_hz,
+                summary.block_sectors / 2048,
+                summary.inputs
+            );
         }
-        crate::trace::boot(crate::trace::BOOT_DEVICES, inputs as u64, 0);
-        arch_traits::bindings();
-        canq_common::arch::Console::write_bytes(
-            &arch_traits::CONSOLE,
-            b"canq: arch console trait ok\n",
-        );
-        let present = inputs.min(arch_traits::INPUTS.len());
-        let input_refs: [&dyn canq_common::arch::InputDevice; 2] =
-            [&arch_traits::INPUTS[0], &arch_traits::INPUTS[1]];
-        let block: Option<&dyn canq_common::arch::BlockDevice> = if virtio_blk::present() {
-            Some(&arch_traits::BLOCK)
-        } else {
-            None
-        };
-        let summary = canq_common::arch::summarize(
-            &arch_traits::TIMER,
-            block,
-            &input_refs[..present],
-        );
-        crate::println!(
-            "canq: arch devices timer={}Hz block={}MiB inputs={}",
-            summary.timer_hz,
-            summary.block_sectors / 2048,
-            summary.inputs
-        );
+        #[cfg(board_vf2)]
+        {
+            crate::println!("canq: VisionFive 2: QEMU virtio/fb devices not probed");
+            crate::trace::boot(crate::trace::BOOT_DEVICES, 0, 0);
+        }
     }
 
     fn scheduler(&mut self) -> ! {
@@ -442,7 +494,42 @@ pub extern "C" fn rust_secondary(hartid: usize) -> ! {
     sched::idle_loop()
 }
 
+#[cfg(board_vf2)]
+extern "C" fn vf2_main(_arg: usize) {
+    crate::println!("canq: VF2 bootstrap task running on CPU {}", cpu::this_cpu().id);
+    if crate::fs::shell_requested() {
+        crate::println!("canq: VF2: starting interactive /bin/sh on UART0");
+        crate::user::run_shell();
+        crate::println!("canq: VF2: interactive shell exited");
+    } else if crate::fs::init_requested() {
+        crate::println!("canq: VF2: starting /sbin/init");
+        let status = crate::user::run_init();
+        crate::println!("canq: VF2: /sbin/init exited with {status}");
+    } else {
+        for tick in 0..5 {
+            crate::timer::sleep_ms(100);
+            crate::println!("canq: VF2 timer tick {tick}");
+        }
+        crate::println!("canq: VF2 kernel alive");
+        let status = crate::user::run_vf2_smoke();
+        crate::println!("canq: VF2 user smoke status {status}");
+    }
+    loop {
+        crate::timer::sleep_ms(1000);
+    }
+}
+
 fn spawn_tests() {
+    #[cfg(board_vf2)]
+    {
+        // The shell and clang spawn children, so the VF2 path needs the
+        // regular reaper and async executor as well.
+        spawn_on(0, "reaper", sched::reaper_main, 0, PRIO_IDLE + 1);
+        exec::init();
+        spawn_on(0, "vf2-main", vf2_main, 0, PRIO_MED);
+        return;
+    }
+
     // The reaper owns children whose parent exited before reaping them.
     spawn_on(0, "reaper", sched::reaper_main, 0, PRIO_IDLE + 1);
     exec::init();
@@ -1362,15 +1449,25 @@ extern "C" fn pi_med(_arg: usize) {
 /// QEMU virt has the SiFive test finisher at 0x0010_0000.
 pub fn exit_qemu(code: u32) -> ! {
     cpu::disable_irqs();
-    let value = if code == 0 {
-        0x5555
-    } else {
-        (code << 16) | 0x3333
-    };
-    unsafe {
-        (0x10_0000 as *mut u32).write_volatile(value);
+    #[cfg(board_vf2)]
+    {
+        crate::println!("canq: VF2 test exit code {code}");
+        loop {
+            cpu::wfi();
+        }
     }
-    loop {
-        core::hint::spin_loop();
+    #[cfg(not(board_vf2))]
+    {
+        let value = if code == 0 {
+            0x5555
+        } else {
+            (code << 16) | 0x3333
+        };
+        unsafe {
+            (0x10_0000 as *mut u32).write_volatile(value);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
     }
 }

@@ -7,8 +7,9 @@
 //! the intended bottom-half consumer.
 //!
 //! QEMU `virt` wires the PLIC at `0xc000000` with 95 sources and one
-//! S-mode context per hart (`2 * hart + 1`).  Source 10 is UART0 and
-//! source 11 is the goldfish RTC; virtio-mmio sources are 1 through 8.
+//! S-mode context per hart (`2 * hart + 1`).  VisionFive 2 exposes the S7
+//! monitor as CPU 0, so kernel CPU 0 is hardware hart 1 and its S-mode PLIC
+//! context is 2.  Source 10 is UART0 on QEMU; VF2 uses source 32.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -79,7 +80,7 @@ pub fn init_local() {
     {
         let _guard = PLIC_LOCK.lock();
         write(context_threshold(hart), 0);
-        let context = 2 * hart + 1;
+        let context = s_context(hart);
         for source in 1..MAX_IRQ {
             if !TABLE.enabled(source) {
                 continue;
@@ -104,7 +105,7 @@ pub fn enable(source: usize) {
     let _guard = PLIC_LOCK.lock();
     write(PRIORITY + 4 * source, 1);
     for hart in 0..crate::cpu::MAX_CPUS {
-        let context = 2 * hart + 1;
+        let context = s_context(hart);
         let offset = ENABLE + ENABLE_STRIDE * context + 4 * (source / 32);
         let bit = 1u32 << (source % 32);
         write(offset, read(offset) | bit);
@@ -118,7 +119,7 @@ pub fn disable(source: usize) {
     }
     let _guard = PLIC_LOCK.lock();
     for hart in 0..crate::cpu::MAX_CPUS {
-        let context = 2 * hart + 1;
+        let context = s_context(hart);
         let offset = ENABLE + ENABLE_STRIDE * context + 4 * (source / 32);
         let bit = 1u32 << (source % 32);
         write(offset, read(offset) & !bit);
@@ -126,17 +127,33 @@ pub fn disable(source: usize) {
     let _ = TABLE.set_enabled(source, false);
 }
 
+/// PLIC context for the S-mode hart backing kernel CPU `hart`.
+#[inline]
+fn s_context(hart: usize) -> usize {
+    #[cfg(board_vf2)]
+    {
+        // The S7's M-only context occupies slot 0; hardware harts 1..=4 then
+        // contribute M/S pairs.  Kernel CPU 0 is hardware hart 1, so its
+        // S-mode PLIC context is 2.
+        2 * (hart + 1)
+    }
+    #[cfg(not(board_vf2))]
+    {
+        2 * hart + 1
+    }
+}
+
 fn context_threshold(hart: usize) -> usize {
-    CONTEXT_BASE + CONTEXT_STRIDE * (2 * hart + 1)
+    CONTEXT_BASE + CONTEXT_STRIDE * s_context(hart)
 }
 
 fn claim(hart: usize) -> usize {
-    read(CONTEXT_BASE + CONTEXT_STRIDE * (2 * hart + 1) + 4) as usize
+    read(CONTEXT_BASE + CONTEXT_STRIDE * s_context(hart) + 4) as usize
 }
 
 fn complete(hart: usize, source: usize) {
     write(
-        CONTEXT_BASE + CONTEXT_STRIDE * (2 * hart + 1) + 4,
+        CONTEXT_BASE + CONTEXT_STRIDE * s_context(hart) + 4,
         source as u32,
     );
 }
@@ -183,7 +200,11 @@ pub fn dispatch() {
 fn dummy_handler(_source: usize) {}
 
 fn wait_local_ready() -> bool {
-    let want = (1u32 << crate::cpu::MAX_CPUS) - 1;
+    let want = if cfg!(board_vf2) {
+        1
+    } else {
+        (1u32 << crate::cpu::MAX_CPUS) - 1
+    };
     let mut waited = 0u64;
     while LOCAL_READY.load(Ordering::Acquire) != want && waited < 300 {
         crate::timer::sleep_ms(10);
@@ -194,8 +215,13 @@ fn wait_local_ready() -> bool {
 
 fn source_enabled_on_all_harts(source: usize) -> bool {
     let bit = 1u32 << (source % 32);
-    for hart in 0..crate::cpu::MAX_CPUS {
-        let offset = ENABLE + ENABLE_STRIDE * (2 * hart + 1) + 4 * (source / 32);
+    let harts = if cfg!(board_vf2) {
+        1
+    } else {
+        crate::cpu::MAX_CPUS
+    };
+    for hart in 0..harts {
+        let offset = ENABLE + ENABLE_STRIDE * s_context(hart) + 4 * (source / 32);
         if read(offset) & bit == 0 {
             return false;
         }
@@ -211,7 +237,7 @@ fn plic_registers_test() -> bool {
     enable(FREE_SOURCE);
     ok &= desc(FREE_SOURCE).map(|d| d.enabled()).unwrap_or(false);
     ok &= read(PRIORITY + 4 * FREE_SOURCE) == 1;
-    let context = 1; // hart 0, S-mode
+    let context = s_context(0);
     let off = ENABLE + ENABLE_STRIDE * context + 4 * (FREE_SOURCE / 32);
     ok &= read(off) & (1u32 << (FREE_SOURCE % 32)) != 0;
     disable(FREE_SOURCE);

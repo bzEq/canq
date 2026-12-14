@@ -60,6 +60,16 @@ const MODE_ARGS: [&[u8]; 28] = [
     b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12", b"13", b"14",
     b"15", b"16", b"17", b"18", b"19", b"20", b"21", b"22", b"23", b"24", b"25", b"26", b"27",
 ];
+
+// VF2 bring-up runs a single U74, so interactive tasks stay on CPU 0.
+#[cfg(board_vf2)]
+const SHELL_CPU: usize = 0;
+#[cfg(not(board_vf2))]
+const SHELL_CPU: usize = 2;
+#[cfg(board_vf2)]
+const INIT_CPU: usize = 0;
+#[cfg(not(board_vf2))]
+const INIT_CPU: usize = 2;
 const MAX_USER_ARGS: usize = 768;
 // argv/envp entries are copied through this kernel stack buffer.  Xorg's
 // popen() of xkbcomp passes the whole command line as one argument.
@@ -387,6 +397,26 @@ unsafe fn load_segments(
                     PagingError::AlreadyMapped => "overlapping ELF segments",
                     _ => "failed to map ELF segment",
                 });
+            }
+            #[cfg(board_vf2)]
+            {
+                // The loader builds a fresh tree, so every page must be
+                // visible immediately.  A failure here would otherwise show
+                // up as a mysterious instruction fault in user mode.
+                let (mapped_pa, mapped_flags) =
+                    (*as_).translate(va).expect("ELF page missing after map");
+                assert_eq!(mapped_pa, pa, "ELF page mapped to the wrong frame");
+                assert!(mapped_flags.user(), "ELF page is not user-accessible");
+                assert_eq!(
+                    mapped_flags.executable(),
+                    flags.executable(),
+                    "ELF page execute permission mismatch"
+                );
+                assert_eq!(
+                    mapped_flags.writable(),
+                    flags.writable(),
+                    "ELF page write permission mismatch"
+                );
             }
             va += PAGE_SIZE;
         }
@@ -5648,6 +5678,34 @@ pub fn handle_user_fault(frame: &TrapFrame) -> ! {
         root,
         entry,
     );
+    #[cfg(board_vf2)]
+    {
+        let va = frame.stval & !0xfff;
+        if mm.is_null() {
+            crate::println!("[user] fault pte va={va:#x}: no address space");
+        } else {
+            match unsafe { (*mm).debug_pte(va) } {
+                Some(pte) => crate::println!(
+                    "[user] fault pte va={va:#x} pte={pte:#x} v={} r={} w={} x={} u={}",
+                    pte & 1,
+                    (pte >> 1) & 1,
+                    (pte >> 2) & 1,
+                    (pte >> 3) & 1,
+                    (pte >> 4) & 1
+                ),
+                None => crate::println!("[user] fault pte va={va:#x}: unmapped"),
+            }
+        }
+        let satp: usize;
+        unsafe {
+            asm!("csrr {}, satp", out(reg) satp, options(nomem, nostack));
+        }
+        let active_root = (satp & ((1usize << 44) - 1)) << 12;
+        let active_asid = (satp >> 44) & 0xffff;
+        crate::println!(
+            "[user] fault satp={satp:#x} active_root={active_root:#x} active_asid={active_asid} mm_root={root:#x}"
+        );
+    }
     crate::signal::terminate(task, crate::signal::SIGSEGV);
 }
 
@@ -6117,6 +6175,27 @@ pub fn run_fuzz(seed: u64, iters: usize) -> isize {
     0
 }
 
+/// Single-hart VF2 bring-up: run the normal embedded user image on CPU 0.
+pub fn run_vf2_smoke() -> isize {
+    USER_DONE.store(0, Ordering::Release);
+    USER_FAULTS.store(0, Ordering::Release);
+    USER_EXIT_CODE.store(usize::MAX, Ordering::Release);
+    let as_ = load_image(USER_ELF).expect("user: load VF2 smoke image");
+    crate::println!("[user] VF2: starting single-hart U-mode test");
+    let task = spawn_user_on_pinned(0, "user-vf2", as_, MODE_NORMAL, PRIO_MED);
+    while !unsafe { (*task).reaped.load(Ordering::Acquire) } {
+        sched::yield_now();
+    }
+    let exit = USER_EXIT_CODE.load(Ordering::Acquire) as isize;
+    crate::println!(
+        "[user] VF2: U-mode exit={exit} faults={} ecalls={}",
+        USER_FAULTS.load(Ordering::Acquire),
+        USER_ECALLS.load(Ordering::Acquire)
+    );
+    sched::task_release(task);
+    exit
+}
+
 /// Start the framebuffer/input test and wait for it to exit.
 pub fn run_gfx() -> isize {
     let as_ = load_image(USER_ELF).expect("user: load gfx image");
@@ -6136,7 +6215,7 @@ pub fn run_init() -> isize {
     let as_ = load_image(image).expect("user: load /sbin/init");
     crate::println!("[user] init: starting /sbin/init");
     let task = spawn_user_argv_pinned(
-        2,
+        INIT_CPU,
         "init",
         as_,
         &[b"/sbin/init"],
@@ -6163,7 +6242,13 @@ pub fn run_shell() {
     );
     let as_ = load_image(USER_ELF).expect("user: load interactive shell launcher");
     crate::println!("[user] shell: interactive shell ready");
-    let shell = spawn_user_on_pinned(2, "user-shell-interactive", as_, MODE_SHELL_INTERACTIVE, PRIO_MED);
+    let shell = spawn_user_on_pinned(
+        SHELL_CPU,
+        "user-shell-interactive",
+        as_,
+        MODE_SHELL_INTERACTIVE,
+        PRIO_MED,
+    );
     crate::tty::set_fg_pgrp(crate::proc::pgid(unsafe { (*shell).tgid.load(Ordering::Acquire) }));
     // Forks and execs inside the shell also reap address spaces, so wait for
     // this specific task rather than for a global reap count.

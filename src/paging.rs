@@ -300,12 +300,25 @@ pub fn kernel_root() -> usize {
 
 /// Load a page table into `satp` (Sv39).  ASID 0 is reserved for the kernel;
 /// per-process address spaces use a non-zero ASID so a switch does not need a
-/// global TLB flush.
-pub fn load_as(root: usize, asid: u16) {
+/// global TLB flush.  The JH7110 U74 implements ASIDLEN=0, so on VF2 the ASID
+/// field is forced to zero and the TLB is flushed after installing the root.
+pub fn load_as(root: usize, _asid: u16) {
     assert!(root != 0 && root % PAGE_SIZE == 0, "invalid root page table");
+    // The JH7110 U74 reports ASIDLEN=0: satp.ASID reads back as zero and
+    // ASID-scoped fences do not invalidate the aliased entries.
+    #[cfg(board_vf2)]
+    let asid = 0u16;
+    #[cfg(not(board_vf2))]
+    let asid = _asid;
     let satp = (8usize << 60) | ((asid as usize) << 44) | (root >> 12);
     unsafe {
         asm!("csrw satp, {}", in(reg) satp, options(nostack));
+    }
+    #[cfg(board_vf2)]
+    {
+        // No ASIDs: satp alone does not invalidate translations that were
+        // installed for the previous root.  Flush after the switch.
+        flush_tlb();
     }
 }
 
@@ -326,12 +339,24 @@ pub fn flush_tlb() {
 /// Flush every non-global entry of one ASID on the current hart.  Global
 /// mappings (the shared kernel) are intentionally left alone.
 pub fn flush_asid(asid: u16) {
-    assert!(asid != 0, "ASID 0 is the kernel address space");
-    unsafe {
-        asm!("sfence.vma zero, {}", in(reg) (asid as usize), options(nostack));
+    #[cfg(board_vf2)]
+    {
+        // ASIDLEN=0 on JH7110: every address space shares ASID 0, so an
+        // ASID-scoped fence would leave the previous process's entries in
+        // the TLB.  Flush everything on each address-space switch.
+        let _ = asid;
+        flush_tlb();
+    }
+    #[cfg(not(board_vf2))]
+    {
+        assert!(asid != 0, "ASID 0 is the kernel address space");
+        unsafe {
+            asm!("sfence.vma zero, {}", in(reg) (asid as usize), options(nostack));
+        }
     }
 }
 
+#[cfg(not(board_vf2))]
 fn flush_page_asid(va: usize, asid: u16) {
     if asid == 0 {
         // The kernel address space also has global mappings; rs2 = x0 is the
@@ -533,10 +558,19 @@ pub(crate) fn shootdown_all(mask: usize) {
 }
 
 fn flush_range(start: usize, pages: usize, asid: u16) {
-    let mut i = 0;
-    while i < pages {
-        flush_page_asid(start + i * PAGE_SIZE, asid);
-        i += 1;
+    #[cfg(board_vf2)]
+    {
+        // With ASIDLEN=0 there is no ASID to scope the invalidation to.
+        let _ = (start, pages, asid);
+        flush_tlb();
+    }
+    #[cfg(not(board_vf2))]
+    {
+        let mut i = 0;
+        while i < pages {
+            flush_page_asid(start + i * PAGE_SIZE, asid);
+            i += 1;
+        }
     }
 }
 
@@ -587,10 +621,13 @@ pub fn self_test() {
     assert_eq!(pa, UART_BASE);
     assert!(flags.writable() && !flags.executable());
 
-    assert!(pt.translate(&mem, 0x4000_0000).is_none());
+    // Keep the scratch VA clear of both QEMU RAM at 0x8000_0000 and VF2
+    // RAM at 0x4000_0000.
+    const SELF_TEST_VA: usize = 0x3000_0000;
+    assert!(pt.translate(&mem, SELF_TEST_VA).is_none());
 
     let frame = frames::alloc_frame().expect("paging self-test: scratch frame");
-    let va = 0x4000_0000;
+    let va = SELF_TEST_VA;
     let mut mem = KernelMem;
     pt.map(&mut mem, va, frame.address(), PteFlags::kernel_rw())
         .expect("paging self-test: map scratch");

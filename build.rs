@@ -5,10 +5,19 @@ use std::process::Command;
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(loom)");
     println!("cargo:rustc-check-cfg=cfg(kani)");
+    println!("cargo:rustc-check-cfg=cfg(board_vf2)");
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    println!("cargo:rustc-link-arg=-T{}/linker.ld", dir.display());
+    let board = env::var("CANQ_BOARD").unwrap_or_default();
+    let linker = if board == "vf2" {
+        println!("cargo:rustc-cfg=board_vf2");
+        dir.join("linker-vf2.ld")
+    } else {
+        dir.join("linker.ld")
+    };
+    println!("cargo:rustc-link-arg=-T{}", linker.display());
     println!("cargo:rustc-link-arg=--no-relax");
-    println!("cargo:rerun-if-changed=linker.ld");
+    println!("cargo:rerun-if-changed={}", linker.display());
+    println!("cargo:rerun-if-env-changed=CANQ_BOARD");
 
     // Build the embedded user program as a separate freestanding ELF.  It
     // lives at 4 GiB and must use medium/static code generation.
