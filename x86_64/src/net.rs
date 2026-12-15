@@ -5,7 +5,10 @@
 //! stack.  Path bindings live in the socket table rather than the VFS.
 
 use canq_common::epoll::EpollInterests;
-use canq_common::ring::ByteRing;
+use canq_common::syscall::Errno;
+use canq_common::unix_socket::{
+    stream_recv, stream_send, SocketKind, SocketReady, SocketTableEntry, UnixSocket,
+};
 
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
@@ -13,61 +16,49 @@ pub const MAX_SOCKETS: usize = 512;
 pub const MAX_EPOLL: usize = 128;
 pub const MAX_EPOLL_ENTRIES: usize = 64;
 pub const BUF_SIZE: usize = 32 * 1024;
-pub const NONE: u16 = 0xffff;
 
-pub const AF_UNIX: u16 = 1;
-pub const SOCK_STREAM: u16 = 1;
+pub const AF_UNIX: u16 = canq_common::unix_socket::AF_UNIX;
+pub const SOCK_STREAM: u16 = canq_common::unix_socket::SOCK_STREAM as u16;
 
-pub const EAGAIN: i64 = 11;
-pub const EPIPE: i64 = 32;
-pub const ECONNREFUSED: i64 = 111;
-pub const ENOTSOCK: i64 = 88;
-pub const EAFNOSUPPORT: i64 = 97;
-pub const EINVAL: i64 = 22;
-pub const ENOMEM: i64 = 12;
+pub const EAGAIN: i64 = canq_common::syscall::EAGAIN as i64;
+pub const ECONNREFUSED: i64 = canq_common::syscall::ECONNREFUSED as i64;
+pub const ENOTSOCK: i64 = canq_common::syscall::ENOTSOCK as i64;
+pub const EAFNOSUPPORT: i64 = canq_common::syscall::EAFNOSUPPORT as i64;
+pub const EINVAL: i64 = canq_common::syscall::EINVAL as i64;
+pub const ENOMEM: i64 = canq_common::syscall::ENOMEM as i64;
 
-const STATE_FREE: u8 = 0;
-const STATE_UNBOUND: u8 = 1;
-const STATE_BOUND: u8 = 2;
-const STATE_LISTENING: u8 = 3;
-const STATE_CONNECTED: u8 = 4;
+const EADDRINUSE: i64 = canq_common::syscall::EADDRINUSE as i64;
+const NO_SOCKET: u16 = u16::MAX;
+const PENDING_MAX: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Socket {
-    used: bool,
-    state: u8,
+    core: UnixSocket<BUF_SIZE>,
     domain: u16,
-    kind: u16,
-    path: [u8; 108],
-    path_len: u8,
-    peer: u16,
-    peer_closed: bool,
     passcred: bool,
     backlog: u8,
-    pending: [u16; 8],
+    pending: [u16; PENDING_MAX],
     pending_len: u8,
-    recv: ByteRing<BUF_SIZE>,
 }
 
 impl Socket {
     const EMPTY: Self = Self {
-        used: false,
-        state: STATE_FREE,
+        core: UnixSocket::EMPTY,
         domain: 0,
-        kind: 0,
-        path: [0; 108],
-        path_len: 0,
-        peer: NONE,
-        peer_closed: false,
         passcred: false,
         backlog: 0,
-        pending: [NONE; 8],
+        pending: [NO_SOCKET; PENDING_MAX],
         pending_len: 0,
-        recv: ByteRing::new(),
     };
+}
 
-    fn path(&self) -> &[u8] {
-        &self.path[..self.path_len as usize]
+impl SocketTableEntry<BUF_SIZE> for Socket {
+    fn socket(&self) -> &UnixSocket<BUF_SIZE> {
+        &self.core
+    }
+
+    fn socket_mut(&mut self) -> &mut UnixSocket<BUF_SIZE> {
+        &mut self.core
     }
 }
 
@@ -99,10 +90,14 @@ fn epolls() -> &'static mut [Epoll; MAX_EPOLL] {
     unsafe { &mut *EPOLLS.get() }
 }
 
+fn map_err(error: Errno) -> i64 {
+    -(error as i64)
+}
+
 fn free_slot() -> Option<u16> {
     let table = sockets();
     for slot in 0..MAX_SOCKETS {
-        if !table[slot].used {
+        if !table[slot].core.used() {
             return Some(slot as u16);
         }
     }
@@ -111,37 +106,38 @@ fn free_slot() -> Option<u16> {
 
 fn get(index: u16) -> Option<&'static mut Socket> {
     let table = sockets();
-    if index as usize >= MAX_SOCKETS || !table[index as usize].used {
+    if index as usize >= MAX_SOCKETS || !table[index as usize].core.used() {
         return None;
     }
     Some(&mut table[index as usize])
 }
 
-fn init_socket(sock: &mut Socket, state: u8, domain: u16, kind: u16, peer: u16) {
-    sock.used = true;
-    sock.state = state;
+fn init_socket(sock: &mut Socket, domain: u16, kind: SocketKind) {
+    sock.core.open(kind);
     sock.domain = domain;
-    sock.kind = kind;
-    sock.path_len = 0;
-    sock.peer = peer;
-    sock.peer_closed = false;
     sock.passcred = false;
     sock.backlog = 0;
+    sock.pending = [NO_SOCKET; PENDING_MAX];
     sock.pending_len = 0;
-    sock.recv.clear();
 }
 
-fn alloc(domain: u16, kind: u16) -> Option<u16> {
+fn alloc(domain: u16, kind: SocketKind) -> Option<u16> {
     let _guard = LOCK.lock();
     let slot = free_slot()?;
     let table = sockets();
-    init_socket(&mut table[slot as usize], STATE_UNBOUND, domain, kind, NONE);
+    init_socket(&mut table[slot as usize], domain, kind);
     Some(slot)
 }
 
 /// Create an unconnected socket.
 pub fn socket(domain: u16, kind: u16) -> i64 {
-    if domain != AF_UNIX || kind & 0xf != SOCK_STREAM {
+    if domain != AF_UNIX {
+        return -EAFNOSUPPORT;
+    }
+    let Some(kind) = SocketKind::from_raw(kind as u32) else {
+        return -EAFNOSUPPORT;
+    };
+    if !kind.is_stream() {
         return -EAFNOSUPPORT;
     }
     match alloc(domain, kind) {
@@ -152,7 +148,11 @@ pub fn socket(domain: u16, kind: u16) -> i64 {
 
 /// Create a connected stream pair.
 pub fn socketpair(domain: u16, kind: u16) -> Option<(u16, u16)> {
-    if domain != AF_UNIX || kind & 0xf != SOCK_STREAM {
+    if domain != AF_UNIX {
+        return None;
+    }
+    let kind = SocketKind::from_raw(kind as u32)?;
+    if !kind.is_stream() {
         return None;
     }
     let _guard = LOCK.lock();
@@ -160,26 +160,20 @@ pub fn socketpair(domain: u16, kind: u16) -> Option<(u16, u16)> {
     let table = sockets();
     let mut second = None;
     for slot in first as usize + 1..MAX_SOCKETS {
-        if !table[slot].used {
+        if !table[slot].core.used() {
             second = Some(slot as u16);
             break;
         }
     }
     let second = second?;
-    init_socket(
-        &mut table[first as usize],
-        STATE_CONNECTED,
-        domain,
-        kind,
-        second,
-    );
-    init_socket(
-        &mut table[second as usize],
-        STATE_CONNECTED,
-        domain,
-        kind,
-        first,
-    );
+    init_socket(&mut table[first as usize], domain, kind);
+    init_socket(&mut table[second as usize], domain, kind);
+    table[first as usize]
+        .core
+        .pair_with(second as usize);
+    table[second as usize]
+        .core
+        .pair_with(first as usize);
     Some((first, second))
 }
 
@@ -192,21 +186,17 @@ pub fn bind(index: u16, path: &[u8]) -> i64 {
     let table = sockets();
     for slot in 0..MAX_SOCKETS {
         let other = &table[slot];
-        if other.used
-            && other.path_len as usize == path.len()
-            && other.path() == path
-            && matches!(other.state, STATE_BOUND | STATE_LISTENING)
-        {
-            return -98; // EADDRINUSE
+        if other.core.used() && other.core.path_matches(path, false) {
+            return -EADDRINUSE;
         }
     }
     let Some(sock) = get(index) else {
         return -ENOTSOCK;
     };
-    sock.path[..path.len()].copy_from_slice(path);
-    sock.path_len = path.len() as u8;
-    sock.state = STATE_BOUND;
-    0
+    match sock.core.bind_path(path) {
+        Ok(()) => 0,
+        Err(error) => map_err(error),
+    }
 }
 
 /// Mark a bound socket as listening.
@@ -215,10 +205,10 @@ pub fn listen(index: u16, backlog: u8) -> i64 {
     let Some(sock) = get(index) else {
         return -ENOTSOCK;
     };
-    if sock.state == STATE_CONNECTED || sock.state == STATE_UNBOUND {
-        return -EINVAL;
+    if let Err(error) = sock.core.validate_listen() {
+        return map_err(error);
     }
-    sock.state = STATE_LISTENING;
+    sock.core.mark_listening();
     sock.backlog = core::cmp::min(core::cmp::max(backlog, 1), 8);
     0
 }
@@ -226,21 +216,19 @@ pub fn listen(index: u16, backlog: u8) -> i64 {
 /// Connect to a bound path.  Returns 0 or a negative errno.
 pub fn connect(index: u16, path: &[u8]) -> i64 {
     let _guard = LOCK.lock();
-    let table = sockets();
-    let Some(client) = get(index) else {
-        return -ENOTSOCK;
-    };
-    if client.state == STATE_CONNECTED {
-        return -106; // EISCONN
+    {
+        let Some(client) = get(index) else {
+            return -ENOTSOCK;
+        };
+        if let Err(error) = client.core.validate_connect() {
+            return map_err(error);
+        }
     }
+    let table = sockets();
     let mut listener = None;
     for slot in 0..MAX_SOCKETS {
         let other = &table[slot];
-        if other.used
-            && other.state == STATE_LISTENING
-            && other.path_len as usize == path.len()
-            && other.path() == path
-        {
+        if other.core.used() && other.core.path_matches(path, true) {
             listener = Some(slot as u16);
             break;
         }
@@ -251,7 +239,7 @@ pub fn connect(index: u16, path: &[u8]) -> i64 {
     let Some(server) = get(listener) else {
         return -ECONNREFUSED;
     };
-    if server.pending_len as usize >= 8 || server.pending_len >= server.backlog {
+    if server.pending_len as usize >= PENDING_MAX || server.pending_len >= server.backlog {
         return -EAGAIN;
     }
     let Some(server_id) = free_slot() else {
@@ -260,14 +248,17 @@ pub fn connect(index: u16, path: &[u8]) -> i64 {
     let table = sockets();
     init_socket(
         &mut table[server_id as usize],
-        STATE_CONNECTED,
         AF_UNIX,
-        SOCK_STREAM,
-        index,
+        SocketKind::STREAM,
     );
-    client.state = STATE_CONNECTED;
-    client.peer = server_id;
-    let listener = get(listener).unwrap();
+    table[server_id as usize].core.connect_peer(index as usize);
+    let Some(client) = get(index) else {
+        return -ENOTSOCK;
+    };
+    client.core.connect_peer(server_id as usize);
+    let Some(listener) = get(listener) else {
+        return -ECONNREFUSED;
+    };
     listener.pending[listener.pending_len as usize] = server_id;
     listener.pending_len += 1;
     drop(_guard);
@@ -281,8 +272,8 @@ pub fn accept(index: u16) -> i64 {
     let Some(sock) = get(index) else {
         return -ENOTSOCK;
     };
-    if sock.state != STATE_LISTENING {
-        return -EINVAL;
+    if let Err(error) = sock.core.validate_accept() {
+        return map_err(error);
     }
     if sock.pending_len == 0 {
         return -EAGAIN;
@@ -321,83 +312,57 @@ pub fn wants_cred(index: u16) -> bool {
 /// Send bytes to the peer's receive ring.  Returns bytes accepted.
 pub fn send(index: u16, bytes: &[u8]) -> i64 {
     let _guard = LOCK.lock();
-    let Some(sock) = get(index) else {
+    if get(index).is_none() {
         return -ENOTSOCK;
-    };
-    if sock.state != STATE_CONNECTED {
-        return -107; // ENOTCONN
     }
-    let peer = sock.peer;
-    let Some(peer) = get(peer) else {
-        return -EPIPE;
-    };
-    if peer.peer_closed || !peer.used {
-        return -EPIPE;
+    let table = sockets();
+    match stream_send(&mut table[..], index as usize, bytes, false) {
+        Ok(n) => {
+            drop(_guard);
+            crate::task::notify();
+            n as i64
+        }
+        Err(error) => map_err(error),
     }
-    let n = peer.recv.write(bytes);
-    drop(_guard);
-    crate::task::notify();
-    n as i64
 }
 
 /// Receive bytes from the socket ring.
 pub fn recv(index: u16, out: &mut [u8]) -> i64 {
     let _guard = LOCK.lock();
-    let Some(sock) = get(index) else {
+    if get(index).is_none() {
         return -ENOTSOCK;
-    };
-    if sock.state != STATE_CONNECTED {
-        return -107; // ENOTCONN
     }
-    if sock.recv.is_empty() {
-        if sock.peer_closed {
-            return 0;
+    let table = sockets();
+    match stream_recv(&mut table[..], index as usize, out) {
+        Ok(n) => {
+            drop(_guard);
+            if n > 0 {
+                crate::task::notify();
+            }
+            n as i64
         }
-        return -EAGAIN;
+        Err(error) => map_err(error),
     }
-    let n = sock.recv.read(out);
-    drop(_guard);
-    crate::task::notify();
-    n as i64
 }
 
 /// Readiness mask for `poll`/`epoll`.
 pub fn events(index: u16, requested: u32) -> u32 {
-    const POLLIN: u32 = canq_common::poll::POLLIN as u32;
-    const POLLOUT: u32 = canq_common::poll::POLLOUT as u32;
-    const POLLERR: u32 = canq_common::poll::POLLERR as u32;
-    const POLLHUP: u32 = canq_common::poll::POLLHUP as u32;
+    let poll_err = canq_common::poll::POLLERR as u32;
     let _guard = LOCK.lock();
+    let table = sockets();
     let Some(sock) = get(index) else {
-        return POLLERR;
+        return poll_err;
     };
-    let mut ready = 0;
-    if !sock.recv.is_empty() || sock.peer_closed {
-        if requested & POLLIN != 0 {
-            ready |= POLLIN;
-        }
-        if sock.peer_closed && sock.recv.is_empty() {
-            ready |= POLLHUP;
-        }
-    }
-    if sock.state == STATE_LISTENING && sock.pending_len > 0 && requested & POLLIN != 0 {
-        ready |= POLLIN;
-    }
-    if sock.peer_closed {
-        ready |= POLLHUP;
-        if requested & POLLOUT != 0 {
-            ready |= POLLOUT;
-        }
-    } else if sock.state == STATE_CONNECTED {
-        if let Some(peer) = get(sock.peer) {
-            if peer.recv.free() != 0 && requested & POLLOUT != 0 {
-                ready |= POLLOUT;
-            }
-        }
-    } else if requested & POLLOUT != 0 {
-        ready |= POLLOUT;
-    }
-    ready
+    let peer = sock.core.peer();
+    let peer_present = peer < MAX_SOCKETS && table[peer].core.used();
+    let ready = SocketReady {
+        accept_pending: sock.pending_len != 0,
+        datagram_pending: false,
+        peer_present,
+        peer_write_shut: peer_present && table[peer].core.write_shut(),
+        peer_writable: peer_present && table[peer].core.ring_free() != 0,
+    };
+    sock.core.poll_events(requested as u16, ready) as u32
 }
 
 /// Close a socket, waking its peer with EOF.
@@ -405,17 +370,32 @@ pub fn close(index: u16) {
     let _guard = LOCK.lock();
     let peer = match get(index) {
         Some(sock) => {
-            let peer = sock.peer;
-            sock.used = false;
+            let peer = sock.core.peer();
+            sock.core.reset();
             peer
         }
         None => return,
     };
-    if peer != NONE {
-        if let Some(other) = get(peer) {
-            other.peer_closed = true;
-            other.peer = NONE;
+    if peer < MAX_SOCKETS {
+        if let Some(other) = get(peer as u16) {
+            other.core.detach_peer();
         }
+    }
+}
+
+/// Shut down one or both directions of a connected socket.
+pub fn shutdown(index: u16, how: u32) -> i64 {
+    let _guard = LOCK.lock();
+    let Some(sock) = get(index) else {
+        return -ENOTSOCK;
+    };
+    match sock.core.shutdown(how) {
+        Ok(()) => {
+            drop(_guard);
+            crate::task::notify();
+            0
+        }
+        Err(error) => map_err(error),
     }
 }
 
@@ -440,20 +420,27 @@ pub fn dump() {
     let table = sockets();
     for slot in 0..MAX_SOCKETS {
         let s = &table[slot];
-        if !s.used {
+        if !s.core.used() {
             continue;
         }
         let mut path = [0u8; 64];
-        let used = core::cmp::min(s.path_len as usize, path.len());
-        path[..used].copy_from_slice(&s.path[..used]);
+        let bound = s.core.path();
+        let used = core::cmp::min(bound.len(), path.len());
+        path[..used].copy_from_slice(&bound[..used]);
+        let peer = s.core.peer();
+        let peer = if peer == canq_common::unix_socket::NONE {
+            NO_SOCKET as usize
+        } else {
+            peer
+        };
         crate::println!(
             "canq-ps: sock id={slot} state={} path_len={} path={:?} peer={} pending={} len={}",
-            s.state,
-            s.path_len,
+            s.core.state_raw(),
+            bound.len(),
             core::str::from_utf8(&path[..used]).unwrap_or("?"),
-            s.peer,
+            peer,
             s.pending_len,
-            s.recv.len()
+            s.core.ring_len()
         );
     }
 }
@@ -462,11 +449,12 @@ pub fn dump() {
 pub fn bound_path(index: u16, out: &mut [u8; 108]) -> Option<usize> {
     let _guard = LOCK.lock();
     let sock = get(index)?;
-    if sock.path_len == 0 {
+    let path = sock.core.path();
+    if path.is_empty() {
         return None;
     }
-    let n = sock.path_len as usize;
-    out[..n].copy_from_slice(sock.path());
+    let n = path.len();
+    out[..n].copy_from_slice(path);
     Some(n)
 }
 

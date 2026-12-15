@@ -1232,7 +1232,7 @@ src/
   timerfd.rs      timerfd objects
   signalfd.rs     pending-signal file descriptors
   epoll.rs        level-triggered epoll
-  unix_socket.rs  AF_UNIX stream/datagram sockets and SCM_RIGHTS
+  unix_socket.rs  AF_UNIX sockets/SCM_RIGHTS over common::unix_socket
   ramfb.rs        fw_cfg ramfb configuration and framebuffer
   virtio_input.rs IRQ-driven legacy virtio-mmio keyboard/tablet and evdev queues
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions,
@@ -1262,8 +1262,9 @@ src/
 common/           shared protocol and data-structure crate, including the
                   per-priority runqueue core, trap/syscall frame contract,
                   CpuOps, boot stage runner, syscall/VFS/fd ABI policy, VFS
-                  object traits, shared file syscall handler bodies and
-                  IPC/event object state machines (see docs/unification.md)
+                  object traits, shared file syscall handler bodies, IPC/event
+                  object state machines and the AF_UNIX endpoint core
+                  (see docs/unification.md)
 user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)

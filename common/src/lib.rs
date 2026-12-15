@@ -41,6 +41,7 @@ pub mod task_ref;
 pub mod timerfd;
 pub mod trap;
 pub mod turnstile;
+pub mod unix_socket;
 pub mod va;
 pub mod vfs;
 pub mod virtio;

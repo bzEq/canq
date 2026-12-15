@@ -30,6 +30,7 @@ const SYS_ACCEPT: u64 = 43;
 const SYS_BIND: u64 = 49;
 const SYS_LISTEN: u64 = 50;
 const SYS_SOCKETPAIR: u64 = 53;
+const SYS_SHUTDOWN: u64 = 48;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_SIGNALFD4: u64 = 282;
 const SYS_EVENTFD2: u64 = 290;
@@ -1252,6 +1253,13 @@ pub extern "C" fn user_main() -> i32 {
     let read_back = read(pair[1] as u64, &mut received);
     if read_back != 9 || &received[..9] != b"socket-ok" {
         return fail(137, b"canq-user: socket read failed\n");
+    }
+    if syscall3(SYS_SHUTDOWN, pair[0] as u64, 1, 0) != 0 {
+        return fail(252, b"canq-user: shutdown failed\n");
+    }
+    let mut eof = [0u8; 1];
+    if read(pair[1] as u64, &mut eof) != 0 {
+        return fail(253, b"canq-user: shutdown EOF failed\n");
     }
     close(pair[0] as u64);
     close(pair[1] as u64);

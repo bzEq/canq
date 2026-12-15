@@ -2690,6 +2690,13 @@ fn ipc_test() -> ! {
     if read_fd(b, &mut buf) != 12 || &buf[..12] != b"hello-socket" {
         exit(244);
     }
+    if syscall3(210, a as usize, 1, 0) != 0 {
+        exit(406);
+    }
+    let mut eof = [0u8; 1];
+    if read_fd(b, &mut eof) != 0 {
+        exit(407);
+    }
     if syscall3(25, a as usize, 4, 0x800) != 0 {
         exit(315);
     }

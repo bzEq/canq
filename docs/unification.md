@@ -160,6 +160,13 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - `common/src/ring.rs`: the fixed-capacity byte ring used by RISC-V pipes
   and AF_UNIX endpoints and by x86 AF_UNIX sockets/pipes.  Allocation,
   reference counts, binding and wakeup policy stay local.
+- `common/src/unix_socket.rs`: the AF_UNIX endpoint core embedded in both
+  kernels' socket tables as `UnixSocket<CAP>`.  It owns socket-kind parsing,
+  bind/listen/connect/accept state validation, path matching, shutdown flags,
+  stream ring send/recv with peer-close EOF, and poll readiness.  RISC-V
+  keeps its reference counts, SCM_RIGHTS and datagram packet queues; x86
+  keeps its fd-owned lifetime, pid-tagged backlog, passcred state and
+  socketpair-backed pipes.
 - `common/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
   first-fit gap search, coalescing insertion and range removal/splitting.
   Both kernels now store their region type in this table; only the region
@@ -499,6 +506,25 @@ pointers; the current x86 binding still uses task-slot indices internally.
   disarm-on-zero and one-shot expiry count semantics with RISC-V; x86 epoll
   shares interest-table update/error rules and close cleanup.
 
+### Phase 11: AF_UNIX socket core (done)
+
+- `common::unix_socket` now defines the shared `SocketKind`, `SocketState`
+  and `UnixSocket<CAP>` endpoint embedded by both ports.  Type validation,
+  bind/listen/connect/accept transitions, path matching, shutdown flags,
+  stream ring sends/reads with peer-close EOF and poll readiness are one
+  implementation; `SocketTableEntry` lets the shared helpers split and
+  borrow two entries in either kernel's table.
+- RISC-V `src/unix_socket.rs` keeps its 256-slot table, per-object
+  reference counts, datagram packet queue, `SCM_RIGHTS` control records and
+  peer credentials above the shared endpoint.
+- x86 `x86_64/src/net.rs` keeps its 512-slot table, pid/diagnostic
+  bookkeeping, passcred state and fd-owned lifetime; it now shares bind,
+  listen, connect, accept, stream transfer, peer-close EOF and poll rules,
+  and implements real `shutdown(how)` on the shared flags.  A full peer
+  ring reports `EAGAIN` instead of spinning on a zero-byte send.
+- Both user smoke suites exercise `shutdown(SHUT_WR)` through a socketpair
+  to verify EOF propagation over the shared state.
+
 ## Invariants for the migration
 
 1. No phase lands without the existing RISC-V `make check` and the x86
@@ -526,10 +552,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
   and boot firmware handoff stay per architecture.  Trap/syscall frames, the
   boot phase sequence, the syscall/VFS/fd ABI vocabulary, VFS object traits
   and the common read/write/seek/stat/open/getdents handler bodies are now
-  shared contracts, as are the eventfd/timerfd/signalfd/epoll state
-  machines, the byte ring and the file syscall handler bodies.  What remains
-  is per-architecture object storage, backend dispatch, socket state machines
-  and the remaining task/process, MM, driver and build-boundary splits.
+  shared contracts, as are the eventfd/timerfd/signalfd/epoll and AF_UNIX
+  endpoint state machines, the byte ring and the file syscall handler
+  bodies.  What remains is per-architecture object storage, filesystem
+  backend dispatch, ancillary/accept queues, and the remaining task/process,
+  MM, driver and build-boundary splits.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

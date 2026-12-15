@@ -5,9 +5,15 @@
 //! so `stat`/`unlink` see the same namespace.  Ancillary `SCM_RIGHTS`
 //! descriptors are carried as tokens owned by the `mm` layer.
 
-use canq_common::ring::ByteRing;
+use canq_common::syscall::{Errno, EADDRINUSE};
+use canq_common::unix_socket::{
+    stream_recv, stream_send, SocketKind, SocketReady, SocketState, SocketTableEntry, UnixSocket,
+    NONE,
+};
 
 use crate::sync::IrqSpinLock;
+
+pub use canq_common::unix_socket::{AF_UNIX, SOCK_NONBLOCK};
 
 // Xorg, both D-Bus daemons, GVFS and their clients share this pool.  A full
 // XFCE session exhausted the old 64 endpoints and GVFS reported EMFILE, so
@@ -20,26 +26,15 @@ const PACKET_CAP: usize = 512;
 const MAX_CTRL: usize = 8;
 const MAX_FDS: usize = 4;
 const MAX_TOKENS: usize = MAX_PACKETS * MAX_FDS + MAX_CTRL * MAX_FDS;
-const PATH_MAX: usize = 108;
+const PATH_MAX: usize = canq_common::unix_socket::UNIX_PATH_MAX;
 
 const EBADF: isize = -9;
 const EAGAIN: isize = -11;
-const EEXIST: isize = -17;
 const EINVAL: isize = -22;
 const EMFILE: isize = -24;
 const ENOSPC: isize = -28;
 const EPIPE: isize = -32;
 const ECONNREFUSED: isize = -111;
-
-const NONE: usize = usize::MAX;
-
-pub const AF_UNIX: u16 = 1;
-pub const SOCK_STREAM: u32 = 1;
-pub const SOCK_DGRAM: u32 = 2;
-pub const SOCK_SEQPACKET: u32 = 5;
-pub const SOCK_NONBLOCK: u32 = 0x800;
-
-
 
 #[derive(Clone, Copy)]
 struct Packet {
@@ -79,22 +74,13 @@ const EMPTY_CTRL: Ctrl = Ctrl {
 
 #[derive(Clone, Copy)]
 struct Socket {
-    used: bool,
-    kind: u32,
+    core: UnixSocket<RING_CAP>,
     refs: usize,
-    bound: bool,
-    path_len: usize,
-    path: [u8; PATH_MAX],
-    listening: bool,
     backlog: [usize; MAX_BACKLOG],
     backlog_len: usize,
-    peer: usize,
     creator_pid: u32,
     peer_pid: u32,
-    read_shut: bool,
-    write_shut: bool,
     nonblock: bool,
-    ring: ByteRing<RING_CAP>,
     read_seq: u64,
     write_seq: u64,
     packets: [Packet; MAX_PACKETS],
@@ -108,22 +94,13 @@ struct Socket {
 }
 
 const EMPTY_SOCKET: Socket = Socket {
-    used: false,
-    kind: 0,
+    core: UnixSocket::EMPTY,
     refs: 0,
-    bound: false,
-    path_len: 0,
-    path: [0; PATH_MAX],
-    listening: false,
-    backlog: [NONE; MAX_BACKLOG],
+    backlog: [0; MAX_BACKLOG],
     backlog_len: 0,
-    peer: NONE,
     creator_pid: 0,
     peer_pid: 0,
-    read_shut: false,
-    write_shut: false,
     nonblock: false,
-    ring: ByteRing::new(),
     read_seq: 0,
     write_seq: 0,
     packets: [EMPTY_PACKET; MAX_PACKETS],
@@ -136,10 +113,20 @@ const EMPTY_SOCKET: Socket = Socket {
     ctrl_count: 0,
 };
 
+impl SocketTableEntry<RING_CAP> for Socket {
+    fn socket(&self) -> &UnixSocket<RING_CAP> {
+        &self.core
+    }
+
+    fn socket_mut(&mut self) -> &mut UnixSocket<RING_CAP> {
+        &mut self.core
+    }
+}
+
 static SOCKETS: IrqSpinLock<[Socket; MAX_SOCKETS]> = IrqSpinLock::new([EMPTY_SOCKET; MAX_SOCKETS]);
 
-fn valid_kind(kind: u32) -> bool {
-    matches!(kind, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET)
+fn socket_err(error: Errno) -> isize {
+    -(error as isize)
 }
 
 fn current_pid() -> u32 {
@@ -155,8 +142,8 @@ fn current_pid() -> u32 {
 /// multi-kilobyte socket (including its byte ring) on the kernel stack.
 #[inline(never)]
 fn clear_socket(s: &mut Socket) {
-    // `s` is a valid `&mut Socket`; every field accepts the all-zero pattern
-    // except `peer`, which uses NONE as its empty sentinel.
+    // `s` is a valid `&mut Socket`; the zeroed pattern is valid for every
+    // primitive field.  Repair the shared endpoint state after the bulk zero.
     unsafe {
         core::ptr::write_bytes(
             s as *mut Socket as *mut u8,
@@ -164,17 +151,16 @@ fn clear_socket(s: &mut Socket) {
             core::mem::size_of::<Socket>(),
         );
     }
-    s.peer = NONE;
+    s.core.reset();
 }
 
-fn alloc_locked(table: &mut [Socket; MAX_SOCKETS], kind: u32) -> Option<usize> {
+fn alloc_locked(table: &mut [Socket; MAX_SOCKETS], kind: SocketKind) -> Option<usize> {
     let mut i = 0;
     while i < MAX_SOCKETS {
-        if !table[i].used {
+        if !table[i].core.used() {
             let s = &mut table[i];
             clear_socket(s);
-            s.used = true;
-            s.kind = kind;
+            s.core.open(kind);
             s.refs = 1;
             s.creator_pid = current_pid();
             return Some(i);
@@ -187,12 +173,7 @@ fn alloc_locked(table: &mut [Socket; MAX_SOCKETS], kind: u32) -> Option<usize> {
 fn find_path_locked(table: &[Socket; MAX_SOCKETS], path: &[u8], listening: bool) -> Option<usize> {
     let mut i = 0;
     while i < MAX_SOCKETS {
-        if table[i].used
-            && table[i].bound
-            && table[i].path_len == path.len()
-            && &table[i].path[..path.len()] == path
-            && (!listening || table[i].listening)
-        {
+        if table[i].core.used() && table[i].core.path_matches(path, listening) {
             return Some(i);
         }
         i += 1;
@@ -200,20 +181,8 @@ fn find_path_locked(table: &[Socket; MAX_SOCKETS], path: &[u8], listening: bool)
     None
 }
 
-fn copy_path(src: &[u8]) -> Result<([u8; PATH_MAX], usize), isize> {
-    if src.len() > PATH_MAX {
-        return Err(EINVAL);
-    }
-    let mut path = [0u8; PATH_MAX];
-    path[..src.len()].copy_from_slice(src);
-    Ok((path, src.len()))
-}
-
 pub fn create(kind: u32, flags: u32) -> Result<usize, isize> {
-    let kind = kind & 0xf;
-    if !valid_kind(kind) {
-        return Err(EINVAL);
-    }
+    let kind = SocketKind::from_raw(kind).ok_or(EINVAL)?;
     let mut table = SOCKETS.lock();
     let index = alloc_locked(&mut table, kind).ok_or(EMFILE)?;
     let pid = current_pid();
@@ -224,10 +193,7 @@ pub fn create(kind: u32, flags: u32) -> Result<usize, isize> {
 }
 
 pub fn create_pair(kind: u32, flags: u32) -> Result<(usize, usize), isize> {
-    let kind = kind & 0xf;
-    if !valid_kind(kind) {
-        return Err(EINVAL);
-    }
+    let kind = SocketKind::from_raw(kind).ok_or(EINVAL)?;
     let mut table = SOCKETS.lock();
     let a = alloc_locked(&mut table, kind).ok_or(EMFILE)?;
     let b = match alloc_locked(&mut table, kind) {
@@ -242,15 +208,14 @@ pub fn create_pair(kind: u32, flags: u32) -> Result<(usize, usize), isize> {
         table[index].nonblock = flags & SOCK_NONBLOCK != 0;
         table[index].creator_pid = pid;
         table[index].peer_pid = pid;
+        table[index].core.pair_with(if index == a { b } else { a });
     }
-    table[a].peer = b;
-    table[b].peer = a;
     Ok((a, b))
 }
 
 pub fn retain(index: usize) {
     let mut table = SOCKETS.lock();
-    if index < MAX_SOCKETS && table[index].used {
+    if index < MAX_SOCKETS && table[index].core.used() {
         table[index].refs += 1;
     }
 }
@@ -299,28 +264,28 @@ pub fn release(index: usize) {
     let count;
     {
         let mut table = SOCKETS.lock();
-        if index >= MAX_SOCKETS || !table[index].used {
+        if index >= MAX_SOCKETS || !table[index].core.used() {
             return;
         }
         table[index].refs = table[index].refs.saturating_sub(1);
         if table[index].refs != 0 {
             return;
         }
-        let peer = table[index].peer;
-        let listening = table[index].listening;
+        let peer = table[index].core.peer();
+        let listening = table[index].core.state() == SocketState::LISTENING;
         let backlog = table[index].backlog;
         let backlog_len = table[index].backlog_len;
         count = collect_tokens(&table[index], &mut tokens);
         clear_socket(&mut table[index]);
-        if peer < MAX_SOCKETS && table[peer].used {
-            table[peer].peer = NONE;
+        if peer < MAX_SOCKETS && table[peer].core.used() {
+            table[peer].core.detach_peer();
         }
         if listening {
             let mut n = 0;
             while n < backlog_len {
                 let pending = backlog[n];
                 if pending < MAX_SOCKETS {
-                    table[pending].used = false;
+                    table[pending].core.mark_unused();
                 }
                 n += 1;
             }
@@ -338,18 +303,16 @@ pub fn path_bound(path: &[u8]) -> bool {
 pub fn unbind(path: &[u8]) -> bool {
     let mut table = SOCKETS.lock();
     if let Some(index) = find_path_locked(&table, path, false) {
-        table[index].bound = false;
-        table[index].path_len = 0;
+        table[index].core.clear_binding();
         return true;
     }
     false
 }
 
-
 pub fn kind(index: usize) -> Option<u32> {
     let table = SOCKETS.lock();
-    if index < MAX_SOCKETS && table[index].used {
-        Some(table[index].kind)
+    if index < MAX_SOCKETS && table[index].core.used() {
+        Some(table[index].core.kind().raw())
     } else {
         None
     }
@@ -357,74 +320,68 @@ pub fn kind(index: usize) -> Option<u32> {
 
 pub fn set_nonblock(index: usize, nonblock: bool) {
     let mut table = SOCKETS.lock();
-    if index < MAX_SOCKETS && table[index].used {
+    if index < MAX_SOCKETS && table[index].core.used() {
         table[index].nonblock = nonblock;
     }
 }
 
 pub fn nonblock(index: usize) -> bool {
     let table = SOCKETS.lock();
-    index < MAX_SOCKETS && table[index].used && table[index].nonblock
+    index < MAX_SOCKETS && table[index].core.used() && table[index].nonblock
 }
 
 pub fn bind(index: usize, path: &[u8]) -> Result<(), isize> {
-    let (path, path_len) = copy_path(path)?;
     let mut table = SOCKETS.lock();
-    if index >= MAX_SOCKETS || !table[index].used {
+    if index >= MAX_SOCKETS || !table[index].core.used() {
         return Err(EBADF);
     }
-    if table[index].bound || table[index].listening {
-        return Err(EINVAL);
+    table[index].core.validate_bind(path).map_err(socket_err)?;
+    if find_path_locked(&table, path, false).is_some() {
+        return Err(-(EADDRINUSE as isize));
     }
-    if find_path_locked(&table, &path[..path_len], false).is_some() {
-        return Err(EEXIST);
-    }
-    table[index].path = path;
-    table[index].path_len = path_len;
-    table[index].bound = true;
-    Ok(())
+    table[index].core.bind_path(path).map_err(socket_err)
 }
 
 pub fn listen(index: usize, backlog: usize) -> Result<(), isize> {
     let mut table = SOCKETS.lock();
-    if index >= MAX_SOCKETS || !table[index].used {
+    if index >= MAX_SOCKETS || !table[index].core.used() {
         return Err(EBADF);
     }
-    if table[index].kind != SOCK_STREAM && table[index].kind != SOCK_SEQPACKET {
-        return Err(EINVAL);
-    }
-    table[index].listening = true;
+    table[index].core.validate_listen().map_err(socket_err)?;
+    table[index].core.mark_listening();
     table[index].backlog_len = 0;
     let _ = backlog;
     Ok(())
 }
 
 pub fn connect(index: usize, path: &[u8]) -> Result<(), isize> {
-    let (path, path_len) = copy_path(path)?;
     let mut table = SOCKETS.lock();
-    if index >= MAX_SOCKETS || !table[index].used {
+    if index >= MAX_SOCKETS || !table[index].core.used() {
         return Err(EBADF);
     }
-    let datagram = table[index].kind == SOCK_DGRAM;
-    let listener = find_path_locked(&table, &path[..path_len], !datagram)
-        .ok_or(ECONNREFUSED)?;
-    if table[index].kind != table[listener].kind {
+    table[index].core.validate_connect().map_err(socket_err)?;
+    let datagram = table[index].core.kind().is_datagram();
+    let listener = find_path_locked(&table, path, !datagram).ok_or(ECONNREFUSED)?;
+    if table[index].core.kind() != table[listener].core.kind() {
         return Err(ECONNREFUSED);
     }
     if datagram {
-        table[index].peer = listener;
-        table[index].peer_pid = table[listener].creator_pid;
+        let listener_pid = table[listener].creator_pid;
+        table[index].core.connect_peer(listener);
+        table[index].peer_pid = listener_pid;
         return Ok(());
     }
     if table[listener].backlog_len == MAX_BACKLOG {
         return Err(EAGAIN);
     }
-    let kind = table[index].kind;
+    let kind = table[index].core.kind();
     let server = alloc_locked(&mut table, kind).ok_or(EMFILE)?;
-    table[server].peer = index;
-    table[server].peer_pid = table[index].creator_pid;
-    table[index].peer = server;
-    table[index].peer_pid = table[listener].creator_pid;
+    let client_pid = table[index].creator_pid;
+    let listener_pid = table[listener].creator_pid;
+    table[server].core.connect_peer(index);
+    table[server].peer_pid = client_pid;
+    table[index].core.connect_peer(server);
+    table[index].peer_pid = listener_pid;
     let slot = table[listener].backlog_len;
     table[listener].backlog[slot] = server;
     table[listener].backlog_len += 1;
@@ -433,12 +390,10 @@ pub fn connect(index: usize, path: &[u8]) -> Result<(), isize> {
 
 pub fn accept(index: usize) -> Result<usize, isize> {
     let mut table = SOCKETS.lock();
-    if index >= MAX_SOCKETS || !table[index].used {
+    if index >= MAX_SOCKETS || !table[index].core.used() {
         return Err(EBADF);
     }
-    if !table[index].listening {
-        return Err(EINVAL);
-    }
+    table[index].core.validate_accept().map_err(socket_err)?;
     if table[index].backlog_len == 0 {
         return Err(EAGAIN);
     }
@@ -462,7 +417,9 @@ pub fn write(index: usize, src: &[u8]) -> Result<usize, isize> {
 /// short writes for oversized messages; datagrams must stay atomic.
 pub fn is_datagram(index: usize) -> bool {
     let table = SOCKETS.lock();
-    index < MAX_SOCKETS && table[index].used && table[index].kind == SOCK_DGRAM
+    index < MAX_SOCKETS
+        && table[index].core.used()
+        && table[index].core.kind().is_datagram()
 }
 
 pub fn write_msg(
@@ -472,35 +429,27 @@ pub fn write_msg(
     fd_count: usize,
 ) -> Result<usize, isize> {
     let mut table = SOCKETS.lock();
-    if index >= MAX_SOCKETS || !table[index].used {
+    if index >= MAX_SOCKETS || !table[index].core.used() {
         return Err(EBADF);
     }
-    if table[index].write_shut {
+    if table[index].core.write_shut() {
         return Err(EPIPE);
     }
-    if table[index].kind == SOCK_DGRAM {
-        let target = table[index].peer;
-        if target == NONE || target >= MAX_SOCKETS || !table[target].used {
+    if table[index].core.kind().is_datagram() {
+        let target = table[index].core.peer();
+        if target == NONE || target >= MAX_SOCKETS || !table[target].core.used() {
             return Err(ECONNREFUSED);
         }
         return enqueue_packet(&mut table, index, target, src, fds, fd_count);
     }
-    let peer = table[index].peer;
-    if peer == NONE || peer >= MAX_SOCKETS || !table[peer].used {
-        return Err(EPIPE);
-    }
     if fd_count != 0 {
-        if table[peer].ctrl_count == MAX_CTRL {
-            return Err(EAGAIN);
-        }
-        if src.len() > table[peer].ring.free() {
+        let peer = table[index].core.peer();
+        if peer < MAX_SOCKETS && table[peer].core.used() && table[peer].ctrl_count == MAX_CTRL {
             return Err(EAGAIN);
         }
     }
-    let n = table[peer].ring.write(src);
-    if n == 0 {
-        return Err(EAGAIN);
-    }
+    let n = stream_send(&mut table[..], index, src, fd_count != 0).map_err(socket_err)?;
+    let peer = table[index].core.peer();
     table[peer].write_seq += n as u64;
     if fd_count != 0 {
         let seq = table[peer].write_seq;
@@ -518,6 +467,13 @@ pub fn write_msg(
     Ok(n)
 }
 
+fn copy_path(path: &[u8]) -> ([u8; PATH_MAX], usize) {
+    let len = core::cmp::min(path.len(), PATH_MAX);
+    let mut out = [0u8; PATH_MAX];
+    out[..len].copy_from_slice(&path[..len]);
+    (out, len)
+}
+
 fn enqueue_packet(
     table: &mut [Socket; MAX_SOCKETS],
     from: usize,
@@ -533,12 +489,13 @@ fn enqueue_packet(
         return Err(ENOSPC);
     }
     let slot = table[target].packet_tail;
+    let (from_path, from_len) = copy_path(table[from].core.path());
     table[target].packets[slot] = Packet {
         used: true,
         len: src.len(),
         data: [0; PACKET_CAP],
-        from_len: table[from].path_len,
-        from: table[from].path,
+        from_len,
+        from: from_path,
         fds: [0; MAX_FDS],
         fd_count,
     };
@@ -558,13 +515,16 @@ pub fn sendto(
 ) -> Result<usize, isize> {
     {
         let table = SOCKETS.lock();
-        if index >= MAX_SOCKETS || !table[index].used {
+        if index >= MAX_SOCKETS || !table[index].core.used() {
             return Err(EBADF);
         }
-        if table[index].kind != SOCK_DGRAM && path.is_some() {
+        if table[index].core.write_shut() {
+            return Err(EPIPE);
+        }
+        if !table[index].core.kind().is_datagram() && path.is_some() {
             return Err(EINVAL);
         }
-        if table[index].kind != SOCK_DGRAM {
+        if !table[index].core.kind().is_datagram() {
             drop(table);
             return write_msg(index, src, fds, fd_count);
         }
@@ -573,8 +533,8 @@ pub fn sendto(
     let target = if let Some(path) = path {
         find_path_locked(&table, path, false).ok_or(ECONNREFUSED)?
     } else {
-        let peer = table[index].peer;
-        if peer == NONE || peer >= MAX_SOCKETS || !table[peer].used {
+        let peer = table[index].core.peer();
+        if peer == NONE || peer >= MAX_SOCKETS || !table[peer].core.used() {
             return Err(ECONNREFUSED);
         }
         peer
@@ -588,25 +548,18 @@ pub fn read(index: usize, dst: &mut [u8]) -> Result<usize, isize> {
     let freed_count;
     let n = {
         let mut table = SOCKETS.lock();
-        if index >= MAX_SOCKETS || !table[index].used {
+        if index >= MAX_SOCKETS || !table[index].core.used() {
             return Err(EBADF);
         }
-        if table[index].read_shut {
+        if table[index].core.read_shut() {
             return Ok(0);
         }
-        if table[index].kind == SOCK_DGRAM {
+        if table[index].core.kind().is_datagram() {
             return Err(EINVAL);
         }
-        let n = table[index].ring.read(dst);
+        let n = stream_recv(&mut table[..], index, dst).map_err(socket_err)?;
         if n == 0 {
-            let peer = table[index].peer;
-            if peer == NONE || peer >= MAX_SOCKETS || !table[peer].used {
-                return Ok(0);
-            }
-            if table[index].kind == SOCK_STREAM && table[peer].write_shut {
-                return Ok(0);
-            }
-            return Err(EAGAIN);
+            return Ok(0);
         }
         table[index].read_seq += n as u64;
         freed_count = discard_ready_ctrls(&mut table[index], &mut freed);
@@ -645,13 +598,13 @@ pub fn recv(
     fds: &mut [usize; MAX_FDS],
 ) -> Result<(usize, usize, usize, [u8; PATH_MAX], usize), isize> {
     let mut table = SOCKETS.lock();
-    if index >= MAX_SOCKETS || !table[index].used {
+    if index >= MAX_SOCKETS || !table[index].core.used() {
         return Err(EBADF);
     }
-    if table[index].read_shut {
+    if table[index].core.read_shut() {
         return Ok((0, 0, 0, [0; PATH_MAX], 0));
     }
-    if table[index].kind == SOCK_DGRAM {
+    if table[index].core.kind().is_datagram() {
         if table[index].packet_count == 0 {
             return Err(EAGAIN);
         }
@@ -665,13 +618,9 @@ pub fn recv(
         table[index].packet_count -= 1;
         return Ok((n, packet.fd_count, packet.from_len, packet.from, 0));
     }
-    let n = table[index].ring.read(dst);
+    let n = stream_recv(&mut table[..], index, dst).map_err(socket_err)?;
     if n == 0 {
-        let peer = table[index].peer;
-        if peer == NONE || peer >= MAX_SOCKETS || !table[peer].used {
-            return Ok((0, 0, 0, [0; PATH_MAX], 0));
-        }
-        return Err(EAGAIN);
+        return Ok((0, 0, 0, [0; PATH_MAX], 0));
     }
     table[index].read_seq += n as u64;
     let mut fd_count = 0;
@@ -690,72 +639,42 @@ pub fn recv(
 }
 
 pub fn shutdown(index: usize, how: usize) -> Result<(), isize> {
+    if how > u32::MAX as usize {
+        return Err(EINVAL);
+    }
     let mut table = SOCKETS.lock();
-    if index >= MAX_SOCKETS || !table[index].used {
+    if index >= MAX_SOCKETS || !table[index].core.used() {
         return Err(EBADF);
     }
-    match how {
-        0 => table[index].read_shut = true,
-        1 => table[index].write_shut = true,
-        2 => {
-            table[index].read_shut = true;
-            table[index].write_shut = true;
-        }
-        _ => return Err(EINVAL),
-    }
-    Ok(())
+    table[index]
+        .core
+        .shutdown(how as u32)
+        .map_err(socket_err)
 }
 
 pub fn poll(index: usize, events: u16) -> u16 {
-    const POLLIN: u16 = canq_common::poll::POLLIN;
-    const POLLOUT: u16 = canq_common::poll::POLLOUT;
     const POLLERR: u16 = canq_common::poll::POLLERR;
-    const POLLHUP: u16 = canq_common::poll::POLLHUP;
     let table = SOCKETS.lock();
-    if index >= MAX_SOCKETS || !table[index].used {
+    if index >= MAX_SOCKETS || !table[index].core.used() {
         return POLLERR;
     }
-    let mut revents = 0;
-    if table[index].listening {
-        if table[index].backlog_len != 0 {
-            revents |= POLLIN;
-        }
-    } else if table[index].kind == SOCK_DGRAM {
-        if table[index].packet_count != 0 {
-            revents |= POLLIN;
-        }
-        revents |= POLLOUT;
-    } else {
-        if table[index].read_shut {
-            revents |= POLLIN;
-        } else if !table[index].ring.is_empty() {
-            revents |= POLLIN;
-        } else {
-            let peer = table[index].peer;
-            if peer == NONE || peer >= MAX_SOCKETS || !table[peer].used {
-                revents |= POLLIN | POLLHUP;
-            }
-        }
-        if table[index].write_shut {
-            revents |= POLLERR;
-        } else {
-            let peer = table[index].peer;
-            if peer != NONE
-                && peer < MAX_SOCKETS
-                && table[peer].used
-                && table[peer].ring.free() != 0
-            {
-                revents |= POLLOUT;
-            }
-        }
-    }
-    revents & (events | POLLIN | POLLOUT | POLLERR | POLLHUP)
+    let sock = &table[index];
+    let peer = sock.core.peer();
+    let peer_present = peer < MAX_SOCKETS && table[peer].core.used();
+    let ready = SocketReady {
+        accept_pending: sock.backlog_len != 0,
+        datagram_pending: sock.packet_count != 0,
+        peer_present,
+        peer_write_shut: peer_present && table[peer].core.write_shut(),
+        peer_writable: peer_present && table[peer].core.ring_free() != 0,
+    };
+    sock.core.poll_events(events, ready)
 }
 
 pub fn path(index: usize) -> Option<([u8; PATH_MAX], usize)> {
     let table = SOCKETS.lock();
-    if index < MAX_SOCKETS && table[index].used {
-        Some((table[index].path, table[index].path_len))
+    if index < MAX_SOCKETS && table[index].core.used() {
+        Some(copy_path(table[index].core.path()))
     } else {
         None
     }
@@ -763,12 +682,12 @@ pub fn path(index: usize) -> Option<([u8; PATH_MAX], usize)> {
 
 pub fn peer_path(index: usize) -> Option<([u8; PATH_MAX], usize)> {
     let table = SOCKETS.lock();
-    if index >= MAX_SOCKETS || !table[index].used {
+    if index >= MAX_SOCKETS || !table[index].core.used() {
         return None;
     }
-    let peer = table[index].peer;
-    if peer < MAX_SOCKETS && table[peer].used {
-        Some((table[peer].path, table[peer].path_len))
+    let peer = table[index].core.peer();
+    if peer < MAX_SOCKETS && table[peer].core.used() {
+        Some(copy_path(table[peer].core.path()))
     } else {
         Some(([0; PATH_MAX], 0))
     }
@@ -776,10 +695,9 @@ pub fn peer_path(index: usize) -> Option<([u8; PATH_MAX], usize)> {
 
 pub fn peer_cred(index: usize) -> (u32, u32, u32) {
     let table = SOCKETS.lock();
-    if index < MAX_SOCKETS && table[index].used {
+    if index < MAX_SOCKETS && table[index].core.used() {
         (table[index].peer_pid, 0, 0)
     } else {
         (0, 0, 0)
     }
 }
-

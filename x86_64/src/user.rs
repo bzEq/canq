@@ -1804,7 +1804,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_GETSOCKOPT => unsafe {
             sys_getsockopt(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8)
         },
-        SYS_SHUTDOWN => sys_shutdown(frame.rdi),
+        SYS_SHUTDOWN => sys_shutdown(frame.rdi, frame.rsi),
         SYS_EPOLL_CREATE1 => sys_epoll_create1(frame.rdi),
         SYS_EPOLL_CTL => unsafe { sys_epoll_ctl(frame.rdi, frame.rsi, frame.rdx, frame.r10) },
         SYS_EPOLL_WAIT => unsafe {
@@ -4635,10 +4635,13 @@ unsafe fn sys_socketpair(domain: u64, kind: u64, _protocol: u64, sv: u64) -> i64
     0
 }
 
-fn sys_shutdown(fd: u64) -> i64 {
+fn sys_shutdown(fd: u64, how: u64) -> i64 {
+    if how > u32::MAX as u64 {
+        return -EINVAL;
+    }
     let pid = crate::task::current_pid();
     match socket_fd(pid, fd) {
-        Ok(_) => 0,
+        Ok(desc) => crate::net::shutdown(desc.index, how as u32),
         Err(error) => error,
     }
 }
