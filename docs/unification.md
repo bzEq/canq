@@ -167,6 +167,15 @@ pointers; the current x86 binding still uses task-slot indices internally.
   keeps its reference counts, SCM_RIGHTS and datagram packet queues; x86
   keeps its fd-owned lifetime, pid-tagged backlog, passcred state and
   socketpair-backed pipes.
+- `common/src/memfs.rs`: the shared in-memory file/overlay table core.
+  `MemNode<PATH_MAX>` carries used/kind/path/size/inode/link metadata;
+  `MemEntry` embeds it in each kernel's table entry.  Lookup, parent and
+  immediate-child path rules, directory predicates, create/mkdir validation,
+  hard-link/unlink/rename table updates, and file read/write/truncate data
+  arithmetic (with reject-vs-clamp capacity policy) live here.  RISC-V keeps
+  fixed data slots, `/persist` serialization, memfd seals and mmap backing;
+  x86 keeps the static initramfs table, lazy block arena, device dispatch and
+  `/persist` record format.
 - `common/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
   first-fit gap search, coalescing insertion and range removal/splitting.
   Both kernels now store their region type in this table; only the region
@@ -525,6 +534,25 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - Both user smoke suites exercise `shutdown(SHUT_WR)` through a socketpair
   to verify EOF propagation over the shared state.
 
+### Phase 12: memory file/overlay core (done)
+
+- `common::memfs` now owns the memory-file metadata (`MemNode`/`MemKind`),
+  entry-table operations (`find`, `insert_entry`, `unlink_entry`,
+  `rename_entry`, `link_entry`, `remove_entry`), directory/path helpers and
+  file-data read/write/truncate rules.  `MemEntry` lets each kernel keep its
+  own per-entry extras while sharing the table algorithms.
+- RISC-V `tmpfs::Store` keeps its fixed per-file data slots, `/persist`
+  metadata/data serialization, memfd anonymous slots, seals and physical
+  mmap backing; its lookup, create, directory enumeration, hard links,
+  rename, unlink and file data paths now call the shared core.
+- x86 `x86_64/src/vfs.rs` keeps the read-only initramfs table, device/PTY
+  indices, lazy 64 MiB overlay arena and `/persist` overlay serialization;
+  writable node metadata, create/unlink/rename rules, symlink storage,
+  directory-child matching and overlay read/write/truncate arithmetic use
+  the same core.
+- Both ports still implement their filesystem backends and persistence
+  formats behind the shared core and `common::vfs` traits.
+
 ## Invariants for the migration
 
 1. No phase lands without the existing RISC-V `make check` and the x86
@@ -553,10 +581,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
   boot phase sequence, the syscall/VFS/fd ABI vocabulary, VFS object traits
   and the common read/write/seek/stat/open/getdents handler bodies are now
   shared contracts, as are the eventfd/timerfd/signalfd/epoll and AF_UNIX
-  endpoint state machines, the byte ring and the file syscall handler
-  bodies.  What remains is per-architecture object storage, filesystem
-  backend dispatch, ancillary/accept queues, and the remaining task/process,
-  MM, driver and build-boundary splits.
+  endpoint state machines, the byte ring, the memory-file/overlay table core
+  and the file syscall handler bodies.  What remains is per-architecture
+  object storage, static initramfs/device and mount dispatch, persistence
+  formats, ancillary/accept queues, and the remaining task/process, MM,
+  driver and build-boundary splits.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

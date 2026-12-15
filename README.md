@@ -1248,9 +1248,9 @@ src/
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
   proc.rs         fixed process table: pid/parent, groups, exit/wait, signals
   fs.rs           newc initramfs parser, DTB initrd and file lookup
-  tmpfs.rs        /tmp, /run, /dev/shm and the disk-backed /persist stores
+  tmpfs.rs        /tmp, /run, /dev/shm and /persist over common::memfs
   pipe.rs         fixed-pool pipes for shell pipelines
-  vfs.rs          mount dispatch, path resolution, symlink following
+  vfs.rs          mount dispatch, path resolution over common::vfs/memfs
   virtio_blk.rs   IRQ-driven legacy virtio-mmio block driver
   devfs.rs        /dev null, zero, full, console, random
   procfs.rs       generated /proc system and per-pid files
@@ -1263,8 +1263,8 @@ common/           shared protocol and data-structure crate, including the
                   per-priority runqueue core, trap/syscall frame contract,
                   CpuOps, boot stage runner, syscall/VFS/fd ABI policy, VFS
                   object traits, shared file syscall handler bodies, IPC/event
-                  object state machines and the AF_UNIX endpoint core
-                  (see docs/unification.md)
+                  object state machines, the AF_UNIX endpoint core and the
+                  memory-file/overlay table core (see docs/unification.md)
 user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)

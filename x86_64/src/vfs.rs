@@ -6,6 +6,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use canq_common::memfs::{self, MemEntry, MemKind, MemNode, Overflow};
 use canq_common::vfs::{PathOps, ResolveError};
 
 use crate::initramfs;
@@ -49,30 +50,38 @@ impl File {
 
 #[derive(Clone, Copy)]
 struct Writable {
-    used: bool,
-    dir: bool,
-    symlink: bool,
-    path: [u8; MAX_PATH],
-    path_len: u16,
+    meta: MemNode<MAX_PATH>,
     start: u32,
     cap: u32,
-    len: u32,
 }
 
 impl Writable {
     const EMPTY: Self = Self {
-        used: false,
-        dir: false,
-        symlink: false,
-        path: [0; MAX_PATH],
-        path_len: 0,
+        meta: MemNode::EMPTY,
         start: 0,
         cap: 0,
-        len: 0,
     };
 
     fn path(&self) -> &[u8] {
-        &self.path[..self.path_len as usize]
+        self.meta.path()
+    }
+}
+
+impl MemEntry<MAX_PATH> for Writable {
+    fn node(&self) -> &MemNode<MAX_PATH> {
+        &self.meta
+    }
+
+    fn node_mut(&mut self) -> &mut MemNode<MAX_PATH> {
+        &mut self.meta
+    }
+
+    fn clear_entry(&mut self) {
+        *self = Self::EMPTY;
+    }
+
+    fn copy_entry_from(&mut self, source: &Self) {
+        *self = *source;
     }
 }
 
@@ -116,7 +125,7 @@ fn writable(index: u16) -> Option<&'static mut Writable> {
         return None;
     }
     let slot = (index - WRITABLE_BASE) as usize;
-    if !writables()[slot].used {
+    if !writables()[slot].meta.used {
         return None;
     }
     Some(&mut writables()[slot])
@@ -278,7 +287,7 @@ pub fn lookup(path: &[u8]) -> Option<u16> {
     }
     let table = writables();
     for slot in 0..MAX_WRITABLE {
-        if table[slot].used && table[slot].path() == path {
+        if table[slot].meta.used && table[slot].path() == path {
             return Some(WRITABLE_BASE + slot as u16);
         }
     }
@@ -359,7 +368,7 @@ pub fn is_dir(index: u16) -> bool {
         return true;
     }
     if let Some(entry) = writable(index) {
-        return entry.dir;
+        return entry.meta.kind.is_dir();
     }
     if index <= ROOT_INDEX || is_device(index) {
         return false;
@@ -380,18 +389,7 @@ pub fn is_dir(index: u16) -> bool {
         }
     }
     let prefix = path;
-    for entry in &writables()[..MAX_WRITABLE] {
-        if entry.used {
-            let candidate = entry.path();
-            if candidate.len() > prefix.len()
-                && candidate.starts_with(prefix)
-                && candidate[prefix.len()] == b'/'
-            {
-                return true;
-            }
-        }
-    }
-    false
+    memfs::is_dir(&writables()[..MAX_WRITABLE], b"/", prefix)
 }
 
 pub fn data(index: u16) -> Option<&'static [u8]> {
@@ -399,10 +397,10 @@ pub fn data(index: u16) -> Option<&'static [u8]> {
         return None;
     }
     if let Some(entry) = writable(index) {
-        if entry.dir {
+        if entry.meta.kind.is_dir() {
             return None;
         }
-        let len = entry.len as usize;
+        let len = entry.meta.len;
         if len == 0 {
             return Some(&[]);
         }
@@ -462,45 +460,20 @@ pub fn path_of(index: u16) -> &'static [u8] {
     }
 }
 
-fn parent_path(path: &[u8]) -> Option<(&[u8], &[u8])> {
-    let slash = path.iter().rposition(|&byte| byte == b'/')?;
-    let parent = if slash == 0 {
-        &path[..1]
-    } else {
-        &path[..slash]
-    };
-    let name = &path[slash + 1..];
-    if name.is_empty() {
-        return None;
-    }
-    Some((parent, name))
-}
-
 fn create_entry(path: &[u8], dir: bool) -> Option<u16> {
     if path.is_empty() || path.len() >= MAX_PATH || lookup(path).is_some() {
         return None;
     }
-    let (parent, _) = parent_path(path)?;
+    let (parent, _) = memfs::parent_path(path, b"/")?;
     if !is_dir(lookup(parent)?) {
         return None;
     }
-    let table = writables();
-    for slot in 0..MAX_WRITABLE {
-        if table[slot].used {
-            continue;
-        }
-        let mut entry = Writable::EMPTY;
-        entry.used = true;
-        entry.dir = dir;
-        entry.path[..path.len()].copy_from_slice(path);
-        entry.path_len = path.len() as u16;
-        table[slot] = entry;
-        if crate::persist::owns(path) {
-            crate::persist::save();
-        }
-        return Some(WRITABLE_BASE + slot as u16);
+    let kind = if dir { MemKind::Dir } else { MemKind::File };
+    let slot = memfs::insert_entry(&mut writables()[..MAX_WRITABLE], b"/", path, kind, 0).ok()?;
+    if crate::persist::owns(path) {
+        crate::persist::save();
     }
-    None
+    Some(WRITABLE_BASE + slot as u16)
 }
 
 /// Create a regular file in the overlay.  The parent must be a directory.
@@ -514,11 +487,15 @@ pub(crate) fn overlay_entry(slot: usize) -> Option<(&'static [u8], bool, u16)> {
         return None;
     }
     let table = writables();
-    if !table[slot].used {
+    if !table[slot].meta.used {
         return None;
     }
     let entry = &table[slot];
-    Some((entry.path(), entry.dir, WRITABLE_BASE + slot as u16))
+    Some((
+        entry.path(),
+        entry.meta.kind.is_dir(),
+        WRITABLE_BASE + slot as u16,
+    ))
 }
 
 pub fn create_dir(path: &[u8]) -> Option<u16> {
@@ -529,9 +506,10 @@ pub fn create_dir(path: &[u8]) -> Option<u16> {
 pub fn create_symlink(path: &[u8], target: &[u8]) -> Option<u16> {
     let index = create_entry(path, false)?;
     let entry = writable(index)?;
-    entry.symlink = true;
+    entry.meta.kind = MemKind::Link;
     if write(index, 0, target) != target.len() {
-        entry.used = false;
+        let slot = (index - WRITABLE_BASE) as usize;
+        writables()[slot].clear_entry();
         return None;
     }
     Some(index)
@@ -540,7 +518,7 @@ pub fn create_symlink(path: &[u8], target: &[u8]) -> Option<u16> {
 /// Target of an overlay symlink, if that path is one.
 pub fn symlink_target(index: u16) -> Option<&'static [u8]> {
     let entry = writable(index)?;
-    if !entry.symlink {
+    if entry.meta.kind != MemKind::Link {
         return None;
     }
     data(index)
@@ -552,18 +530,21 @@ pub fn write(index: u16, offset: u64, bytes: &[u8]) -> usize {
         let Some(entry) = writable(index) else {
             return 0;
         };
-        if entry.dir || !ensure_storage(entry) {
+        if entry.meta.kind.is_dir() || !ensure_storage(entry) {
             return 0;
         }
-        let offset = offset as usize;
-        let cap = entry.cap as usize;
-        if offset >= cap {
-            return 0;
-        }
-        let n = core::cmp::min(bytes.len(), cap - offset);
         let start = entry.start as usize;
-        pool()[start + offset..start + offset + n].copy_from_slice(&bytes[..n]);
-        entry.len = entry.len.max((offset + n) as u32);
+        let cap = entry.cap as usize;
+        let data = &mut pool()[start..start + cap];
+        let n = memfs::write_file(
+            &mut entry.meta,
+            data,
+            offset as usize,
+            bytes,
+            false,
+            Overflow::Clamp,
+        )
+        .unwrap_or(0);
         (n, crate::persist::owns(entry.path()))
     };
     if persistent && written != 0 {
@@ -575,7 +556,7 @@ pub fn write(index: u16, offset: u64, bytes: &[u8]) -> usize {
 /// Physical address backing `offset` in a writable overlay file.
 pub fn backing_phys(index: u16, offset: u64) -> Option<u64> {
     let entry = writable(index)?;
-    if entry.dir || offset > entry.len as u64 {
+    if entry.meta.kind.is_dir() || offset > entry.meta.len as u64 {
         return None;
     }
     let addr = pool().as_ptr() as u64 + entry.start as u64 + offset;
@@ -592,10 +573,9 @@ pub fn set_len(index: u16, len: u64) -> bool {
         let Some(entry) = writable(index) else {
             return false;
         };
-        if entry.dir {
+        if entry.meta.kind.is_dir() {
             return false;
         }
-        let old = entry.len as usize;
         let len = len as usize;
         if len > entry.cap as usize && !ensure_storage(entry) {
             return false;
@@ -604,12 +584,11 @@ pub fn set_len(index: u16, len: u64) -> bool {
             return false;
         }
         let start = entry.start as usize;
-        if len > old {
-            pool()[start + old..start + len].fill(0);
-        } else if len < old {
-            pool()[start + len..start + old].fill(0);
+        let cap = entry.cap as usize;
+        let data = &mut pool()[start..start + cap];
+        if memfs::truncate_file(&mut entry.meta, data, len).is_err() {
+            return false;
         }
-        entry.len = len as u32;
         crate::persist::owns(entry.path())
     };
     if persistent {
@@ -619,31 +598,20 @@ pub fn set_len(index: u16, len: u64) -> bool {
 }
 
 pub fn unlink(path: &[u8]) -> bool {
-    let table = writables();
-    for slot in 0..MAX_WRITABLE {
-        if table[slot].used && table[slot].path() == path {
-            if table[slot].dir {
-                // Only empty directories may be removed.
-                let path = table[slot].path();
-                for other in &table[..] {
-                    if other.used
-                        && other.path().len() > path.len()
-                        && other.path().starts_with(path)
-                        && other.path()[path.len()] == b'/'
-                    {
-                        return false;
-                    }
-                }
-            }
-            let persistent = crate::persist::owns(table[slot].path());
-            table[slot] = Writable::EMPTY;
-            if persistent {
-                crate::persist::save();
-            }
-            return true;
-        }
+    let persistent = {
+        let table = writables();
+        let Some(slot) = memfs::find(&table[..MAX_WRITABLE], path) else {
+            return false;
+        };
+        crate::persist::owns(table[slot].path())
+    };
+    if memfs::unlink_entry(&mut writables()[..MAX_WRITABLE], b"/", path).is_err() {
+        return false;
     }
-    false
+    if persistent {
+        crate::persist::save();
+    }
+    true
 }
 
 /// Rename an overlay file.  Static initramfs files are copied because the
@@ -652,22 +620,26 @@ pub fn rename_path(old: &[u8], new: &[u8]) -> bool {
     if new.is_empty() || new.len() >= MAX_PATH || old == new {
         return false;
     }
-    let Some(parent) = parent_path(new).map(|(parent, _)| parent) else {
+    let Some((parent, _)) = memfs::parent_path(new, b"/") else {
         return false;
     };
     if !lookup(parent).is_some_and(is_dir) {
         return false;
     }
-    let table = writables();
-    for slot in 0..MAX_WRITABLE {
-        if !table[slot].used || table[slot].path() != old || table[slot].dir {
-            continue;
+    let old_slot = {
+        let table = writables();
+        memfs::find(&table[..MAX_WRITABLE], old)
+    };
+    if let Some(slot) = old_slot {
+        if writables()[slot].meta.kind.is_dir() {
+            return false;
         }
         if lookup(new).is_some() && !unlink(new) {
             return false;
         }
-        table[slot].path[..new.len()].copy_from_slice(new);
-        table[slot].path_len = new.len() as u16;
+        if memfs::rename_entry(&mut writables()[..MAX_WRITABLE], b"/", old, new).is_err() {
+            return false;
+        }
         if crate::persist::owns(old) || crate::persist::owns(new) {
             crate::persist::save();
         }
@@ -695,32 +667,12 @@ pub struct DirEntry {
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
 
-fn immediate_child<'a>(path: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
-    let relative = if dir == b"/" {
-        path.strip_prefix(b"/")?
-    } else {
-        if path.len() <= dir.len() || !path.starts_with(dir) || path[dir.len()] != b'/' {
-            return None;
-        }
-        &path[dir.len() + 1..]
-    };
-    let end = relative
-        .iter()
-        .position(|&byte| byte == b'/')
-        .unwrap_or(relative.len());
-    if end == 0 {
-        None
-    } else {
-        Some(&relative[..end])
-    }
-}
-
 fn name_seen_before(dir: &[u8], name: &[u8], entry_index: usize, source: u8) -> bool {
     // source 0 = static, 1 = writable
     let total_static = COUNT.load(Ordering::Acquire);
     if source == 0 {
         for i in 0..entry_index {
-            if let Some(candidate) = immediate_child(files()[i].path(), dir) {
+            if let Some(candidate) = memfs::immediate_child(files()[i].path(), dir, b"/") {
                 if candidate == name {
                     return true;
                 }
@@ -729,15 +681,15 @@ fn name_seen_before(dir: &[u8], name: &[u8], entry_index: usize, source: u8) -> 
         return false;
     }
     for i in 0..total_static {
-        if let Some(candidate) = immediate_child(files()[i].path(), dir) {
+        if let Some(candidate) = memfs::immediate_child(files()[i].path(), dir, b"/") {
             if candidate == name {
                 return true;
             }
         }
     }
     for i in 0..entry_index {
-        if writables()[i].used {
-            if let Some(candidate) = immediate_child(writables()[i].path(), dir) {
+        if writables()[i].meta.used {
+            if let Some(candidate) = memfs::immediate_child(writables()[i].path(), dir, b"/") {
                 if candidate == name {
                     return true;
                 }
@@ -776,7 +728,7 @@ pub fn child(index: u16, ordinal: usize) -> Option<DirEntry> {
 
     for i in 0..COUNT.load(Ordering::Acquire) {
         let path = files()[i].path();
-        let Some(name) = immediate_child(path, dir) else {
+        let Some(name) = memfs::immediate_child(path, dir, b"/") else {
             continue;
         };
         if name_seen_before(dir, name, i, 0) {
@@ -798,11 +750,11 @@ pub fn child(index: u16, ordinal: usize) -> Option<DirEntry> {
     }
 
     for i in 0..MAX_WRITABLE {
-        if !writables()[i].used {
+        if !writables()[i].meta.used {
             continue;
         }
         let path = writables()[i].path();
-        let Some(name) = immediate_child(path, dir) else {
+        let Some(name) = memfs::immediate_child(path, dir, b"/") else {
             continue;
         };
         if name_seen_before(dir, name, i, 1) {

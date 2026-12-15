@@ -22,6 +22,7 @@ pub mod frame_refs;
 pub mod futex;
 pub mod generation;
 pub mod irq;
+pub mod memfs;
 pub mod oom;
 pub mod path;
 pub mod pi;
