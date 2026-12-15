@@ -459,9 +459,159 @@ pub fn getdents64<O: FdOps>(ops: &O, fd: usize, ptr: usize, count: usize) -> Res
     Ok(written)
 }
 
+/// Descriptor-table operations used by the shared `fcntl`/`dup`/`close`
+/// handler bodies.  Each kernel implements this over its own table and
+/// object-release rules.
+pub trait FdControlOps {
+    fn dup_from(&self, fd: usize, min_fd: usize) -> Result<usize, Errno>;
+    fn dup_at(&self, old: usize, new: usize) -> Result<usize, Errno>;
+    fn cloexec(&self, fd: usize) -> Result<bool, Errno>;
+    fn set_cloexec(&self, fd: usize, cloexec: bool) -> Result<(), Errno>;
+    fn nonblock(&self, fd: usize) -> Result<bool, Errno>;
+    fn set_nonblock(&self, fd: usize, nonblock: bool) -> Result<(), Errno>;
+    fn close(&self, fd: usize) -> Result<(), Errno>;
+    fn max_fds(&self) -> usize;
+
+    fn add_seals(&self, _fd: usize, _seals: u32) -> Result<(), Errno> {
+        Err(EINVAL)
+    }
+
+    fn get_seals(&self, _fd: usize) -> Result<u32, Errno> {
+        Err(EINVAL)
+    }
+
+    fn fcntl_extra(&self, _fd: usize, _cmd: FcntlCmd, _arg: u64) -> Result<i64, Errno> {
+        Err(ENOSYS)
+    }
+}
+
+/// Shared `fcntl(fd, cmd, arg)` policy for duplicates, descriptor flags,
+/// status flags, seals and the adapter's residual commands.
+pub fn fcntl_fd<O: FdControlOps>(
+    ops: &O,
+    fd: usize,
+    cmd: u64,
+    arg: u64,
+) -> Result<i64, Errno> {
+    let command = FcntlCmd::decode(cmd as u32);
+    match command {
+        FcntlCmd::DupFd | FcntlCmd::DupFdCloexec => {
+            let min_fd = arg as usize;
+            if min_fd >= ops.max_fds() {
+                return Err(EINVAL);
+            }
+            let new_fd = ops.dup_from(fd, min_fd)?;
+            ops.set_cloexec(new_fd, matches!(command, FcntlCmd::DupFdCloexec))?;
+            Ok(new_fd as i64)
+        }
+        FcntlCmd::GetFd => Ok(fcntl_getfd(ops.cloexec(fd)?)),
+        FcntlCmd::SetFd => {
+            ops.set_cloexec(fd, fcntl_setfd(arg as u32))?;
+            Ok(0)
+        }
+        FcntlCmd::GetFl => Ok(fcntl_getfl(ops.nonblock(fd)?) as i64),
+        FcntlCmd::SetFl => {
+            let flags = fcntl_setfl(0, arg as u32);
+            ops.set_nonblock(fd, flags & O_NONBLOCK != 0)?;
+            Ok(0)
+        }
+        FcntlCmd::AddSeals => {
+            ops.add_seals(fd, arg as u32)?;
+            Ok(0)
+        }
+        FcntlCmd::GetSeals => Ok(ops.get_seals(fd)? as i64),
+        _ => ops.fcntl_extra(fd, command, arg),
+    }
+}
+
+/// Shared `dup(fd)`: always clears `FD_CLOEXEC` on the new descriptor.
+pub fn dup_fd<O: FdControlOps>(ops: &O, fd: usize) -> Result<usize, Errno> {
+    let new_fd = ops.dup_from(fd, 0)?;
+    ops.set_cloexec(new_fd, false)?;
+    Ok(new_fd)
+}
+
+/// Shared `dup2(old, new)`: `old == new` is a no-op when open; otherwise the
+/// target is replaced and its `FD_CLOEXEC` flag cleared.
+pub fn dup2_fd<O: FdControlOps>(ops: &O, old: usize, new: usize) -> Result<usize, Errno> {
+    if old == new {
+        ops.cloexec(old)?;
+        return Ok(old);
+    }
+    let new_fd = ops.dup_at(old, new)?;
+    ops.set_cloexec(new_fd, false)?;
+    Ok(new_fd)
+}
+
+/// Shared `dup3(old, new, flags)` policy.
+pub fn dup3_fd<O: FdControlOps>(
+    ops: &O,
+    old: u64,
+    new: u64,
+    flags: u64,
+) -> Result<usize, Errno> {
+    let flags = flags as u32;
+    if !dup3_flags_valid(old, new, flags) {
+        return Err(EINVAL);
+    }
+    let new_fd = ops.dup_at(old as usize, new as usize)?;
+    ops.set_cloexec(new_fd, flags & O_CLOEXEC != 0)?;
+    Ok(new_fd)
+}
+
+/// Shared `close(fd)` handler.
+pub fn close_fd<O: FdControlOps>(ops: &O, fd: usize) -> Result<(), Errno> {
+    ops.close(fd)
+}
+
+/// Shared `close_range(first, last, flags)` policy.
+pub fn close_range_fd<O: FdControlOps>(
+    ops: &O,
+    first: u64,
+    last: u64,
+    flags: u64,
+) -> Result<(), Errno> {
+    let flags = flags as u32;
+    if !close_range_valid(first, last, flags) {
+        return Err(EINVAL);
+    }
+    let max_fds = ops.max_fds();
+    if max_fds == 0 || first >= max_fds as u64 {
+        return Ok(());
+    }
+    let last = core::cmp::min(last, max_fds as u64 - 1);
+    if flags & CLOSE_RANGE_CLOEXEC != 0 {
+        for fd in first..=last {
+            let _ = ops.set_cloexec(fd as usize, true);
+        }
+    } else {
+        for fd in first..=last {
+            let _ = ops.close(fd as usize);
+        }
+    }
+    Ok(())
+}
+
+/// Shared `FIONBIO` ioctl body: decode the user's `int` flag and update the
+/// descriptor's nonblocking mode.
+pub fn fionbio_fd<O: FdControlOps + crate::vfs::UserMemory>(
+    ops: &O,
+    fd: usize,
+    arg: usize,
+) -> Result<(), Errno> {
+    if arg == 0 {
+        return Err(EFAULT);
+    }
+    let mut raw = [0u8; 4];
+    ops.copy_in(arg, &mut raw)?;
+    ops.set_nonblock(fd, u32::from_ne_bytes(raw) != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::UserMemory;
+    use std::cell::{Cell, RefCell};
 
     #[test]
     fn errno_values_match_linux() {
@@ -526,6 +676,221 @@ mod tests {
         assert_eq!(seek_offset(3, 10, 100, 0), Err(EINVAL));
         assert_eq!(seek_offset(0x1_0000_0000, 0, 0, 0), Err(EINVAL));
         assert_eq!(seek_offset(1, 10, 100, i64::MAX), Err(EINVAL));
+    }
+
+    #[derive(Clone, Copy)]
+    struct ControlSlot {
+        open: bool,
+        cloexec: bool,
+        nonblock: bool,
+        seals: u32,
+    }
+
+    struct ControlMock {
+        slots: RefCell<Vec<ControlSlot>>,
+        mem: RefCell<[u8; 4]>,
+        extra_calls: Cell<u32>,
+    }
+
+    impl ControlMock {
+        fn new() -> Self {
+            Self {
+                slots: RefCell::new(vec![
+                    ControlSlot {
+                        open: false,
+                        cloexec: false,
+                        nonblock: false,
+                        seals: 0,
+                    };
+                    8
+                ]),
+                mem: RefCell::new([0; 4]),
+                extra_calls: Cell::new(0),
+            }
+        }
+
+        fn open(&self, fd: usize, cloexec: bool, nonblock: bool) {
+            self.slots.borrow_mut()[fd] = ControlSlot {
+                open: true,
+                cloexec,
+                nonblock,
+                seals: 0,
+            };
+        }
+    }
+
+    impl UserMemory for ControlMock {
+        fn copy_in(&self, _addr: usize, dst: &mut [u8]) -> Result<(), Errno> {
+            if dst.len() > 4 {
+                return Err(EFAULT);
+            }
+            dst.copy_from_slice(&self.mem.borrow()[..dst.len()]);
+            Ok(())
+        }
+
+        fn copy_out(&self, _addr: usize, _src: &[u8]) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    impl FdControlOps for ControlMock {
+        fn dup_from(&self, fd: usize, min_fd: usize) -> Result<usize, Errno> {
+            let mut slots = self.slots.borrow_mut();
+            let source = *slots.get(fd).filter(|slot| slot.open).ok_or(EBADF)?;
+            let target = (min_fd..slots.len())
+                .find(|&slot| !slots[slot].open)
+                .ok_or(EMFILE)?;
+            slots[target] = ControlSlot {
+                open: true,
+                cloexec: false,
+                ..source
+            };
+            Ok(target)
+        }
+
+        fn dup_at(&self, old: usize, new: usize) -> Result<usize, Errno> {
+            let mut slots = self.slots.borrow_mut();
+            let source = *slots.get(old).filter(|slot| slot.open).ok_or(EBADF)?;
+            if new >= slots.len() {
+                return Err(EBADF);
+            }
+            slots[new] = ControlSlot {
+                open: true,
+                cloexec: false,
+                ..source
+            };
+            Ok(new)
+        }
+
+        fn cloexec(&self, fd: usize) -> Result<bool, Errno> {
+            let slots = self.slots.borrow();
+            slots.get(fd).filter(|slot| slot.open).map(|slot| slot.cloexec).ok_or(EBADF)
+        }
+
+        fn set_cloexec(&self, fd: usize, cloexec: bool) -> Result<(), Errno> {
+            let mut slots = self.slots.borrow_mut();
+            let slot = slots.get_mut(fd).filter(|slot| slot.open).ok_or(EBADF)?;
+            slot.cloexec = cloexec;
+            Ok(())
+        }
+
+        fn nonblock(&self, fd: usize) -> Result<bool, Errno> {
+            let slots = self.slots.borrow();
+            slots.get(fd).filter(|slot| slot.open).map(|slot| slot.nonblock).ok_or(EBADF)
+        }
+
+        fn set_nonblock(&self, fd: usize, nonblock: bool) -> Result<(), Errno> {
+            let mut slots = self.slots.borrow_mut();
+            let slot = slots.get_mut(fd).filter(|slot| slot.open).ok_or(EBADF)?;
+            slot.nonblock = nonblock;
+            Ok(())
+        }
+
+        fn close(&self, fd: usize) -> Result<(), Errno> {
+            let mut slots = self.slots.borrow_mut();
+            let slot = slots.get_mut(fd).filter(|slot| slot.open).ok_or(EBADF)?;
+            *slot = ControlSlot {
+                open: false,
+                cloexec: false,
+                nonblock: false,
+                seals: 0,
+            };
+            Ok(())
+        }
+
+        fn max_fds(&self) -> usize {
+            8
+        }
+
+        fn add_seals(&self, fd: usize, seals: u32) -> Result<(), Errno> {
+            let mut slots = self.slots.borrow_mut();
+            let slot = slots.get_mut(fd).filter(|slot| slot.open).ok_or(EBADF)?;
+            slot.seals |= seals;
+            Ok(())
+        }
+
+        fn get_seals(&self, fd: usize) -> Result<u32, Errno> {
+            let slots = self.slots.borrow();
+            slots.get(fd).filter(|slot| slot.open).map(|slot| slot.seals).ok_or(EBADF)
+        }
+
+        fn fcntl_extra(&self, _fd: usize, _cmd: FcntlCmd, _arg: u64) -> Result<i64, Errno> {
+            self.extra_calls.set(self.extra_calls.get() + 1);
+            Ok(77)
+        }
+    }
+
+    #[test]
+    fn fcntl_and_dup_handlers_share_lifecycle_rules() {
+        let ops = ControlMock::new();
+        ops.open(3, true, false);
+        assert_eq!(fcntl_fd(&ops, 3, F_GETFD as u64, 0), Ok(1));
+        assert_eq!(fcntl_fd(&ops, 3, F_SETFD as u64, 0), Ok(0));
+        assert_eq!(fcntl_fd(&ops, 3, F_GETFD as u64, 0), Ok(0));
+        assert_eq!(fcntl_fd(&ops, 3, F_GETFL as u64, 0), Ok(O_RDWR as i64));
+        assert_eq!(fcntl_fd(&ops, 3, F_SETFL as u64, O_NONBLOCK as u64), Ok(0));
+        assert_eq!(fcntl_fd(&ops, 3, F_GETFL as u64, 0), Ok((O_RDWR | O_NONBLOCK) as i64));
+
+        // A plain F_DUPFD clears CLOEXEC, while F_DUPFD_CLOEXEC sets it.
+        ops.set_cloexec(3, true).unwrap();
+        assert_eq!(fcntl_fd(&ops, 3, F_DUPFD as u64, 4), Ok(4));
+        assert_eq!(ops.cloexec(4), Ok(false));
+        assert_eq!(fcntl_fd(&ops, 3, F_DUPFD_CLOEXEC as u64, 4), Ok(5));
+        assert_eq!(ops.cloexec(5), Ok(true));
+        assert_eq!(fcntl_fd(&ops, 3, F_DUPFD as u64, 8), Err(EINVAL));
+        assert_eq!(fcntl_fd(&ops, 3, F_ADD_SEALS as u64, 3), Ok(0));
+        assert_eq!(fcntl_fd(&ops, 3, F_GET_SEALS as u64, 0), Ok(3));
+        assert_eq!(fcntl_fd(&ops, 3, 999, 0), Ok(77));
+        assert_eq!(ops.extra_calls.get(), 1);
+        assert_eq!(fcntl_fd(&ops, 9, F_GETFD as u64, 0), Err(EBADF));
+
+        assert_eq!(dup_fd(&ops, 9), Err(EBADF));
+        let target = dup2_fd(&ops, 3, 6).unwrap();
+        assert_eq!(target, 6);
+        assert_eq!(ops.cloexec(6), Ok(false));
+        assert_eq!(ops.nonblock(6), Ok(true));
+        assert_eq!(dup2_fd(&ops, 3, 3), Ok(3));
+        assert_eq!(ops.cloexec(3), Ok(true));
+        assert_eq!(dup3_fd(&ops, 3, 7, O_CLOEXEC as u64), Ok(7));
+        assert_eq!(ops.cloexec(7), Ok(true));
+        assert_eq!(dup3_fd(&ops, 3, 7, 0), Ok(7));
+        assert_eq!(ops.cloexec(7), Ok(false));
+        assert_eq!(dup3_fd(&ops, 3, 3, 0), Err(EINVAL));
+        assert_eq!(dup3_fd(&ops, 3, 4, O_NONBLOCK as u64), Err(EINVAL));
+        // Failed dup2 leaves the target untouched.
+        assert_eq!(dup2_fd(&ops, 9, 6), Err(EBADF));
+        assert_eq!(ops.cloexec(6), Ok(false));
+    }
+
+    #[test]
+    fn close_range_and_fionbio_handlers() {
+        let ops = ControlMock::new();
+        for fd in 2..6 {
+            ops.open(fd, false, false);
+        }
+        assert_eq!(close_range_fd(&ops, 2, 4, CLOSE_RANGE_CLOEXEC as u64), Ok(()));
+        for fd in 2..=4 {
+            assert_eq!(ops.cloexec(fd), Ok(true));
+        }
+        assert_eq!(ops.cloexec(5), Ok(false));
+        assert_eq!(close_range_fd(&ops, 4, 3, 0), Err(EINVAL));
+        assert_eq!(close_range_fd(&ops, 2, 4, 1), Err(EINVAL));
+        assert_eq!(close_range_fd(&ops, 2, 4, 0), Ok(()));
+        for fd in 2..=4 {
+            assert_eq!(ops.cloexec(fd), Err(EBADF));
+        }
+        assert_eq!(ops.cloexec(5), Ok(false));
+        assert_eq!(close_range_fd(&ops, 10, 20, 0), Ok(()));
+
+        ops.open(1, false, false);
+        *ops.mem.borrow_mut() = 1i32.to_ne_bytes();
+        assert_eq!(fionbio_fd(&ops, 1, 0x1000), Ok(()));
+        assert_eq!(ops.nonblock(1), Ok(true));
+        *ops.mem.borrow_mut() = 0i32.to_ne_bytes();
+        assert_eq!(fionbio_fd(&ops, 1, 0x1000), Ok(()));
+        assert_eq!(ops.nonblock(1), Ok(false));
+        assert_eq!(fionbio_fd(&ops, 1, 0), Err(EFAULT));
+        assert_eq!(fionbio_fd(&ops, 9, 0x1000), Err(EBADF));
     }
 
     mod handler_mock {

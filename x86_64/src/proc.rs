@@ -1263,11 +1263,6 @@ pub fn fd_close(pid: u64, fd: u64) -> bool {
     canq_common::fd::close(&mut p.fds, fd as usize).is_some()
 }
 
-/// Duplicate `oldfd` into the lowest free descriptor.
-pub fn fd_dup(pid: u64, oldfd: u64) -> Option<u64> {
-    fd_dup_from(pid, oldfd, 0)
-}
-
 /// Duplicate `oldfd` into the lowest free descriptor at or above `min_fd`.
 pub fn fd_dup_from(pid: u64, oldfd: u64, min_fd: u64) -> Option<u64> {
     if min_fd as usize >= MAX_FDS {

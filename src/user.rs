@@ -180,6 +180,7 @@ const LINUX_GETPGID: usize = 155;
 const LINUX_GETSID: usize = 156;
 const LINUX_SETSID: usize = 157;
 const LINUX_GETPPID: usize = 173;
+const LINUX_CLOSE_RANGE: usize = 436;
 const LINUX_PSELECT6: usize = 72;
 const LINUX_PPOLL: usize = 73;
 const LINUX_UNAME: usize = 160;
@@ -1556,6 +1557,7 @@ fn is_linux_syscall(nr: usize) -> bool {
             | LINUX_GETSID
             | LINUX_SETSID
             | LINUX_GETPPID
+            | LINUX_CLOSE_RANGE
             | LINUX_PSELECT6
             | LINUX_PPOLL
             | LINUX_UNAME
@@ -1652,6 +1654,7 @@ fn linux_ecall(
         LINUX_GETSID => sys_getsid(a0 as isize),
         LINUX_SETSID => sys_setsid(),
         LINUX_GETPPID => sys_getppid(),
+        LINUX_CLOSE_RANGE => sys_close_range(a0, a1, a2),
         LINUX_PSELECT6 => sys_pselect6(a0, a1, a2, a3, a4, a5),
         LINUX_PPOLL => sys_ppoll(a0, a1, a2),
         LINUX_EVENTFD2 => sys_eventfd2(a0, a1),
@@ -3331,6 +3334,70 @@ impl FdOps for RiscvFds {
     }
 }
 
+impl canq_common::syscall::FdControlOps for RiscvFds {
+    fn dup_from(&self, fd: usize, min_fd: usize) -> Result<usize, canq_common::syscall::Errno> {
+        unsafe { (*self.as_).dup_fd(fd, min_fd) }.map_err(errno_from_isize)
+    }
+
+    fn dup_at(&self, old: usize, new: usize) -> Result<usize, canq_common::syscall::Errno> {
+        unsafe { (*self.as_).dup_fd_at(old, new) }.map_err(errno_from_isize)
+    }
+
+    fn cloexec(&self, fd: usize) -> Result<bool, canq_common::syscall::Errno> {
+        unsafe { (*self.as_).fd_cloexec(fd) }.map_err(errno_from_isize)
+    }
+
+    fn set_cloexec(
+        &self,
+        fd: usize,
+        cloexec: bool,
+    ) -> Result<(), canq_common::syscall::Errno> {
+        unsafe { (*self.as_).set_fd_cloexec(fd, cloexec) }.map_err(errno_from_isize)
+    }
+
+    fn nonblock(&self, fd: usize) -> Result<bool, canq_common::syscall::Errno> {
+        unsafe { (*self.as_).stat_fd(fd) }.map_err(errno_from_isize)?;
+        Ok(unsafe { (*self.as_).is_nonblock(fd) })
+    }
+
+    fn set_nonblock(
+        &self,
+        fd: usize,
+        nonblock: bool,
+    ) -> Result<(), canq_common::syscall::Errno> {
+        unsafe { (*self.as_).set_nonblock(fd, nonblock) }.map_err(errno_from_isize)
+    }
+
+    fn close(&self, fd: usize) -> Result<(), canq_common::syscall::Errno> {
+        unsafe { (*self.as_).close_fd(fd) }.map_err(errno_from_isize)
+    }
+
+    fn max_fds(&self) -> usize {
+        crate::mm::MAX_FDS
+    }
+
+    fn add_seals(&self, fd: usize, seals: u32) -> Result<(), canq_common::syscall::Errno> {
+        match unsafe { (*self.as_).mem_fd(fd) } {
+            Some((store, index)) => store
+                .store()
+                .add_seals(index, seals)
+                .map(|_| ())
+                .map_err(errno_from_isize),
+            None => Err(canq_common::syscall::EINVAL),
+        }
+    }
+
+    fn get_seals(&self, fd: usize) -> Result<u32, canq_common::syscall::Errno> {
+        match unsafe { (*self.as_).mem_fd(fd) } {
+            Some((store, index)) => store
+                .store()
+                .get_seals(index)
+                .map_err(errno_from_isize),
+            None => Err(canq_common::syscall::EINVAL),
+        }
+    }
+}
+
 fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> isize {
     if !canq_common::syscall::open_flags_valid(flags as u64) {
         return EINVAL;
@@ -3870,17 +3937,10 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
     // FIONBIO is a generic file/socket ioctl, not a terminal one.  GLib and
     // glycin use it to make their private D-Bus socket non-blocking.
     if request == FIONBIO {
-        if arg == 0 {
-            return EFAULT;
-        }
-        let mut raw = [0u8; 4];
-        if let Err(error) = copy_from_user(arg, &mut raw) {
-            return error;
-        }
-        let nonblock = u32::from_ne_bytes(raw) != 0;
-        return match unsafe { (*as_).set_nonblock(fd, nonblock) } {
+        let fds = RiscvFds { as_ };
+        return match canq_common::syscall::fionbio_fd(&fds, fd, arg) {
             Ok(()) => 0,
-            Err(error) => error,
+            Err(error) => -(error as isize),
         };
     }
     if let Some(device) = unsafe { (*as_).dev_fd(fd) } {
@@ -3955,62 +4015,14 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
 }
 
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
-    use canq_common::syscall::{FcntlCmd, O_NONBLOCK};
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EBADF;
     }
-    let command = FcntlCmd::decode(cmd as u32);
-    match command {
-        FcntlCmd::DupFd | FcntlCmd::DupFdCloexec => {
-            match unsafe { (*as_).dup_fd(fd, arg) } {
-                Ok(new_fd) => {
-                    if matches!(command, FcntlCmd::DupFdCloexec) {
-                        let _ = unsafe { (*as_).set_fd_cloexec(new_fd, true) };
-                    }
-                    new_fd as isize
-                }
-                Err(error) => error,
-            }
-        }
-        FcntlCmd::GetFd => match unsafe { (*as_).fd_cloexec(fd) } {
-            Ok(cloexec) => canq_common::syscall::fcntl_getfd(cloexec) as isize,
-            Err(error) => error,
-        },
-        FcntlCmd::SetFd => match unsafe {
-            (*as_).set_fd_cloexec(fd, canq_common::syscall::fcntl_setfd(arg as u32))
-        } {
-            Ok(()) => 0,
-            Err(error) => error,
-        },
-        FcntlCmd::GetFl => {
-            if unsafe { (*as_).stat_fd(fd) }.is_err() {
-                return EBADF;
-            }
-            canq_common::syscall::fcntl_getfl(unsafe { (*as_).is_nonblock(fd) }) as isize
-        }
-        FcntlCmd::SetFl => {
-            let flags = canq_common::syscall::fcntl_setfl(0, arg as u32);
-            match unsafe { (*as_).set_nonblock(fd, flags & O_NONBLOCK != 0) } {
-                Ok(()) => 0,
-                Err(error) => error,
-            }
-        }
-        FcntlCmd::AddSeals => match unsafe { (*as_).mem_fd(fd) } {
-            Some((store, index)) => match store.store().add_seals(index, arg as u32) {
-                Ok(_) => 0,
-                Err(error) => error,
-            },
-            None => EINVAL,
-        },
-        FcntlCmd::GetSeals => match unsafe { (*as_).mem_fd(fd) } {
-            Some((store, index)) => match store.store().get_seals(index) {
-                Ok(seals) => seals as isize,
-                Err(error) => error,
-            },
-            None => EINVAL,
-        },
-        _ => ENOSYS,
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::fcntl_fd(&fds, fd, cmd as u64, arg as u64) {
+        Ok(value) => value as isize,
+        Err(error) => -(error as isize),
     }
 }
 
@@ -4019,30 +4031,22 @@ fn sys_dup(fd: usize) -> isize {
     if as_.is_null() {
         return EBADF;
     }
-    match unsafe { (*as_).dup_fd(fd, 0) } {
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::dup_fd(&fds, fd) {
         Ok(fd) => fd as isize,
-        Err(error) => error,
+        Err(error) => -(error as isize),
     }
 }
 
 fn sys_dup3(old: usize, new: usize, flags: usize) -> isize {
-    if !canq_common::syscall::dup3_flags_valid(old as u64, new as u64, flags as u32) {
-        return EINVAL;
-    }
     let as_ = unsafe { (*current_task()).mm };
     if as_.is_null() {
         return EBADF;
     }
-    match unsafe { (*as_).dup_fd_at(old, new) } {
-        Ok(fd) => {
-            if flags & O_CLOEXEC != 0 {
-                if let Err(error) = unsafe { (*as_).set_fd_cloexec(fd, true) } {
-                    return error;
-                }
-            }
-            fd as isize
-        }
-        Err(error) => error,
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::dup3_fd(&fds, old as u64, new as u64, flags as u64) {
+        Ok(fd) => fd as isize,
+        Err(error) => -(error as isize),
     }
 }
 
@@ -5153,9 +5157,22 @@ fn sys_close(fd: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    match unsafe { (*as_).close_fd(fd) } {
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::close_fd(&fds, fd) {
         Ok(()) => 0,
-        Err(error) => error,
+        Err(error) => -(error as isize),
+    }
+}
+
+fn sys_close_range(first: usize, last: usize, flags: usize) -> isize {
+    let as_ = unsafe { (*current_task()).mm };
+    if as_.is_null() {
+        return EFAULT;
+    }
+    let fds = RiscvFds { as_ };
+    match canq_common::syscall::close_range_fd(&fds, first as u64, last as u64, flags as u64) {
+        Ok(()) => 0,
+        Err(error) => -(error as isize),
     }
 }
 

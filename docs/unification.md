@@ -123,13 +123,22 @@ pointers; the current x86 binding still uses task-slot indices internally.
   directory rewind and short-buffer handling exist once.  Native syscall
   numbers remain per architecture because the RISC-V generic ABI and the
   x86_64 legacy ABI disagree.
+- `common::syscall::FdControlOps` and its handlers own descriptor lifecycle
+  policy: `fcntl` duplication/flags/seals, `dup`, `dup2`, `dup3`,
+  `close`, `close_range` and the generic `FIONBIO` ioctl.  RISC-V
+  `RiscvFds` and x86 `X86Fds` adapt these to their descriptor tables and
+  object-release rules, so `F_DUPFD*` clears/sets `FD_CLOEXEC`, `dup2`
+  clears it on a replacement target, and x86 no longer loses nonblock or
+  close-on-exec flags during `dup3`.
 - `common/src/fd.rs`: descriptor-slot policy.  Both kernels implement the
   `Slot` trait for their payload and use the same lowest-free search,
   install, duplicate, replace and close rules.  Locking and object release
   stay with the kernel that owns the descriptor payload.
-- `common/src/poll.rs`: `pollfd` layout, `POLL*` bits, `fd_set` encoding and
-  the translation between `select` interest sets and `poll` readiness.
-  RISC-V `pselect6`/`ppoll` and x86 `select`/`poll` now share this ABI code.
+- `common/src/poll.rs`: `pollfd` layout, `POLL*` bits, `fd_set` encoding,
+  the translation between `select` interest sets and `poll` readiness, and
+  the shared `poll_scan`/`select_pollfds`/`collect_select_results` array
+  helpers.  RISC-V `pselect6`/`ppoll` and x86 `select`/`poll` use this ABI
+  and scan policy.
 - `common/src/vfs.rs`: the path-component walk, directory-entry encoding and
   open VFS object traits.  Filesystems provide exact lookup,
   directory/symlink predicates and readlink; the shared resolver handles
@@ -553,6 +562,23 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - Both ports still implement their filesystem backends and persistence
   formats behind the shared core and `common::vfs` traits.
 
+### Phase 13: descriptor lifecycle and poll/syscall policy (done)
+
+- `common::syscall::FdControlOps` abstracts each kernel's descriptor table
+  enough for one `fcntl`, `dup`, `dup2`, `dup3`, `close`, `close_range` and
+  `FIONBIO` implementation.  Shared tests cover duplicate allocation,
+  `FD_CLOEXEC` clearing/setting, target replacement, seal commands,
+  close-range modes and invalid descriptors.
+- x86's inline `dup`/`dup2`/`dup3` dispatch now uses the shared handlers;
+  `dup3` preserves unrelated status flags instead of replacing them, and
+  RISC-V gains the `close_range` syscall with the same validation.
+- `common::poll` adds `PollReady`, `poll_scan`, `select_pollfds` and
+  `collect_select_results`.  x86 `poll`/`ppoll`/`select` use the shared
+  scanners; both ports keep their timer/interrupt wait mechanics and native
+  readiness probes.
+- RISC-V `FIONBIO` and x86 `FIONBIO` now share the user-copy and
+  nonblocking-update body over their `FdControlOps` adapters.
+
 ## Invariants for the migration
 
 1. No phase lands without the existing RISC-V `make check` and the x86
@@ -581,11 +607,12 @@ pointers; the current x86 binding still uses task-slot indices internally.
   boot phase sequence, the syscall/VFS/fd ABI vocabulary, VFS object traits
   and the common read/write/seek/stat/open/getdents handler bodies are now
   shared contracts, as are the eventfd/timerfd/signalfd/epoll and AF_UNIX
-  endpoint state machines, the byte ring, the memory-file/overlay table core
-  and the file syscall handler bodies.  What remains is per-architecture
-  object storage, static initramfs/device and mount dispatch, persistence
-  formats, ancillary/accept queues, and the remaining task/process, MM,
-  driver and build-boundary splits.
+  endpoint state machines, the byte ring, the memory-file/overlay table core,
+  descriptor lifecycle/poll-scan policy and the file syscall handler bodies.
+  What remains is per-architecture object storage, static initramfs/device
+  and mount dispatch, persistence formats, ancillary/accept queues, native
+  wait loops, and the remaining task/process, MM, driver and build-boundary
+  splits.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

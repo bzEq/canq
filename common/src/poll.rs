@@ -174,6 +174,65 @@ impl Default for FdSet {
     }
 }
 
+/// Readiness probe used by the shared poll-array scanner.
+pub trait PollReady {
+    fn poll_ready(&self, fd: usize, events: u16) -> u16;
+}
+
+/// Fill `revents` for every entry and return how many became ready.
+pub fn poll_scan<P: PollReady>(probe: &P, fds: &mut [PollFd]) -> usize {
+    let mut ready = 0usize;
+    for entry in fds.iter_mut() {
+        entry.revents = 0;
+        if entry.fd < 0 {
+            continue;
+        }
+        let mask = probe.poll_ready(entry.fd as usize, entry.events);
+        entry.revents = mask;
+        if mask != 0 {
+            ready += 1;
+        }
+    }
+    ready
+}
+
+/// Translate `select` interest sets into `pollfd` entries.
+pub fn select_pollfds(sets: &[FdSet; 3], nfds: usize, out: &mut [PollFd]) -> usize {
+    let nfds = core::cmp::min(nfds, FD_SETSIZE);
+    let mut count = 0usize;
+    for fd in 0..nfds {
+        let events = select_events(
+            sets[0].contains(fd),
+            sets[1].contains(fd),
+            sets[2].contains(fd),
+        );
+        if events != 0 && count < out.len() {
+            out[count] = PollFd::new(fd as i32, events);
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Populate `select` result sets from the `revents` written by `poll_scan`.
+pub fn collect_select_results(fds: &[PollFd], sets: &mut [FdSet; 3]) {
+    for entry in fds {
+        if entry.fd < 0 {
+            continue;
+        }
+        let fd = entry.fd as usize;
+        if read_ready(entry.revents) {
+            sets[0].insert(fd);
+        }
+        if write_ready(entry.revents) {
+            sets[1].insert(fd);
+        }
+        if except_ready(entry.revents) {
+            sets[2].insert(fd);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +293,47 @@ mod tests {
         assert!(!decoded.contains(63));
         assert!(FdSet::from_ne_bytes(&[0u8; 15]).is_none());
         assert!(FdSet::from_ne_bytes(&[0u8; FD_SET_WORDS * 8 + 8]).is_none());
+    }
+
+    #[test]
+    fn poll_scan_and_select_translation() {
+        struct Probe;
+        impl PollReady for Probe {
+            fn poll_ready(&self, fd: usize, events: u16) -> u16 {
+                match fd {
+                    3 => events & POLLIN,
+                    4 => events & POLLOUT,
+                    _ => 0,
+                }
+            }
+        }
+
+        let mut fds = [
+            PollFd::new(-1, POLLIN),
+            PollFd::new(3, POLLIN | POLLOUT),
+            PollFd::new(4, POLLOUT),
+            PollFd::new(5, POLLIN),
+        ];
+        assert_eq!(poll_scan(&Probe, &mut fds), 2);
+        assert_eq!(fds[0].revents, 0);
+        assert_eq!(fds[1].revents, POLLIN);
+        assert_eq!(fds[2].revents, POLLOUT);
+        assert_eq!(fds[3].revents, 0);
+
+        let mut sets = [FdSet::new(); 3];
+        sets[0].insert(3);
+        sets[1].insert(3);
+        sets[1].insert(4);
+        let mut out = [PollFd::new(-1, 0); 4];
+        assert_eq!(select_pollfds(&sets, 8, &mut out), 2);
+        assert_eq!(out[0], PollFd::new(3, POLLIN | POLLOUT));
+        assert_eq!(out[1], PollFd::new(4, POLLOUT));
+        poll_scan(&Probe, &mut out[..2]);
+        let mut results = [FdSet::new(); 3];
+        collect_select_results(&out[..2], &mut results);
+        assert!(results[0].contains(3));
+        assert!(!results[0].contains(4));
+        assert!(results[1].contains(4));
+        assert!(!results[1].contains(3));
     }
 }
