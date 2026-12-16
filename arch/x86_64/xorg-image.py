@@ -154,7 +154,7 @@ def main():
     if not os.path.isfile(BASE_CPIO):
         raise SystemExit(f"base initramfs not found: {BASE_CPIO}")
     if not os.path.isfile(DESKTOP_INIT):
-        raise SystemExit("desktop init not built; run cargo in x86_64/desktop")
+        raise SystemExit("desktop init not built; run cargo in arch/x86_64/desktop")
     if os.path.exists(WORK):
         shutil.rmtree(WORK)
     os.makedirs(ROOT)
@@ -236,7 +236,7 @@ def main():
 
     run(
         sys.executable,
-        os.path.join(os.path.dirname(ROOT_DIR), "scripts", "mkinitramfs.py"),
+        os.path.join(os.path.dirname(os.path.dirname(ROOT_DIR)), "scripts", "mkinitramfs.py"),
         ROOT,
         INITRAMFS,
     )

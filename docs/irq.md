@@ -34,7 +34,7 @@ goldfish RTC 11.
 
 ## Executor
 
-`src/exec.rs` provides three executor kernel tasks pinned to hart 0, one per
+`arch/riscv64/src/exec.rs` provides three executor kernel tasks pinned to hart 0, one per
 scheduler priority band:
 
 | band | task | priority |

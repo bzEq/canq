@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 LIMINE_DIR=${LIMINE_DIR:-}
 if [ -z "$LIMINE_DIR" ]; then
     for candidate in \
-        "$PWD/../limine-binary" \
+        "$PWD/../../limine-binary" \
         "/build/non-tmp/opencode/limine-12.11.3/limine-binary"
     do
         if [ -x "$candidate/limine" ] && [ -f "$candidate/limine-bios.sys" ]; then

@@ -1,14 +1,15 @@
-[package]
-name = "canq"
-version = "0.16.0"
-edition = "2021"
-license = "GPL-2.0-only"
-build = "build.rs"
-
-[dependencies]
-intrusive-collections = { version = "0.10", default-features = false }
-intrusive-heap = { path = "intrusive_heap" }
-canq-common = { path = "common" }
+[workspace]
+resolver = "2"
+members = ["common", "arch/riscv64", "arch/x86_64"]
+default-members = ["arch/riscv64"]
+exclude = [
+    "arch/x86_64/desktop",
+    "arch/x86_64/user",
+    "intrusive_heap",
+    "loom_models",
+    "user",
+    "verify",
+]
 
 [profile.dev]
 panic = "abort"

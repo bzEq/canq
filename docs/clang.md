@@ -81,13 +81,13 @@ kernel or a larger user VA layout remains future work.
 
 **Status: implemented for the Clang smoke test.**
 
-- `build.rs` creates a newc cpio archive; `src/fs.rs` parses it.  An optional
+- `build.rs` creates a newc cpio archive; `arch/riscv64/src/fs.rs` parses it.  An optional
   QEMU `-initrd` archive is located through `/chosen`'s
   `linux,initrd-start/end` properties and replaces the embedded archive.
 - Each mm has a 32-entry fd table with `0/1/2` on the UART and
   `openat`/`read`/`pread64`/`write`/`writev`/`lseek`/`close`/`fstat`/
   `newfstatat`/`faccessat`/`readlinkat`.
-- `src/tmpfs.rs` provides a small writable pool (16 entries of 64 KiB) for
+- `arch/riscv64/src/tmpfs.rs` provides a small writable pool (16 entries of 64 KiB) for
   `/tmp`, with `O_CREAT`/`O_TRUNC`/`O_APPEND`, `ftruncate`, `renameat2` and
   `unlinkat`.  `execve` can load an image directly from tmpfs.
 - The external archive also carries musl's `/usr/include`, the

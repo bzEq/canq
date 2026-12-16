@@ -359,7 +359,7 @@ def build_wnck_shim(gtk, root):
         "-O2",
         "-o",
         out,
-        os.path.join(os.path.dirname(ROOT_DIR), "scripts", "xorg-helpers", "wnck-shim.c"),
+        os.path.join(os.path.dirname(os.path.dirname(ROOT_DIR)), "scripts", "xorg-helpers", "wnck-shim.c"),
         os.path.join(ROOT_DIR, "helpers", "gdkpixbuf-compat.c"),
         *libs,
         "-lc",
@@ -575,14 +575,14 @@ def main():
         shutil.copyfile(RCS, os.path.join(root, "etc", "rcS"))
         os.chmod(os.path.join(root, "etc", "rcS"), 0o755)
 
-    watchdog = os.path.join(os.path.dirname(ROOT_DIR), "scripts", "xfce-wm-watchdog.sh")
+    watchdog = os.path.join(os.path.dirname(os.path.dirname(ROOT_DIR)), "scripts", "xfce-wm-watchdog.sh")
     shutil.copyfile(watchdog, os.path.join(root, "etc", "xfce-wm-watchdog.sh"))
     os.chmod(os.path.join(root, "etc", "xfce-wm-watchdog.sh"), 0o755)
 
     prune_clang(root)
     run(
         sys.executable,
-        os.path.join(os.path.dirname(ROOT_DIR), "scripts", "mkinitramfs.py"),
+        os.path.join(os.path.dirname(os.path.dirname(ROOT_DIR)), "scripts", "mkinitramfs.py"),
         root,
         INITRAMFS,
     )

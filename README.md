@@ -128,7 +128,7 @@ Dependencies (already prepared under `tools/` in this workspace):
 - `qemu-system-riscv64` + OpenSBI (locally unpacked in `tools/sysroot`)
 - JDK 21 and `tla2tools.jar` (`tools/jdk`, `tools/tla2tools.jar`)
 
-`build.rs` also builds the embedded user program from `user/` into a separate
+`arch/riscv64/build.rs` also builds the embedded user program from `user/` into a separate
 freestanding ELF (target directory `user/target/`), so a normal `cargo build`
 produces both the kernel and the init process.  `scripts/setup-tools.sh`
 documents how the QEMU/JDK/TLA+ tools are fetched.
@@ -341,12 +341,12 @@ GTK3 window path.
 
 ## Physical memory
 
-- `src/frame_alloc.rs` uses a buddy allocator: 4 KiB frames, orders 0..19
+- `arch/riscv64/src/frame_alloc.rs` uses a buddy allocator: 4 KiB frames, orders 0..19
   for 2 GiB of RAM, per-order free lists and a flat free-block bitset.
   Allocations split larger blocks and frees merge with the buddy.  The
   original bitmap implementation remains in `common/src/frame_alloc.rs` as
   the Kani/host-test reference.
-- `src/frames.rs` reserves OpenSBI (the first 2 MiB) and the kernel image
+- `arch/riscv64/src/frames.rs` reserves OpenSBI (the first 2 MiB) and the kernel image
   (text/data/bss, boot stacks and the allocator's own bitmaps), then manages
   the rest. `init()` must run on the boot hart before any task is created.
 - Task stacks (8 contiguous frames) and per-process address spaces come from
@@ -378,12 +378,12 @@ GTK3 window path.
 
 ## Sv39 paging
 
-- `src/paging_core.rs` implements the Sv39 structure: PTE encode/decode,
+- `arch/riscv64/src/paging_core.rs` implements the Sv39 structure: PTE encode/decode,
   canonical-address checks, the three-level walk, and
   `map` / `unmap` / `protect` / `translate` for 4 KiB leaves. The page-table
   memory is abstracted behind `PageTableMemory`, so the same source is used
   by the kernel and by Kani.
-- `src/paging.rs` builds the kernel address space: all of RAM is identity
+- `arch/riscv64/src/paging.rs` builds the kernel address space: all of RAM is identity
   mapped, then `.text` is tightened to RX, `.rodata` to read-only, and
   everything else (data/bss, heap, stacks, free RAM) is RW NX. The SiFive
   test finisher and the UART are mapped as device pages. Kernel mappings
@@ -431,7 +431,7 @@ GTK3 window path.
   kernel, an HHDM direct map for RAM, a vmalloc/ioremap region and no
   identity mapping.  It is described in
   [`docs/vm-layout.md`](docs/vm-layout.md).  The boot path in
-  [`x86_64/`](x86_64/) is a `common::boot::BootOps` implementation and now
+  [`arch/x86_64/`](arch/x86_64/) is a `common::boot::BootOps` implementation and now
   covers the kernel PML4/HHDM, LAPIC/PIT/IOAPIC
   interrupt paths, SMP AP bring-up with IPIs, VMALLOC `ioremap` and
   guard-page kernel stacks, a physical frame allocator with COW refcounts,
@@ -443,18 +443,18 @@ GTK3 window path.
   `mmap`/`brk` and a static musl BusyBox probe, trace P0 rings with
   `canq.trace`/`canq.trace.all`, and a minimal ring-3 syscall test; its smoke
   tests are
-  [`x86_64/check.sh`](x86_64/check.sh) and
-  [`x86_64/trace-check.sh`](x86_64/trace-check.sh).  RISC-V keeps the
+  [`arch/x86_64/check.sh`](arch/x86_64/check.sh) and
+  [`arch/x86_64/trace-check.sh`](arch/x86_64/trace-check.sh).  RISC-V keeps the
   identity-mapped Sv39 layout until the architecture split is complete.
 
 ## User mode and address spaces
 
-- `src/mm.rs` owns `AddressSpace`: a private Sv39 root whose kernel root
+- `arch/riscv64/src/mm.rs` owns `AddressSpace`: a private Sv39 root whose kernel root
   entries (devices and RAM) are copied from the shared kernel root, with the
   user window left empty.  User mappings live in root entry 4
   (4 GiB .. 5 GiB); user PTEs have U=1, kernel PTEs do not, so U-mode cannot
   touch kernel memory or page tables.  Each address space gets a non-zero
-  ASID (0 is the kernel) from `src/asid_alloc.rs` and tracks an `mm_cpumask`
+  ASID (0 is the kernel) from `arch/riscv64/src/asid_alloc.rs` and tracks an `mm_cpumask`
   of harts that currently have it loaded.  `AddressSpace.refs` counts the
   tasks sharing it: `clone` retains a reference before spawning a thread,
   every task releases its reference when reaped, and only the last release
@@ -473,25 +473,25 @@ GTK3 window path.
   `unmap`.  Unlike `MM_LOCK`, it may block, so overlapping range operations
   from threads sharing the mm are serialized without spinning with IRQs
   disabled.
-- `src/asm/trap.S` uses `sscratch` for user traps: while U-mode runs it
+- `arch/riscv64/src/asm/trap.S` uses `sscratch` for user traps: while U-mode runs it
   points at a per-hart `TrapState` holding the kernel stack top and kernel
   `tp`.  Trap entry switches to the kernel stack, restores `tp` before any
   Rust code, and saves the user `tp`/`sp` in the trap frame; trap return
   publishes the next kernel stack top and restores the user registers before
   `sret`.  `tp` and `t0` preservation across syscalls is covered by the user
   test.
-- `build.rs` also packs the user ELF, the static/dynamic musl hello
+- `arch/riscv64/build.rs` also packs the user ELF, the static/dynamic musl hello
   fixtures, `libfoo.so`, the dynamic loader and `/hello.txt` into a newc cpio
-  initramfs.  `src/fs.rs` parses that archive (or a larger QEMU `-initrd`
+  initramfs.  `arch/riscv64/src/fs.rs` parses that archive (or a larger QEMU `-initrd`
   located through the DTB); `/bin/canq-user` is used by exec, `/bin/hello*`
   are the musl smoke tests, and the file syscalls read `/hello.txt`.
-  `src/tmpfs.rs` adds a small writable filesystem for `/tmp`; compiler output
+  `arch/riscv64/src/tmpfs.rs` adds a small writable filesystem for `/tmp`; compiler output
   is written there with `write`/`lseek`/`ftruncate`/`renameat2`, and the
   linked program is exec'd directly from tmpfs.
   `user/musl/build.sh` and `build-dyn.sh` document how to rebuild the
   fixtures; normal builds use the committed binaries so no C toolchain is
   required.
-- `src/user.rs` loads the embedded user ELF: it validates the ELF64 program
+- `arch/riscv64/src/user.rs` loads the embedded user ELF: it validates the ELF64 program
   headers, maps each PT_LOAD segment with W^X user permissions (RX/R/RW),
   copies file bytes, zeroes BSS, and maps a 256-page (1 MiB) user stack with
   an unmapped guard page.  `brk` pages live in their own fixed window and
@@ -680,12 +680,12 @@ blocked in futex and checks that the address space is reaped.
 
 ## Interrupts and async bottom halves
 
-- `src/irq.rs` drives the QEMU `virt` PLIC (`0xc000000`, 95 sources, one
+- `arch/riscv64/src/irq.rs` drives the QEMU `virt` PLIC (`0xc000000`, 95 sources, one
   S-mode context per hart) and keeps a static `IrqDesc` per source with one
   top-half handler, an enable flag and a hit counter.
 - Cause 9 claims one source, runs its handler and completes it.  An
   unhandled source is disabled rather than completed forever.
-- `src/exec.rs` provides three executor tasks pinned to hart 0
+- `arch/riscv64/src/exec.rs` provides three executor tasks pinned to hart 0
   (`PRIO_HIGH`/`PRIO_MED`/`PRIO_LOW`).  Static `AsyncTask<N>` nodes hold
   inline futures, so interrupt top halves can wake bottom halves without
   allocating.  Wakes that arrive before the first poll or during a poll are
@@ -726,7 +726,7 @@ blocked in futex and checks that the address space is reaped.
   `pop_front`, `erase`, `clear`.  Insert/pop/erase are O(log n); front, len
   and is_empty are O(1).  A node may be in at most one heap, and its key must
   not change while linked (erase, update, reinsert to re-arm a timer).
-- Kernel use: `src/timer.rs` wraps the heap in an `IrqSpinLock`, keyed by
+- Kernel use: `arch/riscv64/src/timer.rs` wraps the heap in an `IrqSpinLock`, keyed by
   absolute `rdtime` deadlines.  A blocked task keeps its `Timer` node on its
   own kernel stack; the 10 ms timer interrupt pops expired nodes and wakes
   their tasks.  `sleep_ms` marks the task `TASK_BLOCKED` while holding the
@@ -883,7 +883,7 @@ Key points:
 - **Direct handoff**: after waking, the waiter re-checks `owner == self` and
   returns from `lock()` without contending again. This avoids a thundering
   herd and preserves FIFO within a priority level.
-- **Deliberate differences from Solaris** (see `src/sync.rs`): the turnstile
+- **Deliberate differences from Solaris** (see `arch/riscv64/src/sync.rs`): the turnstile
   is embedded in the mutex instead of living in a global hash table; wake-one
   plus ownership handoff instead of wake-all; the chain walk is bounded
   rather than unbounded.  The per-task held-lock list makes nested
@@ -1065,7 +1065,7 @@ paths are backed by six layers:
   `Slab` class/free-list logic, `PageTable::copy_leaf` and the existing
   frame/ASID/Sv39 cores.  Bounds are explicit in each harness.
 - **Loom/permutation models**: `loom_models/` compiles the real
-  `src/refcount.rs` and `src/shootdown.rs` with Loom atomics, so those tests
+  `arch/riscv64/src/refcount.rs` and `common/src/shootdown.rs` with Loom atomics, so those tests
   explore preemptions, duplicate acknowledgements and last-release
   uniqueness on the kernel's own slot/seqlock code.  The timer and turnstile
   models remain protocol mirrors; the timer model adds callback-timer
@@ -1218,7 +1218,7 @@ See [`docs/shell.md`](docs/shell.md) and [`docs/vfs.md`](docs/vfs.md).
 ## Layout
 
 ```
-src/
+arch/riscv64/src/
   asm/boot.S      boot, BSS clearing, HSM secondary entry
   asm/trap.S      full trap frame save/restore
   asm/switch.S    __switch_to and first_switch
@@ -1260,6 +1260,8 @@ src/
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
   console.rs      16550 UART RX interrupts, line discipline and polled TX
   main.rs         RISC-V BootOps phases and self-tests
+arch/x86_64/      x86_64 kernel crate, userland probe, desktop initramfs tools
+                  and image/smoke scripts; its kernel builds into its own target/
 common/           shared protocol and data-structure crate, including the
                   per-priority runqueue core, trap/syscall frame contract,
                   CpuOps, boot stage runner, syscall/VFS/fd ABI policy, VFS
@@ -1268,7 +1270,7 @@ common/           shared protocol and data-structure crate, including the
                   state machines, the AF_UNIX endpoint core, the
                   memory-file/overlay table core and the shared
                   termios/PTY state machine (see docs/unification.md)
-user/             freestanding test/init program (built by build.rs)
+user/             freestanding test/init program (built by arch/riscv64/build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)
 scripts/          mkinitramfs.py, fetch-clang.sh, clang-smoke.sh,

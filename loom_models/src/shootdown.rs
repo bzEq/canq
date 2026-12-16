@@ -1,4 +1,4 @@
-//! Exact `src/shootdown.rs` compiled with Loom atomics.
+//! Exact `common/src/shootdown.rs` compiled with Loom atomics.
 //!
 //! The kernel and this model use the same slot implementation.  The tests
 //! add the thread orchestration that the real IPI path supplies.

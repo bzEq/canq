@@ -1,4 +1,4 @@
-//! Model of the turnstile mutex handoff in `src/sync.rs`.
+//! Model of the turnstile mutex handoff in `arch/riscv64/src/sync.rs`.
 //!
 //! The model keeps the owner, the priority-ordered waiter list and the
 //! owner's effective priority under one mutex.  A release selects the

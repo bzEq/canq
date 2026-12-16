@@ -2,9 +2,9 @@
 
 Host-only permutation models for Canq's lock-free protocols:
 
-- `refcount.rs` — compiles the real `src/refcount.rs` with Loom atomics and
+- `refcount.rs` — compiles the real `arch/riscv64/src/refcount.rs` with Loom atomics and
   checks last-release uniqueness and retain/release balance;
-- `shootdown.rs` — compiles the real `src/shootdown.rs` slot implementation
+- `shootdown.rs` — compiles the real `common/src/shootdown.rs` slot implementation
   and checks publication, per-hart generation acknowledgements, duplicate
   acks and pending drain;
 - `timer.rs` — protocol mirror for insert/block versus expiry, early ticks,

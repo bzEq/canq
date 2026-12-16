@@ -1,8 +1,8 @@
 # Unifying the RISC-V and x86_64 kernels
 
-The repository currently contains two independent kernel crates:
+The repository contains two kernel crates in one Cargo workspace (root `Cargo.toml`), sharing the `common` crate:
 
-| | root `src/` | `x86_64/` |
+| | `arch/riscv64/src/` | `arch/x86_64/` |
 |---|---|---|
 | binary | `canq` | `canq-x86` |
 | architecture | RISC-V 64, QEMU `virt` | x86_64 long mode, Limine/QEMU `q35` |
@@ -11,7 +11,7 @@ The repository currently contains two independent kernel crates:
 | Task | `enum Task { Idle, Normal }` | `enum Task { Idle, Normal }` |
 | MM | Sv39, VMAs, COW, TLB shootdown | 4-level paging, VMAs, COW, TLB shootdown |
 | userland | full Linux ABI, VFS, signals, IPC | desktop-oriented Linux subset |
-| tests | `./check.sh`, Kani/Loom/fuzz | `x86_64/check.sh`, XFCE/fuzz |
+| tests | `./check.sh`, Kani/Loom/fuzz | `arch/x86_64/check.sh`, XFCE/fuzz |
 
 They are **not one kernel with two backends today**.  The long-term target is
 one source tree with:
@@ -84,7 +84,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
   chunks return their pages and empty segments return their frames;
   fallback allocations above 64 KiB cache whole chunks and `trim()` releases
   them.  Chunks that do not fit the 31 data pages of one segment are backed
-  by VMALLOC (`src/vmalloc.rs` on RISC-V, `x86_64/src/vmalloc.rs`), which
+  by VMALLOC (`arch/riscv64/src/vmalloc.rs` on RISC-V, `arch/x86_64/src/vmalloc.rs`), which
   maps arbitrary physical frames into a contiguous virtual range and keeps
   a metadata page below the data.  A fragmented buddy allocator can also
   fall back to a virtual 2 MiB segment.  Freed VMALLOC ranges are quarantined
@@ -199,7 +199,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
   checks and context-switch machinery.
 - `common/src/process.rs`: process state, exit/stop/continue transitions,
   `wait4` candidate classification and Linux wait-status encoding.  x86's
-  table and RISC-V's `src/proc.rs` both embed `ProcessCore`; both wait loops
+  table and RISC-V's `arch/riscv64/src/proc.rs` both embed `ProcessCore`; both wait loops
   use `WaitAction`.
 - `common/src/child_table.rs`: the parent/child slot table and free-slot
   allocator used by the RISC-V scheduler and `wait`.
@@ -225,7 +225,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
   discovery still runs single-threaded on the boot CPU.
 - `common/src/priority.rs`: priority levels and the legacy chain bound.
 - `common/src/path.rs`: lexical path normalization.
-- x86 PI futexes now use turnstiles (`x86_64/src/turnstile.rs` binds the
+- x86 PI futexes now use turnstiles (`arch/x86_64/src/turnstile.rs` binds the
   shared queue to task slots); the fixed `[PiWaiter; 1024]` pool is gone.
 - RISC-V reports `EOWNERDEAD`, accepts `FUTEX_LOCK_PI2`, records
   uncontended PI owners so exit can publish `OWNER_DIED`, and implements
@@ -272,7 +272,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
   per-CPU affinity/on-CPU eligibility pass and link storage, but they no
   longer implement separate bucket algorithms.  RISC-V queue entries are
   generation-tagged `TaskRef`s, matching x86.
-- RISC-V now has a real process table (`src/proc.rs`) built on
+- RISC-V now has a real process table (`arch/riscv64/src/proc.rs`) built on
   `common::process::ProcessCore`.  It owns pid, parent/child links, process
   group/session, signal dispositions, the address-space snapshot and the
   exit/wait status.  Threads keep only per-thread state; a process becomes a
@@ -310,7 +310,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
   RISC-V wait/reaper path.  `common::process` owns the process record
   (`ProcessCore`), exit/stop/continue transitions, wait candidate
   classification and wait-status encoding.  x86's process table and
-  RISC-V's `src/proc.rs` both embed `ProcessCore`; RISC-V keeps only task
+  RISC-V's `arch/riscv64/src/proc.rs` both embed `ProcessCore`; RISC-V keeps only task
   state (tid, stack, FPU, masks) in `TaskData`.
 - Gate: `TaskReap`, `GroupExit`, `SwitchHandoff`, Loom refcount, runtime
   reaping checks.
@@ -406,7 +406,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
   without another syscall.  User page faults now post SIGSEGV through the
   same signal frame path, and `wait4` reports the raw terminating signal
   instead of `128 + sig`, matching Linux.
-- RISC-V now mirrors x86's process-table boundary: `src/proc.rs` owns
+- RISC-V now mirrors x86's process-table boundary: `arch/riscv64/src/proc.rs` owns
   pid/parent/child links, process groups and sessions, process-wide signal
   dispositions, the address-space snapshot and exit/wait state.  `wait4`
   reads zombies from the process table and reaps only after the status copy
@@ -532,10 +532,10 @@ pointers; the current x86 binding still uses task-slot indices internally.
   stream ring sends/reads with peer-close EOF and poll readiness are one
   implementation; `SocketTableEntry` lets the shared helpers split and
   borrow two entries in either kernel's table.
-- RISC-V `src/unix_socket.rs` keeps its 256-slot table, per-object
+- RISC-V `arch/riscv64/src/unix_socket.rs` keeps its 256-slot table, per-object
   reference counts, datagram packet queue, `SCM_RIGHTS` control records and
   peer credentials above the shared endpoint.
-- x86 `x86_64/src/net.rs` keeps its 512-slot table, pid/diagnostic
+- x86 `arch/x86_64/src/net.rs` keeps its 512-slot table, pid/diagnostic
   bookkeeping, passcred state and fd-owned lifetime; it now shares bind,
   listen, connect, accept, stream transfer, peer-close EOF and poll rules,
   and implements real `shutdown(how)` on the shared flags.  A full peer
@@ -554,7 +554,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
   metadata/data serialization, memfd anonymous slots, seals and physical
   mmap backing; its lookup, create, directory enumeration, hard links,
   rename, unlink and file data paths now call the shared core.
-- x86 `x86_64/src/vfs.rs` keeps the read-only initramfs table, device/PTY
+- x86 `arch/x86_64/src/vfs.rs` keeps the read-only initramfs table, device/PTY
   indices, lazy 64 MiB overlay arena and `/persist` overlay serialization;
   writable node metadata, create/unlink/rename rules, symlink storage,
   directory-child matching and overlay read/write/truncate arithmetic use
@@ -590,7 +590,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
   detection and poll readiness.  Master writes return a small deferred
   signal batch so adapters release the pool lock before signalling; `common/`
   stays free of scheduler and process-table dependencies.
-- RISC-V `src/pty.rs` and x86 `x86_64/src/pty.rs` keep only their pool size,
+- RISC-V `arch/riscv64/src/pty.rs` and x86 `arch/x86_64/src/pty.rs` keep only their pool size,
   lock, wakeup hooks, process-group lookup, signal delivery and descriptor
   reference model (`PerDescriptor` on RISC-V, `PerObject` on x86 with its
   global fd-ref cleanup).  RISC-V now shares x86's line-discipline echo and
@@ -599,6 +599,28 @@ pointers; the current x86 binding still uses task-slot indices internally.
   reference policies, packet mode, CR-NL processing, echo, signal batches,
   poll readiness and hangup/error paths.  The x86 PTY job-control smoke and
   RISC-V PTY packet-mode checks exercise the adapters at runtime.
+
+### Phase 15: workspace and architecture layout (done)
+
+- The root `Cargo.toml` is now a virtual workspace with members `common`,
+  `arch/riscv64` and `arch/x86_64`.  `arch/riscv64` is the default member, so
+  `cargo build --release` from the repository root still produces the RISC-V
+  image at `target/riscv64gc-unknown-none-elf/release/canq`; profiles live once
+  at workspace level.
+- The RISC-V manifest, build script, linker script and sources moved from the
+  repository root into `arch/riscv64/`.  Its build script resolves the shared
+  `user/`, `user/musl/` and workspace paths relative to the workspace root.
+  The x86 tree moved from `x86_64/` to `arch/x86_64/`; its `.cargo/config.toml`
+  keeps `target-dir = "target"` so the existing image, userland, desktop and
+  smoke scripts continue to use `arch/x86_64/target/`.
+- The x86 userland and desktop crates and the standalone proof/model crates are
+  excluded from the kernel workspace and retain their own workspaces/locks.
+  The obsolete per-kernel x86 lock file was removed; the workspace
+  `Cargo.lock` covers both kernel crates and `common`.
+- Kani (`verify/src/lib.rs`), Loom (`loom_models/src/refcount.rs`), Makefile,
+  image builders, `limine` discovery and documentation paths were updated for
+  the new layout.  Both kernel checks and the common tests run unchanged from
+  the repository root.
 
 ## Invariants for the migration
 
@@ -633,7 +655,9 @@ pointers; the current x86 binding still uses task-slot indices internally.
   the termios/PTY pair state machine.  What remains is per-architecture
   object storage, static initramfs/device and mount dispatch, persistence
   formats, ancillary/accept queues, native wait loops, and the remaining
-  task/process, MM, console/device and build-boundary splits.
+  task/process, MM and console/device splits.  The source tree now has the
+  `common/` + `arch/riscv64/` + `arch/x86_64/` workspace layout; extracting
+  architecture-independent scheduler/MM/VFS glue into `kernel-core/` remains.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

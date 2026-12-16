@@ -15,7 +15,7 @@ mount table is:
 | `/persist` | legacy virtio-blk persistent store |
 
 Path resolution, symlink following and directory enumeration are centralized
-in `src/vfs.rs`; the syscall layer no longer dispatches to `fs`/`tmpfs`
+in `arch/riscv64/src/vfs.rs`; the syscall layer no longer dispatches to `fs`/`tmpfs`
 directly.  The VFS follows symlinks component by component with an eight-level
 loop limit and returns the resolved path when opening a directory.
 

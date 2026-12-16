@@ -1,7 +1,7 @@
 # x86_64 virtual address-space layout
 
 Status: accepted design for the x86_64 port.  The boot-time part is
-implemented in `x86_64/`: the final kernel PML4, HHDM, kernel-image
+implemented in `arch/x86_64/`: the final kernel PML4, HHDM, kernel-image
 permissions, pre-created VMALLOC PDPTs, the no-identity CR3 switch,
 NX/WP/PGE/SMEP/SMAP, IDT/TSS with `#DF` on IST1, LAPIC and PIT timers, IOAPIC
 access, SMP AP bring-up on the shared kernel PML4 with IPIs, per-CPU `GS`

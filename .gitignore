@@ -5,11 +5,11 @@
 /states/
 /verify/target/
 /user/target/
-/x86_64/target/
-/x86_64/user/target/
-/x86_64/desktop/target/
+/arch/x86_64/target/
+/arch/x86_64/user/target/
+/arch/x86_64/desktop/target/
 /intrusive_heap/target/
 /loom_models/target/
 /scripts/__pycache__/
 /fuzz-out/
-/x86_64/__pycache__/
+/arch/x86_64/__pycache__/

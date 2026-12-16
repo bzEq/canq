@@ -16,6 +16,13 @@ name = "canq-common"
 version = "0.1.0"
 
 [[package]]
+name = "canq-x86"
+version = "0.1.0"
+dependencies = [
+ "canq-common",
+]
+
+[[package]]
 name = "intrusive-collections"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

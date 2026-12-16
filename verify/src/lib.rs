@@ -1,6 +1,6 @@
 //! Kani proofs for the Canq physical frame allocator.
 //!
-//! The allocator logic in `src/frame_alloc.rs` is architecture independent,
+//! The allocator logic in `common/src/frame_alloc.rs` is architecture independent,
 //! so the verifier includes the exact same source the kernel uses.
 //!
 //! Run from this directory:
@@ -126,10 +126,10 @@ mod proofs {
     }
 }
 
-#[path = "../../src/asid_alloc.rs"]
+#[path = "../../arch/riscv64/src/asid_alloc.rs"]
 mod asid_alloc;
 
-#[path = "../../src/paging_core.rs"]
+#[path = "../../arch/riscv64/src/paging_core.rs"]
 mod paging_core;
 
 #[cfg(kani)]
@@ -446,7 +446,7 @@ mod paging_proofs {
     }
 }
 
-#[path = "../../src/refcount.rs"]
+#[path = "../../arch/riscv64/src/refcount.rs"]
 mod refcount;
 
 #[cfg(kani)]

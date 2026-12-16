@@ -6,6 +6,11 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(loom)");
     println!("cargo:rustc-check-cfg=cfg(kani)");
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let workspace = dir
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("arch/riscv64 must sit under the workspace root")
+        .to_path_buf();
     println!("cargo:rustc-link-arg=-T{}/linker.ld", dir.display());
     println!("cargo:rustc-link-arg=--no-relax");
     println!("cargo:rerun-if-changed=linker.ld");
@@ -13,7 +18,7 @@ fn main() {
     // Build the embedded user program as a separate freestanding ELF.  It
     // lives at 4 GiB and must use medium/static code generation.
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let user_dir = dir.join("user");
+    let user_dir = workspace.join("user");
     let target = "riscv64gc-unknown-none-elf";
     let target_dir = user_dir.join("target");
     let linker = user_dir.join("user.ld");
@@ -49,13 +54,13 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let cpio_path = out_dir.join("initramfs.cpio");
     let elf_data = std::fs::read(&elf).unwrap();
-    let musl_hello = dir.join("user/musl/hello");
+    let musl_hello = workspace.join("user/musl/hello");
     assert!(musl_hello.exists(), "musl hello fixture missing");
     let hello_data = std::fs::read(&musl_hello).unwrap();
-    let hello_dyn = dir.join("user/musl/hello-dyn");
-    let ld_musl = dir.join("user/musl/ld-musl-riscv64.so.1");
-    let hello_shared = dir.join("user/musl/hello-shared");
-    let libfoo = dir.join("user/musl/libfoo.so");
+    let hello_dyn = workspace.join("user/musl/hello-dyn");
+    let ld_musl = workspace.join("user/musl/ld-musl-riscv64.so.1");
+    let hello_shared = workspace.join("user/musl/hello-shared");
+    let libfoo = workspace.join("user/musl/libfoo.so");
     let hello_dyn_data = std::fs::read(&hello_dyn).unwrap();
     let ld_musl_data = std::fs::read(&ld_musl).unwrap();
     let hello_shared_data = std::fs::read(&hello_shared).unwrap();

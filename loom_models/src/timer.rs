@@ -1,4 +1,4 @@
-//! Model of the timer insert/expire handshake in `src/timer.rs`.
+//! Model of the timer insert/expire handshake in `arch/riscv64/src/timer.rs`.
 //!
 //! A sleeper marks itself BLOCKED and inserts its timer while holding the
 //! queue lock.  A timer tick pops due entries under the same lock and wakes

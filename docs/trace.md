@@ -1,7 +1,7 @@
 # In-kernel tracing (design)
 
 Status: accepted design for a general low-overhead tracing framework.  The P0
-subset is implemented in `src/trace.rs` on RISC-V and `x86_64/src/trace.rs` on
+subset is implemented in `arch/riscv64/src/trace.rs` on RISC-V and `arch/x86_64/src/trace.rs` on
 x86_64: per-CPU binary rings, a 16-byte event header with a 24-byte payload, a
 boot-stage ring, probe descriptors, drop counters, the legacy `SD_*`/`TM_*`
 text dump, and the `canq.trace`/`canq.trace.all` switches.  Both architectures
@@ -32,7 +32,7 @@ per-probe runtime control and the userland decoder remain future work.
 
 ## Current state
 
-`src/trace.rs` and `x86_64/src/trace.rs` provide:
+`arch/riscv64/src/trace.rs` and `arch/x86_64/src/trace.rs` provide:
 
 - per-CPU binary event rings (32768 events/CPU on RISC-V, 8192 on x86_64)
   with a 16-byte header and three `u64` payload words;
@@ -45,7 +45,7 @@ per-probe runtime control and the userland decoder remain future work.
   probes as the architecture bring-up grows.
 
 `scripts/trace-smoke.py` remains the RISC-V compatibility validator;
-`x86_64/trace-check.sh` validates the x86_64 P0 text dump in both modes.
+`arch/x86_64/trace-check.sh` validates the x86_64 P0 text dump in both modes.
 
 The existing event IDs and text format remain a compatibility mode.  Remaining
 P1 work is the binary consumer, per-probe runtime masks, aggregations and the

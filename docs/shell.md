@@ -157,25 +157,25 @@ ALL TESTS PASSED
 
 ## Kernel pieces
 
-- `src/console.rs`: UART RX top half and software ring, a HIGH-priority
+- `arch/riscv64/src/console.rs`: UART RX top half and software ring, a HIGH-priority
   `console-rx` kernel thread for termios and signal characters, the input
   queue, canonical/raw line discipline, polled TX and the terminal-query
   reply.
-- `src/tty.rs`: termios defaults and the foreground process group.
-- `src/signal.rs`: signal state, delivery, the custom signal frame and
+- `arch/riscv64/src/tty.rs`: termios defaults and the foreground process group.
+- `arch/riscv64/src/signal.rs`: signal state, delivery, the custom signal frame and
   `rt_sigreturn`.
-- `src/pipe.rs`: fixed pipe pool with reader/writer reference counts and
+- `arch/riscv64/src/pipe.rs`: fixed pipe pool with reader/writer reference counts and
   poll readiness.
-- `src/mm.rs`: directory fds, `getdents64` state, pipe refs, cwd, fd
+- `arch/riscv64/src/mm.rs`: directory fds, `getdents64` state, pipe refs, cwd, fd
   duplication/inheritance, and the descriptor table.
-- `src/fs.rs`: archive-implied directory enumeration.
-- `src/tmpfs.rs`: 16-entry tmpfs with files, directories and symlinks.
-- `src/vfs.rs`: mount dispatch, path normalization, symlink following.
-- `src/devfs.rs`: `/dev` device nodes.
-- `src/procfs.rs`: generated `/proc` system and per-pid files.
-- `src/sched.rs`: task registry, process-group ids, stopped-task state,
+- `arch/riscv64/src/fs.rs`: archive-implied directory enumeration.
+- `arch/riscv64/src/tmpfs.rs`: 16-entry tmpfs with files, directories and symlinks.
+- `arch/riscv64/src/vfs.rs`: mount dispatch, path normalization, symlink following.
+- `arch/riscv64/src/devfs.rs`: `/dev` device nodes.
+- `arch/riscv64/src/procfs.rs`: generated `/proc` system and per-pid files.
+- `arch/riscv64/src/sched.rs`: task registry, process-group ids, stopped-task state,
   signal dispositions and SIGCHLD generation.
-- `src/user.rs`: Linux syscall dispatch, `ioctl`, signal syscalls,
+- `arch/riscv64/src/user.rs`: Linux syscall dispatch, `ioctl`, signal syscalls,
   process-group syscalls, `ppoll`, `nanosleep`, `wait4` options, path
   resolution, and the optional interactive-shell launch path.
 - `run.sh` passes `canq.shell` through QEMU `-append`; `main.rs` starts the

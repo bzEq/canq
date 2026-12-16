@@ -1,0 +1,11 @@
+[package]
+name = "canq"
+version = "0.16.0"
+edition = "2021"
+license = "GPL-2.0-only"
+build = "build.rs"
+
+[dependencies]
+intrusive-collections = { version = "0.10", default-features = false }
+intrusive-heap = { path = "../../intrusive_heap" }
+canq-common = { path = "../../common" }

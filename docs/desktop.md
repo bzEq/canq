@@ -260,12 +260,12 @@ PI futexes (`FUTEX_LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI`).
 
 ## 0.13.0: framebuffer and input
 
-- `src/ramfb.rs` configures QEMU's ramfb through fw_cfg DMA and uses a
+- `arch/riscv64/src/ramfb.rs` configures QEMU's ramfb through fw_cfg DMA and uses a
   page-aligned 1024x768 XRGB8888 BSS framebuffer.
 - `/dev/fb0` supports `FBIOGET_VSCREENINFO`, `FBIOPUT_VSCREENINFO`,
   `FBIOGET_FSCREENINFO` and `FBIOBLANK`; `mmap(MAP_SHARED)` maps the real
   framebuffer pages into user space.
-- `src/virtio_input.rs` drives legacy virtio-mmio keyboards and tablets over
+- `arch/riscv64/src/virtio_input.rs` drives legacy virtio-mmio keyboards and tablets over
   PLIC interrupts.  The keyboard is exposed as `/dev/event0` and the tablet
   as `/dev/event1`; reads return Linux 24-byte `input_event` records.
 - Basic evdev ioctls are implemented: `EVIOCGVERSION`, `EVIOCGID`,

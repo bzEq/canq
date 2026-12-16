@@ -18,7 +18,7 @@ A `jq --version` probe then loads `libjq` and `libonig` as shared libraries
 through file-backed `MAP_FIXED` mappings.  Anonymous faults return zeroed
 pages and each task has its own FXSAVE area, matching Linux allocator and
 floating-point expectations.  The Limine framebuffer is mapped and painted
-with colour bars; `x86_64/display-check.py` verifies the QMP screenshot.
+with colour bars; `arch/x86_64/display-check.py` verifies the QMP screenshot.
 `/dev/fb0` provides the fbdev ioctls and a shared physical mapping, which is
 the display interface Xorg's fbdev driver expects.  A writable overlay
 provides `/tmp`, `/run`, `/var` and `/dev` files with `mkdir`/`rmdir`/
@@ -55,7 +55,7 @@ acceptance tests.
 - Generate an x86_64 initramfs with a static musl init, a shell and coreutils.
 
 Acceptance: a Linux ABI `init` writes to the serial console and starts a
-shell; `x86_64/check.sh` still passes.
+shell; `arch/x86_64/check.sh` still passes.
 
 Current state: `build.sh` builds a no_std Rust `/init` plus an assembly
 `/hello`, packs them and `/motd` in a newc CPIO module and boots it.  The init
@@ -106,7 +106,7 @@ Acceptance: the RISC-V syscall smoke programs compile for x86_64 and pass.
   `/dev/null` and `/dev/zero` are present.
 - A procfs subset for `/proc/self`, `/proc/cmdline` and `/proc/mounts`.
 
-The platform-neutral VFS, tmpfs, devfs, procfs and socket code in `src/`
+The platform-neutral VFS, tmpfs, devfs, procfs and socket code in `arch/riscv64/src/`
 should be moved behind an x86_64 arch layer rather than reimplemented.
 
 ### 4. Devices
@@ -132,9 +132,9 @@ should be moved behind an x86_64 arch layer rather than reimplemented.
 
 - Xorg with the fbdev driver, XKB data, fonts and the `gtk-window` helper.
 - Session D-Bus, xfconfd, xfwm4, xfce4-panel, xfdesktop and the GTK stack
-  from the x86_64 package set.  `x86_64/xfce-image.py` builds the image and
-  `x86_64/xfce-check.py` runs the QMP screenshot check.
-- `x86_64/xfce-rcS.sh` starts the panel, WM and desktop directly instead of
+  from the x86_64 package set.  `arch/x86_64/xfce-image.py` builds the image and
+  `arch/x86_64/xfce-check.py` runs the QMP screenshot check.
+- `arch/x86_64/xfce-rcS.sh` starts the panel, WM and desktop directly instead of
   through `xfce4-session`: the session manager tears its ICE session down
   after the emulated startup timeout and takes the panel and WM with it.
 - gdk-pixbuf on Alpine edge delegates decoding to glycin, whose helper needs
@@ -155,7 +155,7 @@ desktop, and the interactive test types into xfce4-terminal.
 
 | Milestone | Kernel/userland | Test | Status |
 | --- | --- | --- | --- |
-| M1 | Limine initramfs + ELF64 + serial init | `x86_64/check.sh` | done |
+| M1 | Limine initramfs + ELF64 + serial init | `arch/x86_64/check.sh` | done |
 | M2 | descriptors, VFS, shell | `shell-smoke` equivalent | done |
 | M3 | ramfb + evdev + Xorg | `CANQ_XORG=1 ./build.sh` + `xorg-check.py` | done |
 | M4 | D-Bus + GLib + GTK | `CANQ_GTK=1 ./build.sh` + `gtk-check.py` | done |
@@ -163,7 +163,7 @@ desktop, and the interactive test types into xfce4-terminal.
 
 ## Building the desktop images
 
-The package caches live under `x86_64/target/*-apks`.  On a fresh tree,
+The package caches live under `arch/x86_64/target/*-apks`.  On a fresh tree,
 populate them with the shared xorg fetcher plus the package lists:
 
 ```sh

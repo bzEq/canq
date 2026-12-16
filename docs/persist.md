@@ -6,7 +6,7 @@ a small disk-backed filesystem mounted at `/persist`, and a minimal
 
 ## virtio-blk
 
-`src/virtio_blk.rs` scans the eight legacy virtio-mmio transports at
+`arch/riscv64/src/virtio_blk.rs` scans the eight legacy virtio-mmio transports at
 `0x1000_1000`.  QEMU's `virt` machine attaches `virtio-blk-device` to the
 last free slot.  The driver:
 

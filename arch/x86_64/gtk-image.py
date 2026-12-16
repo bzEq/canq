@@ -30,7 +30,7 @@ LEGACY_APK_DIR = os.environ.get(
 )
 ROOT = os.path.join(WORK, "root")
 APK = os.path.join(WORK, "apk")
-HELPERS = os.path.join(os.path.dirname(ROOT_DIR), "scripts", "xorg-helpers")
+HELPERS = os.path.join(os.path.dirname(os.path.dirname(ROOT_DIR)), "scripts", "xorg-helpers")
 DESKTOP_INIT = os.path.join(
     ROOT_DIR,
     "desktop",
@@ -491,7 +491,7 @@ def main():
     if rcs and os.path.isfile(rcs):
         copy_file(rcs, os.path.join(ROOT, "etc/rcS"), mode=0o755)
     if not os.path.isfile(DESKTOP_INIT):
-        raise SystemExit("desktop init not built; run cargo in x86_64/desktop")
+        raise SystemExit("desktop init not built; run cargo in arch/x86_64/desktop")
     copy_file(DESKTOP_INIT, os.path.join(ROOT, "init"))
     with open(os.path.join(ROOT, "desktop"), "w") as f:
         f.write("desktop\n")
@@ -519,7 +519,7 @@ def main():
 
     run(
         sys.executable,
-        os.path.join(os.path.dirname(ROOT_DIR), "scripts", "mkinitramfs.py"),
+        os.path.join(os.path.dirname(os.path.dirname(ROOT_DIR)), "scripts", "mkinitramfs.py"),
         ROOT,
         INITRAMFS,
     )

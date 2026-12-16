@@ -6,7 +6,7 @@ address space, switches to it without an identity map, brings up the LAPIC and
 PIT timers, the IOAPIC and application processors with IPIs, and runs a
 minimal ring-3 syscall test on a guard-page kernel stack.
 
-Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
+Implemented from [`../../docs/vm-layout.md`](../../docs/vm-layout.md):
 
 - 4-level paging with `LA57` off and 48-bit canonical addresses.
 - Kernel PML4: HHDM (RAM only), kernel image, 32 pre-created VMALLOC PDPTs,
@@ -175,7 +175,7 @@ Implemented from [`../docs/vm-layout.md`](../docs/vm-layout.md):
   the program break.
 - Real userland entry: an unhandled user exception now terminates only the
   offending task; `execve` builds a Linux `argc`/`argv`/`envp`/`auxv` stack
-  from the caller's vectors.  With `x86_64/user/fetch-alpine.sh` the smoke
+  from the caller's vectors.  With `arch/x86_64/user/fetch-alpine.sh` the smoke
   image includes Alpine's static BusyBox, which runs `echo
   canq-busybox-ok` with inherited descriptors and exits cleanly.  The same
   probe runs `busybox sh -c 'echo shell-ok'`, exercising the shell applet and
@@ -239,7 +239,7 @@ Requirements:
 - Limine 12.x host tool and boot files (`limine`, `limine-bios.sys`,
   `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`).
 - `xorriso`, GNU `as`/`ld` and Python 3 for the test initramfs.
-- Optional: `x86_64/user/fetch-alpine.sh` adds static and dynamic musl
+- Optional: `arch/x86_64/user/fetch-alpine.sh` adds static and dynamic musl
   BusyBox, the musl dynamic loader, and `jq`/`libjq`/`libonig` to the
   initramfs and enables the userland probes in the smoke test.
 
@@ -307,7 +307,7 @@ probes in all-probes mode.
 ## Next
 
 - Extend the unpinned XFCE workload with more applications and longer
-  soak runs; see [`../docs/x86_64-desktop.md`](../docs/x86_64-desktop.md).
+  soak runs; see [`../../docs/x86_64-desktop.md`](../../docs/x86_64-desktop.md).
 - Grow the x86_64 Linux syscall ABI (user copy, `mmap`/`mprotect`/`munmap`,
   descriptors, `futex`, signals) toward the platform-neutral VFS and desktop
   stack.

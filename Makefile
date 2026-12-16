@@ -299,7 +299,7 @@ check: common-test
 
 # x86_64 boot/regression smoke; run by scripts/gate.sh.
 x86-check:
-	cd x86_64 && ./check.sh
+	cd arch/x86_64 && ./check.sh
 
 fuzz:
 	python3 scripts/fuzz.py --runs 10 --iters 10000

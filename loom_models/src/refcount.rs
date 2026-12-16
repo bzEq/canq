@@ -1,6 +1,6 @@
-//! Exact `src/refcount.rs`, compiled with Loom atomics.
+//! Exact `arch/riscv64/src/refcount.rs`, compiled with Loom atomics.
 
-#[path = "../../src/refcount.rs"]
+#[path = "../../arch/riscv64/src/refcount.rs"]
 mod kernel_refcount;
 
 use kernel_refcount::RefCount;
