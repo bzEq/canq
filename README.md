@@ -79,7 +79,7 @@ migration and remaining gaps.
 ```text
 arch/riscv64/     RISC-V kernel crate (build.rs, linker.ld, linker-vf2.ld, src/)
 arch/x86_64/      x86_64 kernel crate plus userland, desktop and image tools
-kernel-core/      shared no_std policy: scheduler, process, VFS, syscall,
+kernel_core/      shared no_std policy: scheduler, process, VFS, syscall,
                   descriptor, poll, IPC/event, PTY, OOM, reap and VMA
 common/           shared no_std protocols and data structures: allocators,
                   memory bookkeeping, task handles, ring/path/signal/termios,
@@ -93,9 +93,9 @@ scripts/          image builders, smoke tests and fuzzing helpers
 docs/             subsystem and unification documentation
 ```
 
-The dependency direction is `arch/* -> kernel-core -> common`.  Kernel-core
-and common are both `no_std`, and common carries no kernel-policy or
-architecture dependencies.
+The dependency direction is `arch/* -> kernel_core -> common`.  Both
+`kernel_core` and `common` are `no_std`, and common carries no kernel-policy
+or architecture dependencies.
 
 Build outputs:
 
@@ -114,7 +114,7 @@ Build outputs:
 make x86-check    # x86_64 QEMU boot/regression smoke
 
 make common-test      # host tests for common (currently 83 tests)
-make kernel-core-test # host tests for kernel-core (currently 87 tests)
+make kernel_core-test # host tests for kernel_core (currently 87 tests)
 make gate             # fixed merge gate (see Verification below)
 make verify           # make gate plus ten repeated RISC-V QEMU stress boots
 ```
@@ -160,7 +160,7 @@ make heap-test    # host tests for intrusive_heap
 ```
 
 `make gate` / `scripts/gate.sh` runs the fixed merge gate: `make check`
-(`common` + `kernel-core` host tests, RISC-V QEMU smoke and heap checks),
+(`common` + `kernel_core` host tests, RISC-V QEMU smoke and heap checks),
 `make x86-check`, TLC safety and expected race witnesses, Loom, Kani and
 runtime trace validation.  `make verify` adds ten repeated RISC-V QEMU boots.
 `make hooks` installs the optional pre-commit hook; `SKIP_GATE=1` bypasses it.
@@ -185,7 +185,7 @@ details for individual subsystems are in `docs/`:
 
 ## Limitations and next steps
 
-- The unified source layout is `common/` + `kernel-core/` + `arch/*`, but
+- The unified source layout is `common/` + `kernel_core/` + `arch/*`, but
   architecture-specific scheduler, MM, task/process and device glue still
   remains in each `arch/` crate.  Full one-kernel/two-backend convergence is
   still in progress; see [`docs/unification.md`](docs/unification.md).

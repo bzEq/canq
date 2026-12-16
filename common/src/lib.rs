@@ -2,7 +2,7 @@
 //! RISC-V and x86_64 kernels.
 //!
 //! Kernel policy such as scheduler, process, VFS, syscall and IPC state
-//! machines lives in the layered `kernel-core` crate.  This bottom crate
+//! machines lives in the layered `kernel_core` crate.  This bottom crate
 //! keeps only pure protocols, allocator structures and architecture-neutral
 //! contracts so both kernels cannot drift apart silently.
 

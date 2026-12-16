@@ -2,7 +2,7 @@
 
 The repository contains two kernel crates in one Cargo workspace (root
 `Cargo.toml`), sharing the `common` data-structure crate and the
-`kernel-core` policy crate layered above it:
+`kernel_core` policy crate layered above it:
 
 | | `arch/riscv64/src/` | `arch/x86_64/` |
 |---|---|---|
@@ -20,7 +20,7 @@ one source tree with:
 
 ```text
 common/        pure protocol and data-structure code
-kernel-core/   scheduler, MM, VFS, syscall layer (architecture-independent)
+kernel_core/   scheduler, MM, VFS, syscall layer (architecture-independent)
 arch/riscv64   boot, trap entry, page-table primitives, timer/IPI, devices
 arch/x86_64    boot, IDT/GDT, paging primitives, LAPIC/IOAPIC, devices
 ```
@@ -66,11 +66,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
 
 ## What is already shared
 
-- `kernel-core/src/futex.rs`: Linux futex opcodes, flags, word masks, shared/
+- `kernel_core/src/futex.rs`: Linux futex opcodes, flags, word masks, shared/
   private `Key`, waiter ordering and the bounded `Visited` set.
-- `kernel-core/src/turnstile.rs`: the architecture-independent turnstile queue
+- `kernel_core/src/turnstile.rs`: the architecture-independent turnstile queue
   and PI chain ordering.
-- `kernel-core/src/pi.rs`: the bounded PI table used by both kernels (lookup,
+- `kernel_core/src/pi.rs`: the bounded PI table used by both kernels (lookup,
   allocation/eviction, owner lifetime transfer, waiter access, root
   teardown).  Each kernel supplies only a `PiQueue` binding.
 - `common/src/buddy.rs`: the production buddy physical frame allocator
@@ -114,7 +114,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - `common/src/cpio.rs`: the newc archive cursor.  Header validation,
   name/data bounds, four-byte alignment and trailer handling are shared by
   the x86 initramfs lookup and the RISC-V VFS index/scan paths.
-- `kernel-core/src/syscall.rs`: the shared Linux syscall vocabulary and VFS
+- `kernel_core/src/syscall.rs`: the shared Linux syscall vocabulary and VFS
   handler bodies.  Error numbers, open flags, `AT_*`, `F_*`/`FD_CLOEXEC`,
   `O_*`, close-range flags and `lseek` whence values live in one place.
   Validation helpers cover open flags, access modes, `dup3` flags,
@@ -132,16 +132,16 @@ pointers; the current x86 binding still uses task-slot indices internally.
   object-release rules, so `F_DUPFD*` clears/sets `FD_CLOEXEC`, `dup2`
   clears it on a replacement target, and x86 no longer loses nonblock or
   close-on-exec flags during `dup3`.
-- `kernel-core/src/fd.rs`: descriptor-slot policy.  Both kernels implement the
+- `kernel_core/src/fd.rs`: descriptor-slot policy.  Both kernels implement the
   `Slot` trait for their payload and use the same lowest-free search,
   install, duplicate, replace and close rules.  Locking and object release
   stay with the kernel that owns the descriptor payload.
-- `kernel-core/src/poll.rs`: `pollfd` layout, `POLL*` bits, `fd_set` encoding,
+- `kernel_core/src/poll.rs`: `pollfd` layout, `POLL*` bits, `fd_set` encoding,
   the translation between `select` interest sets and `poll` readiness, and
   the shared `poll_scan`/`select_pollfds`/`collect_select_results` array
   helpers.  RISC-V `pselect6`/`ppoll` and x86 `select`/`poll` use this ABI
   and scan policy.
-- `kernel-core/src/vfs.rs`: the path-component walk, directory-entry encoding and
+- `kernel_core/src/vfs.rs`: the path-component walk, directory-entry encoding and
   open VFS object traits.  Filesystems provide exact lookup,
   directory/symlink predicates and readlink; the shared resolver handles
   `.`/`..`, intermediate and final symlinks, the depth bound and the
@@ -155,30 +155,30 @@ pointers; the current x86 binding still uses task-slot indices internally.
   `FdKind` table and x86 over `FileDesc`, keeping mounts, the writable
   overlay, device dispatch, blocking waits and object release behind the
   per-kernel adapters.
-- `kernel-core/src/eventfd.rs`: the eventfd counter/semaphore state machine,
+- `kernel_core/src/eventfd.rs`: the eventfd counter/semaphore state machine,
   overflow checks, 8-byte native read/write conversion and poll readiness.
   RISC-V `eventfd.rs` and x86 `event.rs` keep their fixed tables, reference
   counts, nonblock flags and wakeups around this object.
-- `kernel-core/src/timerfd.rs`: the timerfd arm/disarm, absolute/relative and
+- `kernel_core/src/timerfd.rs`: the timerfd arm/disarm, absolute/relative and
   periodic expiry state machine, `itimerspec` codec, poll readiness and
   periodic tick marker.  Each kernel supplies its clock source and wakeups.
-- `kernel-core/src/signalfd.rs`: sanitized signalfd mask state and
+- `kernel_core/src/signalfd.rs`: sanitized signalfd mask state and
   lowest-pending-signal selection shared by both ports; pending-signal
   storage and atomic consumption stay with each kernel's task/process table.
-- `kernel-core/src/epoll.rs`: the fixed-size epoll interest table (`ADD`/`MOD`/
+- `kernel_core/src/epoll.rs`: the fixed-size epoll interest table (`ADD`/`MOD`/
   `DEL`, duplicate/table-full checks and close cleanup).  Readiness probes
   and native `epoll_event` record layouts remain per architecture.
 - `common/src/ring.rs`: the fixed-capacity byte ring used by RISC-V pipes
   and AF_UNIX endpoints and by x86 AF_UNIX sockets/pipes.  Allocation,
   reference counts, binding and wakeup policy stay local.
-- `kernel-core/src/unix_socket.rs`: the AF_UNIX endpoint core embedded in both
+- `kernel_core/src/unix_socket.rs`: the AF_UNIX endpoint core embedded in both
   kernels' socket tables as `UnixSocket<CAP>`.  It owns socket-kind parsing,
   bind/listen/connect/accept state validation, path matching, shutdown flags,
   stream ring send/recv with peer-close EOF, and poll readiness.  RISC-V
   keeps its reference counts, SCM_RIGHTS and datagram packet queues; x86
   keeps its fd-owned lifetime, pid-tagged backlog, passcred state and
   socketpair-backed pipes.
-- `kernel-core/src/memfs.rs`: the shared in-memory file/overlay table core.
+- `kernel_core/src/memfs.rs`: the shared in-memory file/overlay table core.
   `MemNode<PATH_MAX>` carries used/kind/path/size/inode/link metadata;
   `MemEntry` embeds it in each kernel's table entry.  Lookup, parent and
   immediate-child path rules, directory predicates, create/mkdir validation,
@@ -187,19 +187,19 @@ pointers; the current x86 binding still uses task-slot indices internally.
   fixed data slots, `/persist` serialization, memfd seals and mmap backing;
   x86 keeps the static initramfs table, lazy block arena, device dispatch and
   `/persist` record format.
-- `kernel-core/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
+- `kernel_core/src/vma.rs`: the sorted VMA table, lookup/coverage tests,
   first-fit gap search, coalescing insertion and range removal/splitting.
   Both kernels now store their region type in this table; only the region
   representation (page count plus `PteFlags` on RISC-V, byte bounds plus
   `PROT_*` on x86) remains local.
 - `common/src/task_ref.rs` and `common/src/generation.rs`: generation-tagged
   task-slot handles and the shared slot-generation table used by both kernels.
-- `kernel-core/src/reap.rs`: the shared reap/free predicates for final switch-out
+- `kernel_core/src/reap.rs`: the shared reap/free predicates for final switch-out
   and deferred zero-reference reclamation.
-- `kernel-core/src/runqueue.rs`: the per-priority FIFO ready-queue core shared by
+- `kernel_core/src/runqueue.rs`: the per-priority FIFO ready-queue core shared by
   both schedulers.  RISC-V and x86 keep only their affinity/on-CPU eligibility
   checks and context-switch machinery.
-- `kernel-core/src/process.rs`: process state, exit/stop/continue transitions,
+- `kernel_core/src/process.rs`: process state, exit/stop/continue transitions,
   `wait4` candidate classification and Linux wait-status encoding.  x86's
   table and RISC-V's `arch/riscv64/src/proc.rs` both embed `ProcessCore`; both wait loops
   use `WaitAction`.
@@ -605,7 +605,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
 ### Phase 15: workspace and architecture layout (done)
 
 - The root `Cargo.toml` became a virtual workspace with members `common`
-  and both architecture crates (`kernel-core` joined in Phase 16).
+  and both architecture crates (`kernel_core` joined in Phase 16).
   `arch/riscv64` is the default member, so
   `cargo build --release` from the repository root still produces the RISC-V
   image at `target/riscv64gc-unknown-none-elf/release/canq`; profiles live once
@@ -625,9 +625,9 @@ pointers; the current x86 binding still uses task-slot indices internally.
   the new layout.  Both kernel checks and the common tests run unchanged from
   the repository root.
 
-### Phase 16: kernel-core policy crate (done)
+### Phase 16: kernel_core policy crate (done)
 
-- `kernel-core/` is now a workspace crate (`canq-kernel-core`) that depends on
+- `kernel_core/` is now a workspace crate (`canq-kernel-core`) that depends on
   `common` and owns the architecture-independent kernel policy layer.  The
   syscall ABI/handler bodies, VFS traits and resolver, memory-file table,
   descriptor slots, poll/select helpers, process/runqueue/turnstile/PI/futex
@@ -638,7 +638,7 @@ pointers; the current x86 binding still uses task-slot indices internally.
   and task handles, ring/path/signal/termios protocols, CPIO and virtio
   helpers.  `arch/riscv64` and `arch/x86_64` depend on both crates and import
   the moved modules from `canq_kernel_core`.
-- `make check` now runs both `common` (83 host tests) and `kernel-core` (87
+- `make check` now runs both `common` (83 host tests) and `kernel_core` (87
   host tests) before the runtime checks.  Kani's path-included `process`,
   `reap` and `oom` modules and all documentation/source references were
   updated to the new crate boundary.
@@ -677,9 +677,9 @@ pointers; the current x86 binding still uses task-slot indices internally.
   object storage, static initramfs/device and mount dispatch, persistence
   formats, ancillary/accept queues, native wait loops, and the remaining
   task/process, MM and console/device splits.  The source tree now has the
-  `common/` + `kernel-core/` + `arch/riscv64/` + `arch/x86_64/` workspace
+  `common/` + `kernel_core/` + `arch/riscv64/` + `arch/x86_64/` workspace
   layout; architecture-independent scheduler/MM/VFS logic still embedded in
-  the architecture crates can continue moving behind `kernel-core/` APIs.
+  the architecture crates can continue moving behind `kernel_core/` APIs.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

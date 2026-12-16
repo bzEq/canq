@@ -9,4 +9,4 @@ build = "build.rs"
 intrusive-collections = { version = "0.10", default-features = false }
 intrusive-heap = { path = "../../intrusive_heap" }
 canq-common = { path = "../../common" }
-canq-kernel-core = { path = "../../kernel-core" }
+canq-kernel-core = { path = "../../kernel_core" }
