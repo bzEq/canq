@@ -3,9 +3,9 @@
 //! An eventfd is a 64-bit counter with poll/read/write semantics.  The
 //! object table is fixed-size; descriptors hold an index and a reference
 //! count so `dup` and `fork` keep the counter alive.  The counter state
-//! machine itself lives in `canq_common::eventfd`.
+//! machine itself lives in `canq_kernel_core::eventfd`.
 
-use canq_common::eventfd::{EventFd as EventState, EFD_SEMAPHORE};
+use canq_kernel_core::eventfd::{EventFd as EventState, EFD_SEMAPHORE};
 
 use crate::sync::IrqSpinLock;
 
@@ -30,7 +30,7 @@ const EMPTY: EventFd = EventFd {
 
 static EVENTFDS: IrqSpinLock<[EventFd; MAX_EVENTFDS]> = IrqSpinLock::new([EMPTY; MAX_EVENTFDS]);
 
-fn errno(error: canq_common::syscall::Errno) -> isize {
+fn errno(error: canq_kernel_core::syscall::Errno) -> isize {
     -(error as isize)
 }
 

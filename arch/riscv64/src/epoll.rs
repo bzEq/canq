@@ -1,6 +1,6 @@
 //! Minimal level-triggered epoll objects.
 
-use canq_common::epoll::EpollInterests;
+use canq_kernel_core::epoll::EpollInterests;
 
 use crate::mm::AddressSpace;
 use crate::sync::IrqSpinLock;

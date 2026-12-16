@@ -1,6 +1,6 @@
 //! Timerfd objects backed by the platform time counter.
 
-use canq_common::timerfd::TimerFd as TimerState;
+use canq_kernel_core::timerfd::TimerFd as TimerState;
 
 use crate::sync::IrqSpinLock;
 
@@ -29,7 +29,7 @@ fn now_ns() -> u64 {
     crate::trap::rdtime().saturating_mul(100)
 }
 
-fn errno(error: canq_common::syscall::Errno) -> isize {
+fn errno(error: canq_kernel_core::syscall::Errno) -> isize {
     -(error as isize)
 }
 

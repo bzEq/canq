@@ -6,10 +6,10 @@
 //! termios/window-size state and poll readiness live here.
 
 use crate::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
-use crate::ring::ByteRing;
-use crate::signal::{SIGINT, SIGQUIT, SIGTSTP};
+use canq_common::ring::ByteRing;
+use canq_common::signal::{SIGINT, SIGQUIT, SIGTSTP};
 use crate::syscall::{Errno, EAGAIN, EIO, EMFILE, ENOENT};
-use crate::tty::{self, Termios};
+use canq_common::tty::{self, Termios};
 
 pub const BUFFER_SIZE: usize = 4096;
 pub const MAX_SIGNAL_BATCH: usize = 4;
@@ -429,7 +429,7 @@ impl<const N: usize> PtyPool<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tty::Termios;
+    use canq_common::tty::Termios;
 
     #[test]
     fn allocates_slots_and_reclaims_both_sides() {

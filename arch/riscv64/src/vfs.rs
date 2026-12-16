@@ -15,7 +15,7 @@
 //! final symlink is returned as-is when `follow == false` for `lstat`,
 //! `readlink` and `O_NOFOLLOW`.
 
-use canq_common::vfs::{
+use canq_kernel_core::vfs::{
     validate_open_node, Mount, MountTable, NodeStat, PathOps, ResolveError, MAX_PATH,
 };
 
@@ -25,22 +25,22 @@ use crate::procfs;
 use crate::tmpfs;
 use crate::unix_socket;
 
-const ENOENT: isize = -(canq_common::syscall::ENOENT as isize);
-const EACCES: isize = -(canq_common::syscall::EACCES as isize);
-const EINVAL: isize = -(canq_common::syscall::EINVAL as isize);
-const ELOOP: isize = -(canq_common::syscall::ELOOP as isize);
-const ENAMETOOLONG: isize = -(canq_common::syscall::ENAMETOOLONG as isize);
-const ENOTDIR: isize = -(canq_common::syscall::ENOTDIR as isize);
-const EISDIR: isize = -(canq_common::syscall::EISDIR as isize);
-const EROFS: isize = -(canq_common::syscall::EROFS as isize);
-const EEXIST: isize = -(canq_common::syscall::EEXIST as isize);
-const EXDEV: isize = -(canq_common::syscall::EXDEV as isize);
-const EOPNOTSUPP: isize = -(canq_common::syscall::EOPNOTSUPP as isize);
+const ENOENT: isize = -(canq_kernel_core::syscall::ENOENT as isize);
+const EACCES: isize = -(canq_kernel_core::syscall::EACCES as isize);
+const EINVAL: isize = -(canq_kernel_core::syscall::EINVAL as isize);
+const ELOOP: isize = -(canq_kernel_core::syscall::ELOOP as isize);
+const ENAMETOOLONG: isize = -(canq_kernel_core::syscall::ENAMETOOLONG as isize);
+const ENOTDIR: isize = -(canq_kernel_core::syscall::ENOTDIR as isize);
+const EISDIR: isize = -(canq_kernel_core::syscall::EISDIR as isize);
+const EROFS: isize = -(canq_kernel_core::syscall::EROFS as isize);
+const EEXIST: isize = -(canq_kernel_core::syscall::EEXIST as isize);
+const EXDEV: isize = -(canq_kernel_core::syscall::EXDEV as isize);
+const EOPNOTSUPP: isize = -(canq_kernel_core::syscall::EOPNOTSUPP as isize);
 
-const O_CREAT: u32 = canq_common::syscall::O_CREAT;
-const O_EXCL: u32 = canq_common::syscall::O_EXCL;
-const O_DIRECTORY: u32 = canq_common::syscall::O_DIRECTORY;
-const O_NOFOLLOW: u32 = canq_common::syscall::O_NOFOLLOW;
+const O_CREAT: u32 = canq_kernel_core::syscall::O_CREAT;
+const O_EXCL: u32 = canq_kernel_core::syscall::O_EXCL;
+const O_DIRECTORY: u32 = canq_kernel_core::syscall::O_DIRECTORY;
+const O_NOFOLLOW: u32 = canq_kernel_core::syscall::O_NOFOLLOW;
 
 const SYS_FB_TARGET: &[u8] = b"../../devices/platform/ramfb/graphics/fb0";
 const SYS_FB_SUBSYSTEM_TARGET: &[u8] = b"../../../../bus/platform";
@@ -336,7 +336,7 @@ impl PathOps for ResolveOps {
 pub fn resolve_into(path: &[u8], follow: bool, out: &mut [u8; 64]) -> Result<Node, isize> {
     let mut canon = [0u8; MAX_PATH];
     let (node, len) =
-        canq_common::vfs::resolve(&ResolveOps, path, follow, &mut canon).map_err(map_resolve_error)?;
+        canq_kernel_core::vfs::resolve(&ResolveOps, path, follow, &mut canon).map_err(map_resolve_error)?;
     copy_path(out, &canon[..len]);
     Ok(node)
 }
@@ -592,7 +592,7 @@ pub fn with_file<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> Result<R, isize>
 }
 
 pub fn unlink(path: &[u8], flags: u32) -> Result<(), isize> {
-    const AT_REMOVEDIR: u32 = canq_common::syscall::AT_REMOVEDIR;
+    const AT_REMOVEDIR: u32 = canq_kernel_core::syscall::AT_REMOVEDIR;
     if unix_socket::path_bound(path) {
         if flags & AT_REMOVEDIR != 0 {
             return Err(ENOTDIR);

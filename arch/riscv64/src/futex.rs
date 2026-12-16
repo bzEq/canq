@@ -8,8 +8,8 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use canq_common::futex::Key;
-use canq_common::pi::{PiQueue, PiTable};
+use canq_kernel_core::futex::Key;
+use canq_kernel_core::pi::{PiQueue, PiTable};
 
 use crate::sched::{self, current_task, Task};
 use crate::sync::{IrqSpinLock, Turnstile};
@@ -142,7 +142,7 @@ pub fn wait_requeue_pi(
         addr,
         expected,
         timeout_ns,
-        canq_common::futex::BITSET_MATCH_ANY,
+        canq_kernel_core::futex::BITSET_MATCH_ANY,
         true,
     )
 }
@@ -309,7 +309,7 @@ pub fn wake(key: Key, max: usize, bitset: u32) -> usize {
 /// futex as private or shared.  Kernel-initiated wakes (clear_child_tid,
 /// robust-list death) do not know the flag the waiter used.
 pub fn wake_addr(mm: *mut crate::mm::AddressSpace, addr: usize, max: usize) -> usize {
-    let bitset = canq_common::futex::BITSET_MATCH_ANY;
+    let bitset = canq_kernel_core::futex::BITSET_MATCH_ANY;
     let mut n = wake(Key::private(mm as u64, addr as u64), max, bitset);
     if n < max {
         if let Ok(key) = key(mm, addr, true) {
@@ -405,7 +405,7 @@ pub fn shared_key_self_test() {
 
 // ---- priority-inheritance futexes ------------------------------------------
 
-use canq_common::futex::{
+use canq_kernel_core::futex::{
     OWNER_DIED as FUTEX_OWNER_DIED, TID_MASK, WAITERS as FUTEX_WAITERS,
 };
 

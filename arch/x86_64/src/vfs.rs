@@ -6,8 +6,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use canq_common::memfs::{self, MemEntry, MemKind, MemNode, Overflow};
-use canq_common::vfs::{PathOps, ResolveError};
+use canq_kernel_core::memfs::{self, MemEntry, MemKind, MemNode, Overflow};
+use canq_kernel_core::vfs::{PathOps, ResolveError};
 
 use crate::initramfs;
 use crate::sync::SyncUnsafeCell;
@@ -328,7 +328,7 @@ pub fn resolve(
     follow: bool,
     canon: &mut [u8; MAX_PATH],
 ) -> Result<(u16, usize), ResolveError> {
-    canq_common::vfs::resolve(&ResolveOps, path, follow, canon)
+    canq_kernel_core::vfs::resolve(&ResolveOps, path, follow, canon)
 }
 
 pub fn is_fb(index: u16) -> bool {

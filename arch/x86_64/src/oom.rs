@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use canq_common::oom::{choose_victim, Candidate};
+use canq_kernel_core::oom::{choose_victim, Candidate};
 
 use crate::sync::IrqSpinLock;
 

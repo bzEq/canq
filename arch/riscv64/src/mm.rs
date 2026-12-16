@@ -16,7 +16,7 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use canq_common::fork_copy::{copy_page, ForkBackend, Prepare, PreparedPage};
-use canq_common::vma::{Region, VmaError, VmaTable};
+use canq_kernel_core::vma::{Region, VmaError, VmaTable};
 
 use crate::asid_alloc::{AsidAllocator, MAX_WORDS};
 use crate::cpu::this_cpu;
@@ -122,14 +122,14 @@ impl Region for VmRegion {
 // the old 64-entry table, so keep enough headroom for the session manager and
 // its clients.
 pub const MAX_FDS: usize = 256;
-const EBADF: isize = -(canq_common::syscall::EBADF as isize);
-const ENOENT: isize = -(canq_common::syscall::ENOENT as isize);
-const EMFILE: isize = -(canq_common::syscall::EMFILE as isize);
-const EINVAL: isize = -(canq_common::syscall::EINVAL as isize);
-const ESPIPE: isize = -(canq_common::syscall::ESPIPE as isize);
-const EISDIR: isize = -(canq_common::syscall::EISDIR as isize);
-const EACCES: isize = -(canq_common::syscall::EACCES as isize);
-const ELOOP: isize = -(canq_common::syscall::ELOOP as isize);
+const EBADF: isize = -(canq_kernel_core::syscall::EBADF as isize);
+const ENOENT: isize = -(canq_kernel_core::syscall::ENOENT as isize);
+const EMFILE: isize = -(canq_kernel_core::syscall::EMFILE as isize);
+const EINVAL: isize = -(canq_kernel_core::syscall::EINVAL as isize);
+const ESPIPE: isize = -(canq_kernel_core::syscall::ESPIPE as isize);
+const EISDIR: isize = -(canq_kernel_core::syscall::EISDIR as isize);
+const EACCES: isize = -(canq_kernel_core::syscall::EACCES as isize);
+const ELOOP: isize = -(canq_kernel_core::syscall::ELOOP as isize);
 
 pub struct FdStat {
     pub mode: u32,
@@ -197,7 +197,7 @@ struct FdTable {
     cloexec: [bool; MAX_FDS],
 }
 
-impl canq_common::fd::Slot for FdKind {
+impl canq_kernel_core::fd::Slot for FdKind {
     const EMPTY: Self = Self::Empty;
 
     fn is_free(&self) -> bool {
@@ -1301,7 +1301,7 @@ impl AddressSpace {
             crate::vfs::Node::UnixSocket => return Err(EACCES),
         };
         let mut table = self.fds.lock();
-        let fd = canq_common::fd::install(&mut table.entries, 0, entry).ok_or(EMFILE)?;
+        let fd = canq_kernel_core::fd::install(&mut table.entries, 0, entry).ok_or(EMFILE)?;
         Ok(fd)
     }
 
@@ -1389,8 +1389,8 @@ impl AddressSpace {
     pub fn create_pipe(&self) -> Result<(usize, usize), isize> {
         let index = crate::pipe::create().ok_or(EMFILE)?;
         let mut table = self.fds.lock();
-        let read_fd = canq_common::fd::first_free(&table.entries, 0);
-        let write_fd = read_fd.and_then(|fd| canq_common::fd::first_free(&table.entries, fd + 1));
+        let read_fd = canq_kernel_core::fd::first_free(&table.entries, 0);
+        let write_fd = read_fd.and_then(|fd| canq_kernel_core::fd::first_free(&table.entries, fd + 1));
         match (read_fd, write_fd) {
             (Some(read_fd), Some(write_fd)) => {
                 table.entries[read_fd] = FdKind::Pipe { index, read: true };
@@ -1409,7 +1409,7 @@ impl AddressSpace {
 
     fn install_entry(&self, entry: FdKind) -> Result<usize, isize> {
         let mut table = self.fds.lock();
-        let fd = canq_common::fd::install(&mut table.entries, 0, entry).ok_or(EMFILE)?;
+        let fd = canq_kernel_core::fd::install(&mut table.entries, 0, entry).ok_or(EMFILE)?;
         table.cloexec[fd] = false;
         Ok(fd)
     }
@@ -1572,11 +1572,11 @@ impl AddressSpace {
 
     /// Poll one descriptor.  Returns Linux POLL* bits.
     pub fn poll_fd(&self, fd: usize, events: u16) -> u16 {
-        const POLLIN: u16 = canq_common::poll::POLLIN;
-        const POLLOUT: u16 = canq_common::poll::POLLOUT;
-        const POLLERR: u16 = canq_common::poll::POLLERR;
-        const POLLHUP: u16 = canq_common::poll::POLLHUP;
-        const POLLNVAL: u16 = canq_common::poll::POLLNVAL;
+        const POLLIN: u16 = canq_kernel_core::poll::POLLIN;
+        const POLLOUT: u16 = canq_kernel_core::poll::POLLOUT;
+        const POLLERR: u16 = canq_kernel_core::poll::POLLERR;
+        const POLLHUP: u16 = canq_kernel_core::poll::POLLHUP;
+        const POLLNVAL: u16 = canq_kernel_core::poll::POLLNVAL;
         let table = self.fds.lock();
         let entry = match table.entries.get(fd) {
             Some(entry) => entry,
@@ -2127,7 +2127,7 @@ impl AddressSpace {
             _ => return Err(EBADF),
         };
         let target =
-            canq_common::fd::duplicate(&mut table.entries, fd, min_fd).ok_or(EMFILE)?;
+            canq_kernel_core::fd::duplicate(&mut table.entries, fd, min_fd).ok_or(EMFILE)?;
         retain_entry(&entry);
         table.cloexec[target] = false;
         Ok(target)
@@ -2143,7 +2143,7 @@ impl AddressSpace {
             Some(entry) if !matches!(entry, FdKind::Empty) => *entry,
             _ => return Err(EBADF),
         };
-        if let Some(old) = canq_common::fd::install_at(&mut table.entries, target, entry) {
+        if let Some(old) = canq_kernel_core::fd::install_at(&mut table.entries, target, entry) {
             release_entry(&old);
         } else {
             return Err(EBADF);
@@ -2155,7 +2155,7 @@ impl AddressSpace {
 
     pub fn close_fd(&self, fd: usize) -> Result<(), isize> {
         let mut table = self.fds.lock();
-        let Some(entry) = canq_common::fd::close(&mut table.entries, fd) else {
+        let Some(entry) = canq_kernel_core::fd::close(&mut table.entries, fd) else {
             return Err(EBADF);
         };
         release_entry(&entry);
@@ -2171,7 +2171,7 @@ impl AddressSpace {
             Some(FdKind::File {
                 data, offset: pos, ..
             }) => {
-                let new = canq_common::syscall::seek_offset(
+                let new = canq_kernel_core::syscall::seek_offset(
                     whence,
                     *pos as u64,
                     data.len() as u64,
@@ -2186,7 +2186,7 @@ impl AddressSpace {
                     return Err(EINVAL);
                 }
                 let new =
-                    canq_common::syscall::seek_offset(whence, *index as u64, 0, offset)
+                    canq_kernel_core::syscall::seek_offset(whence, *index as u64, 0, offset)
                         .map_err(|error| -(error as isize))?;
                 *index = new as usize;
                 Ok(new as usize)
@@ -2199,7 +2199,7 @@ impl AddressSpace {
                 ..
             }) => {
                 let len = store.store().len(*index).ok_or(ENOENT)?;
-                let new = canq_common::syscall::seek_offset(
+                let new = canq_kernel_core::syscall::seek_offset(
                     whence,
                     *pos as u64,
                     len as u64,
@@ -2211,7 +2211,7 @@ impl AddressSpace {
                 Ok(new as usize)
             }
             Some(FdKind::Dev { offset: pos, .. }) => {
-                let new = canq_common::syscall::seek_offset(
+                let new = canq_kernel_core::syscall::seek_offset(
                     whence,
                     *pos as u64,
                     *pos as u64,
@@ -2226,7 +2226,7 @@ impl AddressSpace {
                 offset: pos,
             }) => {
                 let len = crate::procfs::len(*file);
-                let new = canq_common::syscall::seek_offset(
+                let new = canq_kernel_core::syscall::seek_offset(
                     whence,
                     *pos as u64,
                     len as u64,

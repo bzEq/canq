@@ -21,7 +21,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use canq_common::task_ref::TaskRef;
-use canq_common::turnstile::{Turnstile as WaitQueue, WaiterOps};
+use canq_kernel_core::turnstile::{Turnstile as WaitQueue, WaiterOps};
 use intrusive_collections::{intrusive_adapter, LinkedListLink, UnsafeRef};
 
 use crate::cpu::{irq_restore, irq_save, irqs_enabled};
@@ -313,7 +313,7 @@ impl Turnstile {
     }
 }
 
-impl canq_common::pi::PiQueue for Turnstile {
+impl canq_kernel_core::pi::PiQueue for Turnstile {
     type Handle = *mut Task;
     const EMPTY: Self = Self::new();
 

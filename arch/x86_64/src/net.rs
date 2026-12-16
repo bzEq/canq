@@ -4,9 +4,9 @@
 //! copy into the peer's ring, so a connected pair works without any network
 //! stack.  Path bindings live in the socket table rather than the VFS.
 
-use canq_common::epoll::EpollInterests;
-use canq_common::syscall::Errno;
-use canq_common::unix_socket::{
+use canq_kernel_core::epoll::EpollInterests;
+use canq_kernel_core::syscall::Errno;
+use canq_kernel_core::unix_socket::{
     stream_recv, stream_send, SocketKind, SocketReady, SocketTableEntry, UnixSocket,
 };
 
@@ -17,17 +17,17 @@ pub const MAX_EPOLL: usize = 128;
 pub const MAX_EPOLL_ENTRIES: usize = 64;
 pub const BUF_SIZE: usize = 32 * 1024;
 
-pub const AF_UNIX: u16 = canq_common::unix_socket::AF_UNIX;
-pub const SOCK_STREAM: u16 = canq_common::unix_socket::SOCK_STREAM as u16;
+pub const AF_UNIX: u16 = canq_kernel_core::unix_socket::AF_UNIX;
+pub const SOCK_STREAM: u16 = canq_kernel_core::unix_socket::SOCK_STREAM as u16;
 
-pub const EAGAIN: i64 = canq_common::syscall::EAGAIN as i64;
-pub const ECONNREFUSED: i64 = canq_common::syscall::ECONNREFUSED as i64;
-pub const ENOTSOCK: i64 = canq_common::syscall::ENOTSOCK as i64;
-pub const EAFNOSUPPORT: i64 = canq_common::syscall::EAFNOSUPPORT as i64;
-pub const EINVAL: i64 = canq_common::syscall::EINVAL as i64;
-pub const ENOMEM: i64 = canq_common::syscall::ENOMEM as i64;
+pub const EAGAIN: i64 = canq_kernel_core::syscall::EAGAIN as i64;
+pub const ECONNREFUSED: i64 = canq_kernel_core::syscall::ECONNREFUSED as i64;
+pub const ENOTSOCK: i64 = canq_kernel_core::syscall::ENOTSOCK as i64;
+pub const EAFNOSUPPORT: i64 = canq_kernel_core::syscall::EAFNOSUPPORT as i64;
+pub const EINVAL: i64 = canq_kernel_core::syscall::EINVAL as i64;
+pub const ENOMEM: i64 = canq_kernel_core::syscall::ENOMEM as i64;
 
-const EADDRINUSE: i64 = canq_common::syscall::EADDRINUSE as i64;
+const EADDRINUSE: i64 = canq_kernel_core::syscall::EADDRINUSE as i64;
 const NO_SOCKET: u16 = u16::MAX;
 const PENDING_MAX: usize = 8;
 
@@ -347,7 +347,7 @@ pub fn recv(index: u16, out: &mut [u8]) -> i64 {
 
 /// Readiness mask for `poll`/`epoll`.
 pub fn events(index: u16, requested: u32) -> u32 {
-    let poll_err = canq_common::poll::POLLERR as u32;
+    let poll_err = canq_kernel_core::poll::POLLERR as u32;
     let _guard = LOCK.lock();
     let table = sockets();
     let Some(sock) = get(index) else {
@@ -428,7 +428,7 @@ pub fn dump() {
         let used = core::cmp::min(bound.len(), path.len());
         path[..used].copy_from_slice(&bound[..used]);
         let peer = s.core.peer();
-        let peer = if peer == canq_common::unix_socket::NONE {
+        let peer = if peer == canq_kernel_core::unix_socket::NONE {
             NO_SOCKET as usize
         } else {
             peer

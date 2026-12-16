@@ -1232,7 +1232,7 @@ arch/riscv64/src/
   timerfd.rs      timerfd objects
   signalfd.rs     pending-signal file descriptors
   epoll.rs        level-triggered epoll
-  unix_socket.rs  AF_UNIX sockets/SCM_RIGHTS over common::unix_socket
+  unix_socket.rs  AF_UNIX sockets/SCM_RIGHTS over kernel_core::unix_socket
   ramfb.rs        fw_cfg ramfb configuration and framebuffer
   virtio_input.rs IRQ-driven legacy virtio-mmio keyboard/tablet and evdev queues
   trap.rs         trap frame, sscratch/TrapState, timer/IPI/exceptions,
@@ -1248,28 +1248,25 @@ arch/riscv64/src/
   mm.rs           refcounted AddressSpace, ASIDs, switch/destroy, VMA table
   proc.rs         fixed process table: pid/parent, groups, exit/wait, signals
   fs.rs           newc initramfs parser, DTB initrd and file lookup
-  tmpfs.rs        /tmp, /run, /dev/shm and /persist over common::memfs
+  tmpfs.rs        /tmp, /run, /dev/shm and /persist over kernel_core::memfs
   pipe.rs         fixed-pool pipes for shell pipelines
-  vfs.rs          mount dispatch, path resolution over common::vfs/memfs
+  vfs.rs          mount dispatch, path resolution over kernel_core::vfs/memfs
   virtio_blk.rs   IRQ-driven legacy virtio-mmio block driver
   devfs.rs        /dev null, zero, full, console, random
   procfs.rs       generated /proc system and per-pid files
   tty.rs          termios defaults/foreground group over common::tty
-  pty.rs          pseudo-terminal pool over common::pty
+  pty.rs          pseudo-terminal pool over kernel_core::pty
   signal.rs       signal state, delivery, signal frame and rt_sigreturn
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
   console.rs      16550 UART RX interrupts, line discipline and polled TX
   main.rs         RISC-V BootOps phases and self-tests
 arch/x86_64/      x86_64 kernel crate, userland probe, desktop initramfs tools
                   and image/smoke scripts; its kernel builds into its own target/
-common/           shared protocol and data-structure crate, including the
-                  per-priority runqueue core, trap/syscall frame contract,
-                  CpuOps, boot stage runner, syscall/VFS/fd ABI policy, VFS
-                  object traits, shared file syscall handler bodies and
-                  descriptor lifecycle/poll-scan policy, IPC/event object
-                  state machines, the AF_UNIX endpoint core, the
-                  memory-file/overlay table core and the shared
-                  termios/PTY state machine (see docs/unification.md)
+kernel-core/      architecture-independent scheduler, process, VFS, syscall,
+                  descriptor, poll and IPC/event/PTY policy; depends on common/
+common/           pure protocol and data-structure crate: boot/CPU/trap/arch
+                  contracts, allocator and memory bookkeeping, task handles,
+                  ring/path/signal/termios protocols, CPIO and virtio helpers
 user/             freestanding test/init program (built by arch/riscv64/build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)

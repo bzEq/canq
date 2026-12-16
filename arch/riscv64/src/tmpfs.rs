@@ -9,8 +9,8 @@
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use canq_common::memfs::{self, MemEntry, MemNode, Overflow};
-use canq_common::syscall::Errno;
+use canq_kernel_core::memfs::{self, MemEntry, MemNode, Overflow};
+use canq_kernel_core::syscall::Errno;
 
 use crate::sync::{IrqSpinLock, IrqSpinLockGuard, Mutex, MutexGuard};
 
@@ -20,7 +20,7 @@ const MAX_POOL: usize = MAX_ENTRIES * MAX_FILE_CAP;
 const NAME_MAX: usize = 64;
 const PAGE_SIZE: usize = 4096;
 
-pub use canq_common::memfs::MemKind as Kind;
+pub use canq_kernel_core::memfs::MemKind as Kind;
 
 const EPERM: isize = -1;
 const ENOENT: isize = -2;

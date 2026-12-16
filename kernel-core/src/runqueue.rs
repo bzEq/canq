@@ -7,7 +7,7 @@
 //! are O(1); kernels that need affinity-aware selection walk one bucket and
 //! use the exposed head/link accessors.
 
-use crate::task_ref::TaskRef;
+use canq_common::task_ref::TaskRef;
 
 /// Highest representable priority, matching `common::priority::PRIO_MAX`.
 pub const QUEUE_LEVELS: usize = 32;

@@ -28,8 +28,8 @@ use intrusive_collections::LinkedList;
 
 use crate::asm::{first_switch, __switch_to};
 use canq_common::generation::GenerationTable;
-use canq_common::reap::{deferred_free_ready, may_reap, ReapFacts};
-use canq_common::runqueue::{BucketTask, PriorityQueue, QUEUE_LEVELS};
+use canq_kernel_core::reap::{deferred_free_ready, may_reap, ReapFacts};
+use canq_kernel_core::runqueue::{BucketTask, PriorityQueue, QUEUE_LEVELS};
 use canq_common::task_ref::TaskRef;
 use crate::cpu::{irq_save, irq_restore, irqs_enabled, this_cpu, CPUS};
 use crate::mm::AddressSpace;
@@ -76,7 +76,7 @@ impl TaskPath {
 /// Value of `Task::on_cpu` when the task is not executing anywhere.
 pub const NO_CPU: u32 = u32::MAX;
 
-use canq_common::futex::Visited;
+use canq_kernel_core::futex::Visited;
 pub use canq_common::priority::{PRIO_HIGH, PRIO_IDLE, PRIO_LOW, PRIO_MAX, PRIO_MED};
 
 /// ra + sp + s0..s11, see asm/switch.S.

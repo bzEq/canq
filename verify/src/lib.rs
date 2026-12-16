@@ -18,7 +18,7 @@ mod buddy;
 #[path = "../../common/src/va.rs"]
 mod va;
 
-#[path = "../../common/src/oom.rs"]
+#[path = "../../kernel-core/src/oom.rs"]
 mod oom;
 
 #[path = "../../common/src/frame_cache.rs"]
@@ -30,10 +30,10 @@ mod task_ref;
 #[path = "../../common/src/generation.rs"]
 mod generation;
 
-#[path = "../../common/src/reap.rs"]
+#[path = "../../kernel-core/src/reap.rs"]
 mod reap;
 
-#[path = "../../common/src/process.rs"]
+#[path = "../../kernel-core/src/process.rs"]
 mod process;
 
 #[cfg(kani)]

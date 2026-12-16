@@ -9,7 +9,7 @@
 use core::ptr;
 
 use canq_common::child_table::{ChildTable, MAX_CHILDREN};
-use canq_common::process::{ProcessCore, State, WaitAction, WaitOptions};
+use canq_kernel_core::process::{ProcessCore, State, WaitAction, WaitOptions};
 
 use crate::mm::AddressSpace;
 use crate::sched;
@@ -558,7 +558,7 @@ pub fn user_pids(out: &mut [u32]) -> usize {
     count
 }
 
-pub fn oom_candidates(out: &mut [canq_common::oom::Candidate]) -> usize {
+pub fn oom_candidates(out: &mut [canq_kernel_core::oom::Candidate]) -> usize {
     let _guard = PROCS.lock();
     let mut count = 0;
     unsafe {
@@ -567,7 +567,7 @@ pub fn oom_candidates(out: &mut [canq_common::oom::Candidate]) -> usize {
         while slot < MAX_PROCS && count < out.len() {
             let process = table.add(slot);
             if (*process).core.state == State::Live && !(*process).mm.is_null() {
-                out[count] = canq_common::oom::Candidate {
+                out[count] = canq_kernel_core::oom::Candidate {
                     pid: (*process).core.pid as u32,
                     rss_bytes: (*(*process).mm).memory_stats().rss_bytes as u64,
                     protected: (*process).core.pid == 1,

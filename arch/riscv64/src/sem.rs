@@ -18,7 +18,7 @@
 
 use core::sync::atomic::Ordering;
 
-use canq_common::turnstile::Turnstile as WaitQueue;
+use canq_kernel_core::turnstile::Turnstile as WaitQueue;
 
 use crate::cpu::{irq_restore, irq_save};
 use crate::sched::{self, current_task, Task, TASK_BLOCKED};

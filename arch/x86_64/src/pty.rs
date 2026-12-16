@@ -1,12 +1,12 @@
 //! Minimal pseudo-terminal pairs used by terminal emulators.
 //!
 //! x86 keeps the locked pool, fd-table refcount hooks, scheduler wakeups and
-//! signal delivery here; the pair state machine lives in `common::pty`.
+//! signal delivery here; the pair state machine lives in `kernel_core::pty`.
 
 use crate::sync::IrqSpinLock;
 use crate::tty::Termios;
-use canq_common::pty::{PtyPool, SlaveReference};
-use canq_common::syscall::Errno;
+use canq_kernel_core::pty::{PtyPool, SlaveReference};
+use canq_kernel_core::syscall::Errno;
 
 pub const MAX_PTYS: usize = 16;
 

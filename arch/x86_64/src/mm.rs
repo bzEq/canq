@@ -9,7 +9,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use canq_common::fork_copy::{copy_pages, ForkBackend, Prepare, PreparedPage};
-use canq_common::vma::{Region, VmaTable};
+use canq_kernel_core::vma::{Region, VmaTable};
 
 use crate::percpu;
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};

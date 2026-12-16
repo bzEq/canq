@@ -1,9 +1,9 @@
 //! Event file descriptors: `eventfd`, `timerfd`, `signalfd` and `inotify`.
 
-use canq_common::eventfd::{EventFd as EventState, EFD_SEMAPHORE};
+use canq_kernel_core::eventfd::{EventFd as EventState, EFD_SEMAPHORE};
 use canq_common::signal::{encode_signalfd_siginfo, SIGNALFD_SIGINFO_SIZE};
-use canq_common::signalfd::{pending_signal, SignalFd as SignalState};
-use canq_common::timerfd::TimerFd as TimerState;
+use canq_kernel_core::signalfd::{pending_signal, SignalFd as SignalState};
+use canq_kernel_core::timerfd::TimerFd as TimerState;
 
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
 
@@ -226,7 +226,7 @@ pub fn timerfd_gettime(index: u16, out: &mut [u8; 32]) -> i64 {
         return -EBADF;
     }
     let (interval, remaining) = slot.state.gettime(now_ns());
-    *out = canq_common::timerfd::encode_itimerspec(interval, remaining);
+    *out = canq_kernel_core::timerfd::encode_itimerspec(interval, remaining);
     0
 }
 
@@ -327,7 +327,7 @@ pub fn signalfd_read(
 }
 
 pub fn signalfd_events(index: u16, pid: u64, tid: u64, requested: u32) -> u32 {
-    const POLLIN: u32 = canq_common::poll::POLLIN as u32;
+    const POLLIN: u32 = canq_kernel_core::poll::POLLIN as u32;
     let mask = {
         let _guard = LOCK.lock();
         let table = signalfds();

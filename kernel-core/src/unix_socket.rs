@@ -6,7 +6,7 @@
 //! readiness live here so the two ports cannot drift apart.
 
 use crate::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
-use crate::ring::ByteRing;
+use canq_common::ring::ByteRing;
 use crate::syscall::{Errno, EAGAIN, EBADF, EINVAL, EISCONN, ENOTCONN, EPIPE};
 
 pub const AF_UNIX: u16 = 1;

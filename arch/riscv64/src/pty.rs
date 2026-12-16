@@ -1,14 +1,14 @@
 //! Minimal pseudo-terminal pairs used by terminal emulators.
 //!
 //! RISC-V keeps the locked pool, refcount hooks and signal-wave adapter here;
-//! the pair state machine lives in `common::pty`.
+//! the pair state machine lives in `kernel_core::pty`.
 
 use core::sync::atomic::Ordering;
 
 use crate::sync::IrqSpinLock;
 use crate::tty::Termios;
-use canq_common::pty::{PtyPool, SlaveReference};
-use canq_common::syscall::Errno;
+use canq_kernel_core::pty::{PtyPool, SlaveReference};
+use canq_kernel_core::syscall::Errno;
 
 pub const MAX_PTYS: usize = 4;
 

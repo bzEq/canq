@@ -5,15 +5,15 @@
 //! so `stat`/`unlink` see the same namespace.  Ancillary `SCM_RIGHTS`
 //! descriptors are carried as tokens owned by the `mm` layer.
 
-use canq_common::syscall::{Errno, EADDRINUSE};
-use canq_common::unix_socket::{
+use canq_kernel_core::syscall::{Errno, EADDRINUSE};
+use canq_kernel_core::unix_socket::{
     stream_recv, stream_send, SocketKind, SocketReady, SocketState, SocketTableEntry, UnixSocket,
     NONE,
 };
 
 use crate::sync::IrqSpinLock;
 
-pub use canq_common::unix_socket::{AF_UNIX, SOCK_NONBLOCK};
+pub use canq_kernel_core::unix_socket::{AF_UNIX, SOCK_NONBLOCK};
 
 // Xorg, both D-Bus daemons, GVFS and their clients share this pool.  A full
 // XFCE session exhausted the old 64 endpoints and GVFS reported EMFILE, so
@@ -26,7 +26,7 @@ const PACKET_CAP: usize = 512;
 const MAX_CTRL: usize = 8;
 const MAX_FDS: usize = 4;
 const MAX_TOKENS: usize = MAX_PACKETS * MAX_FDS + MAX_CTRL * MAX_FDS;
-const PATH_MAX: usize = canq_common::unix_socket::UNIX_PATH_MAX;
+const PATH_MAX: usize = canq_kernel_core::unix_socket::UNIX_PATH_MAX;
 
 const EBADF: isize = -9;
 const EAGAIN: isize = -11;
@@ -653,7 +653,7 @@ pub fn shutdown(index: usize, how: usize) -> Result<(), isize> {
 }
 
 pub fn poll(index: usize, events: u16) -> u16 {
-    const POLLERR: u16 = canq_common::poll::POLLERR;
+    const POLLERR: u16 = canq_kernel_core::poll::POLLERR;
     let table = SOCKETS.lock();
     if index >= MAX_SOCKETS || !table[index].core.used() {
         return POLLERR;

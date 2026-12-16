@@ -1,8 +1,8 @@
 //! Shared `signalfd` object state and pending-signal selection.
 
-use crate::signal::signalfd_mask;
+use canq_common::signal::signalfd_mask;
 
-pub use crate::signal::{encode_signalfd_siginfo, SIGNALFD_SIGINFO_SIZE};
+pub use canq_common::signal::{encode_signalfd_siginfo, SIGNALFD_SIGINFO_SIZE};
 
 pub const SFD_NONBLOCK: u32 = 0x800;
 pub const SFD_CLOEXEC: u32 = 0x8_0000;

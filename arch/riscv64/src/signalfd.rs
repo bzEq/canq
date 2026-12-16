@@ -2,7 +2,7 @@
 
 use core::sync::atomic::Ordering;
 
-use canq_common::signalfd::{encode_signalfd_siginfo, pending_signal, SignalFd, SIGNALFD_SIGINFO_SIZE};
+use canq_kernel_core::signalfd::{encode_signalfd_siginfo, pending_signal, SignalFd, SIGNALFD_SIGINFO_SIZE};
 
 use crate::sched::current_task;
 use crate::sync::IrqSpinLock;

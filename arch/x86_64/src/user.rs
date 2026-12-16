@@ -14,7 +14,7 @@ static TRACE_LAST: AtomicU64 = AtomicU64::new(0);
 static TRACE_MASK: AtomicU64 = AtomicU64::new(0);
 static TRACE_TID: AtomicU64 = AtomicU64::new(0);
 
-use canq_common::futex::{
+use canq_kernel_core::futex::{
     BITSET_MATCH_ANY as FUTEX_BITSET_MATCH_ANY,
     CMP_REQUEUE as FUTEX_CMP_REQUEUE,
     CMP_REQUEUE_PI as FUTEX_CMP_REQUEUE_PI,
@@ -33,10 +33,10 @@ use canq_common::futex::{
     WAKE as FUTEX_WAKE,
     WAKE_BITSET as FUTEX_WAKE_BITSET,
 };
-use canq_common::pi::{PiEntry, PiTable};
-use canq_common::poll::{FdSet, PollFd, FD_SET_WORDS};
-use canq_common::syscall::Errno;
-use canq_common::vfs::{
+use canq_kernel_core::pi::{PiEntry, PiTable};
+use canq_kernel_core::poll::{FdSet, PollFd, FD_SET_WORDS};
+use canq_kernel_core::syscall::Errno;
+use canq_kernel_core::vfs::{
     DirRecord, FdOps, NodeStat, ResolveError, StatLayout, UserMemory, DIRENT_NAME_MAX,
     STAT_BUFFER_SIZE,
 };
@@ -1664,39 +1664,39 @@ const EOWNERDEAD: i64 = 130;
 const MAX_PI_FUTEX: usize = 512;
 const EDEADLK: i64 = 35;
 
-const AT_FDCWD: i64 = canq_common::syscall::AT_FDCWD as i64;
-const O_CREAT: u64 = canq_common::syscall::O_CREAT as u64;
-const O_TRUNC: u64 = canq_common::syscall::O_TRUNC as u64;
-const O_NONBLOCK: u64 = canq_common::syscall::O_NONBLOCK as u64;
-const O_CLOEXEC: u64 = canq_common::syscall::O_CLOEXEC as u64;
+const AT_FDCWD: i64 = canq_kernel_core::syscall::AT_FDCWD as i64;
+const O_CREAT: u64 = canq_kernel_core::syscall::O_CREAT as u64;
+const O_TRUNC: u64 = canq_kernel_core::syscall::O_TRUNC as u64;
+const O_NONBLOCK: u64 = canq_kernel_core::syscall::O_NONBLOCK as u64;
+const O_CLOEXEC: u64 = canq_kernel_core::syscall::O_CLOEXEC as u64;
 
-const ENOENT: i64 = canq_common::syscall::ENOENT as i64;
-const EPERM: i64 = canq_common::syscall::EPERM as i64;
-const EINTR: i64 = canq_common::syscall::EINTR as i64;
-const ESRCH: i64 = canq_common::syscall::ESRCH as i64;
-const EACCES: i64 = canq_common::syscall::EACCES as i64;
-const EEXIST: i64 = canq_common::syscall::EEXIST as i64;
-const ENOSPC: i64 = canq_common::syscall::ENOSPC as i64;
-const EBADF: i64 = canq_common::syscall::EBADF as i64;
-const ECHILD: i64 = canq_common::syscall::ECHILD as i64;
-const EAGAIN: i64 = canq_common::syscall::EAGAIN as i64;
-const EAFNOSUPPORT: i64 = canq_common::syscall::EAFNOSUPPORT as i64;
-const ENOMEM: i64 = canq_common::syscall::ENOMEM as i64;
-const ENODEV: i64 = canq_common::syscall::ENODEV as i64;
-const EFAULT: i64 = canq_common::syscall::EFAULT as i64;
-const ENOEXEC: i64 = canq_common::syscall::ENOEXEC as i64;
-const E2BIG: i64 = canq_common::syscall::E2BIG as i64;
-const ENOTDIR: i64 = canq_common::syscall::ENOTDIR as i64;
-const EISDIR: i64 = canq_common::syscall::EISDIR as i64;
-const EINVAL: i64 = canq_common::syscall::EINVAL as i64;
-const EROFS: i64 = canq_common::syscall::EROFS as i64;
-const ERANGE: i64 = canq_common::syscall::ERANGE as i64;
-const ENOTTY: i64 = canq_common::syscall::ENOTTY as i64;
-const ENXIO: i64 = canq_common::syscall::ENXIO as i64;
-const ENAMETOOLONG: i64 = canq_common::syscall::ENAMETOOLONG as i64;
-const ELOOP: i64 = canq_common::syscall::ELOOP as i64;
-const ENOSYS: i64 = canq_common::syscall::ENOSYS as i64;
-const ETIMEDOUT: i64 = canq_common::syscall::ETIMEDOUT as i64;
+const ENOENT: i64 = canq_kernel_core::syscall::ENOENT as i64;
+const EPERM: i64 = canq_kernel_core::syscall::EPERM as i64;
+const EINTR: i64 = canq_kernel_core::syscall::EINTR as i64;
+const ESRCH: i64 = canq_kernel_core::syscall::ESRCH as i64;
+const EACCES: i64 = canq_kernel_core::syscall::EACCES as i64;
+const EEXIST: i64 = canq_kernel_core::syscall::EEXIST as i64;
+const ENOSPC: i64 = canq_kernel_core::syscall::ENOSPC as i64;
+const EBADF: i64 = canq_kernel_core::syscall::EBADF as i64;
+const ECHILD: i64 = canq_kernel_core::syscall::ECHILD as i64;
+const EAGAIN: i64 = canq_kernel_core::syscall::EAGAIN as i64;
+const EAFNOSUPPORT: i64 = canq_kernel_core::syscall::EAFNOSUPPORT as i64;
+const ENOMEM: i64 = canq_kernel_core::syscall::ENOMEM as i64;
+const ENODEV: i64 = canq_kernel_core::syscall::ENODEV as i64;
+const EFAULT: i64 = canq_kernel_core::syscall::EFAULT as i64;
+const ENOEXEC: i64 = canq_kernel_core::syscall::ENOEXEC as i64;
+const E2BIG: i64 = canq_kernel_core::syscall::E2BIG as i64;
+const ENOTDIR: i64 = canq_kernel_core::syscall::ENOTDIR as i64;
+const EISDIR: i64 = canq_kernel_core::syscall::EISDIR as i64;
+const EINVAL: i64 = canq_kernel_core::syscall::EINVAL as i64;
+const EROFS: i64 = canq_kernel_core::syscall::EROFS as i64;
+const ERANGE: i64 = canq_kernel_core::syscall::ERANGE as i64;
+const ENOTTY: i64 = canq_kernel_core::syscall::ENOTTY as i64;
+const ENXIO: i64 = canq_kernel_core::syscall::ENXIO as i64;
+const ENAMETOOLONG: i64 = canq_kernel_core::syscall::ENAMETOOLONG as i64;
+const ELOOP: i64 = canq_kernel_core::syscall::ELOOP as i64;
+const ENOSYS: i64 = canq_kernel_core::syscall::ENOSYS as i64;
+const ETIMEDOUT: i64 = canq_kernel_core::syscall::ETIMEDOUT as i64;
 
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
@@ -1907,7 +1907,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             let fds = X86Fds {
                 pid: crate::task::current_pid(),
             };
-            match canq_common::syscall::dup_fd(&fds, frame.rdi as usize) {
+            match canq_kernel_core::syscall::dup_fd(&fds, frame.rdi as usize) {
                 Ok(fd) => fd as i64,
                 Err(error) => -(error as i64),
             }
@@ -1916,7 +1916,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             let fds = X86Fds {
                 pid: crate::task::current_pid(),
             };
-            match canq_common::syscall::dup2_fd(
+            match canq_kernel_core::syscall::dup2_fd(
                 &fds,
                 frame.rdi as usize,
                 frame.rsi as usize,
@@ -1929,7 +1929,7 @@ pub extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             let fds = X86Fds {
                 pid: crate::task::current_pid(),
             };
-            match canq_common::syscall::dup3_fd(&fds, frame.rdi, frame.rsi, frame.rdx) {
+            match canq_kernel_core::syscall::dup3_fd(&fds, frame.rdi, frame.rsi, frame.rdx) {
                 Ok(fd) => fd as i64,
                 Err(error) => -(error as i64),
             }
@@ -2352,7 +2352,7 @@ impl UserMemory for X86Fds {
         if unsafe { crate::mm::read_user_bytes(addr as u64, dst) } {
             Ok(())
         } else {
-            Err(canq_common::syscall::EFAULT)
+            Err(canq_kernel_core::syscall::EFAULT)
         }
     }
 
@@ -2360,7 +2360,7 @@ impl UserMemory for X86Fds {
         if unsafe { crate::mm::write_user_bytes(addr as u64, src) } {
             Ok(())
         } else {
-            Err(canq_common::syscall::EFAULT)
+            Err(canq_kernel_core::syscall::EFAULT)
         }
     }
 }
@@ -2374,7 +2374,7 @@ fn x86_socket_read_buf(index: u16, dst: &mut [u8], flags: u64) -> Result<usize, 
         let n = crate::net::recv(index, dst);
         if n == -crate::net::EAGAIN {
             if flags & O_NONBLOCK != 0 {
-                return Err(canq_common::syscall::EAGAIN);
+                return Err(canq_kernel_core::syscall::EAGAIN);
             }
             let pid = crate::task::current_pid();
             if crate::proc::has_interrupt(
@@ -2382,7 +2382,7 @@ fn x86_socket_read_buf(index: u16, dst: &mut [u8], flags: u64) -> Result<usize, 
                 crate::task::current_tid(),
                 crate::task::current_blocked(),
             ) {
-                return Err(canq_common::syscall::EINTR);
+                return Err(canq_kernel_core::syscall::EINTR);
             }
             crate::task::block_current_wait(epoch, 0);
             continue;
@@ -2407,7 +2407,7 @@ fn x86_socket_write_buf(index: u16, src: &[u8], flags: u64) -> Result<usize, Err
                 return if done != 0 {
                     Ok(done)
                 } else {
-                    Err(canq_common::syscall::EAGAIN)
+                    Err(canq_kernel_core::syscall::EAGAIN)
                 };
             }
             let pid = crate::task::current_pid();
@@ -2419,7 +2419,7 @@ fn x86_socket_write_buf(index: u16, src: &[u8], flags: u64) -> Result<usize, Err
                 return if done != 0 {
                     Ok(done)
                 } else {
-                    Err(canq_common::syscall::EINTR)
+                    Err(canq_kernel_core::syscall::EINTR)
                 };
             }
             crate::task::yield_now();
@@ -2469,10 +2469,10 @@ fn x86_write_pty_buf(number: usize, master: bool, src: &[u8]) -> Result<usize, E
 
 fn x86_read_input_buf(index: usize, dst: &mut [u8]) -> Result<usize, Errno> {
     if dst.len() < 24 {
-        return Err(canq_common::syscall::EINVAL);
+        return Err(canq_kernel_core::syscall::EINVAL);
     }
     let Some((kind, code, value)) = crate::ps2::read_event(index) else {
-        return Err(canq_common::syscall::EAGAIN);
+        return Err(canq_kernel_core::syscall::EAGAIN);
     };
     let ticks = crate::apic::pit_ticks();
     dst[0..8].copy_from_slice(&((ticks / 100) as i64).to_ne_bytes());
@@ -2487,7 +2487,7 @@ impl FdOps for X86Fds {
     fn read(&self, fd: usize, dst: &mut [u8]) -> Result<usize, Errno> {
         let pid = self.pid;
         let Some(desc) = crate::proc::fd_get(pid, fd as u64) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
         if desc.console {
             return Ok(0);
@@ -2498,7 +2498,7 @@ impl FdOps for X86Fds {
         if desc.kind == crate::proc::KIND_SIGNALFD {
             const SIGNALFD_SIGINFO_SIZE: usize = canq_common::signal::SIGNALFD_SIGINFO_SIZE;
             if dst.len() < SIGNALFD_SIGINFO_SIZE {
-                return Err(canq_common::syscall::EINVAL);
+                return Err(canq_kernel_core::syscall::EINVAL);
             }
             loop {
                 let epoch = crate::task::wait_epoch();
@@ -2511,14 +2511,14 @@ impl FdOps for X86Fds {
                 );
                 if rc == -crate::event::EAGAIN {
                     if desc.flags & O_NONBLOCK != 0 {
-                        return Err(canq_common::syscall::EAGAIN);
+                        return Err(canq_kernel_core::syscall::EAGAIN);
                     }
                     if crate::proc::has_interrupt(
                         pid,
                         crate::task::current_tid(),
                         crate::task::current_blocked(),
                     ) {
-                        return Err(canq_common::syscall::EINTR);
+                        return Err(canq_kernel_core::syscall::EINTR);
                     }
                     crate::task::block_current_wait(epoch, 0);
                     continue;
@@ -2532,21 +2532,21 @@ impl FdOps for X86Fds {
         }
         if desc.kind == crate::proc::KIND_EVENTFD {
             if dst.len() < 8 {
-                return Err(canq_common::syscall::EINVAL);
+                return Err(canq_kernel_core::syscall::EINVAL);
             }
             loop {
                 let epoch = crate::task::wait_epoch();
                 let value = crate::event::eventfd_read(desc.index);
                 if value == -crate::event::EAGAIN {
                     if desc.flags & O_NONBLOCK != 0 {
-                        return Err(canq_common::syscall::EAGAIN);
+                        return Err(canq_kernel_core::syscall::EAGAIN);
                     }
                     if crate::proc::has_interrupt(
                         pid,
                         crate::task::current_tid(),
                         crate::task::current_blocked(),
                     ) {
-                        return Err(canq_common::syscall::EINTR);
+                        return Err(canq_kernel_core::syscall::EINTR);
                     }
                     crate::task::block_current_wait(epoch, 0);
                     continue;
@@ -2560,21 +2560,21 @@ impl FdOps for X86Fds {
         }
         if desc.kind == crate::proc::KIND_TIMERFD {
             if dst.len() < 8 {
-                return Err(canq_common::syscall::EINVAL);
+                return Err(canq_kernel_core::syscall::EINVAL);
             }
             loop {
                 let epoch = crate::task::wait_epoch();
                 let value = crate::event::timerfd_read(desc.index);
                 if value == -crate::event::EAGAIN {
                     if desc.flags & O_NONBLOCK != 0 {
-                        return Err(canq_common::syscall::EAGAIN);
+                        return Err(canq_kernel_core::syscall::EAGAIN);
                     }
                     if crate::proc::has_interrupt(
                         pid,
                         crate::task::current_tid(),
                         crate::task::current_blocked(),
                     ) {
-                        return Err(canq_common::syscall::EINTR);
+                        return Err(canq_kernel_core::syscall::EINTR);
                     }
                     crate::task::block_current_wait(epoch, 0);
                     continue;
@@ -2587,7 +2587,7 @@ impl FdOps for X86Fds {
             }
         }
         if desc.kind != crate::proc::KIND_VFS {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         }
         if crate::vfs::is_null(desc.index) {
             return Ok(0);
@@ -2597,7 +2597,7 @@ impl FdOps for X86Fds {
             return Ok(dst.len());
         }
         if crate::vfs::is_fb(desc.index) {
-            return Err(canq_common::syscall::EINVAL);
+            return Err(canq_kernel_core::syscall::EINVAL);
         }
         if let Some(index) = crate::vfs::input_index(desc.index) {
             return x86_read_input_buf(index, dst);
@@ -2614,13 +2614,13 @@ impl FdOps for X86Fds {
                     || crate::task::current_blocked() & bit(SIGTTIN) != 0;
                 if !ignored {
                     crate::proc::signal_pgrp(pgid, SIGTTIN as u64);
-                    return Err(canq_common::syscall::EINTR);
+                    return Err(canq_kernel_core::syscall::EINTR);
                 }
             }
             return x86_read_pty_buf(number, false, dst);
         }
         let Some(data) = crate::vfs::data(desc.index) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
         if desc.offset as usize >= data.len() {
             return Ok(0);
@@ -2639,16 +2639,16 @@ impl FdOps for X86Fds {
     ) -> Result<usize, Errno> {
         let pid = self.pid;
         let Some(desc) = crate::proc::fd_get(pid, fd as u64) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
         if desc.console || desc.kind != crate::proc::KIND_VFS {
-            return Err(canq_common::syscall::ESPIPE);
+            return Err(canq_kernel_core::syscall::ESPIPE);
         }
         if crate::vfs::input_index(desc.index).is_some()
             || crate::vfs::pty_master(desc.index).is_some()
             || crate::vfs::pty_slave(desc.index).is_some()
         {
-            return Err(canq_common::syscall::ESPIPE);
+            return Err(canq_kernel_core::syscall::ESPIPE);
         }
         if crate::vfs::is_null(desc.index) {
             return Ok(0);
@@ -2658,7 +2658,7 @@ impl FdOps for X86Fds {
             return Ok(dst.len());
         }
         let Some(data) = crate::vfs::data(desc.index) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
         if offset >= data.len() as u64 {
             return Ok(0);
@@ -2672,7 +2672,7 @@ impl FdOps for X86Fds {
     fn write(&self, fd: usize, src: &[u8]) -> Result<usize, Errno> {
         let pid = self.pid;
         let Some(desc) = crate::proc::fd_get(pid, fd as u64) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
         if desc.console {
             crate::console::write_bytes(src);
@@ -2683,7 +2683,7 @@ impl FdOps for X86Fds {
         }
         if desc.kind == crate::proc::KIND_EVENTFD {
             if src.len() < 8 {
-                return Err(canq_common::syscall::EINVAL);
+                return Err(canq_kernel_core::syscall::EINVAL);
             }
             let value = u64::from_ne_bytes(src[..8].try_into().unwrap());
             let rc = crate::event::eventfd_write(desc.index, value);
@@ -2693,16 +2693,16 @@ impl FdOps for X86Fds {
             return Ok(rc as usize);
         }
         if desc.kind == crate::proc::KIND_TIMERFD {
-            return Err(canq_common::syscall::EINVAL);
+            return Err(canq_kernel_core::syscall::EINVAL);
         }
         if desc.kind != crate::proc::KIND_VFS {
-            return Err(canq_common::syscall::EINVAL);
+            return Err(canq_kernel_core::syscall::EINVAL);
         }
         if crate::vfs::is_null(desc.index) || crate::vfs::is_zero(desc.index) {
             return Ok(src.len());
         }
         if crate::vfs::is_fb(desc.index) || crate::vfs::input_index(desc.index).is_some() {
-            return Err(canq_common::syscall::EINVAL);
+            return Err(canq_kernel_core::syscall::EINVAL);
         }
         if let Some(number) = crate::vfs::pty_master(desc.index) {
             return x86_write_pty_buf(number, true, src);
@@ -2717,14 +2717,14 @@ impl FdOps for X86Fds {
                         || crate::task::current_blocked() & bit(SIGTTOU) != 0;
                     if !ignored {
                         crate::proc::signal_pgrp(pgid, SIGTTOU as u64);
-                        return Err(canq_common::syscall::EINTR);
+                        return Err(canq_kernel_core::syscall::EINTR);
                     }
                 }
             }
             return x86_write_pty_buf(number, false, src);
         }
         if !crate::vfs::is_writable(desc.index) {
-            return Err(canq_common::syscall::EROFS);
+            return Err(canq_kernel_core::syscall::EROFS);
         }
         let written = crate::vfs::write(desc.index, desc.offset, src);
         if written != 0 {
@@ -2741,13 +2741,13 @@ impl FdOps for X86Fds {
     ) -> Result<usize, Errno> {
         let pid = self.pid;
         let Some(desc) = crate::proc::fd_get(pid, fd as u64) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
         if desc.console || desc.kind != crate::proc::KIND_VFS {
-            return Err(canq_common::syscall::ESPIPE);
+            return Err(canq_kernel_core::syscall::ESPIPE);
         }
         if !crate::vfs::is_writable(desc.index) {
-            return Err(canq_common::syscall::EROFS);
+            return Err(canq_kernel_core::syscall::EROFS);
         }
         Ok(crate::vfs::write(desc.index, offset, src))
     }
@@ -2755,21 +2755,21 @@ impl FdOps for X86Fds {
     fn seek(&self, fd: usize, offset: i64, whence: u64) -> Result<u64, Errno> {
         let pid = self.pid;
         let Some(desc) = crate::proc::fd_get(pid, fd as u64) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
         if desc.console || desc.kind != crate::proc::KIND_VFS {
-            return Err(canq_common::syscall::ESPIPE);
+            return Err(canq_kernel_core::syscall::ESPIPE);
         }
         if crate::vfs::input_index(desc.index).is_some()
             || crate::vfs::pty_master(desc.index).is_some()
             || crate::vfs::pty_slave(desc.index).is_some()
         {
-            return Err(canq_common::syscall::ESPIPE);
+            return Err(canq_kernel_core::syscall::ESPIPE);
         }
         let Some(data) = crate::vfs::data(desc.index) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
-        let next = canq_common::syscall::seek_offset(
+        let next = canq_kernel_core::syscall::seek_offset(
             whence,
             desc.offset,
             data.len() as u64,
@@ -2782,10 +2782,10 @@ impl FdOps for X86Fds {
     fn stat(&self, fd: usize) -> Result<NodeStat, Errno> {
         let pid = self.pid;
         let Some(desc) = crate::proc::fd_get(pid, fd as u64) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
         if desc.console {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         }
         Ok(node_stat(desc.index))
     }
@@ -2793,13 +2793,13 @@ impl FdOps for X86Fds {
     fn read_dir(&self, fd: usize) -> Result<Option<DirRecord>, Errno> {
         let pid = self.pid;
         let Some(desc) = crate::proc::fd_get(pid, fd as u64) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
         if desc.console
             || desc.kind != crate::proc::KIND_VFS
             || !crate::vfs::is_dir(desc.index)
         {
-            return Err(canq_common::syscall::ENOTDIR);
+            return Err(canq_kernel_core::syscall::ENOTDIR);
         }
         let cursor = desc.offset as usize;
         let Some(entry) = crate::vfs::child(desc.index, cursor) else {
@@ -2821,7 +2821,7 @@ impl FdOps for X86Fds {
     fn rewind_dir(&self, fd: usize) -> Result<(), Errno> {
         let pid = self.pid;
         let Some(desc) = crate::proc::fd_get(pid, fd as u64) else {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         };
         crate::proc::fd_set_offset(pid, fd as u64, desc.offset.saturating_sub(1));
         Ok(())
@@ -2851,27 +2851,27 @@ impl FdOps for X86Fds {
     }
 
     fn wait_io(&self, _fd: usize, _write: bool) -> Result<(), Errno> {
-        Err(canq_common::syscall::EAGAIN)
+        Err(canq_kernel_core::syscall::EAGAIN)
     }
 }
 
-impl canq_common::syscall::FdControlOps for X86Fds {
+impl canq_kernel_core::syscall::FdControlOps for X86Fds {
     fn dup_from(&self, fd: usize, min_fd: usize) -> Result<usize, Errno> {
         if min_fd >= self.max_fds() {
-            return Err(canq_common::syscall::EINVAL);
+            return Err(canq_kernel_core::syscall::EINVAL);
         }
         let pid = self.pid;
-        crate::proc::fd_get(pid, fd as u64).ok_or(canq_common::syscall::EBADF)?;
+        crate::proc::fd_get(pid, fd as u64).ok_or(canq_kernel_core::syscall::EBADF)?;
         crate::proc::fd_dup_from(pid, fd as u64, min_fd as u64)
             .map(|fd| fd as usize)
-            .ok_or(canq_common::syscall::EMFILE)
+            .ok_or(canq_kernel_core::syscall::EMFILE)
     }
 
     fn dup_at(&self, old: usize, new: usize) -> Result<usize, Errno> {
         let pid = self.pid;
-        crate::proc::fd_get(pid, old as u64).ok_or(canq_common::syscall::EBADF)?;
+        crate::proc::fd_get(pid, old as u64).ok_or(canq_kernel_core::syscall::EBADF)?;
         if new >= self.max_fds() {
-            return Err(canq_common::syscall::EBADF);
+            return Err(canq_kernel_core::syscall::EBADF);
         }
         if old == new {
             return Ok(new);
@@ -2880,20 +2880,20 @@ impl canq_common::syscall::FdControlOps for X86Fds {
         if crate::proc::fd_dup2(pid, old as u64, new as u64) {
             Ok(new)
         } else {
-            Err(canq_common::syscall::EBADF)
+            Err(canq_kernel_core::syscall::EBADF)
         }
     }
 
     fn cloexec(&self, fd: usize) -> Result<bool, Errno> {
         let desc = crate::proc::fd_get(self.pid, fd as u64)
-            .ok_or(canq_common::syscall::EBADF)?;
+            .ok_or(canq_kernel_core::syscall::EBADF)?;
         Ok(desc.flags & O_CLOEXEC != 0)
     }
 
     fn set_cloexec(&self, fd: usize, cloexec: bool) -> Result<(), Errno> {
         let pid = self.pid;
         let desc = crate::proc::fd_get(pid, fd as u64)
-            .ok_or(canq_common::syscall::EBADF)?;
+            .ok_or(canq_kernel_core::syscall::EBADF)?;
         let flags = if cloexec {
             desc.flags | O_CLOEXEC
         } else {
@@ -2902,20 +2902,20 @@ impl canq_common::syscall::FdControlOps for X86Fds {
         if crate::proc::fd_set_flags(pid, fd as u64, flags) {
             Ok(())
         } else {
-            Err(canq_common::syscall::EBADF)
+            Err(canq_kernel_core::syscall::EBADF)
         }
     }
 
     fn nonblock(&self, fd: usize) -> Result<bool, Errno> {
         let desc = crate::proc::fd_get(self.pid, fd as u64)
-            .ok_or(canq_common::syscall::EBADF)?;
+            .ok_or(canq_kernel_core::syscall::EBADF)?;
         Ok(desc.flags & O_NONBLOCK != 0)
     }
 
     fn set_nonblock(&self, fd: usize, nonblock: bool) -> Result<(), Errno> {
         let pid = self.pid;
         let desc = crate::proc::fd_get(pid, fd as u64)
-            .ok_or(canq_common::syscall::EBADF)?;
+            .ok_or(canq_kernel_core::syscall::EBADF)?;
         let flags = if nonblock {
             desc.flags | O_NONBLOCK
         } else {
@@ -2924,7 +2924,7 @@ impl canq_common::syscall::FdControlOps for X86Fds {
         if crate::proc::fd_set_flags(pid, fd as u64, flags) {
             Ok(())
         } else {
-            Err(canq_common::syscall::EBADF)
+            Err(canq_kernel_core::syscall::EBADF)
         }
     }
 
@@ -2932,7 +2932,7 @@ impl canq_common::syscall::FdControlOps for X86Fds {
         if crate::proc::fd_release(self.pid, fd as u64) {
             Ok(())
         } else {
-            Err(canq_common::syscall::EBADF)
+            Err(canq_kernel_core::syscall::EBADF)
         }
     }
 
@@ -2943,10 +2943,10 @@ impl canq_common::syscall::FdControlOps for X86Fds {
     fn fcntl_extra(
         &self,
         _fd: usize,
-        cmd: canq_common::syscall::FcntlCmd,
+        cmd: canq_kernel_core::syscall::FcntlCmd,
         _arg: u64,
     ) -> Result<i64, Errno> {
-        use canq_common::syscall::FcntlCmd;
+        use canq_kernel_core::syscall::FcntlCmd;
         match cmd {
             FcntlCmd::GetLk
             | FcntlCmd::SetLk
@@ -2954,7 +2954,7 @@ impl canq_common::syscall::FdControlOps for X86Fds {
             | FcntlCmd::SetOwn
             | FcntlCmd::GetOwn
             | FcntlCmd::GetSig => Ok(0),
-            _ => Err(canq_common::syscall::EINVAL),
+            _ => Err(canq_kernel_core::syscall::EINVAL),
         }
     }
 }
@@ -2977,7 +2977,7 @@ unsafe fn sys_write(fd: u64, buf: u64, len: u64) -> i64 {
         }
     }
     let fds = X86Fds { pid };
-    match canq_common::syscall::write_fd(&fds, fd as usize, buf as usize, len as usize) {
+    match canq_kernel_core::syscall::write_fd(&fds, fd as usize, buf as usize, len as usize) {
         Ok(n) => n as i64,
         Err(error) => -(error as i64),
     }
@@ -2988,7 +2988,7 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
     let fds = X86Fds {
         pid: crate::task::current_pid(),
     };
-    match canq_common::syscall::read_fd(&fds, fd as usize, buf as usize, len as usize) {
+    match canq_kernel_core::syscall::read_fd(&fds, fd as usize, buf as usize, len as usize) {
         Ok(n) => n as i64,
         Err(error) => -(error as i64),
     }
@@ -2996,12 +2996,12 @@ unsafe fn sys_read(fd: u64, buf: u64, len: u64) -> i64 {
 
 /// `open/openat(path, flags, mode)`.
 unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 {
-    const O_NOFOLLOW: u64 = canq_common::syscall::O_NOFOLLOW as u64;
+    const O_NOFOLLOW: u64 = canq_kernel_core::syscall::O_NOFOLLOW as u64;
     let pid = crate::task::current_pid();
     if pid == 0 {
         return -EBADF;
     }
-    if !canq_common::syscall::open_flags_valid(flags) {
+    if !canq_kernel_core::syscall::open_flags_valid(flags) {
         return -EINVAL;
     }
     let mut path = [0u8; 256];
@@ -3065,7 +3065,7 @@ unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 
         // A session leader that opens a pty slave without O_NOCTTY acquires
         // it as the controlling terminal.  xterm relies on this and then
         // verifies it by opening /dev/tty.
-        const O_NOCTTY: u64 = canq_common::syscall::O_NOCTTY as u64;
+        const O_NOCTTY: u64 = canq_kernel_core::syscall::O_NOCTTY as u64;
         if flags & O_NOCTTY == 0 && crate::proc::ctty(pid) < 0 {
             crate::proc::set_ctty(pid, number as i16);
             crate::pty::set_fg_pgrp(number, crate::proc::pgid(pid).max(pid) as u32);
@@ -3075,7 +3075,7 @@ unsafe fn sys_openat(_dirfd: i64, path_ptr: u64, flags: u64, _mode: u64) -> i64 
     let is_device = crate::vfs::is_device(index);
     let is_writable = crate::vfs::is_writable(index);
     if let Err(error) =
-        canq_common::vfs::validate_open_node(flags as u32, is_dir, is_device || is_writable)
+        canq_kernel_core::vfs::validate_open_node(flags as u32, is_dir, is_device || is_writable)
     {
         return -(error as i64);
     }
@@ -3095,7 +3095,7 @@ fn sys_close(fd: u64) -> i64 {
     let fds = X86Fds {
         pid: crate::task::current_pid(),
     };
-    match canq_common::syscall::close_fd(&fds, fd as usize) {
+    match canq_kernel_core::syscall::close_fd(&fds, fd as usize) {
         Ok(()) => 0,
         Err(error) => -(error as i64),
     }
@@ -3105,7 +3105,7 @@ unsafe fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     let fds = X86Fds {
         pid: crate::task::current_pid(),
     };
-    match canq_common::syscall::lseek_fd(&fds, fd as usize, offset, whence) {
+    match canq_kernel_core::syscall::lseek_fd(&fds, fd as usize, offset, whence) {
         Ok(pos) => pos as i64,
         Err(error) => -(error as i64),
     }
@@ -3119,7 +3119,7 @@ unsafe fn sys_pread64(fd: u64, buf: u64, len: u64, offset: i64) -> i64 {
     let fds = X86Fds {
         pid: crate::task::current_pid(),
     };
-    match canq_common::syscall::pread_fd(
+    match canq_kernel_core::syscall::pread_fd(
         &fds,
         fd as usize,
         buf as usize,
@@ -3139,7 +3139,7 @@ unsafe fn sys_pwrite64(fd: u64, buf: u64, len: u64, offset: i64) -> i64 {
     let fds = X86Fds {
         pid: crate::task::current_pid(),
     };
-    match canq_common::syscall::pwrite_fd(
+    match canq_kernel_core::syscall::pwrite_fd(
         &fds,
         fd as usize,
         buf as usize,
@@ -3270,7 +3270,7 @@ unsafe fn sys_fstat(fd: u64, stat_ptr: u64) -> i64 {
     let fds = X86Fds {
         pid: crate::task::current_pid(),
     };
-    match canq_common::syscall::fstat_fd::<_, X86StatLayout>(&fds, fd as usize, stat_ptr as usize)
+    match canq_kernel_core::syscall::fstat_fd::<_, X86StatLayout>(&fds, fd as usize, stat_ptr as usize)
     {
         Ok(()) => 0,
         Err(error) => -(error as i64),
@@ -3278,8 +3278,8 @@ unsafe fn sys_fstat(fd: u64, stat_ptr: u64) -> i64 {
 }
 
 unsafe fn sys_fstatat(_dirfd: i64, path_ptr: u64, stat_ptr: u64, flags: u64) -> i64 {
-    const AT_SYMLINK_NOFOLLOW: u64 = canq_common::syscall::AT_SYMLINK_NOFOLLOW as u64;
-    const AT_EMPTY_PATH: u64 = canq_common::syscall::AT_EMPTY_PATH as u64;
+    const AT_SYMLINK_NOFOLLOW: u64 = canq_kernel_core::syscall::AT_SYMLINK_NOFOLLOW as u64;
+    const AT_EMPTY_PATH: u64 = canq_kernel_core::syscall::AT_EMPTY_PATH as u64;
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return -EINVAL;
     }
@@ -3294,7 +3294,7 @@ unsafe fn sys_fstatat(_dirfd: i64, path_ptr: u64, stat_ptr: u64, flags: u64) -> 
     let fds = X86Fds {
         pid: crate::task::current_pid(),
     };
-    match canq_common::syscall::write_stat::<_, X86StatLayout>(&fds, stat_ptr as usize, &stat) {
+    match canq_kernel_core::syscall::write_stat::<_, X86StatLayout>(&fds, stat_ptr as usize, &stat) {
         Ok(()) => 0,
         Err(error) => -(error as i64),
     }
@@ -3616,7 +3616,7 @@ unsafe fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if request == 0x5421 {
         // FIONBIO: toggle O_NONBLOCK on any descriptor type.
         let fds = X86Fds { pid };
-        return match canq_common::syscall::fionbio_fd(&fds, fd as usize, arg as usize) {
+        return match canq_kernel_core::syscall::fionbio_fd(&fds, fd as usize, arg as usize) {
             Ok(()) => 0,
             Err(error) => -(error as i64),
         };
@@ -3854,7 +3854,7 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         return -EBADF;
     }
     let fds = X86Fds { pid };
-    match canq_common::syscall::fcntl_fd(&fds, fd as usize, cmd, arg) {
+    match canq_kernel_core::syscall::fcntl_fd(&fds, fd as usize, cmd, arg) {
         Ok(value) => value,
         Err(error) => -(error as i64),
     }
@@ -4027,7 +4027,7 @@ unsafe fn sys_prctl(option: u64, arg2: u64, _arg3: u64, _arg4: u64) -> i64 {
 }
 
 unsafe fn sys_statx(_dirfd: i64, path_ptr: u64, flags: u64, _mask: u64, buf: u64) -> i64 {
-    const AT_SYMLINK_NOFOLLOW: u64 = canq_common::syscall::AT_SYMLINK_NOFOLLOW as u64;
+    const AT_SYMLINK_NOFOLLOW: u64 = canq_kernel_core::syscall::AT_SYMLINK_NOFOLLOW as u64;
     let mut path = [0u8; 256];
     let mut canon = [0u8; 256];
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
@@ -4283,9 +4283,9 @@ unsafe fn sys_readv(fd: u64, iov_ptr: u64, count: u64) -> i64 {
     total
 }
 
-const POLLIN: u32 = canq_common::poll::POLLIN as u32;
-const POLLOUT: u32 = canq_common::poll::POLLOUT as u32;
-const POLLNVAL: u32 = canq_common::poll::POLLNVAL as u32;
+const POLLIN: u32 = canq_kernel_core::poll::POLLIN as u32;
+const POLLOUT: u32 = canq_kernel_core::poll::POLLOUT as u32;
+const POLLNVAL: u32 = canq_kernel_core::poll::POLLNVAL as u32;
 
 unsafe fn socket_read(index: u16, buf: u64, len: u64, flags: u64) -> i64 {
     if len == 0 {
@@ -4797,7 +4797,7 @@ fn sys_close_range(first: u64, last: u64, flags: u64) -> i64 {
     let fds = X86Fds {
         pid: crate::task::current_pid(),
     };
-    match canq_common::syscall::close_range_fd(&fds, first, last, flags) {
+    match canq_kernel_core::syscall::close_range_fd(&fds, first, last, flags) {
         Ok(()) => 0,
         Err(error) => -(error as i64),
     }
@@ -4878,7 +4878,7 @@ fn sys_timerfd_create(clock: i32, flags: u64) -> i64 {
 }
 
 unsafe fn sys_timerfd_settime(fd: u64, flags: u64, new_ptr: u64, old_ptr: u64) -> i64 {
-    use canq_common::timerfd::{
+    use canq_kernel_core::timerfd::{
         decode_itimerspec, encode_itimerspec, TFD_TIMER_ALLOWED_FLAGS,
     };
     let pid = crate::task::current_pid();
@@ -5023,7 +5023,7 @@ struct ReadyMaskProbe {
     pid: u64,
 }
 
-impl canq_common::poll::PollReady for ReadyMaskProbe {
+impl canq_kernel_core::poll::PollReady for ReadyMaskProbe {
     fn poll_ready(&self, fd: usize, events: u16) -> u16 {
         ready_mask(self.pid, fd as i64, events as u32) as u16
     }
@@ -5040,7 +5040,7 @@ unsafe fn poll_wait(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
     };
     loop {
         let epoch = crate::task::wait_epoch();
-        let count = canq_common::poll::poll_scan(&probe, fds);
+        let count = canq_kernel_core::poll::poll_scan(&probe, fds);
         if count != 0 {
             return count as i32;
         }
@@ -5253,7 +5253,7 @@ unsafe fn sys_select(
     }
 
     let mut fds = [PollFd::new(-1, 0); 128];
-    let count = canq_common::poll::select_pollfds(&sets, nfds, &mut fds);
+    let count = canq_kernel_core::poll::select_pollfds(&sets, nfds, &mut fds);
     if count == 0 {
         let pid = crate::task::current_pid();
         let deadline = if timeout_ms < 0 {
@@ -5280,7 +5280,7 @@ unsafe fn sys_select(
     }
     let ready = poll_wait(&mut fds[..count], timeout_ms);
     let mut result_sets = [FdSet::new(); 3];
-    canq_common::poll::collect_select_results(&fds[..count], &mut result_sets);
+    canq_kernel_core::poll::collect_select_results(&fds[..count], &mut result_sets);
     for (index, ptr) in [readfds, writefds, exceptfds].iter().enumerate() {
         if *ptr != 0 {
             let mut raw = [0u8; FD_SET_WORDS * 8];
@@ -5538,7 +5538,7 @@ unsafe fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
         return -EINVAL;
     }
     let fds = X86Fds { pid };
-    match canq_common::syscall::getdents64(&fds, fd as usize, buf as usize, count as usize) {
+    match canq_kernel_core::syscall::getdents64(&fds, fd as usize, buf as usize, count as usize) {
         Ok(used) => used as i64,
         Err(error) => -(error as i64),
     }
@@ -6274,7 +6274,7 @@ unsafe fn pi_best_waiter(entry: &PiEntry<crate::turnstile::Turnstile>) -> Option
 /// Recompute one task's effective priority and propagate a boost through an
 /// owner that is itself waiting on another PI turnstile.
 unsafe fn pi_recompute_chain_locked(tid: u32) {
-    let mut seen = canq_common::futex::Visited::<u32, { crate::task::MAX_TASKS }>::new();
+    let mut seen = canq_kernel_core::futex::Visited::<u32, { crate::task::MAX_TASKS }>::new();
     let mut current = tid;
     loop {
         if current == 0 || !seen.insert(current) {
@@ -7134,7 +7134,7 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, va
         return -EINVAL;
     }
     let root = (*aspace).root;
-    let cmd = canq_common::futex::cmd(op as u32);
+    let cmd = canq_kernel_core::futex::cmd(op as u32);
 
     match cmd {
         // LOCK_PI ignores its timeout argument (Linux ABI); only LOCK_PI2
@@ -7143,7 +7143,7 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, va
             return futex_lock_pi(
                 uaddr,
                 false,
-                !canq_common::futex::private(op as u32),
+                !canq_kernel_core::futex::private(op as u32),
                 None,
             )
         }
@@ -7155,7 +7155,7 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, va
             return futex_lock_pi(
                 uaddr,
                 false,
-                !canq_common::futex::private(op as u32),
+                !canq_kernel_core::futex::private(op as u32),
                 deadline,
             );
         }
@@ -7163,12 +7163,12 @@ unsafe fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, va
             return futex_lock_pi(
                 uaddr,
                 true,
-                !canq_common::futex::private(op as u32),
+                !canq_kernel_core::futex::private(op as u32),
                 None,
             )
         }
         FUTEX_UNLOCK_PI => {
-            return futex_unlock_pi(uaddr, !canq_common::futex::private(op as u32))
+            return futex_unlock_pi(uaddr, !canq_kernel_core::futex::private(op as u32))
         }
         FUTEX_REQUEUE => {
             return futex_requeue(root, uaddr, uaddr2, val as usize, timeout as usize)
@@ -7577,7 +7577,7 @@ unsafe fn sys_wait4(want: i64, status_ptr: u64, options: u64, rusage: u64) -> i6
             } => {
                 let mut ok = true;
                 if status_ptr != 0 {
-                    let wait_status = canq_common::process::wait_status(status, term_signal);
+                    let wait_status = canq_kernel_core::process::wait_status(status, term_signal);
                     ok = crate::mm::write_user_bytes(status_ptr, &wait_status.to_ne_bytes());
                 }
                 if ok && rusage != 0 {

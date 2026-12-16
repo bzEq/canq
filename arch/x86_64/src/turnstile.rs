@@ -5,7 +5,7 @@
 //! slots, so a turnstile never needs a separate waiter pool.
 
 use canq_common::task_ref::TaskRef;
-use canq_common::turnstile::{Turnstile as SharedTurnstile, WaiterOps};
+use canq_kernel_core::turnstile::{Turnstile as SharedTurnstile, WaiterOps};
 
 use crate::task;
 
@@ -138,7 +138,7 @@ impl Turnstile {
     }
 }
 
-impl canq_common::pi::PiQueue for Turnstile {
+impl canq_kernel_core::pi::PiQueue for Turnstile {
     type Handle = usize;
     const EMPTY: Self = Self::new();
 

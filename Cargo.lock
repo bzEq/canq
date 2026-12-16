@@ -7,6 +7,7 @@ name = "canq"
 version = "0.16.0"
 dependencies = [
  "canq-common",
+ "canq-kernel-core",
  "intrusive-collections",
  "intrusive-heap",
 ]
@@ -16,10 +17,18 @@ name = "canq-common"
 version = "0.1.0"
 
 [[package]]
+name = "canq-kernel-core"
+version = "0.1.0"
+dependencies = [
+ "canq-common",
+]
+
+[[package]]
 name = "canq-x86"
 version = "0.1.0"
 dependencies = [
  "canq-common",
+ "canq-kernel-core",
 ]
 
 [[package]]

@@ -16,7 +16,7 @@ use core::arch::{asm, global_asm};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use canq_common::runqueue::{BucketTask, PriorityQueue};
+use canq_kernel_core::runqueue::{BucketTask, PriorityQueue};
 use canq_common::task_ref::TaskRef;
 
 use crate::sync::{IrqSpinLock, SyncUnsafeCell};
@@ -1471,7 +1471,7 @@ unsafe fn reap_exited_locked(cpu: usize) {
         // Never free a stack that is still current on another CPU.  A task
         // can be marked Exited before its switch completes; freeing its
         // stack there unmaps the page the switcher is about to return on.
-        let reap = canq_common::reap::may_reap(canq_common::reap::ReapFacts {
+        let reap = canq_kernel_core::reap::may_reap(canq_kernel_core::reap::ReapFacts {
             exited: t.state == TaskState::Exited,
             on_cpu: t.on_cpu,
             last_cpu: t.cpu as u32,

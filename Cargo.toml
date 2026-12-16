@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["common", "arch/riscv64", "arch/x86_64"]
+members = ["common", "kernel-core", "arch/riscv64", "arch/x86_64"]
 default-members = ["arch/riscv64"]
 exclude = [
     "arch/x86_64/desktop",

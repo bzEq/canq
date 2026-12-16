@@ -5,7 +5,7 @@
 //! reports the canonical path.  Mount tables, directory indexes and file data
 //! stay with the filesystem.
 
-use crate::path;
+use canq_common::path;
 use crate::syscall::{self, Errno, O_CREAT, O_DIRECTORY, O_RDWR, O_TRUNC, O_WRONLY};
 
 pub const MAX_PATH: usize = 256;

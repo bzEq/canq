@@ -10,7 +10,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use canq_common::process::{
+use canq_kernel_core::process::{
     ProcessCore, State, WaitOptions, WCONTINUED, WNOHANG, WUNTRACED,
 };
 use canq_common::signal::{bit, is_stop_signal, stop_mask, SIGCHLD, SIGCONT, SIGKILL};
@@ -81,7 +81,7 @@ impl FileDesc {
     };
 }
 
-impl canq_common::fd::Slot for FileDesc {
+impl canq_kernel_core::fd::Slot for FileDesc {
     const EMPTY: Self = Self::EMPTY;
 
     fn is_free(&self) -> bool {
@@ -476,7 +476,7 @@ pub enum WaitOutcome {
 /// Try to reap a zombie child of `parent` or report a stop/continue event.
 /// `want` values `<= 0` match any child; a positive value matches one pid.
 pub unsafe fn try_wait(parent: u64, want: i64, options: u64) -> WaitOutcome {
-    use canq_common::process::WaitAction;
+    use canq_kernel_core::process::WaitAction;
 
     let options = WaitOptions {
         nohang: options & WNOHANG as u64 != 0,
@@ -675,7 +675,7 @@ pub fn set_sigaction(pid: u64, sig: u64, action: SigAction) -> Option<SigAction>
 }
 
 /// Collect live user processes for the OOM policy.  PID 1 is protected.
-pub fn oom_candidates(out: &mut [canq_common::oom::Candidate]) -> usize {
+pub fn oom_candidates(out: &mut [canq_kernel_core::oom::Candidate]) -> usize {
     let _guard = LOCK.lock();
     let table = procs();
     let mut n = 0;
@@ -687,7 +687,7 @@ pub fn oom_candidates(out: &mut [canq_common::oom::Candidate]) -> usize {
             && p.pid != KERNEL_PID
         {
             let rss = unsafe { (*p.aspace).memory_stats().rss_bytes };
-            out[n] = canq_common::oom::Candidate {
+            out[n] = canq_kernel_core::oom::Candidate {
                 pid: p.pid as u32,
                 rss_bytes: rss,
                 protected: p.pid == 1,
@@ -1198,7 +1198,7 @@ pub fn fd_alloc(pid: u64, index: u16) -> Option<u64> {
         offset: 0,
         flags: 0,
     };
-    canq_common::fd::install(&mut p.fds, 3, desc).map(|fd| fd as u64)
+    canq_kernel_core::fd::install(&mut p.fds, 3, desc).map(|fd| fd as u64)
 }
 
 /// Allocate a descriptor for a socket or epoll id.
@@ -1214,7 +1214,7 @@ pub fn fd_alloc_kind(pid: u64, index: u16, kind: u8) -> Option<u64> {
         offset: 0,
         flags: 0,
     };
-    canq_common::fd::install(&mut p.fds, 3, desc).map(|fd| fd as u64)
+    canq_kernel_core::fd::install(&mut p.fds, 3, desc).map(|fd| fd as u64)
 }
 
 /// Count open descriptors referring to `index` of `kind` in live processes.
@@ -1260,7 +1260,7 @@ pub fn fd_close(pid: u64, fd: u64) -> bool {
     if fd as usize >= MAX_FDS || !p.fds[fd as usize].used {
         return false;
     }
-    canq_common::fd::close(&mut p.fds, fd as usize).is_some()
+    canq_kernel_core::fd::close(&mut p.fds, fd as usize).is_some()
 }
 
 /// Duplicate `oldfd` into the lowest free descriptor at or above `min_fd`.
@@ -1271,7 +1271,7 @@ pub fn fd_dup_from(pid: u64, oldfd: u64, min_fd: u64) -> Option<u64> {
     let _guard = LOCK.lock();
     let slot = find_pid_locked(pid)?;
     let p = unsafe { &mut *procs().add(slot) };
-    canq_common::fd::duplicate(&mut p.fds, oldfd as usize, min_fd as usize)
+    canq_kernel_core::fd::duplicate(&mut p.fds, oldfd as usize, min_fd as usize)
         .map(|fd| fd as u64)
 }
 
@@ -1294,7 +1294,7 @@ pub fn fd_dup2(pid: u64, oldfd: u64, newfd: u64) -> bool {
     if !desc.used {
         return false;
     }
-    canq_common::fd::install_at(&mut p.fds, newfd as usize, desc).is_some()
+    canq_kernel_core::fd::install_at(&mut p.fds, newfd as usize, desc).is_some()
 }
 
 /// Release one descriptor and its underlying object when this was the last
@@ -1309,7 +1309,7 @@ pub fn fd_release(pid: u64, fd: u64) -> bool {
         if fd as usize >= MAX_FDS || !p.fds[fd as usize].used {
             return false;
         }
-        let Some(desc) = canq_common::fd::close(&mut p.fds, fd as usize) else {
+        let Some(desc) = canq_kernel_core::fd::close(&mut p.fds, fd as usize) else {
             return false;
         };
         desc
