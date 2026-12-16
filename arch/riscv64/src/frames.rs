@@ -12,9 +12,13 @@ use canq_common::frame_refs::{FrameRefs, Release};
 use crate::frame_alloc::{FrameAllocator, FrameError, PhysFrame, FRAME_SIZE};
 use crate::sync::IrqSpinLock;
 
-/// QEMU virt RAM layout (must match run.sh: -m 2G).  The identity map must
-/// stay below USER_BASE (4 GiB), so RAM cannot grow past 2 GiB yet.
+/// QEMU virt starts at 0x8000_0000 after OpenSBI; VisionFive 2 DRAM starts
+/// at 0x4000_0000 and U-Boot loads the kernel at 0x4020_0000.  The identity
+/// map must stay below USER_BASE (4 GiB), so RAM cannot grow past 2 GiB yet.
+#[cfg(not(board_vf2))]
 pub const MEMORY_START: usize = 0x8000_0000;
+#[cfg(board_vf2)]
+pub const MEMORY_START: usize = 0x4000_0000;
 pub const MEMORY_SIZE: usize = 2 * 1024 * 1024 * 1024;
 pub const MEMORY_END: usize = MEMORY_START + MEMORY_SIZE;
 pub const N_FRAMES: usize = MEMORY_SIZE / FRAME_SIZE;
@@ -80,9 +84,17 @@ pub fn init() {
         "kernel image outside managed RAM"
     );
 
-    // OpenSBI: 0x8000_0000 .. 0x8020_0000 (2 MiB).
-    a.reserve_range(0, 0x20_0000 / FRAME_SIZE);
-    // Kernel image, boot stacks and the allocator's own bitmaps.
+    #[cfg(not(board_vf2))]
+    {
+        // OpenSBI: 0x8000_0000 .. 0x8020_0000 (2 MiB).
+        a.reserve_range(0, 0x20_0000 / FRAME_SIZE);
+    }
+    #[cfg(board_vf2)]
+    {
+        // U-Boot's reserved low region: 0x4000_0000 .. 0x4008_0000.
+        a.reserve_range(0, 0x8_0000 / FRAME_SIZE);
+    }
+    // Kernel image, bump heap, boot stacks and the allocator's own bitmaps.
     let start = (kstart - MEMORY_START) / FRAME_SIZE;
     let end = (kend - MEMORY_START + FRAME_SIZE - 1) / FRAME_SIZE;
     a.reserve_range(start, end);

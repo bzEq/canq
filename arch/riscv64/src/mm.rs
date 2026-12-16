@@ -3409,6 +3409,17 @@ impl AddressSpace {
         pt.translate(&KernelMem, va)
     }
 
+    /// Raw leaf PTE for a fault diagnostic.  Returns `None` when the page
+    /// is not mapped at all.
+    #[cfg(board_vf2)]
+    pub fn debug_pte(&self, va: usize) -> Option<u64> {
+        let pt = PageTable::from_root(self.root);
+        let mem = KernelMem;
+        pt.walk_leaf(&mem, va & !(PAGE_SIZE - 1))
+            .ok()
+            .map(|(_, _, pte)| pte)
+    }
+
 /// Physical page and offset backing `va` in `mm`.  Shared futex keys use
 /// this identity, so two address spaces mapping the same frame agree even
 /// when the virtual addresses differ.

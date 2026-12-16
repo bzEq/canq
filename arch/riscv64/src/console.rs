@@ -14,11 +14,40 @@ const UART_FCR: usize = 2;
 const UART_LCR: usize = 3;
 const UART_MCR: usize = 4;
 const UART_LSR: usize = 5;
+
+/// QEMU's 16550 uses byte-spaced registers; the VisionFive 2 DesignWare UART
+/// uses 32-bit registers with a two-bit register shift.
+#[cfg(not(board_vf2))]
+#[inline]
+unsafe fn read_reg(offset: usize) -> u8 {
+    (UART0 as *const u8).add(offset).read_volatile()
+}
+
+#[cfg(not(board_vf2))]
+#[inline]
+unsafe fn write_reg(offset: usize, value: u8) {
+    (UART0 as *mut u8).add(offset).write_volatile(value);
+}
+
+#[cfg(board_vf2)]
+#[inline]
+unsafe fn read_reg(offset: usize) -> u8 {
+    (UART0 as *const u32).add(offset).read_volatile() as u8
+}
+
+#[cfg(board_vf2)]
+#[inline]
+unsafe fn write_reg(offset: usize, value: u8) {
+    (UART0 as *mut u32).add(offset).write_volatile(value as u32);
+}
 const LSR_DR: u8 = 0x01;
 const LSR_THRE: u8 = 0x20;
 const IER_RX: u8 = 0x01;
 const MCR_LOOP: u8 = 1 << 4;
+#[cfg(not(board_vf2))]
 pub const UART0_SOURCE: usize = 10;
+#[cfg(board_vf2)]
+pub const UART0_SOURCE: usize = 32;
 const LINE_MAX: usize = 256;
 const REPLY_MAX: usize = 64;
 const INPUT_MAX: usize = 512;
@@ -126,10 +155,9 @@ fn pop_reply() -> Option<u8> {
 
 pub fn init() {
     unsafe {
-        let uart = UART0 as *mut u8;
-        uart.add(UART_IER).write_volatile(0);
-        uart.add(UART_FCR).write_volatile(0x01); // enable FIFO
-        uart.add(UART_LCR).write_volatile(0x03); // 8N1
+        write_reg(UART_IER, 0);
+        write_reg(UART_FCR, 0x01); // enable FIFO
+        write_reg(UART_LCR, 0x03); // 8N1
     }
 }
 
@@ -148,7 +176,7 @@ pub fn init_rx_irq() -> bool {
         return false;
     }
     irq::enable(UART0_SOURCE);
-    unsafe { (UART0 as *mut u8).add(UART_IER).write_volatile(IER_RX) };
+    unsafe { write_reg(UART_IER, IER_RX) };
     true
 }
 
@@ -160,11 +188,10 @@ fn uart_rx_top_half(_source: usize) {
         let mut ring = RX_RING.lock();
         loop {
             let byte = unsafe {
-                let uart = UART0 as *const u8;
-                if uart.add(UART_LSR).read_volatile() & LSR_DR == 0 {
+                if read_reg(UART_LSR) & LSR_DR == 0 {
                     None
                 } else {
-                    Some(uart.add(UART_RBR).read_volatile())
+                    Some(read_reg(UART_RBR))
                 }
             };
             let Some(byte) = byte else {
@@ -212,11 +239,10 @@ extern "C" fn console_rx_thread(_arg: usize) {
 
 fn putc(c: u8) {
     unsafe {
-        let uart = UART0 as *mut u8;
-        while uart.add(UART_LSR).read_volatile() & LSR_THRE == 0 {
+        while read_reg(UART_LSR) & LSR_THRE == 0 {
             core::hint::spin_loop();
         }
-        uart.add(UART_THR).write_volatile(c);
+        write_reg(UART_THR, c);
     }
 }
 
@@ -330,21 +356,14 @@ pub fn irq_test() -> bool {
         ring.len = 0;
     }
 
-    let (mcr, ier) = unsafe {
-        let uart = UART0 as *const u8;
-        (
-            uart.add(UART_MCR).read_volatile(),
-            uart.add(UART_IER).read_volatile(),
-        )
-    };
+    let (mcr, ier) = unsafe { (read_reg(UART_MCR), read_reg(UART_IER)) };
     unsafe {
-        let uart = UART0 as *mut u8;
-        uart.add(UART_IER).write_volatile(IER_RX);
-        uart.add(UART_MCR).write_volatile(mcr | MCR_LOOP);
-        while uart.add(UART_LSR).read_volatile() & LSR_THRE == 0 {
+        write_reg(UART_IER, IER_RX);
+        write_reg(UART_MCR, mcr | MCR_LOOP);
+        while read_reg(UART_LSR) & LSR_THRE == 0 {
             core::hint::spin_loop();
         }
-        uart.add(UART_THR).write_volatile(b'A');
+        write_reg(UART_THR, b'A');
     }
 
     let mut waited = 0u64;
@@ -359,9 +378,8 @@ pub fn irq_test() -> bool {
     }
 
     unsafe {
-        let uart = UART0 as *mut u8;
-        uart.add(UART_MCR).write_volatile(mcr);
-        uart.add(UART_IER).write_volatile(ier | IER_RX);
+        write_reg(UART_MCR, mcr);
+        write_reg(UART_IER, ier | IER_RX);
     }
 
     let ok = got == Some(b'A');

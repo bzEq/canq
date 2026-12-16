@@ -5,7 +5,11 @@ dynamically linked riscv64 musl `/bin/sh`.  The shell runs in U-mode with a
 prompt, accepts keyboard input from the 16550 UART, executes BusyBox applets,
 creates pipelines and redirections, and has working job control.  The VFS
 provides `/dev`, `/proc`, tmpfs directories and symlinks, so `ps`, `mount`,
-`mkdir -p` and `ln -s` also work.
+`mkdir -p` and `ln -s` also work.  When `/bin/sh` is missing, the embedded
+user program falls back to a small built-in command shell (`help`, `echo`,
+`pwd`, `cd`, `ls`, `cat`, `uname`, `ps`, external ELF execution and `exit`);
+on VisionFive 2 the kernel restarts the interactive shell if it exits.  See
+[`vf2.md`](vf2.md).
 
 ## What works
 
@@ -183,8 +187,9 @@ ALL TESTS PASSED
 
 ## Limitations
 
-- The shell is only in the external initramfs; `make verify` uses the small
-  embedded archive and skips it.
+- The full POSIX shell is only in the external initramfs; `make verify` uses
+  the small embedded archive.  The built-in fallback shell supports single
+  commands only (no pipelines, redirection, scripts or job control).
 - The signal frame is Canq's compact format, not the Linux `ucontext`; it
   carries general registers, `sepc`, `sstatus` and the saved mask.  Floating
   point state is preserved by the scheduler across the handler, but is not

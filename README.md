@@ -3,8 +3,9 @@
 Canq is a minimal SMP operating system with two architecture ports sharing
 one source tree:
 
-- **RISC-V 64** on QEMU `virt` (default workspace member, binary `canq`),
-  with a broad Linux-compatible user ABI, shell, IPC, signals and desktop.
+- **RISC-V 64** on QEMU `virt` and StarFive VisionFive 2
+  (`CANQ_BOARD=vf2`; default workspace member, binary `canq`), with a broad
+  Linux-compatible user ABI, shell, IPC, signals and desktop.
 - **x86_64 long mode** on QEMU `q35` / Limine (binary `canq-x86`), with its
   own early boot, paging, interrupts, Linux x86_64 syscall subset and a
   desktop-oriented userland.
@@ -63,6 +64,11 @@ migration and remaining gaps.
   virtio-mmio block/input and QEMU ramfb (`/dev/fb0`, evdev).  Optional
   external initramfs images run Xorg, GTK3 and a session-managed XFCE 4.20
   desktop with automated screenshot/input smoke tests.
+- **VisionFive 2**: `CANQ_BOARD=vf2` builds a flat image for U-Boot at
+  `0x4020_0000` with JH7110 DesignWare UART/PLIC, single-hart boot and
+  ASIDLEN=0 TLB handling.  A persistent interactive UART shell starts by
+  default, using `/bin/sh` when the initramfs provides it and a small
+  built-in shell otherwise; see [`docs/vf2.md`](docs/vf2.md).
 - **x86_64 `q35`**: Limine higher-half boot, LAPIC/PIT/IOAPIC, SMP/AP
   bring-up, PS/2 input, ramfb, legacy virtio-blk over PCI, read-only
   initramfs overlay, Linux x86_64 syscall ABI and the optional desktop
@@ -71,7 +77,7 @@ migration and remaining gaps.
 ## Repository layout
 
 ```text
-arch/riscv64/     RISC-V kernel crate (build.rs, linker.ld, src/)
+arch/riscv64/     RISC-V kernel crate (build.rs, linker.ld, linker-vf2.ld, src/)
 arch/x86_64/      x86_64 kernel crate plus userland, desktop and image tools
 kernel-core/      shared no_std policy: scheduler, process, VFS, syscall,
                   descriptor, poll, IPC/event, PTY, OOM, reap and VMA
@@ -94,7 +100,9 @@ architecture dependencies.
 Build outputs:
 
 - RISC-V: `target/riscv64gc-unknown-none-elf/release/canq`.  The build script
-  also builds the embedded `user/` ELF and CPIO initramfs.
+  also builds the embedded `user/` ELF and CPIO initramfs.  With
+  `CANQ_BOARD=vf2`, the same target builds a flat U-Boot image at
+  `0x4020_0000`; see [`docs/vf2.md`](docs/vf2.md).
 - x86_64: `arch/x86_64/target/x86_64-unknown-none/release/canq-x86`, with
   images and test logs under `arch/x86_64/target/`.
 
@@ -117,6 +125,7 @@ Optional RISC-V runtime modes:
 CANQ_INITRD=/path/to/initramfs.cpio CANQ_DISK=/tmp/canq.img CANQ_INIT=1 \
   ./run.sh                         # boot /sbin/init with /persist
 CANQ_GFX=1 ./run.sh                # VNC desktop on 127.0.0.1:1
+CANQ_SHELL=1 ./run.sh              # interactive shell (built-in fallback)
 CANQ_SHELL_SMOKE=1 scripts/shell-smoke.sh
 make xorg-smoke                    # external initramfs: Xorg + xterm/xeyes
 make gtk-smoke                     # external initramfs: Xorg + GTK3
@@ -169,6 +178,8 @@ details for individual subsystems are in `docs/`:
   [`docs/persist.md`](docs/persist.md), [`docs/fuzzing.md`](docs/fuzzing.md),
   [`docs/clang.md`](docs/clang.md): devices, tracing, persistence, fuzzing and
   optional Clang smoke test.
+- [`docs/vf2.md`](docs/vf2.md): VisionFive 2 build, U-Boot boot and
+  persistent UART shell.
 - [`docs/x86_64-desktop.md`](docs/x86_64-desktop.md): x86_64 desktop status
   and package/image workflow.
 

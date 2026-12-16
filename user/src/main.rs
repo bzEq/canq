@@ -78,6 +78,7 @@ const O_CLOEXEC: usize = 0x8_0000;
 
 const LINUX_GETCWD: usize = 17;
 const LINUX_EVENTFD2: usize = 19;
+const LINUX_CHDIR: usize = 49;
 const LINUX_OPENAT: usize = 56;
 const LINUX_CLOSE: usize = 57;
 const LINUX_LSEEK: usize = 62;
@@ -1565,10 +1566,465 @@ fn shell_interactive_test() -> ! {
         core::ptr::null(),
     ];
     let result = execve_args(path, &argv, &envp);
-    if result < 0 {
-        exit(166);
+    if result >= 0 {
+        exit(167);
     }
-    exit(167);
+    // No BusyBox initramfs: stay usable with a small built-in shell instead
+    // of exiting and leaving the serial console dead.
+    write(b"[user] shell: /bin/sh unavailable; starting built-in shell\n");
+    builtin_shell();
+}
+
+const TOKEN_MAX: usize = 16;
+const TOKEN_BUF_LEN: usize = 512;
+
+fn token_bytes<'a>(buf: &'a [u8], tokens: &[(usize, usize); TOKEN_MAX], index: usize) -> &'a [u8] {
+    let (start, len) = tokens[index];
+    &buf[start..start + len]
+}
+
+fn token_path<'a>(buf: &'a [u8], tokens: &[(usize, usize); TOKEN_MAX], index: usize) -> &'a [u8] {
+    let (start, len) = tokens[index];
+    &buf[start..start + len + 1]
+}
+
+fn shell_tokenize(
+    line: &[u8],
+    out: &mut [u8; TOKEN_BUF_LEN],
+    tokens: &mut [(usize, usize); TOKEN_MAX],
+) -> usize {
+    let mut i = 0usize;
+    let mut w = 0usize;
+    let mut count = 0usize;
+    while i < line.len() {
+        while i < line.len()
+            && (line[i] == b' ' || line[i] == b'\t' || line[i] == b'\r' || line[i] == b'\n')
+        {
+            i += 1;
+        }
+        if i >= line.len() || count == TOKEN_MAX {
+            break;
+        }
+        let start = w;
+        let mut quote = 0u8;
+        while i < line.len() {
+            let byte = line[i];
+            if quote != 0 {
+                if byte == quote {
+                    quote = 0;
+                    i += 1;
+                    continue;
+                }
+                if w < out.len() {
+                    out[w] = byte;
+                    w += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if byte == b'\'' || byte == b'"' {
+                quote = byte;
+                i += 1;
+                continue;
+            }
+            if byte == b' ' || byte == b'\t' || byte == b'\r' || byte == b'\n' {
+                break;
+            }
+            if byte == b'\\' && i + 1 < line.len() {
+                i += 1;
+                if w < out.len() {
+                    out[w] = line[i];
+                    w += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if w < out.len() {
+                out[w] = byte;
+                w += 1;
+            }
+            i += 1;
+        }
+        if w >= out.len() {
+            break;
+        }
+        let len = w - start;
+        out[w] = 0;
+        w += 1;
+        tokens[count] = (start, len);
+        count += 1;
+    }
+    count
+}
+
+fn parse_usize(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0usize;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as usize)?;
+    }
+    Some(value)
+}
+
+fn open_path(path_nul: &[u8], flags: usize) -> isize {
+    if path_nul.is_empty() || *path_nul.last().unwrap() != 0 {
+        return -22;
+    }
+    syscall4(
+        LINUX_OPENAT,
+        AT_FDCWD,
+        path_nul.as_ptr() as usize,
+        flags,
+        0,
+    )
+}
+
+fn shell_write(bytes: &[u8]) {
+    let _ = write_fd(1, bytes);
+}
+
+fn shell_print_arg(prefix: &[u8], arg: &[u8]) {
+    shell_write(prefix);
+    shell_write(arg);
+}
+
+fn builtin_ls(path_nul: &[u8], display: &[u8]) {
+    let fd = open_path(path_nul, O_RDONLY | O_DIRECTORY);
+    if fd < 0 {
+        shell_print_arg(b"ls: ", display);
+        shell_write(b": cannot open directory\n");
+        return;
+    }
+    let mut buf = [0u8; 512];
+    loop {
+        let n = syscall3(
+            LINUX_GETDENTS64,
+            fd as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+        );
+        if n < 0 {
+            shell_print_arg(b"ls: ", display);
+            shell_write(b": read error\n");
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let mut off = 0usize;
+        let end = n as usize;
+        while off + 20 <= end {
+            let reclen =
+                u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen < 20 || off + reclen > end {
+                break;
+            }
+            let name_off = off + 19;
+            let mut name_end = name_off;
+            while name_end < off + reclen && buf[name_end] != 0 {
+                name_end += 1;
+            }
+            if name_end > name_off {
+                shell_write(&buf[name_off..name_end]);
+                shell_write(b"\n");
+            }
+            off += reclen;
+        }
+    }
+    let _ = close_fd(fd);
+}
+
+fn builtin_cat(path_nul: &[u8], display: &[u8]) {
+    let fd = open_path(path_nul, O_RDONLY);
+    if fd < 0 {
+        shell_print_arg(b"cat: ", display);
+        shell_write(b": cannot open\n");
+        return;
+    }
+    let mut buf = [0u8; 512];
+    loop {
+        let n = read_fd(fd, &mut buf);
+        if n < 0 {
+            shell_print_arg(b"cat: ", display);
+            shell_write(b": read error\n");
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        shell_write(&buf[..n as usize]);
+    }
+    let _ = close_fd(fd);
+}
+
+fn uts_field(buf: &[u8; 390], offset: usize) {
+    let raw = &buf[offset..offset + 65];
+    let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    shell_write(&raw[..len]);
+}
+
+fn builtin_uname() {
+    let mut buf = [0u8; 390];
+    if syscall3(LINUX_UNAME, buf.as_mut_ptr() as usize, 0, 0) != 0 {
+        shell_write(b"uname: failed\n");
+        return;
+    }
+    uts_field(&buf, 0);
+    shell_write(b" ");
+    uts_field(&buf, 65);
+    shell_write(b" ");
+    uts_field(&buf, 130);
+    shell_write(b" ");
+    uts_field(&buf, 260);
+    shell_write(b"\n");
+}
+
+fn builtin_ps() {
+    let path = b"/proc\0";
+    let fd = open_path(path, O_RDONLY | O_DIRECTORY);
+    if fd < 0 {
+        shell_write(b"ps: cannot open /proc\n");
+        return;
+    }
+    let mut buf = [0u8; 512];
+    loop {
+        let n = syscall3(
+            LINUX_GETDENTS64,
+            fd as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+        );
+        if n <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        let end = n as usize;
+        while off + 20 <= end {
+            let reclen =
+                u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen < 20 || off + reclen > end {
+                break;
+            }
+            let name_off = off + 19;
+            let mut name_end = name_off;
+            while name_end < off + reclen && buf[name_end] != 0 {
+                name_end += 1;
+            }
+            let name = &buf[name_off..name_end];
+            if parse_usize(name).is_some() {
+                let mut comm_path = [0u8; 64];
+                let prefix = b"/proc/";
+                let suffix = b"/comm\0";
+                if prefix.len() + name.len() + suffix.len() <= comm_path.len() {
+                    let mut pos = 0usize;
+                    comm_path[pos..pos + prefix.len()].copy_from_slice(prefix);
+                    pos += prefix.len();
+                    comm_path[pos..pos + name.len()].copy_from_slice(name);
+                    pos += name.len();
+                    comm_path[pos..pos + suffix.len()].copy_from_slice(suffix);
+                    pos += suffix.len();
+                    shell_write(name);
+                    shell_write(b" ");
+                    let cfd = open_path(&comm_path[..pos], O_RDONLY);
+                    if cfd >= 0 {
+                        let mut comm = [0u8; 64];
+                        let cn = read_fd(cfd, &mut comm);
+                        if cn > 0 {
+                            shell_write(&comm[..cn as usize]);
+                        } else {
+                            shell_write(b"?\n");
+                        }
+                        let _ = close_fd(cfd);
+                    } else {
+                        shell_write(b"?\n");
+                    }
+                }
+            }
+            off += reclen;
+        }
+    }
+    let _ = close_fd(fd);
+}
+
+fn run_shell_command(
+    path_nul: &[u8],
+    display: &[u8],
+    buf: &[u8; TOKEN_BUF_LEN],
+    tokens: &[(usize, usize); TOKEN_MAX],
+    count: usize,
+) {
+    let pid = fork();
+    if pid < 0 {
+        shell_write(b"sh: fork failed\n");
+        return;
+    }
+    if pid == 0 {
+        let mut argv = [core::ptr::null::<u8>(); TOKEN_MAX + 1];
+        let mut i = 0usize;
+        while i < count && i < TOKEN_MAX {
+            argv[i] = unsafe { buf.as_ptr().add(tokens[i].0) };
+            i += 1;
+        }
+        let envp = [
+            b"PATH=/bin\0".as_ptr(),
+            b"HOME=/\0".as_ptr(),
+            b"TERM=dumb\0".as_ptr(),
+            core::ptr::null(),
+        ];
+        let result = execve_args(path_nul, &argv[..count + 1], &envp);
+        shell_print_arg(b"sh: ", display);
+        shell_write(b": exec failed\n");
+        let _ = result;
+        exit(127);
+    }
+    let _ = wait(pid);
+}
+
+fn builtin_shell() -> ! {
+    shell_write(b"canq built-in shell (type 'help' for commands)\n");
+    let mut line = [0u8; TOKEN_BUF_LEN];
+    loop {
+        shell_write(b"canq> ");
+        let n = read_fd(0, &mut line);
+        if n < 0 {
+            shell_write(b"\n");
+            continue;
+        }
+        if n == 0 {
+            shell_write(b"\n");
+            exit(0);
+        }
+        let mut token_buf = [0u8; TOKEN_BUF_LEN];
+        let mut tokens = [(0usize, 0usize); TOKEN_MAX];
+        let count = shell_tokenize(&line[..n as usize], &mut token_buf, &mut tokens);
+        if count == 0 {
+            continue;
+        }
+        let cmd = token_bytes(&token_buf, &tokens, 0);
+        if cmd == b"exit" || cmd == b"quit" {
+            let status = if count > 1 {
+                parse_usize(token_bytes(&token_buf, &tokens, 1)).unwrap_or(0)
+            } else {
+                0
+            };
+            exit(status);
+        } else if cmd == b"help" {
+            shell_write(
+                b"built-in shell commands:\n\
+  help                 show this help\n\
+  echo [-n] [args...]  print arguments\n\
+  pwd                  print working directory\n\
+  cd [dir]             change directory\n\
+  ls [dir]             list a directory\n\
+  cat <file...>        print files\n\
+  uname                print kernel release and machine\n\
+  ps                   list processes\n\
+  <command> [args...]  run /bin/<command> or an executable path\n\
+  exit [status]        exit the shell\n\
+A full BusyBox /bin/sh is used when the initramfs provides it.\n",
+            );
+        } else if cmd == b"echo" {
+            let mut first = 1usize;
+            let mut newline = true;
+            if count > 1 && token_bytes(&token_buf, &tokens, 1) == b"-n" {
+                newline = false;
+                first = 2;
+            }
+            let mut i = first;
+            while i < count {
+                if i > first {
+                    shell_write(b" ");
+                }
+                shell_write(token_bytes(&token_buf, &tokens, i));
+                i += 1;
+            }
+            if newline {
+                shell_write(b"\n");
+            }
+        } else if cmd == b"pwd" {
+            let mut cwd = [0u8; 128];
+            let ret = syscall3(LINUX_GETCWD, cwd.as_mut_ptr() as usize, cwd.len(), 0);
+            if ret <= 0 {
+                shell_write(b"pwd: failed\n");
+            } else {
+                let len = ret as usize;
+                let end = len.saturating_sub(1);
+                shell_write(&cwd[..end.min(cwd.len())]);
+                shell_write(b"\n");
+            }
+        } else if cmd == b"cd" {
+            let path = if count > 1 {
+                token_path(&token_buf, &tokens, 1)
+            } else {
+                b"/\0"
+            };
+            let display = if count > 1 {
+                token_bytes(&token_buf, &tokens, 1)
+            } else {
+                b"/"
+            };
+            if syscall3(LINUX_CHDIR, path.as_ptr() as usize, 0, 0) != 0 {
+                shell_print_arg(b"cd: ", display);
+                shell_write(b": failed\n");
+            }
+        } else if cmd == b"ls" {
+            let (path, display) = if count > 1 {
+                (
+                    token_path(&token_buf, &tokens, 1),
+                    token_bytes(&token_buf, &tokens, 1),
+                )
+            } else {
+                (b".\0".as_slice(), b".".as_slice())
+            };
+            builtin_ls(path, display);
+        } else if cmd == b"cat" {
+            if count <= 1 {
+                shell_write(b"cat: missing file\n");
+            } else {
+                let mut i = 1;
+                while i < count {
+                    builtin_cat(
+                        token_path(&token_buf, &tokens, i),
+                        token_bytes(&token_buf, &tokens, i),
+                    );
+                    i += 1;
+                }
+            }
+        } else if cmd == b"uname" {
+            builtin_uname();
+        } else if cmd == b"ps" {
+            builtin_ps();
+        } else {
+            let has_slash = cmd.contains(&b'/');
+            if has_slash {
+                run_shell_command(
+                    token_path(&token_buf, &tokens, 0),
+                    cmd,
+                    &token_buf,
+                    &tokens,
+                    count,
+                );
+            } else {
+                let mut path = [0u8; 128];
+                let prefix = b"/bin/";
+                if prefix.len() + cmd.len() + 1 <= path.len() {
+                    path[..prefix.len()].copy_from_slice(prefix);
+                    path[prefix.len()..prefix.len() + cmd.len()].copy_from_slice(cmd);
+                    path[prefix.len() + cmd.len()] = 0;
+                    let len = prefix.len() + cmd.len() + 1;
+                    run_shell_command(&path[..len], cmd, &token_buf, &tokens, count);
+                } else {
+                    shell_print_arg(b"sh: ", cmd);
+                    shell_write(b": command name too long\n");
+                }
+            }
+        }
+    }
 }
 
 fn shell_test() -> ! {

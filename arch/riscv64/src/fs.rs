@@ -123,6 +123,11 @@ fn parse_bootargs(bytes: &[u8]) {
     }
 }
 
+/// True when `addr` points at a flattened device tree.
+pub fn valid_dtb(addr: usize) -> bool {
+    addr != 0 && be32(addr, 0) == Some(0xd00d_feed)
+}
+
 /// Parse `/chosen`'s initrd range from the DTB.  Returns the physical range
 /// so the boot path can reserve it before the frame allocator hands it out.
 pub fn init_from_dtb(dtb: usize) -> Option<(usize, usize)> {
