@@ -579,6 +579,27 @@ pointers; the current x86 binding still uses task-slot indices internally.
 - RISC-V `FIONBIO` and x86 `FIONBIO` now share the user-copy and
   nonblocking-update body over their `FdControlOps` adapters.
 
+### Phase 14: terminal and PTY core (done)
+
+- `common::tty` owns the shared Linux `termios` constants/defaults and the
+  native 36-byte wire codec.  Both kernels re-export the same type and
+  constants; their `user.rs` termios encode/decode copies are gone.
+- `common::pty::PtyPool<N>` owns PTY slot allocation, master/slave lifetime
+  and reference policies, byte rings, `TIOCPKT` status prefixes,
+  `OPOST|ONLCR` output processing, minimal echo, `ISIG` signal-character
+  detection and poll readiness.  Master writes return a small deferred
+  signal batch so adapters release the pool lock before signalling; `common/`
+  stays free of scheduler and process-table dependencies.
+- RISC-V `src/pty.rs` and x86 `x86_64/src/pty.rs` keep only their pool size,
+  lock, wakeup hooks, process-group lookup, signal delivery and descriptor
+  reference model (`PerDescriptor` on RISC-V, `PerObject` on x86 with its
+  global fd-ref cleanup).  RISC-V now shares x86's line-discipline echo and
+  Ctrl-C/Ctrl-Z signal generation.
+- Shared tests cover termios round-trips, slot reuse/exhaustion, both slave
+  reference policies, packet mode, CR-NL processing, echo, signal batches,
+  poll readiness and hangup/error paths.  The x86 PTY job-control smoke and
+  RISC-V PTY packet-mode checks exercise the adapters at runtime.
+
 ## Invariants for the migration
 
 1. No phase lands without the existing RISC-V `make check` and the x86
@@ -608,11 +629,11 @@ pointers; the current x86 binding still uses task-slot indices internally.
   and the common read/write/seek/stat/open/getdents handler bodies are now
   shared contracts, as are the eventfd/timerfd/signalfd/epoll and AF_UNIX
   endpoint state machines, the byte ring, the memory-file/overlay table core,
-  descriptor lifecycle/poll-scan policy and the file syscall handler bodies.
-  What remains is per-architecture object storage, static initramfs/device
-  and mount dispatch, persistence formats, ancillary/accept queues, native
-  wait loops, and the remaining task/process, MM, driver and build-boundary
-  splits.
+  descriptor lifecycle/poll-scan policy, the file syscall handler bodies and
+  the termios/PTY pair state machine.  What remains is per-architecture
+  object storage, static initramfs/device and mount dispatch, persistence
+  formats, ancillary/accept queues, native wait loops, and the remaining
+  task/process, MM, console/device and build-boundary splits.
 - RISC-V shared normal/PI futex keys and PI requeue are implemented and
   covered by `PiRequeue.tla`/`PiKey.tla` plus a runtime self-test and IPC
   test.

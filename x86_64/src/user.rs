@@ -3344,28 +3344,6 @@ unsafe fn write_pty(number: usize, master: bool, buf: u64, len: u64) -> i64 {
     }
 }
 
-fn termios_bytes(term: &crate::tty::Termios) -> [u8; 36] {
-    let mut out = [0u8; 36];
-    out[0..4].copy_from_slice(&term.iflag.to_ne_bytes());
-    out[4..8].copy_from_slice(&term.oflag.to_ne_bytes());
-    out[8..12].copy_from_slice(&term.cflag.to_ne_bytes());
-    out[12..16].copy_from_slice(&term.lflag.to_ne_bytes());
-    out[16] = term.c_line;
-    out[17..17 + crate::tty::NCCS].copy_from_slice(&term.c_cc);
-    out
-}
-
-fn termios_from_bytes(raw: &[u8; 36]) -> crate::tty::Termios {
-    let mut term = crate::tty::DEFAULT;
-    term.iflag = u32::from_ne_bytes(raw[0..4].try_into().unwrap());
-    term.oflag = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
-    term.cflag = u32::from_ne_bytes(raw[8..12].try_into().unwrap());
-    term.lflag = u32::from_ne_bytes(raw[12..16].try_into().unwrap());
-    term.c_line = raw[16];
-    term.c_cc.copy_from_slice(&raw[17..17 + crate::tty::NCCS]);
-    term
-}
-
 unsafe fn pty_ioctl(number: usize, master: bool, request: u64, arg: u64) -> i64 {
     const TCGETS: u64 = 0x5401;
     const TCSETS: u64 = 0x5402;
@@ -3387,7 +3365,7 @@ unsafe fn pty_ioctl(number: usize, master: bool, request: u64, arg: u64) -> i64 
             if arg == 0 {
                 return -EFAULT;
             }
-            let raw = termios_bytes(&crate::pty::termios(number));
+            let raw = crate::pty::termios(number).to_bytes();
             if crate::mm::write_user_bytes(arg, &raw) {
                 0
             } else {
@@ -3402,7 +3380,7 @@ unsafe fn pty_ioctl(number: usize, master: bool, request: u64, arg: u64) -> i64 
             if !crate::mm::read_user_bytes(arg, &mut raw) {
                 return -EFAULT;
             }
-            crate::pty::set_termios(number, termios_from_bytes(&raw));
+            crate::pty::set_termios(number, crate::tty::Termios::from_bytes(&raw));
             0
         }
         TIOCGPGRP => {

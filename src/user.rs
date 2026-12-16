@@ -3626,28 +3626,6 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize) -> isize {
     }
 }
 
-fn termios_bytes(term: &crate::tty::Termios) -> [u8; 36] {
-    let mut out = [0u8; 36];
-    out[0..4].copy_from_slice(&term.iflag.to_ne_bytes());
-    out[4..8].copy_from_slice(&term.oflag.to_ne_bytes());
-    out[8..12].copy_from_slice(&term.cflag.to_ne_bytes());
-    out[12..16].copy_from_slice(&term.lflag.to_ne_bytes());
-    out[16] = term.c_line;
-    out[17..17 + crate::tty::NCCS].copy_from_slice(&term.c_cc);
-    out
-}
-
-fn termios_from_bytes(raw: &[u8; 36]) -> crate::tty::Termios {
-    let mut term = crate::tty::DEFAULT;
-    term.iflag = u32::from_ne_bytes(raw[0..4].try_into().unwrap());
-    term.oflag = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
-    term.cflag = u32::from_ne_bytes(raw[8..12].try_into().unwrap());
-    term.lflag = u32::from_ne_bytes(raw[12..16].try_into().unwrap());
-    term.c_line = raw[16];
-    term.c_cc.copy_from_slice(&raw[17..17 + crate::tty::NCCS]);
-    term
-}
-
 fn fb_ioctl(request: usize, arg: usize) -> isize {
     const FBIOGET_VSCREENINFO: usize = 0x4600;
     const FBIOPUT_VSCREENINFO: usize = 0x4601;
@@ -3812,7 +3790,7 @@ fn pty_ioctl(index: usize, master: bool, request: usize, arg: usize) -> isize {
             if arg == 0 {
                 return EFAULT;
             }
-            let raw = termios_bytes(&crate::pty::termios(index));
+            let raw = crate::pty::termios(index).to_bytes();
             match copy_to_user(arg, &raw) {
                 Ok(()) => 0,
                 Err(error) => error,
@@ -3826,7 +3804,7 @@ fn pty_ioctl(index: usize, master: bool, request: usize, arg: usize) -> isize {
             if let Err(error) = copy_from_user(arg, &mut raw) {
                 return error;
             }
-            crate::pty::set_termios(index, termios_from_bytes(&raw));
+            crate::pty::set_termios(index, crate::tty::Termios::from_bytes(&raw));
             0
         }
         TIOCGPGRP => {
@@ -3960,7 +3938,7 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
             if arg == 0 {
                 return EFAULT;
             }
-            let raw = termios_bytes(&crate::tty::termios());
+            let raw = crate::tty::termios().to_bytes();
             match copy_to_user(arg, &raw) {
                 Ok(()) => 0,
                 Err(error) => error,
@@ -3974,7 +3952,7 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
             if let Err(error) = copy_from_user(arg, &mut raw) {
                 return error;
             }
-            crate::tty::set_termios(termios_from_bytes(&raw));
+            crate::tty::set_termios(crate::tty::Termios::from_bytes(&raw));
             0
         }
         TIOCGPGRP => {

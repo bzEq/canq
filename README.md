@@ -1254,7 +1254,8 @@ src/
   virtio_blk.rs   IRQ-driven legacy virtio-mmio block driver
   devfs.rs        /dev null, zero, full, console, random
   procfs.rs       generated /proc system and per-pid files
-  tty.rs          termios defaults and foreground process group
+  tty.rs          termios defaults/foreground group over common::tty
+  pty.rs          pseudo-terminal pool over common::pty
   signal.rs       signal state, delivery, signal frame and rt_sigreturn
   user.rs         ELF loader, Linux/Canq syscall dispatch, auxv and user tests
   console.rs      16550 UART RX interrupts, line discipline and polled TX
@@ -1264,8 +1265,9 @@ common/           shared protocol and data-structure crate, including the
                   CpuOps, boot stage runner, syscall/VFS/fd ABI policy, VFS
                   object traits, shared file syscall handler bodies and
                   descriptor lifecycle/poll-scan policy, IPC/event object
-                  state machines, the AF_UNIX endpoint core and the
-                  memory-file/overlay table core (see docs/unification.md)
+                  state machines, the AF_UNIX endpoint core, the
+                  memory-file/overlay table core and the shared
+                  termios/PTY state machine (see docs/unification.md)
 user/             freestanding test/init program (built by build.rs)
 user/musl/        static/dynamic musl fixtures and rebuild scripts
                   (need riscv64 musl sysroots and compiler-rt builtins)
@@ -1355,9 +1357,10 @@ specs/
   provides 16 MiB (64 x 256 KiB slots), `/dev/shm` 8 MiB (32 x 256 KiB
   slots), `/run` 1 MiB, and
   `/persist` keeps the compatible 1 MiB on-disk layout.  Epoll is level-triggered only;
-  `EPOLLET`/`EPOLLONESHOT`, PI-futex requeue
-  (`FUTEX_WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`) and general pty line
-  discipline semantics are not implemented.
+  `EPOLLET`/`EPOLLONESHOT` and PI-futex requeue
+  (`FUTEX_WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`) are not implemented.  The shared
+  PTY line discipline covers echo, `ISIG` signal characters, `OPOST|ONLCR`
+  and `TIOCPKT` packets, but not canonical editing or flow control.
   See [`docs/desktop.md`](docs/desktop.md) and [`docs/ipc.md`](docs/ipc.md).
 - The timer queue supports blocking sleep, but not cancellation, per-process
   alarms, timeouts on locks, or a dynamic tick.  The 10 ms tick is fixed.
