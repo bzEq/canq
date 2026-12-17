@@ -1,9 +1,10 @@
 /-
 # List helpers for the queue models.
 
-Small extensions of `List` shared by the turnstile and (later) runqueue
-models: removal of the first occurrence of an element, with the
-well-formedness (`Nodup`) side conditions the kernel's queues rely on.
+Extensions of `List` for the turnstile model: removal of the first
+occurrence of an element, with the well-formedness (`Nodup`) side
+conditions the kernel's queues rely on.  (`Canq.Runqueue` uses core's
+`List.erase` directly; the length lemma here no longer needs `Nodup`.)
 -/
 module
 
@@ -67,28 +68,6 @@ theorem nodup_eraseFirst [DecidableEq α] {l : List α} {a : α} (hnd : Nodup l)
       intro hy
       exact hynot ((mem_eraseFirst hndys).mp hy).1
 
-theorem length_eraseFirst [DecidableEq α] {l : List α} {a : α} (hnd : Nodup l)
-    (hmem : a ∈ l) : (l.eraseFirst a).length = l.length - 1 := by
-  induction l with
-  | nil => cases hmem
-  | cons y ys ih =>
-    obtain ⟨hynot, hndys⟩ := nodup_cons.mp hnd
-    by_cases hya : y = a
-    · subst hya
-      simp [eraseFirst_cons, length_cons]
-    · simp [eraseFirst_cons, hya, length_cons]
-      have ha : a ∈ ys := by
-        simp only [mem_cons] at hmem
-        rcases hmem with h | h
-        · exact absurd h.symm hya
-        · exact h
-      have hpos : 0 < ys.length := by
-        cases ys with
-        | nil => cases ha
-        | cons z zs => simp
-      rw [ih hndys ha]
-      omega
-
 theorem length_eraseFirst_of_mem [DecidableEq α] {l : List α} {a : α} (hmem : a ∈ l) :
     (l.eraseFirst a).length = l.length - 1 := by
   induction l with
@@ -110,19 +89,8 @@ theorem length_eraseFirst_of_mem [DecidableEq α] {l : List α} {a : α} (hmem :
       rw [ih ha]
       omega
 
-theorem mem_of_mem_eraseFirst [DecidableEq α] {l : List α} {a x : α}
-    (h : x ∈ l.eraseFirst a) : x ∈ l := by
-  induction l with
-  | nil => cases h
-  | cons y ys ih =>
-    by_cases hya : y = a
-    · subst hya
-      simp [eraseFirst_cons] at h
-      exact List.mem_cons.mpr (Or.inr h)
-    · simp [eraseFirst_cons, hya] at h
-      rcases h with hxy | h
-      · rw [hxy]
-        exact List.mem_cons.mpr (Or.inl rfl)
-      · exact List.mem_cons.mpr (Or.inr (ih h))
+theorem length_eraseFirst [DecidableEq α] {l : List α} {a : α} (_hnd : Nodup l)
+    (hmem : a ∈ l) : (l.eraseFirst a).length = l.length - 1 :=
+  length_eraseFirst_of_mem hmem
 
 end List

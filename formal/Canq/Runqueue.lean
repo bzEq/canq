@@ -17,7 +17,7 @@ Modeling decisions, stated up front:
 
 * **Intrusive links are omitted.**  `next`/`prev`/`set_next`/`set_prev` and
   the `heads`/`tails` arrays carry no content beyond the bucket lists;
-  unlinking is `List.eraseFirst`.
+  unlinking is core's `List.erase` (first occurrence).
 * **The bitmap is derived, not state.**  `bitmap rq` ORs in `1 <<< p` for
   every occupied level `p < 32` — the accumulated effect of Rust's
   `nonempty |= 1 << p`.  The model proves what the bitmap *means*
@@ -56,7 +56,6 @@ Proved here:
 module
 
 public import Mathlib
-public import Canq.List
 
 @[expose] public section
 
@@ -86,7 +85,7 @@ def enqueue (rq : RQ) (t : Task) (p : Nat) : RQ :=
 /-- `PriorityQueue::remove`: unlink `t` from the bucket it is queued in
 (the unique one under `Uniq`); a no-op when `t` is queued nowhere. -/
 def remove (rq : RQ) (t : Task) : RQ :=
-  fun q => if t ∈ rq q then (rq q).eraseFirst t else rq q
+  fun q => if t ∈ rq q then (rq q).erase t else rq q
 
 /-- Level `p` is occupied: its bucket holds a task. -/
 def occupied (rq : RQ) (p : Nat) : Prop := rq p ≠ []
@@ -149,9 +148,9 @@ theorem occupied_enqueue_ne (h : q ≠ p) :
   simp only [occupied, enqueue_ne h]
 
 theorem remove_apply (q : Nat) : (remove rq t) q =
-    if t ∈ rq q then (rq q).eraseFirst t else rq q := rfl
+    if t ∈ rq q then (rq q).erase t else rq q := rfl
 
-theorem remove_of_mem (h : t ∈ rq p) : (remove rq t) p = (rq p).eraseFirst t := by
+theorem remove_of_mem (h : t ∈ rq p) : (remove rq t) p = (rq p).erase t := by
   simp [remove_apply, h]
 
 theorem remove_of_not_member (h : ∀ q, t ∉ rq q) : remove rq t = rq := by
@@ -160,8 +159,7 @@ theorem remove_of_not_member (h : ∀ q, t ∉ rq q) : remove rq t = rq := by
 
 theorem remove_len (h : t ∈ rq p) :
     ((remove rq t) p).length = (rq p).length - 1 := by
-  rw [remove_of_mem h]
-  exact List.length_eraseFirst_of_mem h
+  rw [remove_of_mem h, List.erase_eq_eraseP' t, List.length_eraseP_of_mem h (by simp)]
 
 end Ops
 
@@ -485,14 +483,16 @@ theorem uniq_remove (hu : Uniq rq) (t : Task) : Uniq (remove rq t) := by
     rw [remove_apply] at ha
     by_cases h : t ∈ rq a
     · simp [h] at ha
-      exact List.mem_of_mem_eraseFirst ha
+      rw [List.erase_eq_eraseP'] at ha
+      exact List.mem_of_mem_eraseP ha
     · simp [h] at ha
       exact ha
   have hb' : s ∈ rq b := by
     rw [remove_apply] at hb
     by_cases h : t ∈ rq b
     · simp [h] at hb
-      exact List.mem_of_mem_eraseFirst hb
+      rw [List.erase_eq_eraseP'] at hb
+      exact List.mem_of_mem_eraseP hb
     · simp [h] at hb
       exact hb
   exact hu s a b ha' hb'
@@ -556,9 +556,6 @@ theorem bitmapUpTo_zero (rq : RQ) : bitmapUpTo rq 0 = 0 := rfl
 
 theorem bitmapUpTo_succ (rq : RQ) (n : Nat) :
     bitmapUpTo rq (n + 1) = bitmapStep (bitmapUpTo rq n) n rq := rfl
-
-theorem bool_or_eq_true (a b : Bool) : (a || b) = true ↔ a = true ∨ b = true := by
-  cases a <;> cases b <;> simp
 
 /-- Bit `q` of `2 ^ p` is set exactly at `q = p`. -/
 theorem testBit_two_pow (p : Nat) : ∀ q, testBit (2 ^ p) q = true ↔ q = p := by
@@ -628,7 +625,7 @@ theorem testBit_bitmapUpTo (rq : RQ) (n : Nat) :
     · have hstep : bitmapStep (bitmapUpTo rq n) n rq =
           bitmapUpTo rq n ||| (1 <<< n) := by
         simp [bitmapStep, hc]
-      rw [hstep, Nat.testBit_lor, bool_or_eq_true, ih, testBit_one_shiftLeft]
+      rw [hstep, Nat.testBit_lor, Bool.or_eq_true_iff, ih, testBit_one_shiftLeft]
       constructor
       · rintro (⟨hpn, hocc⟩ | hpeq)
         · exact ⟨by omega, hocc⟩
