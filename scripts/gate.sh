@@ -22,6 +22,7 @@ run make tlc
 run make race
 run make loom
 run make kani
+run make lean
 run make trace
 if [ "$stress" -eq 1 ]; then
     run make stress

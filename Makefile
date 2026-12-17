@@ -1,4 +1,4 @@
-.PHONY: build run check x86-check common-test kernel_core-test tlc tlc-race tlc-irq-race tlc-syscall-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-group-exit tlc-group-exit-race tlc-task-reap tlc-task-reap-race tlc-pi-complete-race tlc-witness race clean heap-test heap-build kani verus loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check x86-check common-test kernel_core-test tlc tlc-race tlc-irq-race tlc-syscall-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-group-exit tlc-group-exit-race tlc-task-reap tlc-task-reap-race tlc-pi-complete-race tlc-witness race clean heap-test heap-build kani verus loom lean verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -316,6 +316,10 @@ race:
 		echo "ERROR: TLC failed unexpectedly"; tail -20 /tmp/canq-race.log; exit 1; \
 	fi
 
+# Lean 4 models and machine-checked proofs for the shared algorithm cores.
+lean:
+	cd formal && lake build
+
 common-test:
 	cd common && cargo test --target x86_64-unknown-linux-gnu
 
@@ -397,3 +401,4 @@ clean:
 	cargo clean
 	cd intrusive_heap && cargo clean
 	cd loom_models && cargo clean
+	rm -rf formal/.lake
