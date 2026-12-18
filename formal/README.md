@@ -26,7 +26,7 @@ testing over shared random operation sequences.
 | `Canq/Turnstile.lean` | `kernel_core/src/turnstile.rs` | Queue-op invariants, `best?` minimality, `maxPriority` |
 | `Canq/Vma.lean` | `kernel_core/src/vma.rs` | `find` uniqueness, overlap gate, `insert`/`removeRange` specs |
 | `Canq/Runqueue.lean` | `kernel_core/src/runqueue.rs` | Bucket FIFO specs, `pop` highest-priority contract, bitmap bridge (`highest()` = `log2` of `nonempty`) |
-| `Canq/Buddy.lean` | `common/src/buddy.rs` | Planned (Tier 2) |
+| `Canq/Buddy.lean` | `common/src/buddy.rs` | Model + Rust/Kani test mirroring (`decide`); relational specs next |
 
 ## Building
 
@@ -80,7 +80,11 @@ layers.
    highest-priority contract, and bitmap bridge (`highest()`'s
    `31 - leading_zeros` computation = the semantic maximum occupied
    level, via `Nat.log2`).
-3. **Tier 2**: buddy allocator invariants for arbitrary frame counts —
-   the unbounded upgrade of the bounded Kani proofs.
+3. **Tier 2 (model done, specs next)**: buddy allocator — the unbounded
+   model of `common/src/buddy.rs` (per-order free lists, `used`/`reserved`
+   predicates, lazy init), parameterized by frame count, with every Rust
+   unit test and all four Kani scenarios re-stated as `decide` examples;
+   the relational specs (allocation soundness, free/alloc round-trip,
+   free-list hygiene) are the next step.
 4. **Later**: a differential-testing harness replaying shared random
    operation sequences against the Rust crates and the Lean models.

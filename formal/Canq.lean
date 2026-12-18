@@ -6,3 +6,4 @@ public import Canq.WaiterOrder
 public import Canq.Turnstile
 public import Canq.Vma
 public import Canq.Runqueue
+public import Canq.Buddy
