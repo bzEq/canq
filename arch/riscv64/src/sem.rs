@@ -61,7 +61,7 @@ impl Semaphore {
                         (*cur).wait_ticket = new_wait_ticket();
                         let handle = sched::task_ref_of(cur)
                             .expect("semaphore waiter must be live");
-                        s.waiters.enqueue_at(handle, core::ptr::null_mut());
+                        s.waiters.enqueue_at(handle, 0);
                     }
                     false
                 }
@@ -116,7 +116,7 @@ impl Semaphore {
                     (*cur).wait_ticket = new_wait_ticket();
                     let handle = sched::task_ref_of(cur)
                         .expect("semaphore waiter must be live");
-                    s.waiters.enqueue_at(handle, core::ptr::null_mut());
+                    s.waiters.enqueue_at(handle, 0);
                 }
                 // arm() marks us blocked and inserts the timer while the
                 // wait-queue lock is held, so a post or expiry cannot slip

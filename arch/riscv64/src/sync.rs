@@ -46,12 +46,12 @@ impl WaiterOps for TaskWaiters {
         }
     }
 
-    fn set_waiting(handle: TaskRef, turnstile: *mut ()) {
+    fn set_waiting(handle: TaskRef, waiting: usize) {
         if let Some(task) = sched::resolve_task_ref(handle) {
             unsafe {
                 (*task)
                     .waiting_on
-                    .store(turnstile as *mut Turnstile, Ordering::Relaxed);
+                    .store(waiting as *mut Turnstile, Ordering::Relaxed);
             }
         }
     }
@@ -273,7 +273,7 @@ impl Turnstile {
             inner.blocked_total += 1;
             inner
                 .waiters
-                .enqueue_at(handle, self as *const Turnstile as *mut ());
+                .enqueue_at(handle, self as *const Turnstile as usize);
             let prio = (*task).eprio();
             let owner = self.owner_ptr();
             if !owner.is_null() {
@@ -438,7 +438,7 @@ impl<T> Mutex<T> {
                             t.blocked_total += 1;
                             let handle = sched::task_ref_of(cur)
                                 .expect("mutex waiter must be live");
-                            t.waiters.enqueue_at(handle, ts as *mut ());
+                            t.waiters.enqueue_at(handle, ts as usize);
                             // Priority inheritance: donate our effective
                             // priority to the owner and up its chain.
                             let prio = (*cur).eprio();

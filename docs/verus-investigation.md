@@ -1,10 +1,12 @@
 # Verus integration investigation
 
 Date: 2026-12-20.  Status: feasibility confirmed; Phase 0–2 landed —
-three modules fully verified in `verify_verus/` (oom 12/0, reap 10/0,
-frame_alloc 35/0).  This document records the investigation, the
-measured friction, and the proposed rollout.  It is a study artifact: no
-kernel behavior changes with it.
+four modules fully verified in `verify_verus/` (oom 12/0, reap 10/0,
+frame_alloc 35/0, turnstile 34/0, the latter with the "Option B" kernel
+API change described in §5.12).  This document records the investigation,
+the measured friction, and the proposed rollout.  It is a study artifact:
+no kernel behavior changes with it (the Option B signature change alters
+types only, not behavior).
 
 ## 1. Summary
 
@@ -32,6 +34,13 @@ Measured evidence (2026-12-20, Verus `0.2026.12.13.c2ee748`):
   (reaping predicates) verified with exact specifications plus the
   `when_used_as_spec` pattern for using exec predicates inside
   `requires` clauses: `10 verified, 0 errors`.
+- **Turnstile** (`verify_verus/turnstile.rs`): `kernel_core/src/
+  turnstile.rs` verified `34 verified, 0 errors` after the "Option B"
+  kernel API change (§5.12): `WaiterOps::set_waiting`/`enqueue_at` now
+  pass waiter identity as `usize` instead of raw pointers, moving every
+  pointer cast to the (out-of-scope) `arch/` layer.  `enqueue`'s
+  identity computation stays a two-line trusted boundary because Verus
+  cannot derive an address from a reference at all.
 - **Integration constraint**: `verus!`-macro code does not compile under
   plain rustc (`error: cannot find macro 'verus' in this scope`), so
   kernel sources cannot be annotated in place without breaking the kernel
@@ -152,10 +161,12 @@ Ordered roughly by impact:
 8. **Spec syntax quirks.** One `requires`/`ensures`/`invariant` keyword
    per clause list (repeating `requires` yields a confusing "expected
    curly braces" error); `invariant` clauses come before `decreases`;
-   `const fn` may carry `requires`/`ensures`; pre-state of `&mut self`
-   fields is `old(self).field`; spec-mode `%` and `/` need `int`
-   operands; integer literals infer differently than rustc (`usize`
-   suffixes needed).
+   comments interleaved inside a clause list break the parser the same
+   way; `const fn` may carry `requires`/`ensures`; pre-/post-state of
+   `&mut self` fields is `old(self).field`/`final(self).field` (`old()`
+   on `&self` errors with "types differ in mutability"); spec-mode `%`
+   and `/` need `int` operands; integer literals infer differently than
+   rustc (`usize` suffixes needed).
 9. **Limited std coverage.** `Option::map`/`map_or` have no
    specification (hard error when closures are involved); rewrite to
    `match` (marked `[rewrite]`).  `checked_add`, `count_ones`,
@@ -171,12 +182,36 @@ Ordered roughly by impact:
     exec slice access and spec `Seq` models connect cleanly — but the
     slice `view` itself is `uninterp`; reason through `@`/`view()` and
     the index specs rather than expecting content axioms.
+12. **References cannot become raw pointers or addresses — in any
+    form.** `self as *const Self`, the implicit coercion
+    `let p: *const Self = self;`, and `core::ptr::addr_of!(self)` all
+    fail ("does not support raw borrows" / "dereferencing a pointer
+    (implicit)").  Anything that needs a *memory identity* (turnstile
+    handles, intrusive-list links) is unverifiable while it lives in
+    the verified layer.  The pragmatic fix ("Option B") is to change
+    the trait signature so the verified layer carries `usize` identity
+    and the `arch/` layer (out of scope for Verus anyway) does the
+    casts — see §8.  `vstd::raw_ptr` with its provenance/`PointsTo`
+    model is the principled alternative (Phase 3+).
+13. **The loop head is over-approximated: pre-loop bindings are
+    dropped.**  Everything established before the loop — including
+    `cursor == self.head` after `let mut cursor = self.head;`, the
+    `old(self)` field ties for `&mut self`, and accumulator initial
+    values — is invisible inside the loop body *and* at the natural
+    exit, unless restated as loop invariants.  (This, not `while let`
+    itself, is why walk-function postconditions initially failed:
+    `while let` + correct invariants verifies the kernel's original
+    form as-is.)  Verus's own hint for exit-dependent facts is
+    `invariant_except_break`, but it is not accepted with `while let`
+    heads in this release; a disjunctive invariant covering the
+    degenerate break case works instead (see
+    `verify_verus/turnstile.rs`).
 
 ## 6. Layer fit
 
 | Layer | LoC | Fit | Notes |
 | --- | --- | --- | --- |
-| `kernel_core/` | 7,099 | ★★★★★ | Safe policy state machines; trait abstractions supported; `WaiterOps::set_waiting` takes `*mut ()` (needs `vstd::raw_ptr` or a signature tweak) |
+| `kernel_core/` | 7,099 | ★★★★★ | Safe policy state machines; trait abstractions supported; `WaiterOps` identity now `usize` (Option B landed — see §8), removing the last raw-pointer friction from the verified layer |
 | `common/` safe modules | ~4k | ★★★★ | ring/path/priority/signal/task_ref etc.; atomic-using modules (`generation`, `frame_refs`, `child_table`, `shootdown`) stay with Loom/TLA+ |
 | `common/` unsafe modules | ~1.5k | ★★☆ | slab/segment/buddy via `vstd::raw_ptr` (provenance + `PointsTo`); Phase 2+ |
 | `arch/*` | 51,690 | ★ | `asm!`/intrinsics/function pointers unsupported; at most pure-logic islands (e.g. `paging_core.rs`) |
@@ -210,12 +245,29 @@ coverage grows.
   invariants, explicit const-`W`/address-span bounds and two
   `[rewrite]` sites (wrapping address arithmetic); `reap.rs` fully
   verified (`verify_verus/reap.rs`, 10/0) including the
-  `when_used_as_spec` pattern.  Remaining for this phase: `va.rs`
-  (Kani harnesses exist to mirror; PTE bit-level specs are the bulk of
-  the work), then `turnstile.rs` ordering (needs a `vstd::raw_ptr` or
-  trait-signature decision for `set_waiting`).
+  `when_used_as_spec` pattern.
+- **Turnstile (done, 2026-12-20)**: `kernel_core/src/turnstile.rs`
+  verified (`verify_verus/turnstile.rs`, 34/0) via "Option B" — a
+  kernel API change, adopted over the `vstd::raw_ptr` route:
+  - `WaiterOps::set_waiting(handle, waiting: usize)` (`0` = not
+    blocked; safe sentinel — no Canq turnstile lives at address 0) and
+    `enqueue_at(..., waiting: usize)`; the pointer↔usize casts moved to
+    `arch/riscv64/src/{sync,sem}.rs` and `arch/x86_64/src/turnstile.rs`.
+    Behavior-preserving; `make kernel_core-test`, `make common-test`,
+    both arch `cargo check`s and the QEMU smoke (`check.sh`) pass.
+  - `enqueue`'s `self as *const Self as usize` identity computation is
+    a two-line trusted boundary (`external_body`) with its
+    bookkeeping contract declared (§5.12); walk functions keep the
+    kernel's original `while let` form with loop-head invariants
+    (§5.13).  Walk *results* on non-empty lists stay opaque without a
+    ghost list model (Phase 3), so specs characterize the empty-list
+    outcomes and the count bookkeeping exactly.
+  - Remaining for the original Phase 2 scope: `va.rs` (PTE bit-level
+    specs are the bulk of the work).
 - **Phase 3**: unsafe `common` allocators (slab/segment) via
-  `vstd::raw_ptr`; consider `cargo-verus` on a dedicated verified crate
+  `vstd::raw_ptr`; turnstile ghost list model (would make walk results
+  transparent); bitmap word-level model to replace the `allocated_frames`
+  trusted ensures; consider `cargo-verus` on a dedicated verified crate
   once multi-crate workflows stabilize.
 - Engineering: pin the weekly Verus release in CI (like the TLA+ tools),
   budget CI time, and wire `check-drift.sh` into the review checklist.

@@ -17,10 +17,12 @@ pub trait WaiterOps {
 
     fn next(handle: Self::Handle) -> Option<Self::Handle>;
     fn set_next(handle: Self::Handle, next: Option<Self::Handle>);
-    /// Record which turnstile the waiter is blocked on.  The pointer is
-    /// erased so the common code stays independent of the architecture's
-    /// turnstile type.
-    fn set_waiting(handle: Self::Handle, turnstile: *mut ());
+    /// Record which turnstile the waiter is blocked on.  The identity is
+    /// erased to a plain integer — the turnstile's address as `usize` — so
+    /// the common code stays independent of the architecture's turnstile
+    /// type.  `0` is the "not blocked" sentinel; no Canq turnstile is ever
+    /// mapped at address 0.
+    fn set_waiting(handle: Self::Handle, waiting: usize);
     fn priority(handle: Self::Handle) -> u8;
     fn ticket(handle: Self::Handle) -> u64;
 }
@@ -71,7 +73,7 @@ impl<Orders: WaiterOps> Turnstile<Orders> {
 
     /// Push a waiter and record `waiting` in the task's blocked-on field.
     /// The caller assigns its FIFO ticket first.
-    pub fn enqueue_at(&mut self, handle: Orders::Handle, waiting: *mut ()) {
+    pub fn enqueue_at(&mut self, handle: Orders::Handle, waiting: usize) {
         Orders::set_next(handle, self.head);
         Orders::set_waiting(handle, waiting);
         self.head = Some(handle);
@@ -80,7 +82,7 @@ impl<Orders: WaiterOps> Turnstile<Orders> {
 
     /// Push a waiter whose blocked-on pointer is this turnstile.
     pub fn enqueue(&mut self, handle: Orders::Handle) {
-        let waiting = self as *mut Self as *mut ();
+        let waiting = self as *const Self as usize;
         self.enqueue_at(handle, waiting);
     }
 
@@ -98,7 +100,7 @@ impl<Orders: WaiterOps> Turnstile<Orders> {
                     self.head = next;
                 }
                 Orders::set_next(handle, None);
-                Orders::set_waiting(handle, core::ptr::null_mut());
+                Orders::set_waiting(handle, 0);
                 self.count = self.count.saturating_sub(1);
                 return true;
             }
@@ -119,7 +121,7 @@ impl<Orders: WaiterOps> Turnstile<Orders> {
         while let Some(current) = cursor {
             let next = Orders::next(current);
             Orders::set_next(current, None);
-            Orders::set_waiting(current, core::ptr::null_mut());
+            Orders::set_waiting(current, 0);
             if steps >= self.count {
                 break;
             }
@@ -255,8 +257,8 @@ mod tests {
             NEXT[handle as usize].store(next.unwrap_or(0xff), Ordering::Relaxed);
         }
 
-        fn set_waiting(handle: u8, turnstile: *mut ()) {
-            WAITING[handle as usize].store(!turnstile.is_null() as u8, Ordering::Relaxed);
+        fn set_waiting(handle: u8, waiting: usize) {
+            WAITING[handle as usize].store((waiting != 0) as u8, Ordering::Relaxed);
         }
 
         fn priority(handle: u8) -> u8 {

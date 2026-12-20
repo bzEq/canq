@@ -44,13 +44,13 @@ impl WaiterOps for X86Waiters {
         task::set_pi_next(slot(handle), next);
     }
 
-    fn set_waiting(handle: TaskRef, turnstile: *mut ()) {
+    fn set_waiting(handle: TaskRef, waiting: usize) {
         if !live(handle) {
             return;
         }
         task::set_pi_waiting(
             slot(handle),
-            turnstile as *mut crate::turnstile::Turnstile,
+            waiting as *mut crate::turnstile::Turnstile,
         );
     }
 

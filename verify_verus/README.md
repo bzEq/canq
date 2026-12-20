@@ -31,8 +31,9 @@ recorded blob in the same change.
 | `oom.rs` | `kernel_core/src/oom.rs` | 12 verified, 0 errors |
 | `reap.rs` | `kernel_core/src/reap.rs` | 10 verified, 0 errors |
 | `frame_alloc.rs` | `common/src/frame_alloc.rs` | 35 verified, 0 errors |
+| `turnstile.rs` | `kernel_core/src/turnstile.rs` | 34 verified, 0 errors |
 
-All three files are part of the `make verus` gate (`run.sh`).
+All four files are part of the `make verus` gate (`run.sh`).
 
 ## Rewrites and trusted boundaries in the copies
 
@@ -60,6 +61,33 @@ of a Verus limitation:
    but deriving that from the word bitmaps needs a full per-index model
    (Phase 3).  Until then the bound is an explicit trusted assumption
    that `free_frames` needs for its subtraction.
+5. `turnstile.rs::enqueue` keeps `#[verifier::external_body]`: Verus
+   cannot form a raw pointer/address from a reference in any form tested
+   (`as` casts, implicit coercion, `core::ptr::addr_of!` all rejected),
+   and the kernel needs the waiter's address as its list handle.  The
+   kernel-side change that makes this tractable ("Option B", see
+   `docs/verus-investigation.md`) moved the pointer casts out of
+   `kernel_core`: `WaiterOps::set_waiting` now takes `usize` identity
+   (`0` = not blocked) and `enqueue_at` takes the handle as `usize`, so
+   the verified copy only carries the bookkeeping.  `enqueue` itself
+   keeps `external_body` (the two-line identity-cast wrapper is trusted)
+   but its bookkeeping contract is declared, so callers still get
+   head/count guarantees.
+6. Turnstile walk loops need explicit loop-head invariants.  Verus
+   over-approximates the loop head: pre-loop bindings (e.g.
+   `cursor == self.head`, the `&mut self` `old(self)` ties, accumulator
+   initial values) are dropped unless restated as `invariant`s.  The
+   copies add, per walk:
+   `steps == 0 ==> cursor == self.head`,
+   `self.head.is_none() ==> steps == 0`, and (where the return value
+   reads a loop-mutable accumulator)
+   `steps == 0 ==> <accumulator at initial value> || self.head.is_some()`
+   — the disjunct covers the degenerate `count == 0` break.  With these,
+   the kernel's original `while let` form verifies as-is; an earlier
+   `loop`+`match` desugaring turned out to be unnecessary.  Note
+   `invariant_except_break` exists (Verus's hint for exit-dependent
+   facts) but is not accepted with `while let` heads in this release;
+   the disjunct formulation is the workaround.
 
 ## Known spec-coverage gaps
 
