@@ -214,6 +214,12 @@ impl<const W: usize> FrameAllocator<W> {
             self.n_frames <= W * 64,
             W <= 1024,
             self.base_addr + W * 64 * FRAME_SIZE <= 18446744073709551615,
+        ensures
+            // Observable-behavior transparency (Phase 3): the degenerate
+            // requests are rejected up front.  (The full characterization of
+            // `None` — "no run of `n` free frames exists" — needs the bitmap
+            // model, which is blocked by variable-shift bit reasoning.)
+            n == 0 || n > old(self).n_frames ==> res == None,
     {
         if n == 0 || n > self.n_frames {
             return None;

@@ -365,9 +365,40 @@ coverage grows.
     by the scan loop's invariants), so the clean route is the ghost
     list model — a `Seq<VaRange>` mirror whose evolution the specs
     describe.
+  - **va route A (tried, reverted, 2026-12-21)**: a relation-invariant
+    route — keep the list as an uninterpreted `Seq` and prove final-state
+    orderedness/merge properties instead of a full mirror.  Result:
+    `remove_at` orderedness preservation verifies cleanly (split +
+    shift with per-element invariants), but `add_free_pages` is
+    structurally blocked: after coalescing, the pre-shift list state
+    exists only mid-loop and is not referenceable by the shift loop's
+    invariants, and orderedness is not preserved inductively by the
+    shifting loop itself.  Conclusive: without a ghost that *names* the
+    intermediate states, the coalescing merge cannot be reasoned about.
+    Reverted to the committed 42/0 state; the `Seq` mirror (ghost list
+    model) remains the only viable path.
+  - **frame_alloc bitmap model (blocked, 2026-12-21)**: a word-level
+    bitmap model to replace the `allocated_frames` trusted ensures was
+    probed four ways.  Two hard walls:
+    1. **Variable-shift bit extraction**: `bit_vector` discharges
+       constant shifts but *not* `((1 << b) >> b) & 1 == 1` for
+       variable `b` — even after case-splitting on `b`.  vstd's
+       `lemma_shr_is_div` only handles variable shifts through
+       recursive reduction when the shift is a division, not bit
+       extraction.  Any bitmap model must therefore avoid
+       `(addr % 64)`-style extraction or carry hand-proved lemmas.
+    2. **Wrapping bridge**: `alloc`'s `addr_valid` ensures cannot cross
+       the `wrapping_add`/`%`/cast chain that `wrapping_*` specs unfold
+       to (same wall as va item 18); only a bound precondition +
+       plain-arithmetic rewrite discharges it.
+    Additionally vstd has **no `[T; N] → Seq<T>` bridge**, so a
+    word-array bitmap cannot be related to sequence-level specs.
+    Pivot adopted instead (this batch): **observable-behavior ensures** —
+    degenerate-request guarantees without a bitmap model, e.g.
+    `n == 0 || n > old(self).n_frames ==> res == None` for
+    `alloc_contiguous` (verified, frame_alloc stays 35/0).  The
+    word-level model stays a known gap.
   - turnstile ghost list model (would make walk results transparent).
-  - bitmap word-level model to replace the `allocated_frames` trusted
-    ensures.
   - unsafe `common` allocators (slab/segment) via `vstd::raw_ptr`.
   - consider `cargo-verus` on a dedicated verified crate once
     multi-crate workflows stabilize.

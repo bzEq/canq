@@ -137,7 +137,28 @@ of a Verus limitation:
 
 - `free`'s specification covers the `InvalidFrame` outcome in both
   directions; the `Reserved`/`NotAllocated`/`Ok` outcomes are not yet
-  characterized (they need the bitmap accounting model).
+  characterized (they need the bitmap accounting model).  `alloc` has
+  the `n_frames == 0 ==> None` guard and `alloc_contiguous` the
+  degenerate-request guard `n == 0 || n > n_frames ==> None` (a plain
+  early return, no bit reasoning).  The deeper transparency is blocked
+  by two Verus walls, both hit while probing Phase 3 (see
+  `docs/verus-investigation.md` §5):
+  - **Bitmap model — variable-shift bit extraction.**  A per-index
+    model of `allocated`/`reserved` needs `get_bit(bits, i) =
+    (bits[i/64] >> (i%64)) & 1`, i.e. a *variable* shift.  `bit_vector`
+    discharges constant shifts but not variable ones — even
+    `((1<<b) >> b) & 1 == 1` fails for a variable `b`, and case-splitting
+    on `b` does not help.  vstd handles variable shifts only via
+    recursive reduction lemmas (`lemma_shr_is_div`: `x>>s ==
+    (x>>(s-4))/16`) aimed at shift-equals-division, which do not extend
+    to bit extraction `(x>>b)&1`.  So the `allocated_frames` bound and
+    the `Reserved`/`NotAllocated` outcomes stay as they are.
+  - **`alloc`'s returned address — wrapping bridge.**  Proving the
+    returned frame `addr_valid` requires bridging
+    `base.wrapping_add(i.wrapping_mul(FRAME_SIZE))` back to the plain
+    value; that is the `nat`/`%`/cast chain the default solver cannot
+    cross (same wall as `va.rs` rewrite item 8), so `alloc` keeps no
+    result-address claim.
 - `Option::map_or` (closure-taking) is a hard error, not merely
   unspecced; `checked_add`, `count_ones`, `is_some`/`is_none`,
   `Ord::min`, `%` and slicing all have specifications.
@@ -154,17 +175,24 @@ of a Verus limitation:
   `free`), so alloc-free-alloc chains verify end to end (see
   `alloc_free_alloc_chain`), and an in-window free onto an **empty**
   list is characterized exactly (success, lands at position 0, loses
-  nothing — `free_on_empty_list_lands_at_zero`).  Still open (Phase 3):
-  the first-fit success lemma (alloc returns `Some` when the list holds
-  a fitting range), `free`'s true-outcome on a **non-empty** list, and
-  exact reuse transparency.  A first-fit lemma in `ensures` style runs
-  into a structural obstacle — the existential witness cannot be
-  referenced by the scan loop's invariants — so the clean route is the
-  ghost list model (a `Seq<VaRange>` mirror whose evolution the specs
-  describe).  The current specs characterize the empty-list outcomes,
-  the window/alignment soundness of every returned range, the
-  `lost_pages` deltas (including "success never loses pages"),
-  capacity, and `space_ok` preservation.
+  nothing — `free_on_empty_list_lands_at_zero`).  The current specs
+  characterize the empty-list outcomes, the window/alignment soundness
+  of every returned range, the `lost_pages` deltas (including "success
+  never loses pages"), capacity, and `space_ok` preservation.
+  **Still open (Phase 3):** the first-fit success lemma, `free`'s
+  true-outcome on a **non-empty** list, and exact reuse transparency.
+  These need the free list's *order* structure.  A `list_ordered`
+  (sorted + non-adjacent) predicate was added and `remove_at`'s
+  orderedness preservation proved cleanly (a single left-shift whose
+  result ties to `old(self)` via the relation invariants) — but the
+  order-sensitive claims are blocked upstream: `add_free_pages`'s
+  coalescing runs `remove_at` calls *before* the insert's right-shift,
+  so the pre-shift list is "old list minus the coalesced entries", not
+  `old(self)`, and Verus can only reference `old(self)`.  Orderedness
+  is also not a loop invariant of the shifting loops (the mid-shift
+  array is transiently unordered, e.g. `[B, B, C]`).  So the clean
+  route is a ghost `Seq<VaRange>` list model whose evolution the specs
+  describe, not a stronger array predicate.
 
 ## Running
 
