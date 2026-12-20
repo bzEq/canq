@@ -1,0 +1,217 @@
+# Verus integration investigation
+
+Date: 2026-12-20.  Status: feasibility confirmed; Phase 1 pilot landed in
+`verify_verus/`.  This document records the investigation, the measured
+friction, and the proposed rollout.  It is a study artifact: no kernel
+behavior changes with it.
+
+## 1. Summary
+
+Introducing [Verus](https://github.com/verus-lang/verus) (deductive
+verification for Rust, Viper/Z3-based) into Canq is **feasible and a good
+architectural fit**, but it is a new tier of investment — full
+functional-correctness specifications — not a drop-in replacement for the
+existing bounded stack (Kani/TLA+/Loom/fuzz).
+
+Measured evidence (2026-12-20, Verus `0.2026.12.13.c2ee748`):
+
+- **Phase 0 PoC** (`verify_verus/poc/frame_alloc.rs`): the real kernel
+  source `common/src/frame_alloc.rs` parses and type-checks under Verus
+  essentially as-is; after systematic annotation, 27 items verify
+  including two property proofs that mirror existing Kani harnesses.
+  8 residual errors remain, all loop-body reasoning debt (catalogued in
+  `verify_verus/README.md`).  Verify time: ~1.3 s.
+- **Phase 1 pilot** (`verify_verus/oom.rs`): `kernel_core/src/oom.rs`
+  (the OOM victim policy) is now verified **completely** — full
+  functional specification (soundness + completeness) plus five property
+  checks mirroring the Kani harness and unit tests.  Result:
+  `12 verified, 0 errors` in ~0.8 s.
+- **Integration constraint**: `verus!`-macro code does not compile under
+  plain rustc (`error: cannot find macro 'verus' in this scope`), so
+  kernel sources cannot be annotated in place without breaking the kernel
+  build.  The workable pattern is *annotated copies* with a drift guard,
+  which is what `verify_verus/` implements (`check-drift.sh`).
+
+Recommendation: adopt Verus incrementally for the safe policy layer
+(`kernel_core`, safe parts of `common`), keep Kani as the bounded safety
+net and Loom/TLA+ for concurrency, and gate `make verus` on the
+fully-proved files only.
+
+## 2. Verus status (December 2026)
+
+| Aspect | State |
+| --- | --- |
+| Releases | Weekly point releases plus daily rolling; latest at investigation time `0.2026.12.13.c2ee748` |
+| Method | Rust subset + `requires`/`ensures`/`proof` annotations → Viper → Z3 (4.16, bundled); linear ghost types for permission/aliasing (OOPSLA'23 paper) |
+| Semantic foundation | VerusBelt (PLDI 2026): Iris/Coq-based semantics for Verus's proof-oriented extensions |
+| License | MIT (compatible with Canq's GPL-2.0-only; verification runs out-of-tree) |
+| Distribution | Prebuilt x86/arm Linux, macOS, Windows; pins one rustup toolchain (currently `1.100.1`); bundles `cargo-verus` (workspace/focus/toolchain subcommands) and `verus-analyzer` (IDE) |
+| `no_std` | Supported: vstd builds with `no-default-features` (confirmed by maintainers, issue #1924); `raw_ptr::allocate` no_std-ization still in review (PR #2786) |
+| Concurrency | `core::sync::atomic`, `std::sync::Mutex/RwLock` unsupported; vstd offers `atomic_ghost`, `thread` (spawn/join) and verified lock implementations |
+| Key gaps | `asm!`/hardware intrinsics unsupported; function-pointer types unsupported; user-defined `Drop` unsupported; `Pin` unsupported; async unsupported; raw pointers partially supported via `vstd::raw_ptr` (provenance + `PointsTo` permission model) |
+
+Precedent: [open-iov-rs](https://github.com/luke/open-iov-rs) verifies a
+14.5k-LoC `#![no_std]` core with **Verus + Kani** — the same combination
+proposed here.  The Atmosphere project (KISV'23) and the Rex paper
+(USENIX ATC'25) discuss Verus-style verification for kernel-adjacent
+systems code.
+
+## 3. Why Canq fits
+
+- `kernel_core` (7,099 LoC) production code is **zero-unsafe, zero
+  atomics** (the `AtomicU*` uses in `turnstile.rs`/`runqueue.rs` are all
+  inside `#[cfg(test)]`), has no `alloc` dependency, no async, and exactly
+  one `Drop` impl in the whole shared layer (`IrqGuard`, in `common`).
+  This is precisely the "safe Rust state machine behind trait abstractions"
+  shape Verus verifies best.
+- `common` (5,564 LoC) is mostly safe data structures; its unsafe mass is
+  concentrated in `slab.rs` (50 sites), `segment.rs` (33), `virtio.rs`
+  (10), `buddy.rs` (5), `irq.rs` (9) — addressable later via
+  `vstd::raw_ptr`.
+- The `arch/` crates (51,690 LoC combined) are heavy on `asm!`, MMIO and
+  function pointers (`Handler = fn(usize)` in `common/src/irq.rs:15`) —
+  out of scope for Verus today.
+- Canq is already `no_std` (`#![cfg_attr(not(test), no_std)]`), matching
+  vstd's no_std mode.
+
+## 4. Evaluation method
+
+Everything below was measured on this workspace (Debian 13, x86_64) with
+Verus `0.2026.12.13.c2ee748` + rustup `1.100.1` + bundled Z3 `4.16.0`.
+GitHub and rust-lang.org were slow from this network; the ~40 MB release
+zip and the toolchain install went through a local HTTP proxy.
+
+Phase 0 annotated a verbatim copy of `common/src/frame_alloc.rs`
+(const-generic bitmap frame allocator, ~245 LoC) and proved two
+properties corresponding to the existing Kani harnesses
+`invalid_alignment_rejected` and the empty-allocator case.  Phase 1
+fully specified and verified `kernel_core/src/oom.rs` (99 LoC).
+
+## 5. What Verus demands from kernel code (measured friction)
+
+Ordered roughly by impact:
+
+1. **No in-place annotation.** `verus!` does not compile under rustc;
+   `#[path]`-included unannotated modules are treated as *external*
+   (calling them requires `assume_specification`, i.e. axioms — unsound
+   for real proofs).  Hence annotated copies + drift guard.
+2. **Specifications cascade.** A function without `ensures` is opaque to
+   callers (its result and field effects are unknown).  Proving anything
+   about `free` required specifying the private helper `index_of` first.
+   Full functional correctness means specifying *every* function,
+   including helpers.
+3. **Mode discipline.** Expressions inside `assert(...)` are ghost-mode:
+   they cannot call exec functions (bind results to variables first).
+   `proof fn` bodies cannot call exec functions at all.  The error message
+   names the callee's mode, which is misleading; the blocker is the call
+   site's mode (`vir/src/modes.rs`).
+4. **Termination and invariants for every loop.** `while` loops need a
+   `decreases` clause (or `#[verifier::exec_allows_no_decreases_clause]`)
+   and, for anything beyond sanity, explicit `invariant` clauses.  Slice
+   `for` loops expose no invariants — rewrite to indexed `while` (marked
+   `[rewrite]` in the copies).
+5. **Mandatory overflow checks in exec mode.** Ghost-mode arithmetic
+   truncates; exec-mode `+ - *` are checked (`fn_call_to_vir.rs`).  Generic
+   const-`W` arithmetic and physical-address sums (`base_addr + i *
+   FRAME_SIZE`) need explicit bounds (`requires W <= 1024`, address-space
+   bounds).  This is stricter than Kani's bounded models and than
+   release-mode Rust.
+6. **Visibility rules.** `pub fn` specifications may not touch private
+   fields of a `pub` struct ("field expression for an opaque datatype");
+   fields referenced in specs must be `pub`, or the verified API must be
+   crate-private.  `open spec fn` must be `pub`.
+7. **Spec syntax quirks.** One `requires`/`ensures`/`invariant` keyword
+   per clause list (repeating `requires` yields a confusing "expected
+   curly braces" error); `invariant` clauses come before `decreases`;
+   `const fn` may carry `requires`/`ensures`; pre-state of `&mut self`
+   fields is `old(self).field`; spec-mode `%` and `/` need `int`
+   operands; integer literals infer differently than rustc (`usize`
+   suffixes needed).
+8. **Limited std coverage.** `Option::map`/`map_or` have no
+   specification (hard error when closures are involved); rewrite to
+   `match` (marked `[rewrite]`).  `checked_add`, `count_ones`,
+   `is_some`/`is_none`, `Ord::min` do have specs (macro-generated in
+   `vstd/std_specs/`).
+9. **Invariant design matters.** Stating the loop invariant through a
+   custom relation (`dominates`) required a transitivity lemma that Z3
+   would not instantiate automatically; restating the same invariant on
+   raw fields (lexicographic max as linear arithmetic) verified
+   immediately.  Prefer solver-friendly, field-level invariants.
+10. **Slice bridging works.** `x.len() == x@.len()` and
+    `x[i] == x@[i]` (index postcondition) are axiomatized in vstd, so
+    exec slice access and spec `Seq` models connect cleanly — but the
+    slice `view` itself is `uninterp`; reason through `@`/`view()` and
+    the index specs rather than expecting content axioms.
+
+## 6. Layer fit
+
+| Layer | LoC | Fit | Notes |
+| --- | --- | --- | --- |
+| `kernel_core/` | 7,099 | ★★★★★ | Safe policy state machines; trait abstractions supported; `WaiterOps::set_waiting` takes `*mut ()` (needs `vstd::raw_ptr` or a signature tweak) |
+| `common/` safe modules | ~4k | ★★★★ | ring/path/priority/signal/task_ref etc.; atomic-using modules (`generation`, `frame_refs`, `child_table`, `shootdown`) stay with Loom/TLA+ |
+| `common/` unsafe modules | ~1.5k | ★★☆ | slab/segment/buddy via `vstd::raw_ptr` (provenance + `PointsTo`); Phase 2+ |
+| `arch/*` | 51,690 | ★ | `asm!`/intrinsics/function pointers unsupported; at most pure-logic islands (e.g. `paging_core.rs`) |
+
+## 7. Relationship to the existing stack
+
+| | Kani (`verify/`) | Verus (`verify_verus/`) |
+| --- | --- | --- |
+| Guarantee | Bounded (explicit unwind/size caps) | Unbounded, all legal inputs |
+| Annotation cost | Low (harnesses only) | High (per-function requires/ensures, loop invariants) |
+| Overflow/panic | Per build config | Mandatory checks in exec mode |
+| Maintenance | Harnesses may still pass after code changes | Specs must be updated with code (fail-loud; specs double as living documentation) |
+| Speed (measured) | minutes-scale unrolling | ~1 s per small file |
+
+Division of labour: Verus for unbounded functional correctness of the
+safe policy layer; Kani retained as bounded safety net and for unsafe
+boundaries; Loom/TLA+ unchanged for concurrency protocols; fuzzing and
+QEMU traces unchanged.  `make verus` is deliberately **not** part of
+`make gate` yet (external tool, not installed everywhere); revisit once
+coverage grows.
+
+## 8. Roadmap
+
+- **Phase 0 (done)**: feasibility PoC — `verify_verus/poc/frame_alloc.rs`,
+  friction catalog above.
+- **Phase 1 (done)**: `kernel_core/src/oom.rs` fully verified with a
+  complete functional spec — `verify_verus/oom.rs`, `make verus`,
+  `check-drift.sh`.
+- **Phase 2 (next)**: clear the `frame_alloc.rs` residuals (loop
+  invariants + overflow bounds); extend to `reap.rs`/`va.rs` (Kani
+  harnesses exist to mirror), then `turnstile.rs` ordering (needs a
+  `vstd::raw_ptr` or trait-signature decision for `set_waiting`).
+- **Phase 3**: unsafe `common` allocators (slab/segment) via
+  `vstd::raw_ptr`; consider `cargo-verus` on a dedicated verified crate
+  once multi-crate workflows stabilize.
+- Engineering: pin the weekly Verus release in CI (like the TLA+ tools),
+  budget CI time, and wire `check-drift.sh` into the review checklist.
+
+## 9. Risks
+
+1. **Spec maintenance tax**: every kernel change to a verified module
+   requires spec updates; drift is caught by `check-drift.sh` + failing
+   verification (fail-loud by design).
+2. **Version churn**: Verus pins one rustc toolchain and releases
+   weekly; upgrades need periodic re-baselining (the copies record the
+   verified-against version).
+3. **Idiom rewrites**: some kernel code needs Verus-friendly forms in the
+   copies (`map`/`map_or`, `for`→`while`); if a rewrite ever reveals a
+   real bug, fix the kernel and re-baseline.
+4. **Proof complexity for generic/unsafe code**: overflow bounding and
+   raw-pointer permissions are the expensive parts; Phase 2/3 estimates
+   should assume solver-engineering effort, not just annotation.
+5. **Bus factor**: Verus proof work is a specialist skill; keep the
+   verified surface small and high-value (policy decisions like OOM
+   victim choice, scheduler ordering, VM layout arithmetic).
+
+## 10. References
+
+- Verus guide & feature matrix: <https://verus-lang.github.io/verus/guide/features.html>
+- VerusBelt (Iris semantics, PLDI 2026): <https://iris-project.org/pdfs/2026-pldi-verusbelt.pdf>
+- "Verus: Verifying Rust Programs using Linear Ghost Types" (OOPSLA 2023)
+- no_std confirmation: verus issue #1924; `raw_ptr` no_std PR #2786
+- open-iov-rs (Verus+Kani no_std precedent): <https://github.com/luke/open-iov-rs>
+- Atmosphere: Towards Practical Verified Kernels in Rust (KISV 2023)
+- Local artifacts: `verify_verus/` (proofs), PoC scratch under
+  `/build/non-tmp/opencode/verus-poc/` (ephemeral; the durable artifacts
+  are the files in `verify_verus/`).
