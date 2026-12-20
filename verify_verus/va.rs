@@ -180,6 +180,22 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
             // A successful free never loses pages: `lost_pages` is only
             // incremented on the failure paths.
             r ==> final(self).lost_pages == old(self).lost_pages,
+            // Empty-list success (the first step of list-content
+            // transparency): an in-window request on an empty list is
+            // inserted at position 0 and reported successful.  The general
+            // coalescing case needs the ghost list model (Phase 3).
+            old(self).free_len == 0
+                && 0 < N
+                && pages > 0
+                && start >= BASE
+                && (start as int) + (pages as int) * (VA_PAGE as int) <= END as int
+                ==> r
+                    && final(self).free_len == 1
+                    && final(self).free@[0]
+                        == (VaRange {
+                            start: start,
+                            pages: pages,
+                        }),
             // List-structure preservation, unconditional under the pages
             // bound above.  This is what unlocks alloc-free-alloc chains:
             // `free` and `alloc` preserve `space_ok`, so consecutive calls
@@ -678,6 +694,19 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                     && (start as int) + (pages as int) * (VA_PAGE as int) <= END as int,
             // See `add_free_pages`: a successful free never loses pages.
             r ==> final(self).lost_pages == old(self).lost_pages,
+            // See `add_free_pages`: empty-list success.
+            old(self).free_len == 0
+                && 0 < N
+                && pages > 0
+                && start >= BASE
+                && (start as int) + (pages as int) * (VA_PAGE as int) <= END as int
+                ==> r
+                    && final(self).free_len == 1
+                    && final(self).free@[0]
+                        == (VaRange {
+                            start: start,
+                            pages: pages,
+                        }),
             // See `add_free_pages`: list-structure preservation.
             final(self).space_ok(),
             final(self).free_len <= N,
@@ -770,6 +799,18 @@ fn alloc_free_alloc_chain() {
         assert(b_start + VA_PAGE <= TEND);
         assert(b_start & ((VA_PAGE - 1) as usize) == 0);
     }
+}
+
+/// Freeing into an empty list succeeds, lands the range at position 0
+/// (the empty-list content claim) and loses nothing.
+fn free_on_empty_list_lands_at_zero() {
+    let mut s = TestSpace::new();
+    let ok = s.free(TBASE, 1);
+    assert(ok);
+    let fr = s.free_ranges();
+    assert(fr == 1);
+    let lp = s.lost_pages();
+    assert(lp == 0);
 }
 
 }

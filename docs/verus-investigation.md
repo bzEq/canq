@@ -356,9 +356,15 @@ coverage grows.
   reuse transparency (ghost list model / list-contents lemmas).
 - **Phase 3 (in progress)**:
   - **va ghost list model — increment 1a done**: `space_ok` preservation
-    across all mutators (§5.18–5.19); chains verify.  Remaining:
-    first-fit success, `free`-true on non-empty lists, reuse
-    transparency.
+    across all mutators (§5.18–5.19); chains verify.  Increment 1b
+    (partial): an in-window free onto an **empty** list is characterized
+    exactly (success, position 0, no loss).  Remaining: the first-fit
+    success lemma, `free`-true on **non-empty** lists, and reuse
+    transparency.  A first-fit lemma in `ensures` style hits a
+    structural obstacle (the existential witness is not referenceable
+    by the scan loop's invariants), so the clean route is the ghost
+    list model — a `Seq<VaRange>` mirror whose evolution the specs
+    describe.
   - turnstile ghost list model (would make walk results transparent).
   - bitmap word-level model to replace the `allocated_frames` trusted
     ensures.

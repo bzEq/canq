@@ -32,7 +32,7 @@ recorded blob in the same change.
 | `reap.rs` | `kernel_core/src/reap.rs` | 10 verified, 0 errors |
 | `frame_alloc.rs` | `common/src/frame_alloc.rs` | 35 verified, 0 errors |
 | `turnstile.rs` | `kernel_core/src/turnstile.rs` | 34 verified, 0 errors |
-| `va.rs` | `common/src/va.rs` | 41 verified, 0 errors |
+| `va.rs` | `common/src/va.rs` | 42 verified, 0 errors |
 
 All five files are part of the `make verus` gate (`run.sh`).
 
@@ -152,14 +152,19 @@ of a Verus limitation:
 - `va.rs` now preserves `space_ok` through every mutator
   (`add_free_pages`, `remove_at`, `take_range`, `alloc`, `alloc_prefix`,
   `free`), so alloc-free-alloc chains verify end to end (see
-  `alloc_free_alloc_chain`).  Still open (Phase 3): the first-fit
-  success lemma (alloc returns `Some` when the list holds a fitting
-  range), `free`'s true-outcome on a non-empty list, and exact reuse
-  transparency — these need the ghost list model / list-contents
-  lemmas.  The current specs characterize the empty-list outcomes, the
-  window/alignment soundness of every returned range, the `lost_pages`
-  deltas (including "success never loses pages"), capacity, and
-  `space_ok` preservation.
+  `alloc_free_alloc_chain`), and an in-window free onto an **empty**
+  list is characterized exactly (success, lands at position 0, loses
+  nothing — `free_on_empty_list_lands_at_zero`).  Still open (Phase 3):
+  the first-fit success lemma (alloc returns `Some` when the list holds
+  a fitting range), `free`'s true-outcome on a **non-empty** list, and
+  exact reuse transparency.  A first-fit lemma in `ensures` style runs
+  into a structural obstacle — the existential witness cannot be
+  referenced by the scan loop's invariants — so the clean route is the
+  ghost list model (a `Seq<VaRange>` mirror whose evolution the specs
+  describe).  The current specs characterize the empty-list outcomes,
+  the window/alignment soundness of every returned range, the
+  `lost_pages` deltas (including "success never loses pages"),
+  capacity, and `space_ok` preservation.
 
 ## Running
 
