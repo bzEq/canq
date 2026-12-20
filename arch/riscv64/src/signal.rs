@@ -180,9 +180,13 @@ pub fn send(t: *mut Task, sig: u32) -> bool {
 /// stopped thread; ordinary signals are queued on one live thread and the
 /// group-exit or handler path takes it from there.
 pub fn send_process(pid: u32, sig: u32) -> bool {
+    // tgid_tasks returns raw Task pointers after dropping the table lock;
+    // keep local IRQs disabled so no scheduling point can reclaim them.
+    let flags = cpu::irq_save();
     let mut tasks = [core::ptr::null_mut(); 64];
     let n = sched::tgid_tasks(pid, &mut tasks);
     if n == 0 {
+        cpu::irq_restore(flags);
         return false;
     }
     let all = sig == SIGCONT
@@ -196,10 +200,12 @@ pub fn send_process(pid: u32, sig: u32) -> bool {
     } else {
         send(tasks[0], sig);
     }
+    cpu::irq_restore(flags);
     true
 }
 
 pub fn send_pgrp(pgid: u32, sig: u32) -> bool {
+    let flags = cpu::irq_save();
     let mut tasks = [core::ptr::null_mut(); 64];
     let n = sched::pgrp_tasks(pgid, &mut tasks);
     let mut i = 0;
@@ -207,11 +213,15 @@ pub fn send_pgrp(pgid: u32, sig: u32) -> bool {
         send(tasks[i], sig);
         i += 1;
     }
+    cpu::irq_restore(flags);
     n != 0
 }
 
 pub fn send_current(sig: u32) -> bool {
-    send(current_task(), sig)
+    let flags = cpu::irq_save();
+    let ok = send(current_task(), sig);
+    cpu::irq_restore(flags);
+    ok
 }
 
 pub fn terminate(t: *mut Task, sig: u32) -> ! {

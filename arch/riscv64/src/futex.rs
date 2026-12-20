@@ -423,6 +423,9 @@ fn find_state(table: &PiTable<Turnstile, MAX_PI_STATES>, key: Key) -> Option<usi
     table.find(key)
 }
 
+/// Look up a PI owner and return it with a lifetime reference.  The caller
+/// must release the reference with `task_release` after the PI table has
+/// retained its own owner reference.
 fn owner_task(
     tid: u32,
     mm: *mut crate::mm::AddressSpace,
@@ -431,17 +434,19 @@ fn owner_task(
     if tid == 0 {
         return core::ptr::null_mut();
     }
+    let flags = crate::cpu::irq_save();
     let task = crate::sched::find_task(tid);
-    if task.is_null() {
-        return core::ptr::null_mut();
-    }
-    // Private futexes are confined to one address space.  Shared futexes may
-    // be owned by a task in another address space that maps the same page.
-    if !key.const_shared() && unsafe { (*task).mm } != mm {
+    let result = if task.is_null() {
+        core::ptr::null_mut()
+    } else if !key.const_shared() && unsafe { (*task).mm } != mm {
+        // Private futexes are confined to one address space.  Shared futexes
+        // may be owned by a task in another address space mapping the page.
         core::ptr::null_mut()
     } else {
-        task
-    }
+        crate::sched::task_retain(task)
+    };
+    crate::cpu::irq_restore(flags);
+    result
 }
 
 fn get_or_create(
@@ -578,6 +583,7 @@ pub fn lock_pi(addr: usize, try_only: bool, timeout_ns: Option<u64>, shared: boo
             continue;
         }
         if try_only {
+            crate::sched::task_release(owner);
             return EAGAIN;
         }
 
@@ -585,23 +591,34 @@ pub fn lock_pi(addr: usize, try_only: bool, timeout_ns: Option<u64>, shared: boo
         let mut table = PI.lock();
         let current = match crate::user::copy_u32_from_user(addr) {
             Ok(word) => word,
-            Err(error) => return error,
+            Err(error) => {
+                drop(table);
+                crate::sched::task_release(owner);
+                return error;
+            }
         };
         if current != word || current & TID_MASK != owner_tid {
             drop(table);
+            crate::sched::task_release(owner);
             continue;
         }
         let index = match get_or_create(&mut table, key, addr, owner, owner_tid, false) {
             Ok(index) => index,
-            Err(error) => return error,
+            Err(error) => {
+                drop(table);
+                crate::sched::task_release(owner);
+                return error;
+            }
         };
         let want = word | FUTEX_WAITERS;
         if !crate::user::user_cmpxchg_u32(addr, word, want).is_ok_and(|old| old == word) {
             drop(table);
+            crate::sched::task_release(owner);
             continue;
         }
         table[index].turnstile.enqueue_waiter(task);
         drop(table);
+        crate::sched::task_release(owner);
         break;
     }
 

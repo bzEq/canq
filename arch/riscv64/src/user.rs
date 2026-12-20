@@ -1315,6 +1315,10 @@ fn sys_execve(
         }
     };
 
+    // Installing the new mm must be atomic with the satp switch: if a timer
+    // preempts here, schedule() reads task.mm as the outgoing address space
+    // and would switch away from a satp that is not installed yet.
+    let flags = crate::cpu::irq_save();
     unsafe {
         (*task).mm = new_as;
         crate::proc::set_mm((*task).tgid.load(Ordering::Acquire), new_as);
@@ -1349,6 +1353,7 @@ fn sys_execve(
     frame.sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
     frame.scause = 0;
     frame.stval = 0;
+    crate::cpu::irq_restore(flags);
     0
 }
 
@@ -1430,9 +1435,7 @@ fn sys_readv(fd: usize, iov_ptr: usize, count: usize) -> isize {
                 if crate::signal::pending_unblocked(current_task()) {
                     return EINTR;
                 }
-                crate::cpu::enable_irqs();
                 sched::yield_now();
-                crate::cpu::disable_irqs();
             }
             Err(error) => return error,
         }
@@ -1838,12 +1841,7 @@ fn sys_sleep(ms: usize) -> isize {
     if ms > 60_000 {
         return EINVAL;
     }
-    // Trap entry disabled IRQs.  Re-enable them so this CPU can take the
-    // timer interrupt while another task runs, and so the wakeup path sees a
-    // normal trap-exit state.
-    crate::cpu::enable_irqs();
     crate::timer::sleep_ms(ms as u64);
-    crate::cpu::disable_irqs();
     0
 }
 
@@ -1859,11 +1857,9 @@ fn sys_mmap(len: usize, prot: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    // mmap needs IRQs enabled so a failed partial mapping can be rolled back
-    // with a per-mm shootdown.  Trap entry cleared SIE.
-    crate::cpu::enable_irqs();
+    // A failed partial mapping rolls back with a per-mm shootdown, which
+    // requires the syscall's IRQ-enabled context.
     let result = unsafe { (*as_).mmap(len, prot) };
-    crate::cpu::disable_irqs();
     match result {
         Ok(va) => {
             LAST_MMAP_VA.store(va, Ordering::Release);
@@ -1878,9 +1874,7 @@ fn sys_mmap_fb(len: usize, prot: usize, offset: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    crate::cpu::enable_irqs();
     let result = unsafe { (*as_).mmap_fb(len, prot, offset) };
-    crate::cpu::disable_irqs();
     match result {
         Ok(va) => va as isize,
         Err(e) => mmap_errno(e),
@@ -1892,9 +1886,7 @@ fn sys_mmap_shared(len: usize, prot: usize, fd: usize, offset: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    crate::cpu::enable_irqs();
     let result = unsafe { (*as_).mmap_shared(len, prot, fd, offset) };
-    crate::cpu::disable_irqs();
     match result {
         Ok(va) => va as isize,
         Err(e) => mmap_errno(e),
@@ -1906,9 +1898,7 @@ fn sys_mmap_file(len: usize, prot: usize, fd: usize, offset: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    crate::cpu::enable_irqs();
     let result = unsafe { (*as_).mmap_file(len, prot, fd, offset) };
-    crate::cpu::disable_irqs();
     match result {
         Ok(va) => va as isize,
         Err(e) => mmap_errno(e),
@@ -1924,11 +1914,9 @@ fn sys_mmap_fixed(addr: usize, len: usize, prot: usize, fd: usize, offset: usize
         Some(end) => end,
         None => return EINVAL,
     };
-    crate::cpu::enable_irqs();
     // The mallocng guard page is a fixed PROT_NONE page over an untracked
     // brk page; it lives above the ordinary mmap window.
     if addr >= mm::USER_HEAP_BASE {
-        crate::cpu::disable_irqs();
         return if prot == 0 && fd == usize::MAX && offset == 0 {
             sys_mmap_fixed_none(addr, len)
         } else {
@@ -1942,17 +1930,14 @@ fn sys_mmap_fixed(addr: usize, len: usize, prot: usize, fd: usize, offset: usize
         match unsafe { (*as_).munmap(addr, len) } {
             Ok(()) | Err(MmapError::NotMapped) => {}
             Err(error) => {
-                crate::cpu::disable_irqs();
                 return mmap_errno(error);
             }
         }
     } else {
-        crate::cpu::disable_irqs();
         return EINVAL;
     }
     let file = if fd == usize::MAX { None } else { Some(fd) };
     let result = unsafe { (*as_).mmap_at(addr, len, prot, file, offset) };
-    crate::cpu::disable_irqs();
     match result {
         Ok(va) => va as isize,
         Err(e) => mmap_errno(e),
@@ -1964,9 +1949,7 @@ fn sys_mmap_fixed_none(addr: usize, len: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    crate::cpu::enable_irqs();
     let result = unsafe { (*as_).mmap_fixed_none(addr, len) };
-    crate::cpu::disable_irqs();
     match result {
         Ok(va) => va as isize,
         Err(e) => mmap_errno(e),
@@ -1978,9 +1961,7 @@ fn sys_brk(addr: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    crate::cpu::enable_irqs();
     let result = unsafe { (*as_).set_brk(addr) };
-    crate::cpu::disable_irqs();
     result as isize
 }
 
@@ -1989,12 +1970,9 @@ fn sys_munmap(addr: usize, len: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    // Trap entry clears SIE.  munmap frees pages and therefore needs the
-    // per-mm shootdown, which requires IRQs enabled.  The task may be
-    // preempted inside this section like any other syscall.
-    crate::cpu::enable_irqs();
+    // munmap frees pages and therefore needs a per-mm shootdown, which may
+    // be preempted in the syscall's IRQ-enabled context.
     let result = unsafe { (*as_).munmap(addr, len) };
-    crate::cpu::disable_irqs();
     match result {
         Ok(()) => 0,
         Err(e) => mmap_errno(e),
@@ -2006,9 +1984,7 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     if as_.is_null() {
         return EFAULT;
     }
-    crate::cpu::enable_irqs();
     let result = unsafe { (*as_).mprotect(addr, len, prot) };
-    crate::cpu::disable_irqs();
     match result {
         Ok(()) => 0,
         Err(e) => mmap_errno(e),
@@ -2344,9 +2320,7 @@ fn sys_epoll_pwait(
         if crate::signal::pending_unblocked(current_task()) {
             return EINTR;
         }
-        crate::cpu::enable_irqs();
         sched::yield_now();
-        crate::cpu::disable_irqs();
     }
 }
 
@@ -2571,9 +2545,7 @@ fn sys_accept4(fd: usize, addr: usize, len_ptr: usize, flags: usize) -> isize {
                 if crate::signal::pending_unblocked(current_task()) {
                     return EINTR;
                 }
-                crate::cpu::enable_irqs();
                 sched::yield_now();
-                crate::cpu::disable_irqs();
             }
             Err(error) => return error,
         }
@@ -2683,9 +2655,7 @@ fn sys_sendto(
                 if crate::signal::pending_unblocked(current_task()) {
                     return EINTR;
                 }
-                crate::cpu::enable_irqs();
                 sched::yield_now();
-                crate::cpu::disable_irqs();
             }
             Err(error) => return error,
         }
@@ -2743,9 +2713,7 @@ fn sys_recvfrom(
                 if crate::signal::pending_unblocked(current_task()) {
                     return EINTR;
                 }
-                crate::cpu::enable_irqs();
                 sched::yield_now();
-                crate::cpu::disable_irqs();
             }
             Err(error) => return error,
         }
@@ -3076,9 +3044,7 @@ fn sys_sendmsg(fd: usize, msg_ptr: usize, _flags: usize) -> isize {
                     }
                     return EINTR;
                 }
-                crate::cpu::enable_irqs();
                 sched::yield_now();
-                crate::cpu::disable_irqs();
             }
             Err(error) => {
                 let mut i = 0;
@@ -3191,9 +3157,7 @@ fn sys_recvmsg(fd: usize, msg_ptr: usize, _flags: usize) -> isize {
                 if crate::signal::pending_unblocked(current_task()) {
                     return EINTR;
                 }
-                crate::cpu::enable_irqs();
                 sched::yield_now();
-                crate::cpu::disable_irqs();
             }
             Err(error) => return error,
         }
@@ -3357,9 +3321,7 @@ impl FdOps for RiscvFds {
         if crate::signal::pending_unblocked(current_task()) {
             return Err(canq_kernel_core::syscall::EINTR);
         }
-        crate::cpu::enable_irqs();
         sched::yield_now();
-        crate::cpu::disable_irqs();
         Ok(())
     }
 }
@@ -3475,9 +3437,7 @@ fn sys_read(fd: usize, ptr: usize, len: usize) -> isize {
             return EINTR;
         }
         let mut buf = [0u8; MAX_USER_READ];
-        crate::cpu::enable_irqs();
         let result = crate::console::read_line(&mut buf[..chunk]);
-        crate::cpu::disable_irqs();
         let n = match result {
             Ok(n) => n,
             Err(error) => return error,
@@ -4508,13 +4468,17 @@ fn sys_tkill(tid: usize, sig: usize) -> isize {
     if sig >= 32 {
         return EINVAL;
     }
+    let flags = crate::cpu::irq_save();
     let target = sched::find_task(tid as u32);
     if target.is_null() {
+        crate::cpu::irq_restore(flags);
         return -3;
     }
     if sig != 0 && !crate::signal::send(target, sig as u32) {
+        crate::cpu::irq_restore(flags);
         return -3;
     }
+    crate::cpu::irq_restore(flags);
     0
 }
 
@@ -4522,15 +4486,19 @@ fn sys_tgkill(tgid: usize, tid: usize, sig: usize) -> isize {
     if sig >= 32 {
         return EINVAL;
     }
+    let flags = crate::cpu::irq_save();
     let target = sched::find_task(tid as u32);
     if target.is_null()
         || unsafe { (*target).tgid.load(Ordering::Acquire) } as usize != tgid
     {
+        crate::cpu::irq_restore(flags);
         return -3;
     }
     if sig != 0 && !crate::signal::send(target, sig as u32) {
+        crate::cpu::irq_restore(flags);
         return -3;
     }
+    crate::cpu::irq_restore(flags);
     0
 }
 
@@ -4671,9 +4639,7 @@ fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> isize {
             Ok(ready) => return ready as isize,
             Err(error) => return error,
         }
-        crate::cpu::enable_irqs();
         sched::yield_now();
-        crate::cpu::disable_irqs();
     }
     match scan(fds_ptr) {
         Ok(ready) => ready as isize,
@@ -4809,9 +4775,7 @@ fn sys_pselect6(
         if crate::signal::pending_unblocked(current_task()) {
             return EINTR;
         }
-        crate::cpu::enable_irqs();
         sched::yield_now();
-        crate::cpu::disable_irqs();
     }
 }
 
@@ -4916,27 +4880,29 @@ fn sys_set_robust_list(head: usize, len: usize) -> isize {
 }
 
 fn sys_get_robust_list(pid: usize, head_ptr: usize, len_ptr: usize) -> isize {
-    unsafe {
+    let flags = crate::cpu::irq_save();
     let task = if pid == 0 {
         current_task()
     } else {
         sched::find_task(pid as u32)
     };
     if task.is_null() {
+        crate::cpu::irq_restore(flags);
         return ESRCH;
     }
     if head_ptr == 0 || len_ptr == 0 {
+        crate::cpu::irq_restore(flags);
         return EFAULT;
     }
-    let head = (*task).robust_list.load(Ordering::Acquire);
-    let len = (*task).robust_list_len.load(Ordering::Acquire);
+    let head = unsafe { (*task).robust_list.load(Ordering::Acquire) };
+    let len = unsafe { (*task).robust_list_len.load(Ordering::Acquire) };
+    crate::cpu::irq_restore(flags);
     if copy_to_user(head_ptr, &head.to_ne_bytes()).is_err()
         || copy_to_user(len_ptr, &len.to_ne_bytes()).is_err()
     {
         return EFAULT;
     }
     0
-    }
 }
 
 fn sys_futex(
@@ -5285,9 +5251,7 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
         crate::asm::fpu_save((*parent).fpu.as_mut_ptr());
         (*parent).vfork_done.store(false, Ordering::Release);
     }
-    crate::cpu::enable_irqs();
     let child_as = unsafe { (*as_).fork_copy() };
-    crate::cpu::disable_irqs();
     let child_as = match child_as {
         Some(child_as) => child_as,
         None => return ENOMEM,
@@ -5323,14 +5287,12 @@ fn sys_vfork(frame: &mut TrapFrame, stack: usize) -> isize {
         return EAGAIN;
     }
     unsafe { (*child).fpu = (*parent).fpu };
-    crate::cpu::enable_irqs();
     while !unsafe { (*parent).vfork_done.load(Ordering::Acquire) } {
         if unsafe { (*child).state.load(Ordering::Acquire) } == TASK_DEAD {
             break;
         }
         sched::yield_now();
     }
-    crate::cpu::disable_irqs();
     unsafe { crate::proc::check_children((*parent).tgid.load(Ordering::Acquire)) };
     let id = unsafe { (*child).id as isize };
     sched::task_release(child);
@@ -5369,9 +5331,7 @@ fn sys_fork(frame: &mut TrapFrame, allow_shared: bool) -> isize {
 
     unsafe { crate::asm::fpu_save((*parent).fpu.as_mut_ptr()) };
 
-    crate::cpu::enable_irqs();
     let child_as = unsafe { (*as_).fork_copy() };
-    crate::cpu::disable_irqs();
     let child_as = match child_as {
         Some(child_as) => child_as,
         None => return ENOMEM,
@@ -5433,9 +5393,7 @@ fn sys_wait(pid: isize) -> isize {
             crate::proc::WaitOutcome::Running => sched::yield_now(),
             crate::proc::WaitOutcome::NoChild => return ECHILD,
             crate::proc::WaitOutcome::Stopped { .. }
-            | crate::proc::WaitOutcome::Continued { .. } => {
-                sched::yield_now();
-            }
+            | crate::proc::WaitOutcome::Continued { .. } => sched::yield_now(),
         }
     }
 }
@@ -5514,8 +5472,27 @@ fn sys_waitpid_linux(pid: isize, status_ptr: usize, options: usize) -> isize {
     wait_child(pid, status_ptr, options, true)
 }
 
+/// Run one syscall with the unified RISC-V interrupt policy.
+///
+/// Trap entry saves the full frame and clears SIE.  Syscall bodies then run
+/// with IRQs enabled, matching the x86_64 syscall path; locks and other short
+/// critical sections save/restore the local IRQ state themselves.  The outer
+/// wrapper disables IRQs again before returning to `trap_handler`, whose
+/// preemption check calls `schedule()` with IRQs disabled.
 pub fn handle_ecall(frame: &mut TrapFrame) {
     debug_assert_eq!(frame.scause, 8);
+    debug_assert!(!crate::cpu::irqs_enabled());
+    crate::cpu::enable_irqs();
+    handle_ecall_irq_enabled(frame);
+    debug_assert!(
+        crate::cpu::irqs_enabled(),
+        "syscall returned with interrupts disabled"
+    );
+    crate::cpu::disable_irqs();
+}
+
+fn handle_ecall_irq_enabled(frame: &mut TrapFrame) {
+    debug_assert!(crate::cpu::irqs_enabled());
     USER_ECALLS.fetch_add(1, Ordering::Relaxed);
 
     let args = canq_common::trap::SyscallArgs::capture(frame);

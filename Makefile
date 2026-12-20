@@ -1,4 +1,4 @@
-.PHONY: build run check x86-check common-test kernel_core-test tlc tlc-race tlc-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-group-exit tlc-group-exit-race tlc-task-reap tlc-task-reap-race tlc-pi-complete-race tlc-witness race clean heap-test heap-build kani loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
+.PHONY: build run check x86-check common-test kernel_core-test tlc tlc-race tlc-irq-race tlc-syscall-irq-race tlc-cow-race tlc-futex-race tlc-mm-race tlc-handoff-race tlc-priority-race tlc-pi-race tlc-pi-chain-race tlc-group-exit tlc-group-exit-race tlc-task-reap tlc-task-reap-race tlc-pi-complete-race tlc-witness race clean heap-test heap-build kani verus loom verify stress gate gate-full fuzz fuzz-replay trace hooks gfx-smoke xorg-initramfs xorg-smoke gtk-initramfs gtk-smoke xfce-initramfs xfce-smoke xfce-interactive
 
 TLA_TOOLS = tools/tla2tools.jar
 JAVA = tools/jdk/bin/java
@@ -21,6 +21,7 @@ tlc:
 	$(TLC) -config specs/PageTable.cfg specs/PageTable.tla
 	$(TLC) -config specs/TlbShootdown.cfg specs/TlbShootdown.tla
 	$(TLC) -config specs/Timer.cfg specs/Timer.tla
+	$(TLC) -config specs/SyscallIrq.cfg specs/SyscallIrq.tla
 	$(TLC) -config specs/AddressSpaceCopy.cfg specs/AddressSpaceCopy.tla
 	$(TLC) -config specs/Fork.cfg specs/Fork.tla
 	$(TLC) -config specs/WorkStealing.cfg specs/WorkStealing.tla
@@ -73,6 +74,23 @@ tlc-irq-race:
 	fi
 	@grep -q "Invariant GsMatchesMode is violated" target/tlc-irq-gs.log
 	@echo "GlobalQueueIrq: stale-CPU and GS/swapgs violations reproduced"
+
+# The legacy per-call RISC-V IRQ policy leaves waitpid polling with SIE clear.
+# With the timer-blocked tasks off-CPU, ticks stop and the liveness property
+# and syscall-body invariant must both fail.
+tlc-syscall-irq-race:
+	@mkdir -p target
+	@if $(TLC) -config specs/SyscallIrqLegacy.cfg specs/SyscallIrq.tla > target/tlc-syscall-irq-legacy.log 2>&1; then \
+		echo "SyscallIrqLegacy: expected TimerWake violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Temporal properties were violated" target/tlc-syscall-irq-legacy.log
+	@if $(TLC) -config specs/SyscallIrqInvariant.cfg specs/SyscallIrq.tla > target/tlc-syscall-irq-invariant.log 2>&1; then \
+		echo "SyscallIrqInvariant: expected SyscallBodyIrqEnabled violation, but TLC passed" >&2; \
+		exit 1; \
+	fi
+	@grep -q "Invariant SyscallBodyIrqEnabled is violated" target/tlc-syscall-irq-invariant.log
+	@echo "SyscallIrq: timer wake starvation and IRQ-off syscall body reproduced"
 
 # Ignoring on_cpu while selecting from a priority bucket lets two CPUs run the
 # same task.  The fixed PriorityQueue configs pass with RespectOnCpu = TRUE.
@@ -277,6 +295,10 @@ tlc-witness:
 
 kani:
 	cd verify && cargo kani
+
+VERUS ?= verus
+verus:
+	$(VERUS) verify/verus/syscall_irq.rs
 
 # Loom/permutation models for refcount, shootdown, timer and turnstile.
 loom:

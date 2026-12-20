@@ -619,8 +619,10 @@ pub fn tgid_leader(tgid: u32) -> *mut Task {
 /// Terminate a user process selected by the OOM policy.  The caller must use
 /// scheduler/idle context, not an allocator lock.
 pub fn oom_kill(pid: u32) -> bool {
+    let flags = irq_save();
     let leader = tgid_leader(pid);
     if leader.is_null() {
+        irq_restore(flags);
         return false;
     }
     unsafe {
@@ -630,6 +632,7 @@ pub fn oom_kill(pid: u32) -> bool {
     }
     crate::proc::set_term_signal(pid, crate::signal::SIGKILL as u64);
     mark_group_exit(pid, 128 + crate::signal::SIGKILL as usize);
+    irq_restore(flags);
     true
 }
 
@@ -678,6 +681,7 @@ fn resched_cpu(cpu: usize) {
 /// flag at trap exit; blocked/stopped threads are made runnable so they can
 /// observe it too.
 pub fn mark_group_exit(tgid: u32, status: usize) {
+    let flags = irq_save();
     let cur = current_task();
     let mut tasks = [core::ptr::null_mut(); MAX_TASKS];
     let n = tgid_tasks(tgid, &mut tasks);
@@ -698,6 +702,7 @@ pub fn mark_group_exit(tgid: u32, status: usize) {
         }
         i += 1;
     }
+    irq_restore(flags);
 }
 
 /// Terminate the current thread group.  The caller exits with `status`.
@@ -1473,6 +1478,7 @@ pub fn task_exit() -> ! {
 }
 
 pub fn task_exit_with_status(status: usize) -> ! {
+    let _flags = irq_save();
     let cur = current_task();
     let ctid = unsafe { (*cur).clear_child_tid.swap(0, Ordering::AcqRel) };
     if ctid != 0 {
@@ -1480,7 +1486,6 @@ pub fn task_exit_with_status(status: usize) -> ! {
         let _ = crate::user::copy_to_user(ctid, &zero);
         crate::futex::wake_addr(unsafe { (*cur).mm }, ctid, 1);
     }
-    let _flags = irq_save();
     unsafe {
         let robust = (*cur).robust_list.swap(0, Ordering::AcqRel);
         if robust != 0 {

@@ -179,7 +179,9 @@ pub extern "C" fn trap_handler(frame: &mut TrapFrame) {
         let from_user = frame.user_mode();
         if from_user {
             match cause {
-                // Environment call from U-mode.
+                // Environment call from U-mode.  handle_ecall enables
+                // IRQs for the syscall body and masks them again before
+                // returning to trap exit.
                 8 => crate::user::handle_ecall(frame),
                 // A store fault on a copy-on-write page is resolved by
                 // copying the page and retrying the instruction.

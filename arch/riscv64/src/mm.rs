@@ -3522,12 +3522,13 @@ pub(crate) fn note_reaped() {
 }
 
 /// Switch `satp` from `prev` to `next`.  Null means the shared kernel
-/// address space.  Called from `schedule()` with IRQs disabled.
+/// address space.  Preserves the caller's IRQ mask; the page-table/ASID
+/// update is serialized against preemption and `MM_LOCK` users.
 pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
     if prev == next {
         return;
     }
-    debug_assert!(!crate::cpu::irqs_enabled());
+    let flags = crate::cpu::irq_save();
 
     let me = this_cpu().id as usize;
     let bit = 1usize << me;
@@ -3565,4 +3566,5 @@ pub fn switch_to(prev: *mut AddressSpace, next: *mut AddressSpace) {
     if reclaim_prev {
         unsafe { (*prev).reclaim_all_empty_locked() };
     }
+    crate::cpu::irq_restore(flags);
 }

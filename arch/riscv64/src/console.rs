@@ -403,8 +403,8 @@ pub fn irq_test() -> bool {
 /// Read one canonical input line from the UART.  RX bytes are queued by the
 /// console thread; this loop yields until a line is ready.  The
 /// kernel implements the minimal terminal line discipline BusyBox needs:
-/// echo, erase/kill and signal characters.  IRQs must be enabled by the
-/// caller.
+/// echo, erase/kill and signal characters.  Interrupts stay enabled across
+/// the syscall body; external callers must preserve the same contract.
 pub fn read_line(dst: &mut [u8]) -> Result<usize, isize> {
     const EINTR: isize = -4;
     if dst.is_empty() {

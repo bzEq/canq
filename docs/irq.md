@@ -32,6 +32,24 @@ Cause 9 in `trap_handler()` is the supervisor external interrupt and calls
 Known source numbers on QEMU `virt` are virtio-mmio 1..8, UART0 10 and the
 goldfish RTC 11.
 
+## RISC-V syscall interrupt policy
+
+Trap entry saves the full `TrapFrame` and hardware clears `sstatus.SIE`.
+`user::handle_ecall()` then enables IRQs once for the syscall body, matching
+x86_64's `syscall_entry` `sti`, and disables them again before returning to
+`trap_handler()` so the trap-exit preemption check enters `schedule()` with
+IRQs masked.  Syscall bodies therefore run preemptible; short critical
+sections (for example the `sys_execve` task-mm/satp install and
+`AddressSpace::switch_to`) save and restore the local mask explicitly with
+`irq_save`/`irq_restore`.  Blocking loops call `yield_now()`/`sleep_ms()`
+without toggling IRQs themselves.
+
+The policy and single-hart timer-wake liveness are modeled by
+`specs/SyscallIrq.tla` (`UnifiedPolicy = TRUE` passes, the legacy
+`UnifiedPolicy = FALSE` configuration violates `SyscallBodyIrqEnabled` and
+starves `TimerWake`).  `verify/verus/syscall_irq.rs` checks the local
+syscall entry/body/exit and `sys_execve` mask contracts with Verus.
+
 ## Executor
 
 `arch/riscv64/src/exec.rs` provides three executor kernel tasks pinned to hart 0, one per
