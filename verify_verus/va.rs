@@ -149,7 +149,14 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
 
     fn add_free_pages(&mut self, start: usize, pages: usize) -> (r: bool)
         requires
-            self.free_len <= N,
+            self.space_ok(),
+            // The request fits the window mathematically.  Legitimate
+            // callers always satisfy this (a freed range lies inside the
+            // window).  Under it every wrapping arithmetic below is
+            // non-overflowing, so the copy uses plain arithmetic (see the
+            // [rewrite] notes) and the list-structure preservation is
+            // unconditional.
+            pages <= (END as int - BASE as int) / (VA_PAGE as int),
         ensures
             pages == 0 ==> r,
             // A zero-page free is a no-op (early return).
@@ -165,15 +172,19 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
             // used by the property checks; the full characterization of
             // `false` needs the list contents (Phase 3).
             pages > 0 && start < BASE ==> !r,
-            // On success with pages > 0 the *input* range passed the window
-            // check.  The sum uses `wrapping_mul` because the check itself
-            // wraps (see the rewrite note); for in-window `pages` the
-            // wrapped product equals the mathematical one.  (That the
-            // coalesced *result* is in-window needs the list model —
-            // Phase 3.)
+            // On success with pages > 0 the *input* range passed the
+            // window check (plain arithmetic under the pages bound).
             r && pages > 0 ==>
                 start >= BASE
-                    && (start as int) + (pages.wrapping_mul(VA_PAGE) as int) <= END as int,
+                    && (start as int) + (pages as int) * (VA_PAGE as int) <= END as int,
+            // A successful free never loses pages: `lost_pages` is only
+            // incremented on the failure paths.
+            r ==> final(self).lost_pages == old(self).lost_pages,
+            // List-structure preservation, unconditional under the pages
+            // bound above.  This is what unlocks alloc-free-alloc chains:
+            // `free` and `alloc` preserve `space_ok`, so consecutive calls
+            // discharge each other's preconditions.
+            final(self).space_ok(),
             // Capacity is preserved.
             final(self).free_len <= N,
     {
@@ -183,12 +194,14 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
         // [rewrite] `start.checked_add(pages * VA_PAGE).is_none_or(|end| end
         // > END)` as a `match`: `Option::is_none_or` takes a closure and has
         // no Verus specification.
-        // [rewrite] `pages * VA_PAGE` as `wrapping_mul`: exec-mode overflow
-        // checks only see loop invariants, and `pages` is unbounded here;
-        // the kernel's release build wraps at this point too, so the copy
-        // matches release-mode semantics.  (Debug-mode kernels would panic
-        // here instead — a documented divergence.)
-        let bounded = match start.checked_add(pages.wrapping_mul(VA_PAGE)) {
+        // [rewrite] the product stays plain (not `wrapping_mul`): under the
+        // `pages <= window` bound it cannot overflow — the obligation is
+        // discharged from the bound below — and there plain multiplication
+        // equals the kernel's release-mode wrapping one.  Keeping it plain
+        // keeps the spec in the int domain, where the list-structure proofs
+        // live.
+        assert((pages as int) * (VA_PAGE as int) <= (END as int) - (BASE as int));
+        let bounded = match start.checked_add(pages * VA_PAGE) {
             Some(end) => end <= END,
             None => false,
         };
@@ -205,9 +218,16 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                 pos <= self.free_len,
                 self.free_len <= N,
                 self.free_len == old(self).free_len,
+                BASE as int <= self.next as int,
+                self.next as int <= END as int,
+                // The list's in-window property, restated: the loop head
+                // drops the precondition, and the merge section after the
+                // loop (and `remove_at`'s precondition) need it.
+                forall|k: int|
+                    0 <= k < self.free_len as int ==> Self::in_window(self.free@[k]),
                 pages > 0,
                 start >= BASE,
-                (start as int) + (pages.wrapping_mul(VA_PAGE) as int) <= END as int,
+                (start as int) + (pages as int) * (VA_PAGE as int) <= END as int,
             decreases self.free_len - pos
         {
             pos += 1;
@@ -234,19 +254,28 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
             }
         }
 
-        // [rewrite] `pages + ...` as `wrapping_add` and `new_start +
-        // new_pages * VA_PAGE` as wrapping arithmetic: same justification
-        // as above (unbounded `pages`, release-mode equivalence).
-        let mut new_pages = pages.wrapping_add((start - new_start) / VA_PAGE);
+        // [rewrite] the slack sum and the merged-end product stay plain:
+        // under the pages bound, `pages` and the slack are each at most the
+        // window and `new_start + new_pages * VA_PAGE <= END`, so none of
+        // these overflows (obligations discharged below) and plain
+        // arithmetic equals the kernel's release-mode wrapping one.
+        assert(((start as int) - (new_start as int)) / (VA_PAGE as int)
+            <= (END as int - BASE as int) / (VA_PAGE as int));
+        assert((pages as int) + ((start as int - new_start as int) / (VA_PAGE as int))
+            <= usize::MAX as int);
+        let mut new_pages = pages + (start - new_start) / VA_PAGE;
         if pos < self.free_len {
             let next = self.free[pos];
-            let end = new_start.wrapping_add(new_pages.wrapping_mul(VA_PAGE));
+            assert(new_pages * VA_PAGE <= (END as int) - (new_start as int));
+            assert(new_start + new_pages * VA_PAGE <= usize::MAX as int);
+            let end = new_start + new_pages * VA_PAGE;
             if end > next.start {
                 self.lost_pages = self.lost_pages.wrapping_add(pages);
                 return false;
             }
             if end == next.start {
-                new_pages = new_pages.wrapping_add(next.pages);
+                assert(new_pages + next.pages <= usize::MAX as int);
+                new_pages = new_pages + next.pages;
                 self.remove_at(pos);
             }
         }
@@ -255,18 +284,45 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
             self.lost_pages = self.lost_pages.wrapping_add(pages);
             return false;
         }
+        // The whole current list is in-window (from the scan invariant or
+        // the last `remove_at`'s preservation, depending on the merge
+        // path taken).  The `0 <= k` guard matters: `free@[k]` is only
+        // meaningful for in-bounds indices.
+        assert(forall|k: int| 0 <= k < self.free_len as int ==> Self::in_window(self.free@[k]));
         let mut i = self.free_len;
+        // [rewrite] the loop's first copy is unrolled: loop invariants are
+        // checked at the loop head (before any iteration) and cannot
+        // express "written in iteration 1", which the post-loop proof needs
+        // to tie position `free_len` to its source.  The unrolled copy is
+        // exactly the kernel loop's first iteration; semantics unchanged.
+        if i > pos {
+            self.free[i] = self.free[i - 1];
+            i -= 1;
+        }
         // `free_len < N` holds here (`free_len != N` from the check above,
         // `free_len <= N` from the precondition) but is dropped at the loop
-        // head, so it is restated as an invariant.
+        // head, so it is restated as an invariant.  The per-position
+        // in-window invariants (prefix / region / top) carry the list
+        // structure across the right-shift: the mid-shift array is not
+        // itself ordered, and position `free_len` only receives its final
+        // value through the unrolled copy above.
         while i > pos
             invariant
                 pos <= i,
                 i <= self.free_len,
                 self.free_len < N,
+                BASE as int <= self.next as int,
+                self.next as int <= END as int,
                 pages > 0,
                 start >= BASE,
-                (start as int) + (pages.wrapping_mul(VA_PAGE) as int) <= END as int,
+                (start as int) + (pages as int) * (VA_PAGE as int) <= END as int,
+                forall|k: int| 0 <= k < pos ==> Self::in_window(self.free@[k]),
+                forall|k: int| pos <= k < self.free_len ==> Self::in_window(self.free@[k]),
+                pos < self.free_len ==> Self::in_window(self.free@[self.free_len as int]),
+                Self::in_window(VaRange {
+                    start: new_start,
+                    pages: new_pages,
+                }),
             decreases i - pos
         {
             self.free[i] = self.free[i - 1];
@@ -283,26 +339,49 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
     fn remove_at(&mut self, index: usize)
         requires
             index < self.free_len,
-            self.free_len <= N,
+            self.space_ok(),
         ensures
             final(self).free_len == old(self).free_len - 1,
-            final(self).free_len <= N,
+            // The remaining entries are the old entries shifted left by
+            // one; this relation is what lets callers (`add_free_pages`,
+            // `take_range`) compose their own preservation proofs across
+            // the call.
+            forall|k: int| 0 <= k < index ==> final(self).free@[k] == old(self).free@[k],
+            forall|k: int|
+                index <= k < final(self).free_len ==>
+                    final(self).free@[k] == old(self).free@[k + 1],
+            // The list stays structurally sound: the shift only moves old,
+            // in-window entries.
+            final(self).space_ok(),
             // Verus has no automatic framing for struct fields: a caller
-            // that reads `lost_pages`/`next` after this call would otherwise
-            // know nothing about them.  (The free-list entries themselves
-            // shift; no caller depends on their values across this call.)
+            // that reads `lost_pages`/`next` after this call would
+            // otherwise know nothing about them.
             final(self).lost_pages == old(self).lost_pages,
             final(self).next == old(self).next,
     {
         let mut i = index;
         // `i + 1 <= free_len` (int domain) keeps the condition's `i + 1`
         // within bounds: the exec overflow check only sees invariants.
+        // The relation invariants describe the array against the entry
+        // state: the mid-shift array is not itself ordered (e.g. `[B, B,
+        // C]` after a copy), so only these per-position relations plus the
+        // old list's in-window property are inductive.
         while i + 1 < self.free_len
             invariant
                 index <= i,
                 i as int + 1 <= self.free_len as int,
                 self.free_len <= N,
                 self.free_len == old(self).free_len,
+                self.lost_pages == old(self).lost_pages,
+                self.next == old(self).next,
+                BASE as int <= self.next as int,
+                self.next as int <= END as int,
+                forall|k: int|
+                    0 <= k < old(self).free_len ==>
+                        Self::in_window(old(self).free@[k]),
+                forall|k: int| 0 <= k < index ==> self.free@[k] == old(self).free@[k],
+                forall|k: int| index <= k < i ==> self.free@[k] == old(self).free@[k + 1],
+                forall|k: int| i < k < self.free_len ==> self.free@[k] == old(self).free@[k],
             decreases self.free_len - i
         {
             self.free[i] = self.free[i + 1];
@@ -361,11 +440,23 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
     fn take_range(&mut self, index: usize, start: usize, end: usize) -> (r: usize)
         requires
             index < self.free_len,
-            self.free_len <= N,
+            self.space_ok(),
+            // The caller carves `[start, end)` out of the entry at `index`
+            // (alloc's fit check); the remainders re-inserted below must
+            // fit the window bound `add_free_pages` needs.
             Self::in_window(self.free@[index as int]),
+            self.free@[index as int].start <= start,
+            start <= end,
+            end as int
+                <= (self.free@[index as int].start as int)
+                    + (self.free@[index as int].pages as int) * (VA_PAGE as int),
         ensures
             r == start,
             final(self).free_len <= N,
+            // The removal and the two re-insertions preserve the list
+            // structure: the remainders are sub-ranges of the in-window
+            // entry at `index`, so they fit the window bound.
+            final(self).space_ok(),
     {
         let range = self.free[index];
         let range_end = range.end().expect("VA range overflow");
@@ -410,12 +501,15 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                     && BASE as int <= r.unwrap() as int
                     && (r.unwrap() as int) + (pages as int) * (VA_PAGE as int)
                         <= END as int,
+            // Every path preserves the list structure: the `None` paths
+            // run no mutating code, and the mutating paths go through
+            // `take_range`/`add_free_pages`, which preserve `space_ok` (the
+            // bump remainder fits the window bound).  This is what unlocks
+            // alloc-free-alloc chains.
+            final(self).space_ok(),
             // A `None` return runs no mutating path, so the whole state is
             // preserved.  (Verus has no automatic framing for struct
-            // fields, so the field equalities are stated explicitly; the
-            // free-list entries beyond `space_ok`'s in-window property are
-            // not needed by any caller.)
-            r.is_none() ==> final(self).space_ok(),
+            // fields, so the field equalities are stated explicitly.)
             r.is_none() ==> final(self).free_len == old(self).free_len,
             r.is_none() ==> final(self).next == old(self).next,
             r.is_none() ==> final(self).lost_pages == old(self).lost_pages,
@@ -506,10 +600,11 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                     && BASE as int <= r.unwrap() as int
                     && (r.unwrap() as int) + ((data_pages as int) + 1) * (VA_PAGE as int)
                         <= END as int,
-            // See `alloc`: a `None` return preserves the whole state.
+            // See `alloc`: every path preserves the list structure, and a
+            // `None` return preserves the whole state.
+            final(self).space_ok(),
             r.is_none() ==>
-                final(self).space_ok()
-                    && final(self).free_len == old(self).free_len
+                final(self).free_len == old(self).free_len
                     && final(self).next == old(self).next
                     && final(self).lost_pages == old(self).lost_pages,
             final(self).free_len <= N,
@@ -566,7 +661,9 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
     /// Return a range to the free list, coalescing with neighbours.
     pub fn free(&mut self, start: usize, pages: usize) -> (r: bool)
         requires
-            self.free_len <= N,
+            self.space_ok(),
+            // See `add_free_pages`: the request fits the window.
+            pages <= (END as int - BASE as int) / (VA_PAGE as int),
         ensures
             pages == 0 ==> r,
             pages == 0 ==>
@@ -578,7 +675,11 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                 == old(self).lost_pages.wrapping_add(pages),
             r && pages > 0 ==>
                 start >= BASE
-                    && (start as int) + (pages.wrapping_mul(VA_PAGE) as int) <= END as int,
+                    && (start as int) + (pages as int) * (VA_PAGE as int) <= END as int,
+            // See `add_free_pages`: a successful free never loses pages.
+            r ==> final(self).lost_pages == old(self).lost_pages,
+            // See `add_free_pages`: list-structure preservation.
+            final(self).space_ok(),
             final(self).free_len <= N,
     {
         self.add_free_pages(start, pages)
@@ -643,6 +744,32 @@ fn zero_page_free_succeeds() {
     assert(ok);
     let lp = s.lost_pages();
     assert(lp == 0);
+}
+
+/// Exercises the alloc-free-alloc chain that `alloc`/`free` preserving
+/// `space_ok` unlocks: each call's precondition is discharged by the
+/// previous call's preservation, so the whole sequence verifies.  (Proving
+/// *what* the second allocation returns — that it reuses the freed range —
+/// needs the first-fit / list-contents lemma, Phase 3; here the chain is
+/// demonstrated and the second result's soundness asserted conditionally.)
+fn alloc_free_alloc_chain() {
+    let mut s = TestSpace::new();
+    assert(is_pow2(VA_PAGE)) by(bit_vector);
+    let a = s.alloc(1, VA_PAGE);
+    assert(a.is_some());
+    let a_start = a.unwrap();
+    assert(a_start >= TBASE);
+    assert(a_start + VA_PAGE <= TEND);
+    // `free`'s `space_ok` precondition comes from the alloc's preservation;
+    // `free`'s own preservation discharges the next alloc's.
+    let _freed = s.free(a_start, 1);
+    let b = s.alloc(1, VA_PAGE);
+    if b.is_some() {
+        let b_start = b.unwrap();
+        assert(b_start >= TBASE);
+        assert(b_start + VA_PAGE <= TEND);
+        assert(b_start & ((VA_PAGE - 1) as usize) == 0);
+    }
 }
 
 }

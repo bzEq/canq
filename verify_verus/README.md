@@ -32,7 +32,7 @@ recorded blob in the same change.
 | `reap.rs` | `kernel_core/src/reap.rs` | 10 verified, 0 errors |
 | `frame_alloc.rs` | `common/src/frame_alloc.rs` | 35 verified, 0 errors |
 | `turnstile.rs` | `kernel_core/src/turnstile.rs` | 34 verified, 0 errors |
-| `va.rs` | `common/src/va.rs` | 39 verified, 0 errors |
+| `va.rs` | `common/src/va.rs` | 41 verified, 0 errors |
 
 All five files are part of the `make verus` gate (`run.sh`).
 
@@ -113,13 +113,25 @@ of a Verus limitation:
      transparent; because method-syntax calls do not resolve to an
      `assume_specification` in spec clauses, specifications use the
      unfolded `is_pow2` spec predicate instead.
-8. `va.rs` overflow rewrites: `add_free_pages`'s unbounded `pages`
-   parameter makes the exec-mode overflow obligations unprovable, so
-   the five arithmetic sites use `wrapping_add`/`wrapping_mul`
-   (release-mode equivalence, as in `frame_alloc.rs`; a debug-mode
-   kernel would panic at those sites instead — a documented
-   divergence).  The success-side window claim is stated with
-   `wrapping_mul` accordingly.
+8. `va.rs` keeps the list-structure arithmetic in the plain int domain.
+   `add_free_pages`/`free` take a `pages <= window` precondition (every
+   legitimate caller satisfies it — a freed range lies inside the
+   window), and under it the kernel's wrapping `*`/`+` cannot overflow,
+   so the copy uses plain arithmetic at those sites (marked
+   `[rewrite]`; under the bound it equals the kernel's release-mode
+   wrapping one).  This keeps the coalescing proofs in the int domain,
+   where the default solver can reason about them: the
+   `wrapping_mul`/`wrapping_add` specs unfold to a `nat`/`%`/cast chain
+   the default solver cannot cross, so staying plain avoids the bridge
+   entirely.  (`lost_pages`, an unbounded accumulator, still uses
+   `wrapping_add`.)  Two more shapes this work forced:
+   - **Unroll the first loop iteration** when a post-loop proof must tie
+     a position to the value written in iteration 1: loop invariants are
+     checked at the loop head (before any iteration), so "written in
+     iteration 1" is not expressible as an invariant.
+   - **Guard `forall` array reads with `0 <= k`.**  `forall|k: int|
+     k < n ==> P(arr@[k])` is false for negative `k` (an out-of-bounds
+     index); the guard matches `space_ok`'s own quantifier.
 
 ## Known spec-coverage gaps
 
@@ -137,11 +149,17 @@ of a Verus limitation:
   (they are checked, not silently trusted).
 - Bitwise `&`/`|`/`^`/`!`/`<<`/`>>` are uninterpreted in the default
   solver mode; facts about them need `by(bit_vector)` (see above).
-- `va.rs`'s free-list *contents* (which ranges coalesce, when `free`
-  returns true on a non-empty list, alloc-then-free-then-alloc chains)
-  need the ghost list model — Phase 3.  The current specs characterize
-  the empty-list outcomes, the window/alignment soundness of every
-  returned range, the `lost_pages` deltas, and capacity preservation.
+- `va.rs` now preserves `space_ok` through every mutator
+  (`add_free_pages`, `remove_at`, `take_range`, `alloc`, `alloc_prefix`,
+  `free`), so alloc-free-alloc chains verify end to end (see
+  `alloc_free_alloc_chain`).  Still open (Phase 3): the first-fit
+  success lemma (alloc returns `Some` when the list holds a fitting
+  range), `free`'s true-outcome on a non-empty list, and exact reuse
+  transparency — these need the ghost list model / list-contents
+  lemmas.  The current specs characterize the empty-list outcomes, the
+  window/alignment soundness of every returned range, the `lost_pages`
+  deltas (including "success never loses pages"), capacity, and
+  `space_ok` preservation.
 
 ## Running
 

@@ -262,6 +262,31 @@ Ordered roughly by impact:
     `usize::MAX` and friends work in default-mode clauses but not in
     `by(bit_vector)` expressions (see §5.15).
 
+18. **Keep spec-critical arithmetic plain; bridge wrapping only when
+     forced.**  The `wrapping_mul`/`wrapping_add` specs unfold to a
+     `nat`/`%`/cast chain (`((x as nat * y as nat) % range) as $uN`)
+     that the default solver cannot cross: proving `x.wrapping_mul(y)
+     == x * y` under a no-overflow bound needs `lemma_small_mod`-style
+     bridges and explicit `nat` steps, and even the pure-int identity
+     `x < d ==> x % d == x` is not default-provable.  The clean escape
+     (used in `va.rs` increment 1a) is to add a *bound* precondition
+     (`pages <= window`) under which the kernel's wrapping arithmetic
+     cannot overflow, then use plain `*`/`+` at those sites (marked
+     `[rewrite]`; equal to the release-mode wrapping result under the
+     bound).  The proofs then stay in the int domain, where the default
+     solver reasons freely.  Reach for wrapping + bridges only when a
+     bound is unavailable (e.g. `lost_pages`, an unbounded accumulator).
+19. **Two loop/array shapes the list-model work forced.**  (a) *Unroll
+     the first iteration* when a post-loop proof must tie a position to
+     the value written in iteration 1: loop invariants are checked at
+     the loop head, before any iteration, so "written in iteration 1"
+     is not expressible as an invariant; hoisting the first copy out
+     makes the equation a straight-line fact.  (b) *Guard `forall`
+     array reads with `0 <= k`*: `forall|k: int| k < n ==> P(arr@[k])`
+     is false for negative `k` (out-of-bounds index), so every
+     array-reading quantifier needs the `0 <=` guard that `space_ok`
+     already carries.
+
 ## 6. Layer fit
 
 | Layer | LoC | Fit | Notes |
@@ -318,19 +343,28 @@ coverage grows.
     ghost list model (Phase 3), so specs characterize the empty-list
     outcomes and the count bookkeeping exactly.
 - **VA allocator (done, 2026-12-20)**: `common/src/va.rs` verified
-  (`verify_verus/va.rs`, 39/0), closing Phase 2.  (An earlier revision
+  (`verify_verus/va.rs`, 41/0), closing Phase 2.  (An earlier revision
   of this roadmap described the remaining item as "PTE bit-level
   specs"; that was a mix-up — the PTE code lives in `arch/` (out of
   scope), and `va.rs` is the VMALLOC-window range allocator.)  The
   proof established the framing (§5.14) and bit-vector (§5.15)
-  findings above; free-list contents stay with the Phase 3 ghost list
-  model.
-- **Phase 3**: unsafe `common` allocators (slab/segment) via
-  `vstd::raw_ptr`; turnstile ghost list model (would make walk results
-  transparent); va ghost list model (coalescing outcomes and
-  alloc-free-alloc chains); bitmap word-level model to replace the
-  `allocated_frames` trusted ensures; consider `cargo-verus` on a
-  dedicated verified crate once multi-crate workflows stabilize.
+  findings above.  Phase 3 increment 1a then landed: `space_ok` is now
+  preserved through every mutator (`add_free_pages`, `remove_at`,
+  `take_range`, `alloc`, `alloc_prefix`, `free`), so alloc-free-alloc
+  chains verify end to end (§5.18–5.19).  Still open: the first-fit
+  success lemma, `free`'s true-outcome on a non-empty list, and exact
+  reuse transparency (ghost list model / list-contents lemmas).
+- **Phase 3 (in progress)**:
+  - **va ghost list model — increment 1a done**: `space_ok` preservation
+    across all mutators (§5.18–5.19); chains verify.  Remaining:
+    first-fit success, `free`-true on non-empty lists, reuse
+    transparency.
+  - turnstile ghost list model (would make walk results transparent).
+  - bitmap word-level model to replace the `allocated_frames` trusted
+    ensures.
+  - unsafe `common` allocators (slab/segment) via `vstd::raw_ptr`.
+  - consider `cargo-verus` on a dedicated verified crate once
+    multi-crate workflows stabilize.
 - Engineering: pin the weekly Verus release in CI (like the TLA+ tools),
   budget CI time, and wire `check-drift.sh` into the review checklist.
 
