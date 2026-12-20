@@ -297,8 +297,11 @@ kani:
 	cd verify && cargo kani
 
 VERUS ?= verus
+# Verus deductive verification: the syscall-IRQ model (verify/verus) plus
+# the annotated copies of kernel policy (verify_verus).
 verus:
 	$(VERUS) verify/verus/syscall_irq.rs
+	cd verify_verus && VERUS="$(VERUS)" ./run.sh
 
 # Loom/permutation models for refcount, shootdown, timer and turnstile.
 loom:

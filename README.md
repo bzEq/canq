@@ -88,6 +88,7 @@ user/             RISC-V embedded test/init user program and musl fixtures
 intrusive_heap/   standalone no_std intrusive min-heap
 loom_models/      Loom/permutation models for lock-free protocols
 verify/           Kani proofs for allocators, paging and process/reap policy
+verify_verus/     Verus specs and proofs (annotated copies; see its README)
 specs/            TLA+ models and TLC configurations
 scripts/          image builders, smoke tests and fuzzing helpers
 docs/             subsystem and unification documentation
@@ -153,6 +154,7 @@ make tlc          # TLA+ safety/liveness models and witness configurations
 make race         # deliberately failing race configurations
 make loom         # Loom models for refcount/shootdown and protocol mirrors
 make kani         # Kani proofs against exact kernel source
+make verus        # Verus proofs for annotated policy copies (verify_verus/)
 make trace        # runtime trace validation on QEMU
 make fuzz         # seeded in-guest syscall fuzzer
 make fuzz-replay SEED=<seed> ITERS=<n>
