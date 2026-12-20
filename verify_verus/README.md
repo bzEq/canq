@@ -29,30 +29,46 @@ recorded blob in the same change.
 | File | Kernel source | Result (Verus 0.2026.12.13) |
 | --- | --- | --- |
 | `oom.rs` | `kernel_core/src/oom.rs` | 12 verified, 0 errors |
-| `poc/frame_alloc.rs` | `common/src/frame_alloc.rs` | 27 verified, 8 known residuals (WIP) |
+| `reap.rs` | `kernel_core/src/reap.rs` | 10 verified, 0 errors |
+| `frame_alloc.rs` | `common/src/frame_alloc.rs` | 35 verified, 0 errors |
 
-`poc/` holds Phase 0 investigation artifacts from the feasibility study;
-`run.sh` (and `make verus`) verifies only the top-level, fully proved
-files.
+All three files are part of the `make verus` gate (`run.sh`).
 
-### Residuals in `poc/frame_alloc.rs`
+## Rewrites and trusted boundaries in the copies
 
-All eight residual errors are loop-body reasoning debt in the bitmap
-allocator, not kernel bugs:
+The kernel logic is otherwise byte-for-byte identical; the following
+deviations are marked `[rewrite]` in the files and each exists because
+of a Verus limitation:
 
-1. `reserve_range`/`release_range` (4 sites): the `set_bit`/`clear_bit`
-   index bound `i / 64 < W` is not derivable inside the loop without an
-   explicit invariant plus division-chain reasoning.
-2. `alloc` (3 sites): `(hint + k) % n_frames` and `base_addr + i *
-   FRAME_SIZE` need an overflow bound (generic `W` and unbounded
-   `base_addr`).
-3. `alloc_contiguous` (4 sites): the `run` counter needs a loop
-   invariant; `i + 1 - n` and `start * FRAME_SIZE` need bounds.
-4. `free_contiguous` (2 sites): `start_i + n` overflow is not linked to
-   the `checked_add` guard.
-5. `free_frames` (1 site): `n_frames - allocated_frames()` needs the
-   bitmap accounting invariant (`allocated_frames` is currently marked
-   `#[verifier::external_body]`).
+1. `Option::map`/`map_or` have no Verus specification; the copies use
+   `match` instead (`frame_alloc.rs` free_contiguous, `oom.rs`
+   choose_victim).
+2. Slice `for` loops expose no loop invariants; `oom.rs` rewrites the
+   iteration as an indexed `while`.
+3. Exec-mode overflow checks only see loop invariants, and body-local
+   values (the scan index `i` in `alloc`, the computed `start` in
+   `alloc_contiguous`) cannot be bounded by invariants without
+   restructuring the loops.  Those two address computations use
+   `wrapping_add`/`wrapping_mul` (Truncate semantics, no obligation);
+   the span invariant `base_addr + W * 64 * FRAME_SIZE <= usize::MAX`
+   proves wrapping never fires, so the result matches release-mode
+   kernel semantics.  The alternative — carrying the index as a loop
+   variable so plain arithmetic is invariant-bounded — was not needed.
+4. `allocated_frames` keeps `#[verifier::external_body]` plus a trusted
+   `ensures r <= self.n_frames`: the kernel guarantees no bit is set at
+   an index `>= n_frames` (every mutator clamps to the managed range),
+   but deriving that from the word bitmaps needs a full per-index model
+   (Phase 3).  Until then the bound is an explicit trusted assumption
+   that `free_frames` needs for its subtraction.
+
+## Known spec-coverage gaps
+
+- `free`'s specification covers the `InvalidFrame` outcome in both
+  directions; the `Reserved`/`NotAllocated`/`Ok` outcomes are not yet
+  characterized (they need the bitmap accounting model).
+- `Option::map_or` (closure-taking) is a hard error, not merely
+  unspecced; `checked_add`, `count_ones`, `is_some`/`is_none`,
+  `Ord::min`, `%` and slicing all have specifications.
 
 ## Running
 
@@ -76,6 +92,3 @@ Verus is an external tool (like Kani); it is not vendored here.
 - `core::sync::atomic` is not supported by Verus; concurrent protocols
   stay with the Loom models in `loom_models/` and the TLA+ models in
   `specs/`.
-- Some kernel idioms need a Verus-friendly rewrite in the copy (marked
-  `[rewrite]`): `Option::map`/`map_or` have no specifications, and slice
-  `for` iteration does not expose loop invariants.

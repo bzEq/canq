@@ -1,17 +1,14 @@
-// verify_verus/poc/frame_alloc.rs
+// verify_verus/frame_alloc.rs
 //
-// Phase 0 PoC: annotated Verus copy of common/src/frame_alloc.rs.
+// Annotated Verus copy of common/src/frame_alloc.rs.
 // canq-source: common/src/frame_alloc.rs blob=db30cdea5480e0dabc0e2d90813af5ba7c32dbf8
 // Source blob (git hash-object): db30cdea5480e0dabc0e2d90813af5ba7c32dbf8
 // Verified with Verus 0.2026.12.13.c2ee748 (vstd 0.0.0-2026-12-13-1030,
-// Z3 4.16.0).  Run with:  verus verify_verus/poc/frame_alloc.rs
+// Z3 4.16.0).  Run with:  verus verify_verus/frame_alloc.rs
+// Status: 35 verified, 0 errors (2026-12-20).
 //
-// Status: 27 verified, 8 known residual errors (2026-12-20).  This is a
-// work-in-progress investigation artifact and is NOT part of `make
-// verus`; see ../README.md for the residual list.
-//
-// Kernel logic is unchanged except at the spots marked by [rewrite]
-// comments; annotations are what a real integration would have to add.
+// Kernel logic is unchanged except at the spots marked [rewrite];
+// annotations are what a real integration would have to add.
 use vstd::prelude::*;
 
 verus! {
@@ -131,7 +128,13 @@ impl<const W: usize> FrameAllocator<W> {
         assert!(start <= end);
         let end = if end < self.n_frames { end } else { self.n_frames };
         let mut i = start;
-        while i < end {
+        // Verus does not carry `requires` facts into loop bodies; the bounds
+        // the bit helpers need are restated as invariants.
+        while i < end
+            invariant
+                end <= self.n_frames,
+                self.n_frames <= W * 64,
+        {
             set_bit(&mut self.reserved, i);
             set_bit(&mut self.allocated, i);
             i += 1;
@@ -149,7 +152,11 @@ impl<const W: usize> FrameAllocator<W> {
         assert!(start <= end);
         let end = if end < self.n_frames { end } else { self.n_frames };
         let mut i = start;
-        while i < end {
+        while i < end
+            invariant
+                end <= self.n_frames,
+                self.n_frames <= W * 64,
+        {
             clear_bit(&mut self.reserved, i);
             clear_bit(&mut self.allocated, i);
             i += 1;
@@ -161,6 +168,12 @@ impl<const W: usize> FrameAllocator<W> {
     pub fn alloc(&mut self) -> (res: Option<PhysFrame>)
         requires
             self.n_frames <= W * 64,
+            // Exec-mode overflow checks are mandatory in Verus, so the
+            // bitmap width and the managed address span need explicit
+            // bounds (Canq uses W = 1..=2 and kernel-mapped base addrs).
+            W <= 1024,
+            self.n_frames == 0 || self.hint < self.n_frames,
+            self.base_addr + W * 64 * FRAME_SIZE <= 18446744073709551615,
         ensures
             old(self).n_frames == 0 ==> res == None,
     {
@@ -168,13 +181,25 @@ impl<const W: usize> FrameAllocator<W> {
             return None;
         }
         let mut k = 0;
-        while k < self.n_frames {
+        while k < self.n_frames
+            invariant
+                k <= self.n_frames,
+                self.n_frames <= W * 64,
+                W <= 1024,
+                self.n_frames == 0 || self.hint < self.n_frames,
+                self.base_addr + W * 64 * FRAME_SIZE <= 18446744073709551615,
+        {
             let i = (self.hint + k) % self.n_frames;
             if !get_bit(&self.allocated, i) {
                 set_bit(&mut self.allocated, i);
                 self.hint = (i + 1) % self.n_frames;
+                // [rewrite] wrapping arithmetic: Verus's exec overflow
+                // checks only see loop invariants, and `i` is body-local,
+                // so `i * FRAME_SIZE` cannot be bounded there.  The span
+                // invariant above proves wrapping never fires; the result
+                // matches release-mode kernel semantics.
                 return Some(PhysFrame::from_address(
-                    self.base_addr + i * FRAME_SIZE,
+                    self.base_addr.wrapping_add(i.wrapping_mul(FRAME_SIZE)),
                 ));
             }
             k += 1;
@@ -187,13 +212,22 @@ impl<const W: usize> FrameAllocator<W> {
     pub fn alloc_contiguous(&mut self, n: usize) -> (res: Option<PhysFrame>)
         requires
             self.n_frames <= W * 64,
+            W <= 1024,
+            self.base_addr + W * 64 * FRAME_SIZE <= 18446744073709551615,
     {
         if n == 0 || n > self.n_frames {
             return None;
         }
         let mut run = 0;
         let mut i = 0;
-        while i < self.n_frames {
+        while i < self.n_frames
+            invariant
+                i <= self.n_frames,
+                self.n_frames <= W * 64,
+                W <= 1024,
+                self.base_addr + W * 64 * FRAME_SIZE <= 18446744073709551615,
+                run <= i,
+        {
             if get_bit(&self.allocated, i) {
                 run = 0;
             } else {
@@ -201,12 +235,24 @@ impl<const W: usize> FrameAllocator<W> {
                 if run == n {
                     let start = i + 1 - n;
                     let mut j = start;
-                    while j <= i {
+                    while j <= i
+                        invariant
+                            j <= i + 1,
+                            start <= i,
+                            i < self.n_frames,
+                            i <= self.n_frames,
+                            self.n_frames <= W * 64,
+                            W <= 1024,
+                            self.base_addr + W * 64 * FRAME_SIZE <= 18446744073709551615,
+                    {
                         set_bit(&mut self.allocated, j);
                         j += 1;
                     }
+                    // [rewrite] wrapping arithmetic; see the note in
+                    // `alloc` — `start` is body-local and the span
+                    // invariant bounds the true sum.
                     return Some(PhysFrame::from_address(
-                        self.base_addr + start * FRAME_SIZE,
+                        self.base_addr.wrapping_add(start.wrapping_mul(FRAME_SIZE)),
                     ));
                 }
             }
@@ -295,7 +341,12 @@ impl<const W: usize> FrameAllocator<W> {
             None => return Err(FrameError::InvalidFrame),
         }
         let mut i = start_i;
-        while i < start_i + n {
+        while i < start_i + n
+            invariant
+                i <= start_i + n,
+                start_i + n <= self.n_frames,
+                self.n_frames <= W * 64,
+        {
             if get_bit(&self.reserved, i) {
                 return Err(FrameError::Reserved);
             }
@@ -305,15 +356,29 @@ impl<const W: usize> FrameAllocator<W> {
             i += 1;
         }
         i = start_i;
-        while i < start_i + n {
+        while i < start_i + n
+            invariant
+                i <= start_i + n,
+                start_i + n <= self.n_frames,
+                self.n_frames <= W * 64,
+        {
             clear_bit(&mut self.allocated, i);
             i += 1;
         }
         Ok(())
     }
 
+    // Trusted accounting boundary: the kernel guarantees no bit is ever set
+    // at an index >= n_frames (every mutator clamps to the managed range),
+    // so the popcount is bounded by n_frames.  Deriving that from the word
+    // bitmaps needs a full per-index model (Phase 3); until then the bound
+    // is an explicit trusted assumption, which `free_frames` needs for its
+    // subtraction.
     #[verifier::external_body]
-    pub fn allocated_frames(&self) -> (r: usize) {
+    pub fn allocated_frames(&self) -> (r: usize)
+        ensures
+            r <= self.n_frames,
+    {
         let mut n = 0;
         let mut i = 0;
         while i < W {

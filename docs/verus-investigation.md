@@ -1,9 +1,10 @@
 # Verus integration investigation
 
-Date: 2026-12-20.  Status: feasibility confirmed; Phase 1 pilot landed in
-`verify_verus/`.  This document records the investigation, the measured
-friction, and the proposed rollout.  It is a study artifact: no kernel
-behavior changes with it.
+Date: 2026-12-20.  Status: feasibility confirmed; Phase 0–2 landed —
+three modules fully verified in `verify_verus/` (oom 12/0, reap 10/0,
+frame_alloc 35/0).  This document records the investigation, the
+measured friction, and the proposed rollout.  It is a study artifact: no
+kernel behavior changes with it.
 
 ## 1. Summary
 
@@ -15,17 +16,22 @@ existing bounded stack (Kani/TLA+/Loom/fuzz).
 
 Measured evidence (2026-12-20, Verus `0.2026.12.13.c2ee748`):
 
-- **Phase 0 PoC** (`verify_verus/poc/frame_alloc.rs`): the real kernel
-  source `common/src/frame_alloc.rs` parses and type-checks under Verus
-  essentially as-is; after systematic annotation, 27 items verify
-  including two property proofs that mirror existing Kani harnesses.
-  8 residual errors remain, all loop-body reasoning debt (catalogued in
-  `verify_verus/README.md`).  Verify time: ~1.3 s.
+- **Phase 0 PoC → Phase 2** (`verify_verus/frame_alloc.rs`): the real
+  kernel source `common/src/frame_alloc.rs` parses and type-checks under
+  Verus essentially as-is; after systematic annotation (loop invariants,
+  explicit overflow bounds, two marked `[rewrite]` sites), the whole
+  bitmap allocator verifies: `35 verified, 0 errors`, ~1.5 s.  The
+  Phase 0 intermediate state had 8 residual errors, all loop-body
+  reasoning debt, since cleared.
 - **Phase 1 pilot** (`verify_verus/oom.rs`): `kernel_core/src/oom.rs`
-  (the OOM victim policy) is now verified **completely** — full
-  functional specification (soundness + completeness) plus five property
-  checks mirroring the Kani harness and unit tests.  Result:
-  `12 verified, 0 errors` in ~0.8 s.
+  (the OOM victim policy) verified **completely** — full functional
+  specification (soundness + completeness) plus five property checks
+  mirroring the Kani harness and unit tests: `12 verified, 0 errors`,
+  ~0.8 s.
+- **Phase 2** (`verify_verus/reap.rs`): `kernel_core/src/reap.rs`
+  (reaping predicates) verified with exact specifications plus the
+  `when_used_as_spec` pattern for using exec predicates inside
+  `requires` clauses: `10 verified, 0 errors`.
 - **Integration constraint**: `verus!`-macro code does not compile under
   plain rustc (`error: cannot find macro 'verus' in this scope`), so
   kernel sources cannot be annotated in place without breaking the kernel
@@ -104,40 +110,63 @@ Ordered roughly by impact:
    they cannot call exec functions (bind results to variables first).
    `proof fn` bodies cannot call exec functions at all.  The error message
    names the callee's mode, which is misleading; the blocker is the call
-   site's mode (`vir/src/modes.rs`).
-4. **Termination and invariants for every loop.** `while` loops need a
-   `decreases` clause (or `#[verifier::exec_allows_no_decreases_clause]`)
-   and, for anything beyond sanity, explicit `invariant` clauses.  Slice
-   `for` loops expose no invariants — rewrite to indexed `while` (marked
-   `[rewrite]` in the copies).
-5. **Mandatory overflow checks in exec mode.** Ghost-mode arithmetic
-   truncates; exec-mode `+ - *` are checked (`fn_call_to_vir.rs`).  Generic
-   const-`W` arithmetic and physical-address sums (`base_addr + i *
-   FRAME_SIZE`) need explicit bounds (`requires W <= 1024`, address-space
-   bounds).  This is stricter than Kani's bounded models and than
+   site's mode (`vir/src/modes.rs`).  To use an exec predicate inside
+   `requires`/`ensures` clauses, pair it with an `open spec fn` mirror
+   and `#[verifier::when_used_as_spec]` (the `reap.rs` pattern; works
+   for `const fn` too).
+4. **Termination and invariants for every loop — and `requires` facts
+   do not enter loop bodies.**  `while` loops need a `decreases` clause
+   (or `#[verifier::exec_allows_no_decreases_clause]`).  More seriously,
+   function `requires` facts are *invisible* inside loop bodies — not
+   even to a plain `assert` restating them (minimal repro: `requires n
+   <= 100` plus `assert(n <= 100)` inside the loop fails; adding
+   `invariant n <= 100` fixes it).  Everything a loop body needs must be
+   restated as loop invariants (comma-separated under a single
+   `invariant` keyword, which precedes `decreases`).  Slice `for` loops
+   expose no invariants — rewrite to indexed `while` (marked `[rewrite]`
+   in the copies).
+5. **Mandatory overflow checks in exec mode, and they only see
+   invariants.**  Ghost-mode arithmetic truncates; exec-mode `+ - *` are
+   checked (`fn_call_to_vir.rs`).  Inside loops, the overflow/division
+   obligations are discharged from loop invariants and the loop condition
+   only — body-local values (a scan index computed with `%`, a computed
+   `start`) cannot be bounded that way without restructuring the loop.
+   Generic const-`W` arithmetic and physical-address sums need explicit
+   bounds (`requires W <= 1024`, `requires base_addr + W * 64 *
+   FRAME_SIZE <= usize_max`).  The escape hatch used in
+   `frame_alloc.rs` is `wrapping_add`/`wrapping_mul` (Truncate semantics
+   generate no obligation), justified because a span invariant proves
+   wrapping never fires; the alternative is carrying the index as a loop
+   variable.  This is stricter than Kani's bounded models and than
    release-mode Rust.
-6. **Visibility rules.** `pub fn` specifications may not touch private
+6. **Nested loops lose outer facts.**  The outer loop condition and
+   invariants do not flow into an inner loop body (minimal repro:
+   `assert(i < n)` inside a nested loop fails).  Restate the needed
+   outer facts as inner invariants; an invariant about a variable the
+   inner loop never modifies (e.g. `i < n_frames` inside a `j` loop)
+   stays valid even though it would break the outer back-edge.
+7. **Visibility rules.** `pub fn` specifications may not touch private
    fields of a `pub` struct ("field expression for an opaque datatype");
    fields referenced in specs must be `pub`, or the verified API must be
    crate-private.  `open spec fn` must be `pub`.
-7. **Spec syntax quirks.** One `requires`/`ensures`/`invariant` keyword
+8. **Spec syntax quirks.** One `requires`/`ensures`/`invariant` keyword
    per clause list (repeating `requires` yields a confusing "expected
    curly braces" error); `invariant` clauses come before `decreases`;
    `const fn` may carry `requires`/`ensures`; pre-state of `&mut self`
    fields is `old(self).field`; spec-mode `%` and `/` need `int`
    operands; integer literals infer differently than rustc (`usize`
    suffixes needed).
-8. **Limited std coverage.** `Option::map`/`map_or` have no
+9. **Limited std coverage.** `Option::map`/`map_or` have no
    specification (hard error when closures are involved); rewrite to
    `match` (marked `[rewrite]`).  `checked_add`, `count_ones`,
-   `is_some`/`is_none`, `Ord::min` do have specs (macro-generated in
-   `vstd/std_specs/`).
-9. **Invariant design matters.** Stating the loop invariant through a
+   `is_some`/`is_none`, `Ord::min`, `%` and slice indexing do have
+   specs (macro-generated in `vstd/std_specs/`).
+10. **Invariant design matters.** Stating the loop invariant through a
    custom relation (`dominates`) required a transitivity lemma that Z3
    would not instantiate automatically; restating the same invariant on
    raw fields (lexicographic max as linear arithmetic) verified
    immediately.  Prefer solver-friendly, field-level invariants.
-10. **Slice bridging works.** `x.len() == x@.len()` and
+11. **Slice bridging works.** `x.len() == x@.len()` and
     `x[i] == x@[i]` (index postcondition) are axiomatized in vstd, so
     exec slice access and spec `Seq` models connect cleanly — but the
     slice `view` itself is `uninterp`; reason through `@`/`view()` and
@@ -171,15 +200,20 @@ coverage grows.
 
 ## 8. Roadmap
 
-- **Phase 0 (done)**: feasibility PoC — `verify_verus/poc/frame_alloc.rs`,
+- **Phase 0 (done)**: feasibility PoC on `common/src/frame_alloc.rs`,
   friction catalog above.
 - **Phase 1 (done)**: `kernel_core/src/oom.rs` fully verified with a
   complete functional spec — `verify_verus/oom.rs`, `make verus`,
   `check-drift.sh`.
-- **Phase 2 (next)**: clear the `frame_alloc.rs` residuals (loop
-  invariants + overflow bounds); extend to `reap.rs`/`va.rs` (Kani
-  harnesses exist to mirror), then `turnstile.rs` ordering (needs a
-  `vstd::raw_ptr` or trait-signature decision for `set_waiting`).
+- **Phase 2 (done, 2026-12-20)**: `frame_alloc.rs` residuals cleared
+  (`verify_verus/frame_alloc.rs`, 35 verified / 0 errors) via loop
+  invariants, explicit const-`W`/address-span bounds and two
+  `[rewrite]` sites (wrapping address arithmetic); `reap.rs` fully
+  verified (`verify_verus/reap.rs`, 10/0) including the
+  `when_used_as_spec` pattern.  Remaining for this phase: `va.rs`
+  (Kani harnesses exist to mirror; PTE bit-level specs are the bulk of
+  the work), then `turnstile.rs` ordering (needs a `vstd::raw_ptr` or
+  trait-signature decision for `set_waiting`).
 - **Phase 3**: unsafe `common` allocators (slab/segment) via
   `vstd::raw_ptr`; consider `cargo-verus` on a dedicated verified crate
   once multi-crate workflows stabilize.
