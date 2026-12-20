@@ -1,12 +1,11 @@
 # Verus integration investigation
 
-Date: 2026-12-20.  Status: feasibility confirmed; Phase 0–2 landed —
-four modules fully verified in `verify_verus/` (oom 12/0, reap 10/0,
-frame_alloc 35/0, turnstile 34/0, the latter with the "Option B" kernel
-API change described in §5.12).  This document records the investigation,
-the measured friction, and the proposed rollout.  It is a study artifact:
-no kernel behavior changes with it (the Option B signature change alters
-types only, not behavior).
+Date: 2026-12-20.  Status: feasibility confirmed; Phase 0–2 complete —
+five modules fully verified in `verify_verus/` (oom 12/0, reap 10/0,
+frame_alloc 35/0, turnstile 34/0, va 39/0).  This document records the
+investigation, the measured friction, and the proposed rollout.  It is a
+study artifact: no kernel behavior changes with it (the Option B
+signature change alters types only, not behavior).
 
 ## 1. Summary
 
@@ -41,6 +40,15 @@ Measured evidence (2026-12-20, Verus `0.2026.12.13.c2ee748`):
   pointer cast to the (out-of-scope) `arch/` layer.  `enqueue`'s
   identity computation stays a two-line trusted boundary because Verus
   cannot derive an address from a reference at all.
+- **VA range allocator** (`verify_verus/va.rs`): `common/src/va.rs`
+  (sorted free list + bump cursor) verified `39 verified, 0 errors`,
+  closing Phase 2.  The work surfaced three more measured frictions:
+  Verus has **no automatic framing** for struct fields (§5.14),
+  **bitwise operators are uninterpreted** without `by(bit_vector)`
+  (§5.15), and `usize::is_power_of_two` has **no specification**
+  (§5.16).  Free-list *contents* (coalescing outcomes, alloc-free-alloc
+  chains) stay with the Phase 3 ghost list model; the specs pin the
+  window/alignment soundness, `lost_pages` deltas, and capacity.
 - **Integration constraint**: `verus!`-macro code does not compile under
   plain rustc (`error: cannot find macro 'verus' in this scope`), so
   kernel sources cannot be annotated in place without breaking the kernel
@@ -205,7 +213,54 @@ Ordered roughly by impact:
     `invariant_except_break`, but it is not accepted with `while let`
     heads in this release; a disjunctive invariant covering the
     degenerate break case works instead (see
-    `verify_verus/turnstile.rs`).
+    `verify_verus/turnstile.rs`).  `va.rs` hit the same friction three
+    more times: a pre-loop local's equation with a parameter (`size`),
+    the `next`-field tie, and the "field never written ⇒ unchanged
+    since entry" tie (`lost_pages`) all had to be re-pinned as
+    invariants before postconditions could use them.
+14. **No automatic framing for struct fields.**  Verus does not assume
+    that fields a callee's spec does not mention are preserved: after
+    `self.helper()`, an unmentioned field is unknown to the caller
+    (minimal repro: a `&mut self` function whose ensures reads a field
+    after calling a spec that only mentions another field — fails).
+    Every spec that reads a field across a call boundary must state its
+    preservation explicitly; `va.rs`'s `remove_at` frames
+    `lost_pages`/`next`, and `alloc`'s `None`-path frames the whole
+    state.  This is stricter than most separation-logic-flavored
+    tools and is the single largest spec-volume cost in `va.rs`.
+15. **Bitwise operators are uninterpreted in the default solver mode.**
+    Even `(v & !m) & m == 0` fails; facts need `by(bit_vector)` on an
+    `assert` or a `proof fn`.  The bit-vector encoding re-encodes
+    arithmetic modularly and "cannot reason over symbolic integer
+    values", so an int-domain equation (e.g. `v as int == value as int
+    + m` from `checked_add`'s returns-spec) loses its no-overflow
+    content inside a `by(bit_vector)` step.  `va.rs`'s `align_up`
+    therefore proves its lower bound in two stages (pure-BV identities
+    `x & ~m == x - (x & m)` and `x & m <= m` as context-free
+    `by(bit_vector)` asserts, then default-mode linear chaining with
+    the int equation) and its upper bound in one bit-vector step
+    (masking only clears bits, so no overflow content is needed).
+    `usize::MAX` cannot appear in a `by(bit_vector)` expression at all.
+16. **`assume_specification` for primitive inherent methods is
+    half-supported.**  `usize::is_power_of_two` has no vstd spec; a
+    local `assume_specification[usize::is_power_of_two]` with the exact
+    core definition makes *exec-mode* calls transparent (the allocation
+    guards verify), but the item the call sites resolve to
+    (`core::num::<impl usize>::is_power_of_two`) is not writable in
+    source, and *method-syntax* calls in spec clauses (`align
+    .is_power_of_two()` inside `ensures`) still fail with "cannot call
+    ... with mode exec".  Workaround: state the unfolded predicate
+    (`is_pow2`) as an `open spec fn` in specifications.  The
+    `core::num::<impl usize>::...` display path from the error message
+    does not parse.
+17. **Spec-mode arithmetic promotes and `let` is unavailable in
+    clauses.**  In `requires`/`ensures`/invariants, `usize + usize`
+    and `usize - usize` produce `int` (so `x & (y - 1)` is a type
+    error — cast with `as usize`, or use `wrapping_add`, which stays
+    in the usize/bit-vector domain); `let` bindings inside an
+    `ensures` are a parse error (repeat the expression instead);
+    `usize::MAX` and friends work in default-mode clauses but not in
+    `by(bit_vector)` expressions (see §5.15).
 
 ## 6. Layer fit
 
@@ -262,13 +317,20 @@ coverage grows.
     (§5.13).  Walk *results* on non-empty lists stay opaque without a
     ghost list model (Phase 3), so specs characterize the empty-list
     outcomes and the count bookkeeping exactly.
-  - Remaining for the original Phase 2 scope: `va.rs` (PTE bit-level
-    specs are the bulk of the work).
+- **VA allocator (done, 2026-12-20)**: `common/src/va.rs` verified
+  (`verify_verus/va.rs`, 39/0), closing Phase 2.  (An earlier revision
+  of this roadmap described the remaining item as "PTE bit-level
+  specs"; that was a mix-up — the PTE code lives in `arch/` (out of
+  scope), and `va.rs` is the VMALLOC-window range allocator.)  The
+  proof established the framing (§5.14) and bit-vector (§5.15)
+  findings above; free-list contents stay with the Phase 3 ghost list
+  model.
 - **Phase 3**: unsafe `common` allocators (slab/segment) via
   `vstd::raw_ptr`; turnstile ghost list model (would make walk results
-  transparent); bitmap word-level model to replace the `allocated_frames`
-  trusted ensures; consider `cargo-verus` on a dedicated verified crate
-  once multi-crate workflows stabilize.
+  transparent); va ghost list model (coalescing outcomes and
+  alloc-free-alloc chains); bitmap word-level model to replace the
+  `allocated_frames` trusted ensures; consider `cargo-verus` on a
+  dedicated verified crate once multi-crate workflows stabilize.
 - Engineering: pin the weekly Verus release in CI (like the TLA+ tools),
   budget CI time, and wire `check-drift.sh` into the review checklist.
 

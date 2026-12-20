@@ -32,8 +32,9 @@ recorded blob in the same change.
 | `reap.rs` | `kernel_core/src/reap.rs` | 10 verified, 0 errors |
 | `frame_alloc.rs` | `common/src/frame_alloc.rs` | 35 verified, 0 errors |
 | `turnstile.rs` | `kernel_core/src/turnstile.rs` | 34 verified, 0 errors |
+| `va.rs` | `common/src/va.rs` | 39 verified, 0 errors |
 
-All four files are part of the `make verus` gate (`run.sh`).
+All five files are part of the `make verus` gate (`run.sh`).
 
 ## Rewrites and trusted boundaries in the copies
 
@@ -88,6 +89,37 @@ of a Verus limitation:
    `invariant_except_break` exists (Verus's hint for exit-dependent
    facts) but is not accepted with `while let` heads in this release;
    the disjunct formulation is the workaround.
+7. `va.rs` adds three more Verus-mandated shapes (all marked in the
+   file):
+   - **No automatic framing.**  Verus does not assume that fields a
+     function's spec does not mention are preserved: after any call, an
+     unmentioned field is unknown to the caller.  Every spec that reads
+     a field across a call boundary therefore states its preservation
+     explicitly (`remove_at` frames `lost_pages`/`next`; `alloc`'s
+     `None` path frames the whole state).  The same applies at loop
+     heads: a field that is merely *not written* still loses its
+     "unchanged since entry" tie unless pinned by an invariant
+     (`self.lost_pages == old(self).lost_pages` and friends).
+   - **Bitwise operators are uninterpreted** in the default solver
+     mode; even `(v & !m) & m == 0` needs `by(bit_vector)`.  The
+     bit-vector encoding drops the no-overflow content of int-domain
+     equations, so `align_up`'s lower bound is proved in two stages
+     (pure-BV identities as `by(bit_vector)` asserts, then default-mode
+     chaining); the upper bound goes through in one bit-vector step.
+   - **`usize::is_power_of_two` has no vstd specification** and the
+     path the call sites resolve to (`core::num::<impl usize>::...`)
+     is not writable in source.  A local `assume_specification` with
+     the exact core definition makes the allocation guards
+     transparent; because method-syntax calls do not resolve to an
+     `assume_specification` in spec clauses, specifications use the
+     unfolded `is_pow2` spec predicate instead.
+8. `va.rs` overflow rewrites: `add_free_pages`'s unbounded `pages`
+   parameter makes the exec-mode overflow obligations unprovable, so
+   the five arithmetic sites use `wrapping_add`/`wrapping_mul`
+   (release-mode equivalence, as in `frame_alloc.rs`; a debug-mode
+   kernel would panic at those sites instead — a documented
+   divergence).  The success-side window claim is stated with
+   `wrapping_mul` accordingly.
 
 ## Known spec-coverage gaps
 
@@ -97,6 +129,19 @@ of a Verus limitation:
 - `Option::map_or` (closure-taking) is a hard error, not merely
   unspecced; `checked_add`, `count_ones`, `is_some`/`is_none`,
   `Ord::min`, `%` and slicing all have specifications.
+- `usize::is_power_of_two` has no specification (va.rs works around it
+  with a local `assume_specification`; see above).  Method-syntax
+  calls to an `assume_specification`'d function do not resolve in spec
+  clauses — state unfolded spec predicates instead.
+- `Option::expect`/`unwrap` generate panic obligations on `None`
+  (they are checked, not silently trusted).
+- Bitwise `&`/`|`/`^`/`!`/`<<`/`>>` are uninterpreted in the default
+  solver mode; facts about them need `by(bit_vector)` (see above).
+- `va.rs`'s free-list *contents* (which ranges coalesce, when `free`
+  returns true on a non-empty list, alloc-then-free-then-alloc chains)
+  need the ghost list model — Phase 3.  The current specs characterize
+  the empty-list outcomes, the window/alignment soundness of every
+  returned range, the `lost_pages` deltas, and capacity preservation.
 
 ## Running
 
