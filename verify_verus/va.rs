@@ -5,7 +5,7 @@
 // Source blob (git hash-object): 04035a035264d195ff2421cc1a7944c1497c8211
 // Verified with Verus 0.2026.12.13.c2ee748 (vstd 0.0.0-2026-12-13-1030,
 // Z3 4.16.0).  Run with:  verus verify_verus/va.rs
-// Status: 39 verified, 0 errors (2026-12-20).
+// Status: 46 verified, 0 errors (2026-12-21).
 //
 // Kernel logic is unchanged except at the spots marked [rewrite];
 // annotations are what a real integration would have to add.
@@ -406,10 +406,35 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
         self.free_len -= 1;
     }
 
+    /// Spec mirror of [`Self::align_up`]'s body (Phase 3, first-fit
+    /// transparency).  `align - 1` promotes to `int` in spec mode, so the
+    /// mirror routes through `checked_sub`; callers have `align >= 1`,
+    /// which is exactly where the two forms coincide (the exec body's
+    /// `align - 1` is provably the same value).  The exec function carries
+    /// `when_used_as_spec`, and its `ensures` ties the result to this
+    /// mirror, so spec clauses can refer to the scan loop's alignment
+    /// computation syntactically.
+    pub open spec fn align_up_spec(value: usize, align: usize) -> Option<usize> {
+        match align.checked_sub(1) {
+            Some(m1) =>
+                match value.checked_add(m1) {
+                    Some(v) => Some(v & !m1),
+                    None => None,
+                },
+            None => None,
+        }
+    }
+
+    #[verifier::when_used_as_spec(align_up_spec)]
     fn align_up(value: usize, align: usize) -> (r: Option<usize>)
         requires
             align >= 1,
         ensures
+            // The result is exactly the spec mirror's (Phase 3): spec
+            // clauses (the first-fit predicate below) can then refer to
+            // this computation syntactically, and the exec body's `?`
+            // exits line up with the mirror's `None` cases.
+            r == Self::align_up_spec(value, align),
             // Mask alignment holds for any `align`; combined with the
             // guard's power-of-two check (and concrete aligns in the
             // property checks) this gives full `% align == 0` alignment.
@@ -486,6 +511,25 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
         start
     }
 
+    /// `alloc`'s scan-loop fit check, mirrored as a pure spec (Phase 3,
+    /// first-fit transparency).  It reproduces the loop body's computation
+    /// exactly — `size = pages * VA_PAGE`, the aligned start via
+    /// [`align_up_spec`], `end = start + size`, fit iff `end <=
+    /// range_end` — with every `checked` operation's `Some`-ness part of
+    /// the predicate, so "fits" is precisely "the loop body would return
+    /// `Some` here".  The `range_end` comparison is stated in the int
+    /// domain via the entry's own start/pages (for an in-window entry,
+    /// `range.end()` is `Some` and equals that sum, by its spec).
+    pub open spec fn alloc_fits(range: VaRange, pages: usize, align: usize) -> bool {
+        let size = pages.checked_mul(VA_PAGE);
+        let start = Self::align_up_spec(range.start, align);
+        size.is_some()
+            && start.is_some()
+            && start.unwrap().checked_add(size.unwrap()).is_some()
+            && (start.unwrap().checked_add(size.unwrap()).unwrap() as int)
+                <= (range.start as int) + (range.pages as int) * (VA_PAGE as int)
+    }
+
     /// Allocate `pages` pages at `align` bytes and return the page-aligned
     /// start.
     pub fn alloc(&mut self, pages: usize, align: usize) -> (r: Option<usize>)
@@ -510,6 +554,21 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                 && (old(self).next as int) + (align as int) - 1
                     + (pages as int) * (VA_PAGE as int)
                     <= END as int
+                ==> r.is_some(),
+            // First-fit transparency (Phase 3): when the guard
+            // hypotheses hold and some listed entry fits the request —
+            // under a comfortable-bounds hypothesis (`align + 2*END <=
+            // MAX`) that rules out every `?` exit — the scan returns
+            // `Some`: a fitting entry is always reached before the scan
+            // can exhaust (the loop invariant refutes the fit of every
+            // earlier position) or fall through to the bump path.
+            pages != 0
+                && is_pow2(align)
+                && align >= VA_PAGE
+                && align as int + 2 * (END as int) <= usize::MAX as int
+                && (exists|i: int|
+                    0 <= i < old(self).free_len as int
+                        && Self::alloc_fits(old(self).free@[i as int], pages, align))
                 ==> r.is_some(),
             // Soundness of whatever was returned.
             r.is_some() ==>
@@ -560,6 +619,23 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                 // `size` is a pre-loop local: its equation with `pages` is
                 // dropped at the loop head and must be restated.
                 size as int == pages as int * VA_PAGE as int,
+                // First-fit transparency: no entry before the cursor fits
+                // the request — the loop only advances when its fit check
+                // fails, and the check is exactly `alloc_fits` (the body's
+                // computation is tied to the mirror by `align_up`'s
+                // `r == align_up_spec(...)` ensures).  At loop exhaustion
+                // this refutes every entry's fit, contradicting the
+                // first-fit postcondition's hypothesis; the `?` exits are
+                // excluded by the comfortable-bounds hypothesis.
+                forall|j: int|
+                    0 <= j < i ==> !Self::alloc_fits(self.free@[j as int], pages, align),
+                // The scan reads but never writes the list (the fit path
+                // returns through `take_range`), so the array stays the
+                // entry-state array: the first-fit hypothesis quantifies
+                // over `old(self).free`, the invariant above over
+                // `self.free`, and this tie is what connects them at the
+                // `?` exits and at loop exhaustion.
+                forall|k: int| 0 <= k < N ==> self.free@[k] == old(self).free@[k],
                 pages != 0,
                 align >= VA_PAGE,
             decreases self.free_len - i
@@ -811,6 +887,33 @@ fn free_on_empty_list_lands_at_zero() {
     assert(fr == 1);
     let lp = s.lost_pages();
     assert(lp == 0);
+}
+
+/// First-fit transparency (Phase 3): with the list contents characterized
+/// by the empty-free lemma (exactly one entry `{TBASE, 4}`), a 2-page
+/// request fits it, so `alloc`'s first-fit ensures gives `Some` — the
+/// lemma's concrete face.
+fn first_fit_success() {
+    let mut s = TestSpace::new();
+    assert(is_pow2(VA_PAGE)) by(bit_vector);
+    let ok = s.free(TBASE, 4);
+    assert(ok);
+    // First-fit hypothesis at the call site: the single listed entry
+    // `{TBASE, 4}` (empty-free characterization) fits a 2-page request.
+    // The alignment mask on the page-aligned `TBASE` is itself — a
+    // concrete bit-vector fact in the exact cast structure
+    // `align_up_spec` uses.  The checked operations' `Some`-ness and the
+    // rest of the fit are int-domain; with the mask known, the default
+    // solver reduces the whole predicate.
+    assert(((((TBASE + (VA_PAGE - 1)) as usize) & !((VA_PAGE - 1) as usize)) == TBASE))
+        by(bit_vector);
+    assert(TestSpace::alloc_fits(s.free@[0 as int], 2, VA_PAGE));
+    let c = s.alloc(2, VA_PAGE);
+    assert(c.is_some());
+    let cs = c.unwrap();
+    assert(cs >= TBASE);
+    assert(cs + 2 * VA_PAGE <= TEND);
+    assert(cs & ((VA_PAGE - 1) as usize) == 0);
 }
 
 }
