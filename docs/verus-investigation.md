@@ -351,20 +351,36 @@ coverage grows.
   findings above.  Phase 3 increment 1a then landed: `space_ok` is now
   preserved through every mutator (`add_free_pages`, `remove_at`,
   `take_range`, `alloc`, `alloc_prefix`, `free`), so alloc-free-alloc
-  chains verify end to end (§5.18–5.19).  Still open: the first-fit
-  success lemma, `free`'s true-outcome on a non-empty list, and exact
-  reuse transparency (ghost list model / list-contents lemmas).
+  chains verify end to end (§5.18–5.19).  The first-fit success lemma
+  and reuse transparency have since landed (Phase 3 below); still open:
+  `free`'s true-outcome on a non-empty list and strong (first-fit
+  deterministic) reuse, which need the ghost list model /
+  list-contents lemmas.
 - **Phase 3 (in progress)**:
-  - **va ghost list model — increment 1a done**: `space_ok` preservation
-    across all mutators (§5.18–5.19); chains verify.  Increment 1b
-    (partial): an in-window free onto an **empty** list is characterized
-    exactly (success, position 0, no loss).  Remaining: the first-fit
-    success lemma, `free`-true on **non-empty** lists, and reuse
-    transparency.  A first-fit lemma in `ensures` style hits a
-    structural obstacle (the existential witness is not referenceable
-    by the scan loop's invariants), so the clean route is the ghost
-    list model — a `Seq<VaRange>` mirror whose evolution the specs
-    describe.
+  - **va first-fit + reuse transparency — done (2026-12-21)**:
+    `alloc`'s first-fit success lemma and (weakened) reuse transparency
+    are proved **without** a ghost list, via a pure-spec mirror of the
+    scan loop's fit check.  `alloc_fits` mirrors the body's computation
+    (`align_up` via `when_used_as_spec(align_up_spec)`, tied by the
+    ensures `r == align_up_spec(...)`); the scan loop carries
+    `forall j < i. !alloc_fits(free@[j])` plus array equality as
+    invariants.  Two ensures follow: first-fit success (`exists fits
+    ==> r.is_some()`, under a comfortable-bounds hypothesis
+    `align + 2*END <= MAX` that excludes every `?` exit) and
+    content / reuse (`r == Some(s)` for the `align_up` of a fitting
+    entry; `first_fit_success` shows `free(TBASE, 4)` then `alloc(2)`
+    → `Some(TBASE)`).  This overturns the earlier prediction that
+    first-fit needed the ghost list — it needed only a mirror of the
+    scan computation.
+  - **va ghost list model — remaining order-dependent claims**:
+    increment 1a (`space_ok` preservation across all mutators,
+    §5.18–5.19) and increment 1b's empty-list characterization are
+    done.  The ghost `Seq<VaRange>` mirror remains the route for
+    `free`-true on **non-empty** lists and strong (first-fit
+    deterministic) reuse; the latter also needs a nested quantifier
+    inside an `exists` whose trigger Verus cannot infer (the
+    nested-quantifier wall), so the weakened (existential-witness)
+    content ensures is what is proved for now.
   - **va route A (tried, reverted, 2026-12-21)**: a relation-invariant
     route — keep the list as an uninterpreted `Seq` and prove final-state
     orderedness/merge properties instead of a full mirror.  Result:

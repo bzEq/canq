@@ -179,20 +179,38 @@ of a Verus limitation:
   characterize the empty-list outcomes, the window/alignment soundness
   of every returned range, the `lost_pages` deltas (including "success
   never loses pages"), capacity, and `space_ok` preservation.
-  **Still open (Phase 3):** the first-fit success lemma, `free`'s
-  true-outcome on a **non-empty** list, and exact reuse transparency.
-  These need the free list's *order* structure.  A `list_ordered`
-  (sorted + non-adjacent) predicate was added and `remove_at`'s
-  orderedness preservation proved cleanly (a single left-shift whose
-  result ties to `old(self)` via the relation invariants) — but the
-  order-sensitive claims are blocked upstream: `add_free_pages`'s
-  coalescing runs `remove_at` calls *before* the insert's right-shift,
-  so the pre-shift list is "old list minus the coalesced entries", not
-  `old(self)`, and Verus can only reference `old(self)`.  Orderedness
-  is also not a loop invariant of the shifting loops (the mid-shift
-  array is transiently unordered, e.g. `[B, B, C]`).  So the clean
-  route is a ghost `Seq<VaRange>` list model whose evolution the specs
-  describe, not a stronger array predicate.
+  **First-fit + reuse transparency (Phase 3, done):** `alloc`'s scan
+  loop carries an `alloc_fits` predicate — a pure-spec mirror of the
+  body's fit check, with `align_up` mirrored via `when_used_as_spec`
+  and tied by the ensures `r == align_up_spec(...)` — as the loop
+  invariant `forall j < i. !alloc_fits(free@[j])`.  This yields
+  first-fit success (`exists fits ==> r.is_some()`, under a
+  comfortable-bounds hypothesis `align + 2*END <= MAX` that excludes
+  every `?` exit) and content / reuse transparency (`r == Some(s)` for
+  the `align_up` of a fitting entry).  `first_fit_success` shows the
+  concrete reuse: `free(TBASE, 4)` then `alloc(2, VA_PAGE)` returns
+  `Some(TBASE)` — the freed range's start, not merely "some address in
+  the window".  Notably this needed *no* ghost list, only a mirror of
+  the scan computation; the call-site `align_up_spec` reduction needs
+  the alignment mask as a concrete `by(bit_vector)` fact in the exact
+  cast structure the mirror uses.
+  **Still open (Phase 3):** `free`'s true-outcome on a **non-empty**
+  list, and pinning the scan's *first* fitting entry (strong reuse
+  determinism).  The content clause leaves its witness existentially
+  quantified because pinning "first" needs a nested quantifier
+  (`forall j < i. !alloc_fits(j)`) inside an `exists`, whose trigger
+  Verus cannot infer (the nested-quantifier wall).  Both need the free
+  list's *order* structure.  A `list_ordered` (sorted + non-adjacent)
+  predicate was added and `remove_at`'s orderedness preservation proved
+  cleanly — but the order-sensitive claims are blocked upstream:
+  `add_free_pages`'s coalescing runs `remove_at` calls *before* the
+  insert's right-shift, so the pre-shift list is "old list minus the
+  coalesced entries", not `old(self)`, and Verus can only reference
+  `old(self)`.  Orderedness is also not a loop invariant of the
+  shifting loops (the mid-shift array is transiently unordered, e.g.
+  `[B, B, C]`).  So the clean route for these is a ghost `Seq<VaRange>`
+  list model whose evolution the specs describe, not a stronger array
+  predicate.
 
 ## Running
 
