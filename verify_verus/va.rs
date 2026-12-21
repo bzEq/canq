@@ -570,6 +570,33 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                     0 <= i < old(self).free_len as int
                         && Self::alloc_fits(old(self).free@[i as int], pages, align))
                 ==> r.is_some(),
+            // First-fit content / reuse transparency (Phase 3): under the
+            // same hypotheses, the `Some` the scan path returns is the
+            // aligned start of a fitting entry.  `alloc_fits` already
+            // carries `align_up_spec`'s `Some`-ness, so the mirror value
+            // is defined for the witness; `align_up`'s ensures ties the
+            // exec start to it, and `take_range` returns that start.  The
+            // bump path is reached only when no entry fits, so this
+            // hypothesis excludes it.  This is what makes free-then-alloc
+            // reuse transparent: the returned address is pinned to a
+            // listed entry, not just "in the window".  (The scan returns
+            // the *first* fitting entry; pinning that order detail needs
+            // a nested quantifier whose trigger Verus cannot infer, so
+            // the witness is left existentially quantified — enough for
+            // the characterized single-entry reuse case.)
+            pages != 0
+                && is_pow2(align)
+                && align >= VA_PAGE
+                && align as int + 2 * (END as int) <= usize::MAX as int
+                && (exists|i: int|
+                    0 <= i < old(self).free_len as int
+                        && Self::alloc_fits(old(self).free@[i as int], pages, align))
+                ==> (exists|i: int, s: usize|
+                    0 <= i < old(self).free_len as int
+                        && Self::alloc_fits(old(self).free@[i as int], pages, align)
+                        && Self::align_up_spec(old(self).free@[i as int].start, align)
+                            == Some(s)
+                        && r == Some(s)),
             // Soundness of whatever was returned.
             r.is_some() ==>
                 r.unwrap() & ((align - 1) as usize) == 0
@@ -889,10 +916,12 @@ fn free_on_empty_list_lands_at_zero() {
     assert(lp == 0);
 }
 
-/// First-fit transparency (Phase 3): with the list contents characterized
-/// by the empty-free lemma (exactly one entry `{TBASE, 4}`), a 2-page
-/// request fits it, so `alloc`'s first-fit ensures gives `Some` — the
-/// lemma's concrete face.
+/// First-fit + reuse transparency (Phase 3): with the list contents
+/// characterized by the empty-free lemma (exactly one entry `{TBASE, 4}`),
+/// a 2-page request fits it, so `alloc` returns `Some` — and the content
+/// ensures pin the returned address to the listed entry, demonstrating
+/// free-then-alloc reuse (the allocation returns the freed range's start,
+/// not merely "some address in the window").
 fn first_fit_success() {
     let mut s = TestSpace::new();
     assert(is_pow2(VA_PAGE)) by(bit_vector);
@@ -907,9 +936,15 @@ fn first_fit_success() {
     // solver reduces the whole predicate.
     assert(((((TBASE + (VA_PAGE - 1)) as usize) & !((VA_PAGE - 1) as usize)) == TBASE))
         by(bit_vector);
+    // The aligned start of the page-aligned `TBASE` is `TBASE` itself.
+    assert(TestSpace::align_up_spec(TBASE, VA_PAGE) == Some(TBASE));
     assert(TestSpace::alloc_fits(s.free@[0 as int], 2, VA_PAGE));
     let c = s.alloc(2, VA_PAGE);
-    assert(c.is_some());
+    // Reuse transparency (Phase 3): the content ensures pins the returned
+    // address to the listed entry — here the single `{TBASE, 4}` entry —
+    // so the allocation reuses the freed range's start, not just "some
+    // address in the window".
+    assert(c == Some(TBASE));
     let cs = c.unwrap();
     assert(cs >= TBASE);
     assert(cs + 2 * VA_PAGE <= TEND);
