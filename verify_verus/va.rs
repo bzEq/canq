@@ -570,20 +570,18 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                     0 <= i < old(self).free_len as int
                         && Self::alloc_fits(old(self).free@[i as int], pages, align))
                 ==> r.is_some(),
-            // First-fit content / reuse transparency (Phase 3): under the
-            // same hypotheses, the `Some` the scan path returns is the
-            // aligned start of a fitting entry.  `alloc_fits` already
-            // carries `align_up_spec`'s `Some`-ness, so the mirror value
-            // is defined for the witness; `align_up`'s ensures ties the
-            // exec start to it, and `take_range` returns that start.  The
-            // bump path is reached only when no entry fits, so this
-            // hypothesis excludes it.  This is what makes free-then-alloc
-            // reuse transparent: the returned address is pinned to a
-            // listed entry, not just "in the window".  (The scan returns
-            // the *first* fitting entry; pinning that order detail needs
-            // a nested quantifier whose trigger Verus cannot infer, so
-            // the witness is left existentially quantified — enough for
-            // the characterized single-entry reuse case.)
+            // First-fit determinism / exact reuse transparency (Phase 3):
+            // under the same hypotheses, the `Some` the scan path returns
+            // is pinned — for any index `i` that is the *first* fitting
+            // entry (no earlier entry fits), `r == Some(align_up(free@[i]
+            // .start))`.  Stated as a `forall` over the (i, s) pair rather
+            // than an `exists`: a nested quantifier inside an `exists`
+            // body defeats Verus's trigger inference, but the same
+            // quantifier in an antecedent position is fine.  Callers
+            // supply the first-fit facts (trivial for a single-entry
+            // list) to pin the result.  The scan's own invariant
+            // (`!alloc_fits` below the cursor) makes the scan's return
+            // index the first fitting one, so the body satisfies this.
             pages != 0
                 && is_pow2(align)
                 && align >= VA_PAGE
@@ -591,12 +589,17 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                 && (exists|i: int|
                     0 <= i < old(self).free_len as int
                         && Self::alloc_fits(old(self).free@[i as int], pages, align))
-                ==> (exists|i: int, s: usize|
+                ==> forall|i: int, s: usize|
                     0 <= i < old(self).free_len as int
                         && Self::alloc_fits(old(self).free@[i as int], pages, align)
+                        && (forall|j: int|
+                            0 <= j < old(self).free_len as int
+                                && Self::alloc_fits(
+                                    old(self).free@[j as int], pages, align)
+                                ==> i <= j)
                         && Self::align_up_spec(old(self).free@[i as int].start, align)
                             == Some(s)
-                        && r == Some(s)),
+                    ==> r == Some(s),
             // Soundness of whatever was returned.
             r.is_some() ==>
                 r.unwrap() & ((align - 1) as usize) == 0
@@ -940,10 +943,12 @@ fn first_fit_success() {
     assert(TestSpace::align_up_spec(TBASE, VA_PAGE) == Some(TBASE));
     assert(TestSpace::alloc_fits(s.free@[0 as int], 2, VA_PAGE));
     let c = s.alloc(2, VA_PAGE);
-    // Reuse transparency (Phase 3): the content ensures pins the returned
-    // address to the listed entry — here the single `{TBASE, 4}` entry —
-    // so the allocation reuses the freed range's start, not just "some
-    // address in the window".
+    // Exact reuse transparency (Phase 3): the first-fit determinism clause
+    // pins the returned address to the *first* fitting entry.  Here the
+    // list has the single `{TBASE, 4}` entry, so index 0 is trivially the
+    // first fitting one and the clause yields `r == Some(align_up(TBASE))
+    // == Some(TBASE)` — the allocation reuses the freed range's start, not
+    // merely "some address in the window".
     assert(c == Some(TBASE));
     let cs = c.unwrap();
     assert(cs >= TBASE);
