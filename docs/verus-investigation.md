@@ -286,6 +286,21 @@ Ordered roughly by impact:
      is false for negative `k` (out-of-bounds index), so every
      array-reading quantifier needs the `0 <=` guard that `space_ok`
      already carries.
+20. **Nested-quantifier trigger wall, and the antecedent-position
+    workaround.**  A postcondition of the form `exists i, s. P(i) &&
+    (forall j. Q(j) ==> i <= j) && ...` — an `exists` whose body
+    contains a `forall` — defeats Verus's automatic trigger inference
+    ("could not automatically infer triggers"), even with an explicit
+    `#[trigger]` annotation.  The workaround is to move the nested
+    quantifier into an *antecedent*: `forall i, s. (P(i) && (forall j.
+    Q(j) ==> i <= j) && ...) ==> r == Some(s)`.  Same quantifiers, but
+    in an implication's hypothesis position, where inference succeeds.
+    This turned va's weakened reuse clause (existential witness) into an
+    exact first-fit determinism clause.  Relatedly, a large quantified
+    biconditional postcondition (va's `free_succeeds` under
+    `list_wellformed`) can exceed the default SMT resource limit;
+    `--rlimit 60` discharges it while the proof still converges in ~3s
+    (the limit bounds the search, it does not slow a converging one).
 
 ## 6. Layer fit
 
@@ -351,36 +366,56 @@ coverage grows.
   findings above.  Phase 3 increment 1a then landed: `space_ok` is now
   preserved through every mutator (`add_free_pages`, `remove_at`,
   `take_range`, `alloc`, `alloc_prefix`, `free`), so alloc-free-alloc
-  chains verify end to end (§5.18–5.19).  The first-fit success lemma
-  and reuse transparency have since landed (Phase 3 below); still open:
-  `free`'s true-outcome on a non-empty list and strong (first-fit
-  deterministic) reuse, which need the ghost list model /
-  list-contents lemmas.
+  chains verify end to end (§5.18–5.19).  The first-fit success lemma,
+  exact reuse transparency, and the boolean free-outcome
+  characterization have since landed (Phase 3 below); still open: the
+  list-*content* face of the mirror (the coalesced entry itself, e.g.
+  `free_ranges() == 1` after coalescing) and proving `list_wellformed`
+  is preserved through the shift loops.
 - **Phase 3 (in progress)**:
-  - **va first-fit + reuse transparency — done (2026-12-21)**:
-    `alloc`'s first-fit success lemma and (weakened) reuse transparency
-    are proved **without** a ghost list, via a pure-spec mirror of the
-    scan loop's fit check.  `alloc_fits` mirrors the body's computation
+  - **va first-fit + exact reuse transparency — done (2026-12-21)**:
+    `alloc`'s first-fit success lemma and exact reuse transparency are
+    proved **without** a ghost list, via a pure-spec mirror of the scan
+    loop's fit check.  `alloc_fits` mirrors the body's computation
     (`align_up` via `when_used_as_spec(align_up_spec)`, tied by the
     ensures `r == align_up_spec(...)`); the scan loop carries
     `forall j < i. !alloc_fits(free@[j])` plus array equality as
     invariants.  Two ensures follow: first-fit success (`exists fits
     ==> r.is_some()`, under a comfortable-bounds hypothesis
-    `align + 2*END <= MAX` that excludes every `?` exit) and
-    content / reuse (`r == Some(s)` for the `align_up` of a fitting
-    entry; `first_fit_success` shows `free(TBASE, 4)` then `alloc(2)`
-    → `Some(TBASE)`).  This overturns the earlier prediction that
-    first-fit needed the ghost list — it needed only a mirror of the
-    scan computation.
-  - **va ghost list model — remaining order-dependent claims**:
-    increment 1a (`space_ok` preservation across all mutators,
-    §5.18–5.19) and increment 1b's empty-list characterization are
-    done.  The ghost `Seq<VaRange>` mirror remains the route for
-    `free`-true on **non-empty** lists and strong (first-fit
-    deterministic) reuse; the latter also needs a nested quantifier
-    inside an `exists` whose trigger Verus cannot infer (the
-    nested-quantifier wall), so the weakened (existential-witness)
-    content ensures is what is proved for now.
+    `align + 2*END <= MAX` that excludes every `?` exit) and exact
+    reuse — the returned `Some` is pinned to the aligned start of the
+    *first* fitting entry.  Pinning "first" needs a nested quantifier
+    (`forall j. fits(j) ==> i <= j`); the workaround is to state it in
+    an *antecedent* position (`forall i, s. first-fit(i) &&
+    align_up_spec(...) == Some(s) ==> r == Some(s)`) instead of inside
+    an `exists` body, where trigger inference fails.  `first_fit_success`
+    shows `free(TBASE, 4)` then `alloc(2)` → `Some(TBASE)`.  This
+    overturns the earlier prediction that first-fit needed the ghost
+    list — it needed only a mirror of the scan computation.
+  - **va ghost list model — boolean face done, content face open
+    (2026-12-23)**: increment 1a (`space_ok` preservation, §5.18–5.19)
+    and 1b's empty-list characterization are done.  The **boolean**
+    free-outcome is now characterized: `add_free_pages`/`free` carry a
+    biconditional `r <==> free_succeeds` under a `list_wellformed`
+    hypothesis (entries sorted, pairwise disjoint, non-zero pages).
+    `free_succeeds` negates the four `false` exits (window, prev /
+    next-overlap, capacity) existentially over the list, so the
+    postcondition avoids the scan's exec locals; under `list_wellformed`
+    they match the positional checks (the scan pins `pos` to the first
+    entry with `free@[pos].start >= start`, and sorted + disjoint make
+    the straddling / inside entries unique and positional).  This is the
+    ghost mirror in lighter form — a hypothesis bundle over the concrete
+    array, not a ghost `Seq` field, so the struct layout is untouched.
+    `free_coalesces_success` / `free_overlap_fails` exercise both faces.
+    The proof needs a raised SMT resource limit (`--rlimit 60` in
+    `run.sh`; it still converges in ~3s).  **Open:** the list-*content*
+    face (the coalesced entry itself, e.g. `free_ranges() == 1` after
+    coalescing, and the full `alloc_and_free_coalesce` chain) and
+    proving `list_wellformed` preservation through the shift loops —
+    blocked upstream as route A found (the pre-shift list is "old minus
+    coalesced", not `old(self)`; the mid-shift array is transiently
+    unordered).  A ghost `Seq<VaRange>` model, or a per-position
+    relation invariant carried across the shift, is the route.
   - **va route A (tried, reverted, 2026-12-21)**: a relation-invariant
     route — keep the list as an uninterpreted `Seq` and prove final-state
     orderedness/merge properties instead of a full mirror.  Result:

@@ -173,44 +173,59 @@ of a Verus limitation:
 - `va.rs` now preserves `space_ok` through every mutator
   (`add_free_pages`, `remove_at`, `take_range`, `alloc`, `alloc_prefix`,
   `free`), so alloc-free-alloc chains verify end to end (see
-  `alloc_free_alloc_chain`), and an in-window free onto an **empty**
-  list is characterized exactly (success, lands at position 0, loses
-  nothing — `free_on_empty_list_lands_at_zero`).  The current specs
-  characterize the empty-list outcomes, the window/alignment soundness
-  of every returned range, the `lost_pages` deltas (including "success
-  never loses pages"), capacity, and `space_ok` preservation.
-  **First-fit + reuse transparency (Phase 3, done):** `alloc`'s scan
-  loop carries an `alloc_fits` predicate — a pure-spec mirror of the
-  body's fit check, with `align_up` mirrored via `when_used_as_spec`
+  `alloc_free_alloc_chain`).  The current specs characterize the
+  empty-list outcomes, the window/alignment soundness of every returned
+  range, the `lost_pages` deltas (including "success never loses
+  pages"), capacity, and `space_ok` preservation.
+  **First-fit + exact reuse transparency (Phase 3, done):** `alloc`'s
+  scan loop carries an `alloc_fits` predicate — a pure-spec mirror of
+  the body's fit check, with `align_up` mirrored via `when_used_as_spec`
   and tied by the ensures `r == align_up_spec(...)` — as the loop
   invariant `forall j < i. !alloc_fits(free@[j])`.  This yields
   first-fit success (`exists fits ==> r.is_some()`, under a
   comfortable-bounds hypothesis `align + 2*END <= MAX` that excludes
-  every `?` exit) and content / reuse transparency (`r == Some(s)` for
-  the `align_up` of a fitting entry).  `first_fit_success` shows the
-  concrete reuse: `free(TBASE, 4)` then `alloc(2, VA_PAGE)` returns
-  `Some(TBASE)` — the freed range's start, not merely "some address in
-  the window".  Notably this needed *no* ghost list, only a mirror of
-  the scan computation; the call-site `align_up_spec` reduction needs
-  the alignment mask as a concrete `by(bit_vector)` fact in the exact
-  cast structure the mirror uses.
-  **Still open (Phase 3):** `free`'s true-outcome on a **non-empty**
-  list, and pinning the scan's *first* fitting entry (strong reuse
-  determinism).  The content clause leaves its witness existentially
-  quantified because pinning "first" needs a nested quantifier
-  (`forall j < i. !alloc_fits(j)`) inside an `exists`, whose trigger
-  Verus cannot infer (the nested-quantifier wall).  Both need the free
-  list's *order* structure.  A `list_ordered` (sorted + non-adjacent)
-  predicate was added and `remove_at`'s orderedness preservation proved
-  cleanly — but the order-sensitive claims are blocked upstream:
-  `add_free_pages`'s coalescing runs `remove_at` calls *before* the
-  insert's right-shift, so the pre-shift list is "old list minus the
-  coalesced entries", not `old(self)`, and Verus can only reference
-  `old(self)`.  Orderedness is also not a loop invariant of the
-  shifting loops (the mid-shift array is transiently unordered, e.g.
-  `[B, B, C]`).  So the clean route for these is a ghost `Seq<VaRange>`
-  list model whose evolution the specs describe, not a stronger array
-  predicate.
+  every `?` exit) and **exact** reuse transparency: the returned `Some`
+  is pinned to the aligned start of the *first* fitting entry.  Pinning
+  "first" needs a nested quantifier (`forall j. fits(j) ==> i <= j`);
+  the trick is to state it in an *antecedent* position
+  (`forall i, s. first-fit(i) && align_up_spec(...) == Some(s) ==>
+  r == Some(s)`) rather than inside an `exists` body, where Verus's
+  trigger inference fails.  `first_fit_success` shows the concrete
+  reuse: `free(TBASE, 4)` then `alloc(2, VA_PAGE)` returns `Some(TBASE)`
+  — the freed range's start, not merely "some address in the window".
+  This needed *no* ghost list, only a mirror of the scan computation;
+  the call-site `align_up_spec` reduction needs the alignment mask as a
+  concrete `by(bit_vector)` fact in the exact cast structure the mirror
+  uses.
+  **Free-outcome characterization (Phase 3, done — boolean face):**
+  `add_free_pages` and `free` carry a biconditional
+  `r <==> free_succeeds` under a `list_wellformed` hypothesis (entries
+  sorted, pairwise disjoint, non-zero pages).  `free_succeeds` negates
+  the four `false` exits (window, prev-overlap, next-overlap, capacity)
+  existentially over the list, so the postcondition needs no exec
+  locals; under `list_wellformed` they are equivalent to the positional
+  checks the body runs (the scan pins `pos` to the first entry with
+  `free@[pos].start >= start`, and sorted + disjoint make the
+  straddling / inside entries unique and positional).  The two faces
+  are exercised by `free_coalesces_success` (free-true on a coalescing
+  non-empty list — the kernel's `alloc_and_free_coalesce` free shape)
+  and `free_overlap_fails` (free-false on overlap).  This is the "ghost
+  mirror" in a lighter form: the list structure is a hypothesis bundle
+  over the concrete array, not a ghost `Seq` field, so the kernel's
+  struct layout is untouched.  The proof needs a raised SMT resource
+  limit (`--rlimit 60` in `run.sh`; it still converges in ~3s).
+  **Still open (Phase 3):** the list-*content* face of the mirror — the
+  coalesced entry itself (e.g. one `{TBASE, 6}` after the two coalescing
+  frees, giving `free_ranges() == 1`), and hence the full
+  `alloc_and_free_coalesce` chain — plus *proving* `list_wellformed` is
+  preserved through the coalescing/shift loops (it is a hypothesis here;
+  the kernel maintains it by construction).  The order-sensitive content
+  claims are blocked upstream: `add_free_pages`'s coalescing runs
+  `remove_at` calls *before* the insert's right-shift, so the pre-shift
+  list is "old list minus the coalesced entries", not `old(self)`, and
+  the mid-shift array is transiently unordered (e.g. `[B, B, C]`).  A
+  ghost `Seq<VaRange>` model, or a per-position relation invariant
+  carried across the shift, is the route for these.
 
 ## Running
 
