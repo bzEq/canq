@@ -86,6 +86,120 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
             && forall|k: int| 0 <= k < self.free_len as int ==> Self::in_window(self.free@[k])
     }
 
+    // ------------------------------------------------------------------
+    // Free-list structure predicates (Phase 3, ghost-mirror increment).
+    //
+    // The order-sensitive claims about `add_free_pages` (the exact
+    // true/false outcome of a free, and the coalescing it performs) need
+    // the list's *order* structure, which `space_ok` does not capture.
+    // Rather than a ghost `Seq` field, the structure is stated as
+    // predicates over the concrete array and carried as hypotheses on the
+    // mutators (and re-established by their preservation clauses), so the
+    // kernel's struct layout is untouched.  The kernel maintains all
+    // three by construction (empty start, sorted insertion, coalescing on
+    // every free, zero-page frees rejected); they are hypotheses here
+    // because proving their preservation through the coalescing/shift
+    // loops needs the same order structure.
+    // ------------------------------------------------------------------
+
+    /// The exact end of a range as an integer.  For an in-window range
+    /// this equals `VaRange::end`'s `Some` value (its spec); stated in the
+    /// int domain so specifications can compare ends without `Option`
+    /// plumbing.
+    pub open spec fn end_int(r: VaRange) -> int {
+        (r.start as int) + (r.pages as int) * (VA_PAGE as int)
+    }
+
+    /// The listed entries `free@[0..free_len]` are sorted by start
+    /// (non-decreasing).
+    pub open spec fn list_sorted(&self) -> bool {
+        forall|i: int, j: int|
+            0 <= i < j < self.free_len as int ==> self.free@[i].start <= self.free@[j].start
+    }
+
+    /// Pairwise non-overlapping: no earlier entry's end passes a later
+    /// entry's start.  Adjacent entries (`end == start`) are allowed — the
+    /// kernel coalesces them on every free, but the hypothesis need not
+    /// assume that.
+    pub open spec fn list_disjoint(&self) -> bool {
+        forall|i: int, j: int|
+            0 <= i < j < self.free_len as int
+                ==> Self::end_int(self.free@[i]) <= (self.free@[j].start as int)
+    }
+
+    /// Every listed entry has a non-zero page count.  The kernel maintains
+    /// this (a zero-page free is a no-op; `take_range`'s zero-page
+    /// remainders are dropped); the merge equivalences below use it to
+    /// rule out degenerate zero-length entries.
+    pub open spec fn list_nonempty(&self) -> bool {
+        forall|k: int| 0 <= k < self.free_len as int ==> self.free@[k].pages != 0
+    }
+
+    /// The three structure predicates at once — the hypothesis bundle the
+    /// order-sensitive claims below are stated under.
+    pub open spec fn list_wellformed(&self) -> bool {
+        self.list_sorted() && self.list_disjoint() && self.list_nonempty()
+    }
+
+    // ------------------------------------------------------------------
+    // Outcome predicates for `add_free_pages`'s true/false result (Phase
+    // 3, ghost-mirror increment).  Each negates one of the four `false`
+    // exits, stated existentially over the list so the postcondition can
+    // be written without the scan's exec locals (`pos`, `prev`, `next`).
+    // Under `list_wellformed` these are equivalent to the positional
+    // checks the body actually runs (the equivalences are the proof's
+    // content).
+    // ------------------------------------------------------------------
+
+    /// No listed entry straddles `start` — the prev-overlap exit
+    /// (`free[pos-1].end > start`) cannot fire.  An entry straddles `start`
+    /// iff `entry.start < start < entry.end`.
+    pub open spec fn no_entry_straddles(&self, start: usize) -> bool {
+        forall|k: int|
+            0 <= k < self.free_len as int
+                ==> !((self.free@[k].start as int) < (start as int)
+                    && Self::end_int(self.free@[k]) > (start as int))
+    }
+
+    /// No listed entry starts strictly inside `[start, start + pages*V)` —
+    /// the next-overlap exit (`end > next.start`) cannot fire.  (The merged
+    /// end is always `start + pages*V`, coalesced or not.)
+    pub open spec fn no_entry_inside(&self, start: usize, pages: usize) -> bool {
+        forall|k: int|
+            0 <= k < self.free_len as int
+                ==> !((start as int) <= (self.free@[k].start as int)
+                    && (self.free@[k].start as int)
+                        < (start as int) + (pages as int) * (VA_PAGE as int))
+    }
+
+    /// The capacity exit can pass: the list is not full, or a coalescing
+    /// neighbour exists (some entry ends exactly at `start` — left
+    /// coalesce — or starts exactly at `start + pages*V` — right coalesce),
+    /// which frees a slot before the `free_len == N` check.
+    pub open spec fn coalesce_or_room(&self, start: usize, pages: usize) -> bool {
+        self.free_len < N
+            || (exists|k: int|
+                0 <= k < self.free_len as int
+                    && Self::end_int(self.free@[k]) == (start as int))
+            || (exists|k: int|
+                0 <= k < self.free_len as int
+                    && (self.free@[k].start as int)
+                        == (start as int) + (pages as int) * (VA_PAGE as int))
+    }
+
+    /// The full success condition of `add_free_pages` for `pages > 0`:
+    /// in-window, no prev-overlap, no next-overlap, capacity reachable.
+    /// `r` is equivalent to this disjoined with the zero-page no-op.
+    pub open spec fn free_succeeds(&self, start: usize, pages: usize) -> bool {
+        (start as int) >= (BASE as int)
+            && (start as int) + (pages as int) * (VA_PAGE as int) <= (END as int)
+            && self.no_entry_straddles(start)
+            && self.no_entry_inside(start, pages)
+            && self.coalesce_or_room(start, pages)
+    }
+
+
+
     pub const fn new() -> (r: Self)
         requires
             BASE <= END,
@@ -196,6 +310,20 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                             start: start,
                             pages: pages,
                         }),
+            // Free-outcome characterization (Phase 3, ghost-mirror
+            // increment): under the list-structure hypotheses, `r` is
+            // equivalent to the success condition `free_succeeds` — the
+            // exact true/false outcome of the free.  This is the boolean
+            // face of the ghost mirror: the four `false` exits (window,
+            // prev-overlap, next-overlap, capacity) are negated
+            // existentially in `free_succeeds`, and under `list_wellformed`
+            // they are equivalent to the positional checks the body runs
+            // (the scan pins `pos` to the first entry with
+            // `free@[pos].start >= start`, and sorted + disjoint make the
+            // straddling / inside entries unique and positional).
+            old(self).list_wellformed()
+                && pages > 0
+                ==> (r <==> old(self).free_succeeds(start, pages)),
             // List-structure preservation, unconditional under the pages
             // bound above.  This is what unlocks alloc-free-alloc chains:
             // `free` and `alloc` preserve `space_ok`, so consecutive calls
@@ -241,6 +369,16 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                 // loop (and `remove_at`'s precondition) need it.
                 forall|k: int|
                     0 <= k < self.free_len as int ==> Self::in_window(self.free@[k]),
+                // Scan-position facts (Phase 3, ghost-mirror increment):
+                // every entry strictly below the cursor starts below
+                // `start`, and the list is still the entry-state list (the
+                // scan only reads).  Together these pin `pos` to the first
+                // index with `free@[pos].start >= start` (or `free_len`),
+                // which is what turns the body's positional prev/next checks
+                // into the existential outcome predicates.
+                forall|k: int| 0 <= k < pos ==> self.free@[k].start < start,
+                forall|k: int|
+                    0 <= k < self.free_len as int ==> self.free@[k] == old(self).free@[k],
                 pages > 0,
                 start >= BASE,
                 (start as int) + (pages as int) * (VA_PAGE as int) <= END as int,
@@ -813,6 +951,11 @@ impl<const BASE: usize, const END: usize, const N: usize> VaSpace<BASE, END, N> 
                             start: start,
                             pages: pages,
                         }),
+            // See `add_free_pages`: free-outcome characterization.  `free`
+            // is a tail call, so the clause propagates unchanged.
+            old(self).list_wellformed()
+                && pages > 0
+                ==> (r <==> old(self).free_succeeds(start, pages)),
             // See `add_free_pages`: list-structure preservation.
             final(self).space_ok(),
             final(self).free_len <= N,
@@ -954,6 +1097,55 @@ fn first_fit_success() {
     assert(cs >= TBASE);
     assert(cs + 2 * VA_PAGE <= TEND);
     assert(cs & ((VA_PAGE - 1) as usize) == 0);
+}
+
+/// Free-true on a non-empty (coalescing) list (Phase 3, ghost-mirror
+/// increment): the kernel's `alloc_and_free_coalesce` free shape — free a
+/// range, then free the range directly above it.  The second free's start
+/// is exactly the first entry's end, so the free coalesces with that entry
+/// and succeeds.  This is the boolean face of the free-outcome
+/// characterization: under `list_wellformed` (trivial for the single entry
+/// the first free leaves), `free`'s result is equivalent to
+/// `free_succeeds`, which holds here — the request is in-window, no entry
+/// straddles the second free's start (the first entry ends exactly at it,
+/// so `end > start` is false), no entry starts inside it, and the list is
+/// not full.  (The coalesced *content* — one `{TBASE, 6}` entry — needs
+/// the list-content face of the mirror, future work; here the outcome is
+/// what is proved.)
+fn free_coalesces_success() {
+    let mut s = TestSpace::new();
+    let ok1 = s.free(TBASE, 4);
+    assert(ok1);
+    // After the first free the list is the single entry `{TBASE, 4}`
+    // (empty-free characterization), hence well-formed: sorted and
+    // disjoint vacuously (no two distinct indices below `free_len`), and
+    // non-empty because the entry has 4 pages.
+    assert(s.free_len == 1);
+    assert(s.free@[0 as int] == VaRange { start: TBASE, pages: 4 });
+    assert(s.list_wellformed());
+    // The second free coalesces with the entry above and succeeds.
+    let ok2 = s.free(TBASE + 4 * VA_PAGE, 2);
+    assert(ok2);
+}
+
+/// Free-false on overlap (Phase 3, ghost-mirror increment): the
+/// biconditional's other face.  Freeing a range that lies *inside* an
+/// existing entry — that entry straddles the freed range's start — fails
+/// the prev-overlap check, so `free_succeeds` is false and the free
+/// returns false, losing the pages.  (The prev-overlap exit is the first
+/// `false` return; the scan lands at `free_len` because the single entry
+/// starts below the freed range, and `prev.end > start` fires.)
+fn free_overlap_fails() {
+    let mut s = TestSpace::new();
+    let ok1 = s.free(TBASE, 4);
+    assert(ok1);
+    assert(s.list_wellformed());
+    // `[TBASE + 2V, TBASE + 4V)` lies inside the listed `{TBASE, 4}`:
+    // that entry straddles the freed start, so the free fails.
+    let bad = s.free(TBASE + 2 * VA_PAGE, 2);
+    assert(!bad);
+    let lp = s.lost_pages();
+    assert(lp == 2);
 }
 
 }
